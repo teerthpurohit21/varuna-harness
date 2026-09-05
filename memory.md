@@ -626,3 +626,77 @@ has its own id and OAuth/Key are peers in one union.
   until prompts stop, defeating the three-valued model), and visible
   routing/escalation events (an invisible escalation hides the exact thing
   §23 measures).
+
+## 2026-09-05 — Phase 0 scaffolded: package skeleton, build config, git
+**Did:** Wrote `plan.md` first (the phase gate applies to us too), then
+scaffolded: 22 package directories under `harness/` each with an
+`__init__.py` docstring naming the plan section it implements; `tests/`
+mirroring; `pyproject.toml` (hatchling, `[project.scripts]`, deps split
+core / per-provider / phase-gated extras, ruff + pytest config);
+`.gitignore`, `.gitattributes`, `README.md`, `THIRD_PARTY.md`. Phase-0
+modules with real signatures raising `NotImplementedError`: `errors.py`,
+`config.py`, `auth/credential.py` (the OAuth|Key union — written properly
+since it's pure data and the design was just settled), `auth/store.py`,
+`session/store.py`, `routing/budget.py`, `cli.py`, `__main__.py`, plus
+`tests/test_smoke.py`. `git init` on `main`, everything staged, **not
+committed** (commits only when asked).
+**Verified, not assumed:** `pip install -e ".[dev]"` succeeds,
+`harness --version` prints, `pytest` 2 passed, `ruff check` clean,
+`ruff format --check` clean on 221 files.
+**Why:** User asked for the folder structure. Depth follows need rather
+than ambition — first level for every subsystem (cheap, and it stops
+ad-hoc placement later), second level only where phases 0–1.5 will
+actually write (`auth/flows`, `backends/model`, `tools/{fs,shell,flow}`).
+Deeper structure gets created by the phase that needs it.
+**Gotchas:**
+- **`harness/tools/exec` and `harness/eval` shadow Python builtins.** Both
+  renamed before anything imported them → `tools/shell` and `evaluation`.
+  Don't rename them back.
+- **`license = { file = "LICENSE" }` broke the build** — no LICENSE exists
+  and picking one is an open item that interacts with the personal-use
+  subscription scope. The field is now commented out with that reasoning,
+  not filled in with a guess. Set it before the repo goes public.
+- Distribution name is the placeholder `harness-agent`; the *import*
+  package stays `harness`. One-line change once a PyPI name is confirmed.
+- Ruff flagged S603/S607 in `.claude/hooks/harness-post-edit-hygiene.py` —
+  false positives for a script whose job is to shell out. Scoped via
+  `per-file-ignores` for `.claude/**` rather than inline `# noqa`, so the
+  hook stays formatted and checked for everything else.
+- `.gitattributes` with `* text=auto eol=lf` added because every file
+  produced a CRLF warning on `git add` (Windows dev, POSIX-shaped files).
+- Stubs raise `NotImplementedError` with the phase name rather than
+  returning defaults — a missing piece must fail loudly, not silently
+  return something wrong.
+- The user checked whether building under `harness/` would put code
+  outside CLAUDE.md's reach. It doesn't: `.claude/` and `CLAUDE.md` are at
+  the repo root and govern the whole tree, and the path-scoped rules
+  (`paths: ["**/*.py"]`) match `harness/**/*.py`. Worth re-stating if it
+  comes up again.
+
+## 2026-09-05 — Repo published: github.com/TeerthPurohit/harness (public)
+**Did:** Committed the phase-0 scaffold (`5fbedae`, 227 files, 42,764
+insertions) and pushed to a new **public** GitHub repo under the
+`TeerthPurohit` account, `main` tracking `origin/main`.
+**Why:** User asked to commit and push. No remote existed, so this meant
+creating the repo — an outward-facing, effectively irreversible action, so
+visibility was put to the user rather than assumed.
+**Gotchas:**
+- **The repo is public with no LICENSE.** I flagged that the plan's own
+  open item says "pick a license and write the personal-use disclaimer
+  before making the repo public", and that no license defaults to
+  all-rights-reserved — nobody may legally reuse it, which is rarely the
+  intent for a public repo. User chose public anyway; that's their call,
+  recorded here so it isn't mistaken for an oversight. **Picking a license
+  is now more urgent, not less.**
+- `decisions.md` (including the subscription-OAuth ToS reasoning) and the
+  full build plan are public. Nothing sensitive — verified no `.env`,
+  keys or `.harness/` state was ever staged — but be aware the
+  architecture and its rationale are now visible.
+- **Ordering trap that nearly lost work:** `git add -A` ran *before* the
+  memory.md and plan.md updates were written, so the first commit captured
+  their stale versions and both showed as modified afterwards. Fixed in a
+  follow-up commit. When the task-completion protocol writes docs at the
+  end, stage *after* writing them, not before.
+- Two GitHub accounts are authenticated in `gh` (`TeerthPurohit` active,
+  another also logged in). The active one was used. Check
+  `gh auth status` before any future repo-creating operation.

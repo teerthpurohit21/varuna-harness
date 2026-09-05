@@ -1,4 +1,4 @@
-# plan.md — Phase 0: Foundations & scaffolding
+# plan.md — Phase 0: Foundations & scaffolding  ·  **COMPLETE**
 
 **State file.** Overwritten per task; archived on completion. This is the
 current task's step-by-step plan, gated by the phase rule in `CLAUDE.md`:
@@ -16,12 +16,12 @@ ledger, and the keyring-backed credential store.*
 
 ## Success criteria
 
-- [ ] `pip install -e .` succeeds and puts `harness` on PATH
-- [ ] `harness --version` runs
-- [ ] `pytest` runs green (on a trivial first test)
-- [ ] `ruff check .` and `ruff format --check .` pass
-- [ ] Repo is a git repo with a working `.gitignore`
-- [ ] Every package directory maps to a numbered plan section, stated in
+- [x] `pip install -e .` succeeds and puts `harness` on PATH
+- [x] `harness --version` runs
+- [x] `pytest` runs green (on a trivial first test)
+- [x] `ruff check .` and `ruff format --check .` pass
+- [x] Repo is a git repo with a working `.gitignore`
+- [x] Every package directory maps to a numbered plan section, stated in
       its `__init__.py` docstring — so the architecture is navigable from
       the tree alone
 
