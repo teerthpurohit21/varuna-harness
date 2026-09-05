@@ -1,0 +1,42 @@
+# Harness runtime state — per-project, rebuilt on clone.
+# (Whether the graph index should be committed is an open item; for now it
+#  is per-developer. See harness-build-plan(1).html -> Open items.)
+.harness/
+
+# Secrets — credentials live in the OS keyring, never in the tree.
+.env
+.env.*
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+
+# PyInstaller
+*.spec
+!harness.spec
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# graphify output is regenerable from source
+graphify-out/

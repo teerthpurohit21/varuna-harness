@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SessionStart hook: reprint this repo's operating rules so they survive
+# /clear and /compact, not just the first read of CLAUDE.md.
+# Installed by the project scaffolding task, 2026-09-04. See CLAUDE.md.
+cat << 'REMINDER'
+Harness project rules (full detail: CLAUDE.md):
+- Doc system: state files (project_context/plan/flow/backend/frontend.md)
+  get overwritten; log files (specifications/decisions/memory.md) are
+  append-only. No source writes until plan.md exists and is approved.
+- End of every task: (1) append an entry to memory.md, (2) run
+  `graphify update .` if graphify-out/graph.json exists, (3) update the
+  relevant state doc(s) and log any architectural call to decisions.md.
+- Use .claude/agents/ subagents proactively — match specialist to task
+  rather than doing everything in the main session.
+- Reach for the Superpowers skill (or another installed skill) before
+  improvising a bespoke workflow.
+REMINDER

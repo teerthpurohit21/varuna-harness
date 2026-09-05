@@ -1,0 +1,10 @@
+# Deterministic line endings regardless of platform. Harness is developed
+# on Windows but ships POSIX-shaped files; without this, every file git
+# touches produces a CRLF warning and diffs churn between machines.
+* text=auto eol=lf
+
+# Binary / generated
+*.png binary
+*.jpg binary
+*.pdf binary
+*.exe binary

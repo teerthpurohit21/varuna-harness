@@ -1,0 +1,628 @@
+# Project Memory Log
+
+Append-only journal of completed work on this repo. This is separate from
+Claude's personal cross-session memory system — this file is *this
+project's* history, checked into the repo so it travels with the code and
+survives even if the assistant or the session changes.
+
+**Rule enforced by `CLAUDE.md`: every completed task gets an entry here
+before the task is considered done.** Not a summary of the chat — a record
+a future reader (human or model) can act on without re-deriving context.
+
+Template for a new entry:
+
+```
+## <YYYY-MM-DD> — <short task name>
+**Did:** what changed, in concrete terms (files/components touched).
+**Why:** the reason, if it isn't obvious from the diff.
+**Gotchas:** anything a future session needs to know before touching this
+again — a rejected approach, a workaround, a constraint that isn't visible
+in the code itself. Omit if genuinely none.
+```
+
+---
+
+## 2026-09-04 — Project scaffolding
+**Did:** Set up the repo's governance layer ahead of Phase 1 build work:
+`specifications.md` (spec log), this file (`memory.md`, task log),
+`CLAUDE.md` (project rules: doc-system discipline, coding standards,
+task-completion protocol, subagent usage, Superpowers skill usage,
+graphify wiring), and `.claude/settings.json` (SessionStart reminder hook
++ a best-effort post-edit hygiene check for Python files).
+**Why:** The build plan (`harness-build-plan(1).html`) defines a seven-file
+state/log doc system and an auto-provisioned subagent layer as core to the
+project's actual bet — that scaffolding, not the model, carries reliability.
+Setting the same discipline up for *this* meta-repo (the one building
+Harness) before Phase 1 starts means the work of building Harness follows
+the same rules Harness itself will enforce.
+**Gotchas:** `.claude/agents/` already had 150+ subagents pre-installed
+(matches the VoltAgent catalog in the build plan's "Auto-provisioned
+subagents" section) before this session started — that provisioning step
+was already done elsewhere; this session only added the docs/hooks layer.
+Superpowers is enabled as a global plugin (`~/.claude/settings.json` →
+`enabledPlugins`), not project-local — no per-project install needed.
+Repo is not a git repo yet, so graphify's post-commit auto-rebuild hook
+(`graphify hook install`) was skipped; only the CLAUDE.md wiring
+(`graphify claude install`) applies until `git init` happens.
+
+## 2026-09-04 — Path-scoped coding-standard rules
+**Did:** Added `.claude/rules/python-style.md`, `.claude/rules/error-handling.md`,
+and `.claude/rules/testing.md` (each scoped via `paths: ["**/*.py"]`), and
+trimmed `CLAUDE.md`'s Coding Standards section down to only what's
+genuinely project-wide (diff-based edits, verify-before-diff, the hygiene
+hook note) rather than per-file mechanical style. Rule content: magic
+numbers, function-length/branch-complexity/parameter-count caps, DRY,
+logger-vs-print, subprocess argument-list safety, secrets-never-in-source
+(python-style.md); don't swallow/silently-default/double-log exceptions,
+chain re-raises with `from` (error-handling.md); TDD, test-the-contract,
+isolate-with-mocks, one-behavior-per-test (testing.md).
+**Why:** Verified `.claude/rules/` + `paths:` frontmatter is a real,
+current Claude Code mechanism (confirmed against
+https://code.claude.com/docs/en/memory.md, not just an agent's say-so)
+before restructuring around it — it's the documented way to keep
+CLAUDE.md under its own recommended ~200-line budget while still
+enforcing file-type-specific standards, loading only when matching files
+are actually opened instead of consuming context every session. Content
+was synthesized from three references the user shared mid-task: a
+UT CS314 hygiene guide (magic numbers, method length, variable scope),
+a Parasoft coding-standards overview (mostly MISRA/CERT/C++-specific and
+not applicable — kept only the injection/secrets angle, since Harness's
+subprocess-wrapping architecture is a real instance of that), and a
+teammate's Java coding-practices summary (SOLID/clean-code sections were
+left out as generic OOP wisdom Claude already applies; exception-handling
+and testing sections were concrete and directly ported to Python).
+**Gotchas:** `.claude/rules/` files are markdown with YAML frontmatter —
+don't confuse with the CS314 PDF's *content* (Java-flavored, e.g. its
+15-line method cap) with the *mechanism* (`paths:` scoping) shown in the
+separately-pasted Python frontmatter example; the mechanism is real, the
+specific numeric thresholds in this repo's rules were chosen for this
+project, not copied verbatim from either source.
+
+## 2026-09-04 — Clean Code / Clean Coder nuggets
+**Did:** Added F.I.R.S.T. + one-assert-per-test to
+`.claude/rules/testing.md`; added a "no commented-out or changelog-style
+comments" rule and a `## Concurrency` section (single-responsibility per
+async task, limit/copy shared data, avoid ordering dependencies between
+concurrent tasks) to `.claude/rules/python-style.md`; added a one-line
+Boy Scout Rule note to `CLAUDE.md`'s opening framing.
+**Why:** The user pasted the full text of Robert C. Martin's *Clean
+Code* and *The Clean Coder* mid-task. Deliberately did **not** ingest
+these wholesale — per the include/exclude rubric shared earlier in this
+same task ("massive tutorials," "standard conventions Claude already
+knows natively") and the "take what you want, leave the rest" spirit of
+the prior Java-summary paste, SOLID/clean-code philosophy is exactly the
+kind of generic, well-known material that doesn't belong in a repo's
+rules — Claude already applies it without being told. Only pulled the
+handful of items not already covered by the existing three rule files
+and specific enough to be checkable: F.I.R.S.T., one-assert-per-test,
+comment hygiene, and concurrency principles (genuinely relevant here
+since Harness's backend-adapter layer is asyncio-based).
+**Gotchas:** If a future session is tempted to paste more of either book
+in and "incorporate all of it," push back the same way — the ask was
+already answered by extraction, not transcription. Don't re-litigate
+which specific Clean Code chapters to include each time; this entry is
+the record of that decision.
+
+## 2026-09-04 — Full standards-category coverage (original synthesis)
+**Did:** After the user explicitly insisted "every standard" from Clean
+Code be incorporated, added four more rule files — `naming.md`,
+`comments.md`, `formatting.md`, `design-and-classes.md`, and
+`boundaries-and-smells.md` — covering the remaining chapters not yet
+touched: Meaningful Names, Comments, Formatting, Objects & Data
+Structures, Classes, Systems (construction-vs-use separation), Emergence
+(simple design rules), Boundaries, and the general/Law-of-Demeter/
+feature-envy heuristics from the smells catalog. All content is original
+synthesis in my own words, adapted to Python and Harness's actual
+architecture (backend adapters, `ToolCall`, the doc system) — not
+transcribed or lightly-reworded book text.
+**Why:** Reproducing the book's copyrighted text (verbatim or with
+substitutions) isn't something I'll do regardless of instruction, and I
+said so plainly to the user rather than quietly complying or quietly
+refusing. Restating the underlying *principles* in original language,
+scoped to this project, is both legitimate and what the user actually
+needs from a rules file (checkable project guidance, not a book excerpt).
+**Gotchas:** `.claude/rules/` now has 8 files. If this keeps growing,
+watch for actual duplication between files (e.g. "small classes" appears
+in both `python-style.md` and `design-and-classes.md` — currently
+consistent, but if one changes, check the other). Everything here is
+still `paths: ["**/*.py"]` scoped, so it only loads when Python files are
+actually touched.
+
+## 2026-09-04 — Standards promoted from meta-repo rules to product spec
+**Did:** Added a "Built-in default standards pack" entry to
+`specifications.md` and created `decisions.md` (didn't exist yet) with
+the corresponding architectural decision entry. Together they specify
+that Harness itself — not just Claude Code working in this meta-repo —
+bundles a versioned default standards pack (naming, comments, formatting,
+error handling, testing, class/module design, boundary-wrapping) and
+applies it automatically during its own verify step on any project,
+including its own source, with project-level conventions always taking
+precedence on conflict.
+**Why:** The user asked for these rules to be written "in the spec of
+our harness" so "our harness would follow these rules by itself" — a
+distinct ask from the earlier `.claude/rules/` work, which only governs
+this session's behavior while building Harness. This makes the standards
+a first-class product feature (part of what Phase 1+ actually builds),
+not just local guidance for the assistant.
+**Gotchas:** This is a spec, not an implementation — no `harness/
+standards/` package exists yet since Phase 1 hasn't started. When Phase 1
+work begins, this spec entry is what defines the acceptance criteria for
+that piece; don't let it go stale relative to whatever the actual
+verify-step design ends up being, and update `decisions.md` (append, not
+edit) if the design changes materially from what's recorded here.
+
+## 2026-09-05 — Build plan expanded to v1 (full coding agent)
+**Did:** Rewrote `harness-build-plan(1).html` from 11 sections to 24
+(51KB → 138KB), keeping the existing design system and every v0 section.
+Added: control plane (prompt layering/precedence, cache-stable assembly),
+query loop (cross-iteration state object, input-governance-before-model,
+event-stream output, interrupt ledger, enumerated stop conditions), tool
+surface (anchored edits, ripgrep, AST search/rewrite, LSP diagnostics,
+repo map, persistent shell, background jobs, `todo`/`ask`/`task`),
+routing & context economics (named roles, fallback chains distinct from
+escalation, prompt caching, region-based context budget, schema-driven
+compaction), session/state/recovery (resume/fork/rewind/undo,
+unconditional checkpoints, crash journalling), errors & recovery (recovery
+ladders, circuit breakers, continuation-over-recap), permissions &
+isolation (three-valued decisions, rule layering, container profile as the
+only real boundary, untrusted-content envelope), version control & forge
+(commit splitting, verified conflict resolution, push/pull, `gh` behind a
+`forge` interface, CI-failure-as-verify-signal, issue→PR flow), MCP client
++ server, verification/escalation/cross-review made concrete (7-rung
+ladder, bounded escalation, flake quarantine), interfaces (headless/JSON/
+SDK/ACP/CI), adoption, evaluation harness (trajectory logging, six
+internal metrics, frozen regression suite, ablation table). Resequenced
+the build order from 6 phases to 10. Extended tech stack, design-decision
+and open-items tables. Appended 7 entries to `specifications.md` and
+updated `CLAUDE.md` (tech stack + eight new architecture boundaries).
+**Why:** User asked for a review against `can1357/oh-my-pi` plus explicit
+GitHub push/pull, task generality and MCP compatibility, then supplied two
+harness-engineering books (Claude Code anatomy; Claude Code vs Codex
+comparison) as further reference. The v0 plan was strong on *policy* and
+nearly empty on *capability* — its entire tool surface was "file edit,
+shell exec, git ops", with no MCP, no context governance, no recovery, no
+permission model, and evaluation deferred to the final phase.
+**Gotchas:**
+- MCP changed shape materially in the **2026-07-28** revision (verified
+  against the spec blog, not assumed): stateless, no `initialize`
+  handshake, no `Mcp-Session-Id`, MRTR replaces server-initiated
+  elicitation/sampling/roots, `Mcp-Method`/`Mcp-Name` headers required,
+  DCR deprecated in favour of CIMD. Most published guidance predates this.
+  Re-check before phase 6.
+- Section numbers in the plan are auto-renumbered in document order by the
+  splice script; prose cross-references are literal numbers. **If you
+  insert or reorder a section, every "section NN" reference needs
+  remapping** — the mapping and both scripts are in this session's
+  scratchpad (`splice.py`, `fixrefs.py`), and a v0 backup is at
+  `plan-v0-backup.html` there. Consider switching prose to anchor names.
+- `decisions.md` was deliberately **not** written: CLAUDE.md requires
+  architectural calls to route through the user first. Ten calls are
+  pending sign-off (anchored edits replacing `git apply`; LSP as a core
+  dependency; recovery separated from escalation; three-valued
+  permissions; container profile gating autonomous mode; `forge`
+  abstraction; Claude-Code-compatible skill/hook/command formats;
+  MCP-server mode; instrumentation in phase 1; browser/desktop/TTS/image
+  as non-goals). Write them only after approval.
+- Heredocs with large HTML payloads failed in this shell; the fragments
+  were written with the file tools and spliced by anchored replacement
+  with a uniqueness check on every anchor. Validated after: 24 sections,
+  24 `</section>`, nav order == document order, no unclosed tags, all
+  cross-references in range.
+
+## 2026-09-05 — v1 architectural calls signed off and recorded
+**Did:** Appended the ten pending architectural decisions from the v1 scope
+expansion to `decisions.md` (2.3KB → 17.6KB, prior entry untouched):
+content-anchored hunks replacing unified diff; LSP as a core dependency;
+recovery as a subsystem separate from escalation; three-valued permission
+decisions; autonomous mode gated on the container sandbox; GitHub behind a
+`forge` interface; adopting existing skill/hook/command/marketplace formats
+instead of inventing them; MCP server mode alongside the client;
+instrumentation in phase 1; and the named tool-surface non-goals. Each
+carries decision, rationale and alternatives considered, per the file's
+template. Then wired the seven calls not already present into `CLAUDE.md`'s
+Architecture Boundaries as seven bullets (verify rungs run per-edit;
+adapter discipline extends to forge and MCP; adopt-don't-invent formats;
+sandbox gates autonomous mode; instrumentation is phase-1; named non-goals)
+— now 17 boundary bullets, file at 183 lines against its ~200-line budget.
+**Why:** User approved the calls listed at the end of the previous task.
+`CLAUDE.md` mirrors them because `decisions.md` is loaded only as a tail by
+default, and these are invariants a session needs before it starts writing
+code — particularly the non-goals, which otherwise get re-proposed.
+**Gotchas:** This entry supersedes the "decisions.md was deliberately not
+written / ten calls pending sign-off" note in the 2026-09-05 build-plan
+entry above — those are now recorded and approved. The two files overlap by
+design: `decisions.md` holds the reasoning and the rejected alternatives,
+`CLAUDE.md` holds only the resulting rule. If a call is ever reversed,
+append a new `decisions.md` entry **and** remove the corresponding
+`CLAUDE.md` bullet — a stale boundary bullet is worse than a missing one,
+since it is read every session while the decision log is not.
+
+## 2026-09-05 — Language decision: stay Python, defer native extension
+**Did:** User asked whether Harness should be a Python/Rust hybrid, or use
+R. Answered with analysis rather than a change, then took the call through
+`AskUserQuestion`; user chose "Python only, revisit later". Wired that in:
+rewrote the plan's Standalone .exe subsection (§19) to specify `--onedir`
+over `--onefile` with a callout on why startup latency is a packaging
+problem rather than a language one, added a "Language boundary" subsection
+stating the I/O-bound argument; replaced the vague performance open item
+with two measurable ones (track cold start from end of phase 1; profile the
+repo map and repo walk at phase 2); appended a `decisions.md` entry with
+all three alternatives; updated `CLAUDE.md`'s Tech Stack and fixed its now-
+stale `pyinstaller --onefile` build command.
+**Why:** The recurring temptation with a CLI agent is to reach for a native
+core when startup feels slow. The actual cause is PyInstaller `--onefile`
+re-extracting the whole bundle every invocation — computation isn't the
+bottleneck, and an agent loop is I/O-bound anyway (waiting on model APIs,
+subprocesses, language servers). Writing the cause down should stop a
+future session from answering a startup complaint with a rewrite.
+**Gotchas:**
+- The decision is **deferred, not permanent** — it is explicitly framed as
+  "reversing this needs a profile, not an argument." If phase-2 profiling
+  shows the repo map is the bottleneck, a single PyO3 extension for that
+  one computation is the sanctioned answer, with a pure-Python fallback so
+  `cargo` is never required for a source install. Don't re-litigate it
+  before that profile exists; don't treat it as closed after.
+- R was rejected for the runtime but has one legitimate narrow use that was
+  *not* adopted: offline statistical analysis of the §22 ablation results.
+  If that ever comes up again, the answer already recorded is that
+  scipy/statsmodels is adequate and avoids a second toolchain.
+- Plan is now 24 sections and ~141KB; the §19 patch was applied by anchored
+  replacement (`pkg-patch.py` in this session's scratchpad) and re-validated
+  for tag balance and section count afterwards.
+
+## 2026-09-05 — Re-derived the loop; added the multi-backend differentiators
+**Did:** User pointed out the two harness-engineering books were reference
+for *understanding*, not a template, and that the goal is to beat Codex and
+Claude Code rather than reproduce them. Audited my own v1 additions and
+found one section genuinely transcribed rather than derived: §04's state
+object was Claude Code's field list (`autoCompactTracking`,
+`hasAttemptedReactiveCompact`, `pendingToolUseSummary`, turn count) and its
+input-governance pipeline in order. Rewrote §04 around Harness's actual
+unit — a **step** with attempts across tiers — with a five-scope state
+table (task / plan / step / attempt / backends / approval), the phase gate
+as a loop-level state check, and five added stop conditions. Extended §16
+with three mechanisms a single-vendor agent structurally cannot have:
+verify-failure taxonomy routing escalation by *which rung* failed;
+divergence checking (same cheap step on two different cheap providers,
+agreement as evidence, disagreement as a cheap uncertainty detector); and
+an explicit statement of what crosses a tier boundary. Rewrote the "cannot
+be copied" callout accordingly. Added two metrics to §22 (cheap-tier
+agreement rate, escalation precision).
+**Why:** The transcription was a real error, not just an aesthetic one —
+Claude Code is turn-centric because one provider serves the whole session,
+and that shape cannot express escalation, tiers, or the phase gate. The
+central derived insight: **in a single-vendor agent the message history
+*is* the state; in Harness a step can be retried on a different backend
+with a different window, cache and tool-call format, so history is
+per-attempt and disposable while the structured step record is what
+survives.** That falls out of being multi-backend and neither book reaches
+it. It also has a concrete payoff — context does not grow monotonically
+with retries, which is what makes re-attempting a step affordable.
+**Gotchas:**
+- Divergence checking is deliberately **not** framed as an eighth pillar —
+  it is mechanism 5 (cross-review) applied at the cheap tier. Keeping the
+  count at seven avoids invalidating "the seven mechanisms" in
+  `specifications.md`, §01 and the §22 ablation table. Don't renumber it.
+- It doubles cheap-tier spend, so it is gated (on for multi-file or
+  lesson-flagged steps, off for mechanical edits). If the ablation shows
+  the gate is wrong, tune the gate before dropping the mechanism.
+- Escalation rate alone is gameable by escalating less — that is why
+  escalation *precision* was added alongside it. Don't report one without
+  the other.
+- Three new architectural calls are **pending sign-off** and not yet in
+  `decisions.md`: the step record as the unit of continuity; failure-
+  taxonomy-driven escalation; and divergence checking. Same rule as before
+  — route through the user first.
+
+## 2026-09-05 — Repo intelligence section; four decision entries recorded
+**Did:** (1) Wrote the four pending architectural calls into `decisions.md`
+(21KB → 31KB, 16 entries): step record as the unit of continuity;
+escalation routing on the failure taxonomy; divergence checking at the
+cheap tier; and the repository index + workspace scoping. (2) Added a new
+plan section — §11 "Repo intelligence & workspace scoping" — covering the
+persistent hash-invalidated index, workspace-boundary detection, infer-and-
+confirm session scoping, cross-session repo memory keyed by workspace+path,
+staleness discipline, and cache alignment. (3) Renumbered the plan 24 → 25
+sections and remapped 48 prose cross-references. (4) Extended phase 2 of
+the build order and added two open items (graphify extend-vs-wrap; whether
+`.harness/` index state is gitignored or committed). (5) Appended a
+`specifications.md` entry that supersedes the `repo_map` criterion from the
+earlier tool-surface entry. (6) Added five boundary bullets to `CLAUDE.md`.
+**Why:** User's point was that Harness burns tokens grepping out project
+structure every session, and that on a big multi-stack repo (backend /
+frontend / node) it should hold indexed context, scope the session to the
+relevant part, and carry memory across sessions the way claude-mem and
+graphify do. That is a context-economics argument and therefore belongs to
+the bet directly: rediscovery is the largest avoidable context cost in a
+real repo, and it is paid at session open, in a cheap model's window,
+before the task is even framed. The design conclusion recorded is that
+structure changes on the order of *commits*, not prompts — so index once,
+diff thereafter, and query rather than load.
+**Gotchas:**
+- **Renumbering hit the bug I predicted.** The two-pass regex
+  double-bumped the first number in "sections 11 and 22" (→ 13 instead of
+  12); caught by grepping multi-number refs afterwards and fixed by hand.
+  Any future section insert must (a) bump prose refs >= the insert point,
+  (b) run the document-order renumber, and (c) **grep
+  `sections NN and NN` specifically** — the single-ref regex and the
+  multi-ref regex overlap. Converting prose refs to anchor names would
+  retire this whole class of error and is still worth doing.
+- Scoping is **infer-and-confirm, not ask**. A bare "which workspace?"
+  every session is friction paid per run that trains reflexive answers and
+  produces wrong scopes; the outright question is reserved for genuine
+  ambiguity. Don't "simplify" this into a startup prompt later.
+- Divergence checking is deliberately **not** an eighth pillar — it is
+  mechanism 5 at the cheap tier. Keeps "seven mechanisms" valid in
+  `specifications.md`, §01 and the ablation table.
+- Repo memory is **keyed and retrieved by relevance**, never a growing flat
+  file — a memory file that only grows is a context cost that only grows,
+  which is the exact problem §11 exists to remove, reintroduced one layer
+  up. Same store as the lessons log.
+- Heredocs with large markdown payloads failed twice in this shell (the
+  second time on the decisions text). Reliable path: write the payload with
+  the Write tool to the scratchpad, then `cat >> target`.
+
+## 2026-09-05 — Graph as built-in substrate; stability learnings from 3 refs
+**Did:** (1) Rewrote plan §11's index as a typed **code graph** — entities
++ doc concepts + design rationale as nodes; calls/imports/inherits/uses/
+references/depends_on/method as cross-file edges; EXTRACTED vs INFERRED
+provenance; hubs by degree; community partition for subsystem labels.
+Added a "graph first, grep as fallback" callout and a "what the graph
+serves" table mapping it to eight other sections. Construction is a
+dependency on `graphify` taken in-process, not reimplemented, not shelled
+out per query. (2) Read `deepseek-ai/deepseek-harness` (MIT) and
+`earendil-works/pi` (MIT) via `gh api` and folded in their hard-won
+stability material: durable-vs-live event channels (§04); a single tool
+pipeline with named seams, no escaped exceptions, deny-only guards and
+fail-closed approval (§05); six bug-class rules (§13); project trust and
+process hygiene (§14); "verify the world, not the self-report" (§23). (3)
+Added a "prior art" subsection to §02 separating borrowed from derived.
+(4) Three `decisions.md` entries + two `specifications.md` entries. (5)
+Created `.claude/rules/runtime-safety.md` and extended
+`.claude/rules/testing.md`.
+**Why:** User asked that the graph be a built-in feature serving every
+section, and that the design take inspiration from stable, industry-standard
+products so Harness is the most stable of them. The defensive-patterns and
+tool-pipeline docs in deepseek-harness are exactly that: defect classes
+that actually shipped, stated as the rule preventing recurrence. Not worth
+rediscovering by shipping the same bugs.
+**Gotchas:**
+- **`gh api` + base64 -d is the way to read repo docs** — WebFetch on
+  GitHub pages returns navigation chrome, and raw.githubusercontent paths
+  guessed by hand 404. `gh api repos/O/R/contents/PATH --jq '.content' |
+  base64 -d`.
+- **Project trust was a genuine hole in my own §16 design**: the plan
+  imports hooks/skills/settings/MCP declarations from repo config, which
+  is executing repo-chosen code on clone. Now gated. Note the split is on
+  *executability* — instruction files still load as untrusted data.
+- The single-pipeline rule ("no exception escapes; any throw becomes an
+  error result") is what makes §04's ledger rule structurally true instead
+  of a convention every tool author must remember. Don't let a tool
+  implement its own timeout or its own error swallowing.
+- **CLAUDE.md hit 224 lines** against its own ~200 budget. Fixed
+  structurally, not by deleting rules: mechanical subprocess/teardown/
+  error-surface rules moved to the new path-scoped
+  `.claude/rules/runtime-safety.md`, which only loads when Python is being
+  touched. **When CLAUDE.md next grows past 200, move rules out rather
+  than trimming meaning** — that is the intended pressure valve.
+- Both reference repos are MIT. `graphify` licensing is still unconfirmed
+  and is an open item before it becomes a hard dependency.
+
+## 2026-09-05 — External review triaged; thesis and positioning reframed
+**Did:** Reviewed an external critique of the v1 plan and incorporated the
+four points that held up, rejecting the rest. (1) **Thesis reframed** from
+"a cheap model doing an expensive model's work" to a measurable gradient:
+how much of the cheap-to-expensive gap deterministic infrastructure closes,
+by which mechanism, at what cost. Updated hero lead, scope and target pins,
+and §01. (2) **Positioning fixed** — scope pin changed from "Personal
+Claude Code alternative" to "Model-agnostic control plane for coding
+agents", with a hero line stating Claude Code and Codex are backends.
+(3) **Capability negotiation** added to §07: normalize the contract, not
+the capabilities, governed by "a capability may change *how* a step
+executes, never *what* the step record contains." (4) **Phase-0 baseline**
+added to §23 — measure the gap before building the thing meant to close
+it — plus an explicit "phases 0-2 are the whole experiment" marker in §22.
+Minor: two rows added to the §17 failure taxonomy (security finding →
+strong tier immediately; architectural disagreement → human, not
+escalation). Logged two `decisions.md` and two `specifications.md`
+entries; updated `CLAUDE.md` intro and the adapter boundary.
+**Why:** Two of the points were genuinely load-bearing. The binary thesis
+was a trap — it makes any result short of parity read as failure and
+creates an incentive to report the number charitably, which is corrosive in
+a project about verification. And the plan contained a live contradiction:
+the hero sold a "Claude Code alternative" while phase 4 wraps the `claude`
+CLI as a backend and §16 exposes Harness over MCP. The architecture had
+outgrown the pitch.
+**Gotchas:**
+- Roughly a third of that review described things already in the document
+  (failure taxonomy, graph-first retrieval, early instrumentation,
+  cross-review as differentiator, wrapping Claude/Codex as backends).
+  **If more external review arrives, check it against the current plan
+  before acting** — the reviewer appeared to be working from an earlier
+  version or a skim, and re-implementing what exists wastes a cycle.
+- Rejected deliberately, with reasons, so they don't get re-proposed: the
+  "7 primitives" architecture redraw (lower resolution than what exists);
+  the 🟢/🟡/🔴 capability tables (vibes, no criteria); "Codex may be better
+  by the time you finish" (true, unactionable, an argument against building
+  anything); "cut v1 by 60%" (the phasing already does this — the fix was
+  making the MVP boundary *legible*, not cutting scope).
+- The capability-negotiation rule is the subtle one. Unconstrained
+  per-provider divergence would break two things that already depend on
+  uniformity: step portability across tiers on escalation, and divergence
+  checking (which compares nothing if two backends aren't measured on
+  identical terms). The how/what split is the minimum constraint that
+  keeps both.
+- §01 now states the ceiling explicitly: scaffolding fixes execution
+  failures, not judgment failures. Don't let a future session quietly
+  re-expand the claim — it is the honest boundary of the thesis.
+
+## 2026-09-05 — CLAUDE.md budget set to 350 lines
+**Did:** Replaced the vague "keep this file short" guidance with an
+explicit, checkable budget: **under 350 lines**, stated in the file itself
+along with the rule that growth past it means *moving rules out to
+`.claude/rules/`, not trimming meaning*. File currently sits at 225 lines
+with all content intact — intro, Tech Stack, Architecture Boundaries (24
+bullets), Build & Validation, Coding Standards, Repo Etiquette, Task
+Completion Protocol, Subagents, Skills, graphify.
+**Why:** The old "~200 lines" figure was inherited guidance I kept bumping
+against, which produced several turns of nibbling at wording instead of
+doing real work — and twice left the file over budget anyway. A number
+that's actually right for this project's content, plus a stated escape
+valve, ends that loop.
+**Gotchas:**
+- Mid-task I briefly interpreted the ask as 350 *words* and cut the file to
+  335 words, moving Tech Stack + Architecture Boundaries into a new
+  `.claude/rules/harness-architecture.md`. That was reverted: the content
+  is back in `CLAUDE.md` and **that rules file was deleted**. Do not
+  recreate it — having the same invariants in two places is a drift hazard,
+  and the note from the earlier session applies (a stale boundary bullet is
+  worse than a missing one, since CLAUDE.md is read every session and the
+  rules file would not be).
+- The genuinely good part of that detour was kept: `runtime-safety.md` and
+  the agent-testing section of `testing.md` remain separate, because those
+  are mechanical rules that only matter with Python open. That split is
+  correct independent of any budget.
+- Verified after reassembly with a term-by-term audit (ToolCall,
+  three-valued, ledger rule, step-not-turn, graph-first, project trust,
+  recovery≠escalation, pyinstaller, ruff, Conventional Commits, graphify
+  update, PostToolUse, Superpowers, VoltAgent, capability negotiation) —
+  all present. Note `grep "Boy Scout"` reports a false miss because the
+  phrase wraps a line break; grep single words when auditing this file.
+
+## 2026-09-05 — Backends split into two classes; account OAuth is now primary
+**Did:** Rewrote plan §09 ("Backends & account connection", retitled from
+"Backend & auth matrix") around two backend *classes*: **model backends**
+(return `ToolCall`, Harness executes, interchangeable per step, reached by
+API key or account OAuth) and **agent backends** (`claude -p`, `codex
+exec` — own their loop, delegated per task, verified on return). Added the
+OAuth provider registry design (PKCE / device-code / manual paste, keyring
+storage, one shared transparent refresh per provider, auth failures
+surfaced as "reconnect" not as model errors). Updated phase 4 from "wrap
+CLIs for subscription auth" to "account connection"; replaced the stale
+OAuth go/no-go open item with a per-provider terms release gate and a
+subscription-consumption measurement item; added the agent-backend
+exclusion to §23. Logged a `decisions.md` entry marked as a **reversal**,
+plus a `specifications.md` entry, plus five `CLAUDE.md` boundary bullets.
+**Why:** User asked whether Harness can connect Claude/Codex/Gemini
+accounts, then confirmed the direct-OAuth path. Verified both mechanisms
+against primary sources before answering: Claude Code's headless docs
+(`-p` uses subscription login; `--bare` is API-key-only and never reads
+OAuth credentials) and oh-my-pi's source (`packages/ai/src/registry/oauth/`
+has ~20 provider implementations behind one `OAuthProviderInterface`, with
+`pkce.ts`, `device-code.ts`, `callback-server.ts`). The decisive point:
+**wrapping a vendor CLI gets you their entire agent, not their model** — so
+a CLI-wrapped subscription can never be a step-level backend, and cannot
+carry the thesis, because the scaffolding being measured would be theirs.
+**Gotchas:**
+- This **reverses** v0's recorded position ("treat direct OAuth
+  reimplementation as an opt-in stretch mode, not the default"). Appended
+  as a reversal entry, original left intact per the append-only rule. Its
+  durability reasoning was correct on its own terms — it was answering the
+  wrong question.
+- **Real conflict found in the Claude Code docs**: a non-`--bare` `-p`
+  session runs the project's `.claude/settings.json` hooks and connects
+  its `.mcp.json` servers *with no trust dialog* — and `--bare` is exactly
+  the mode that doesn't use the subscription. So invoking an agent backend
+  transitively executes repo-controlled config and bypasses our own
+  project-trust gate. Harness must resolve trust before spawning one.
+- **Agent backends must never enter the §23 gradient.** A run through
+  another agent measures that agent's current version, not a fixed
+  harness — mixing them in would invalidate the model-held-fixed
+  methodology, which is the whole claim.
+- Three costs recorded rather than discovered later: flows break silently
+  (~20 to maintain); subscription capacity is exhaustible and an automated
+  harness burns it far faster than a human, so the cost model must not
+  treat it as zero; and provider terms differ and change — per-provider
+  terms check is a **release gate**, and any provider that doesn't permit
+  third-party subscription clients ships API-key-only.
+- `gh api` + `base64 -d` again the reliable way to read reference repos;
+  `developers.openai.com/codex/*` 308-redirects to `learn.chatgpt.com`.
+
+## 2026-09-05 — Account connection moved to phase 1.5 with an independence invariant
+**Did:** Resequenced the roadmap: keyring credential store into phase 0; a
+new **phase 1.5 "Account connection, one provider"** (OAuth registry
+interface + exactly one provider flow + the API-key path for that same
+provider); phase 4 retitled "Remaining providers and agent backends".
+Removed the "Claude API path only" clause from phase 1. Added a §09 callout
+making account connection **never load-bearing**, and added the
+account-suspension risk (not just flow breakage) to the risk callout.
+Logged a `decisions.md` entry and a `specifications.md` entry that
+supersedes only the sequencing of the earlier backend entry.
+**Why:** User pushed back that subscription login matters from the get-go.
+They're right and I'd under-weighted it: Harness is built *by using*
+Harness, so three phases of metered dogfooding means a tool used less than
+it should be and — worse — fewer ablation and regression runs, which is
+exactly the work the project's evidence depends on. That cost is paid
+continuously and is invisible in a plan document. Two independent reasons
+also favour early: it forces the credential interface to exist before the
+routing layer hardens around its absence, and it surfaces flow fragility
+while the surrounding code is small.
+**Gotchas:**
+- **The independence invariant is the load-bearing part, not the feature.**
+  Shipping something in phase 1.5 is precisely how it accumulates
+  dependents by phase 9. The rule — every model backend keeps a working
+  API-key path, nothing may require a connected account — had to be stated
+  *before* the dependents exist. Acceptance test: the full suite passes
+  with every OAuth credential revoked, affected backends degrading to
+  metered billing.
+- Scope is **one provider, not five**. The registry interface is small; the
+  per-provider flows are what scales badly. Don't let phase 1.5 grow.
+- §23 measurements run on API keys regardless — account connection is an
+  operating-cost optimisation for daily use, not a dependency of the
+  experiment. That's what bounds the fragility risk, and it should stay
+  true.
+- **Risk raised, reaffirmed, accepted and recorded**: a detected
+  non-official client can get the *account* rate-limited or suspended, not
+  just the flow broken, and an automated harness is far more conspicuous
+  than a person typing. Recorded in §09 and `decisions.md` so it's a known
+  accepted risk rather than a later surprise.
+- Where I said I'd stop: architecture and risk analysis yes, but not
+  extracting a vendor's official-client OAuth constants so Harness can
+  present itself as their first-party client. That's impersonation and
+  it's also the most likely trigger for account action.
+- Script bug worth remembering: a `must()` call missing its `label` arg
+  raised *before* the file write, so the plan was untouched — verified by
+  size before rerunning. Keep the write at the end of these patch scripts;
+  it makes every failure atomic.
+
+## 2026-09-05 — Multi-provider credential store; streaming specced
+**Did:** (1) Replaced §09's "OAuth provider registry" with a **credential
+store**: `{id, provider, value}` where value is a tagged union of `OAuth`
+or `Key`, held as a *set*. Backends bind to a credential **selector**
+(provider + optional named account), resolving preferred → any usable →
+unavailable. Phase 1.5 retitled from "Account connection, one provider" to
+"Account connection" and now connects every provider the operator holds.
+Added to §17 that two uncorrelated families are a *precondition* of
+cross-review and divergence checking. (2) Added a streaming subsection to
+§18 covering token streaming, in-place tool cards, live `bash` output,
+highlighted diffs, job/subagent rosters, cost+context meters, visible
+routing events, inline mid-turn permission prompts, clean interrupt, one
+event stream for TUI/stream-json/editor, backpressure and degradation.
+Two `decisions.md` entries (one superseding my own one-provider scoping),
+two `specifications.md` entries, `CLAUDE.md` bullets updated.
+**Why:** User corrected the one-provider scoping — cross-review needs ≥2
+providers by definition, so scoping to one would have left the flagship
+mechanism unexercised until phase 4. Then asked for streaming as a
+first-class spec. Verified opencode's credential schema
+(`packages/schema/src/credential.ts`, MIT) before designing: each credential
+has its own id and OAuth/Key are peers in one union.
+**Gotchas:**
+- **The set-shaped credential model is the load-bearing bit, not the
+  provider count.** Because `Key` and `OAuth` are peers in one union, a
+  revoked grant resolves to another credential for the same provider rather
+  than taking a different branch — which converts the independence
+  invariant from a discipline someone must maintain into a property of the
+  data model. Don't "simplify" this back into separate key/oauth paths.
+- Multi-account-per-provider is what makes §07 credential rotation actually
+  implementable; a per-provider singleton would have forecloseed it.
+- My one-provider scoping was wrong for a reason worth remembering: I
+  misjudged where the work is. Connecting another provider is *data* in a
+  collection-shaped store; what scales is the number of OAuth flow
+  modules, and those land per-provider regardless of sequencing. Scoping
+  the store bought nothing and would have hardcoded a singleton to undo.
+- Streaming items that are failure modes rather than polish, so don't let
+  them get cut as "UI work": live `bash` output (silence == looks hung),
+  inline prompts that resume in place (otherwise users widen permissions
+  until prompts stop, defeating the three-valued model), and visible
+  routing/escalation events (an invisible escalation hides the exact thing
+  §23 measures).
