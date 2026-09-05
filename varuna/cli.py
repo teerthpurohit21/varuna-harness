@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import typer
 
-from harness import __version__
+from varuna import __version__
 
 app = typer.Typer(
-    name="harness",
+    name="varuna",
     help="A model-agnostic control plane for coding agents.",
     no_args_is_help=True,
     add_completion=False,
@@ -19,7 +19,7 @@ app.add_typer(auth_app, name="auth")
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"harness {__version__}")
+        typer.echo(f"varuna {__version__}")
         raise typer.Exit
 
 
@@ -34,7 +34,7 @@ def main(
         help="Show the version and exit.",
     ),
 ) -> None:
-    """Harness."""
+    """Varuna."""
 
 
 @auth_app.command("list")

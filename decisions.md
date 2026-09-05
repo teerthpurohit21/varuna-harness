@@ -9,9 +9,9 @@ of already-accepted work.
 
 ---
 
-## Bundle default coding standards into Harness itself — 2026-09-04
+## Bundle default coding standards into Varuna itself — 2026-09-04
 
-**Decision:** Harness ships a built-in, versioned default standards pack
+**Decision:** Varuna ships a built-in, versioned default standards pack
 (naming, comments, formatting, error handling, testing, class/module
 design, boundary-wrapping) that its own verify step applies automatically
 to any project it operates on, including its own source. A target
@@ -21,10 +21,10 @@ always override the bundled defaults on conflict.
 **Rationale:** The build plan's core thesis is that scaffolding — not
 model strength — carries reliability. Coding standards are exactly the
 kind of scaffolding that shouldn't depend on a user remembering to set
-them up per project; baking in sane defaults means Harness produces
+them up per project; baking in sane defaults means Varuna produces
 consistent, reviewable diffs from the first run on any repo, with zero
 setup cost, while still respecting a project that already has its own
-conventions. It also lets Harness practice what it enforces: holding its
+conventions. It also lets Varuna practice what it enforces: holding its
 own codebase to the same bundled pack keeps the meta-level (the tool)
 honest about the object-level (the code it asks others to write).
 
@@ -32,9 +32,9 @@ honest about the object-level (the code it asks others to write).
 - *No built-in standards, defer entirely to project config.* Rejected —
   leaves a fresh or under-configured repo with no verification floor at
   all, which undercuts the "mandatory verification" pillar of the bet.
-- *Hard-code standards specifically for Python.* Rejected — Harness is
+- *Hard-code standards specifically for Python.* Rejected — Varuna is
   explicitly multi-backend and not scoped to one target language;
-  Python-only defaults would need a rewrite the moment Harness is used
+  Python-only defaults would need a rewrite the moment Varuna is used
   on a non-Python repo.
 - *Let each backend's own model judgment substitute for explicit
   standards.* Rejected — inconsistent across backends and defeats the
@@ -83,7 +83,7 @@ past it, and only the last rung of the ladder costs a round trip.
 
 ## LSP is a core dependency, not an optional integration — 2026-09-05
 
-**Decision:** Harness spawns and maintains long-lived language servers over
+**Decision:** Varuna spawns and maintains long-lived language servers over
 LSP JSON-RPC, resolved by stack detection, and runs diagnostics on changed
 files after every edit as rung 2 of the verify ladder. Where no server is
 installed, the system degrades to a tree-sitter symbol index and reports
@@ -211,7 +211,7 @@ the `gh` CLI. Auth wraps the vendor's already-authenticated CLI rather than
 reimplementing OAuth, falling back to a token from the environment in CI.
 
 **Rationale:** This is the adapter discipline the project already applies
-to backends, applied to the other external system Harness depends on. The
+to backends, applied to the other external system Varuna depends on. The
 cost is one indirection now; the alternative cost is a rewrite when GitLab
 or Bitbucket is needed, at which point forge calls will be scattered
 through the commit, review and escalation paths. Wrapping `gh` rather than
@@ -231,10 +231,10 @@ silently, and the official CLI is less code and more durable.
 
 ## Adopt existing skill, hook and command formats rather than invent them — 2026-09-05
 
-**Decision:** Harness's skill format is compatible with the Claude Code
+**Decision:** Varuna's skill format is compatible with the Claude Code
 skill format (`SKILL.md` plus progressive disclosure); hooks use the same
 lifecycle event names and stdin/stdout contract; slash commands are
-markdown with frontmatter under `.harness/commands/`, and `.claude/commands/`
+markdown with frontmatter under `.varuna/commands/`, and `.claude/commands/`
 definitions are read unmodified. The existing marketplace manifest format
 is reused. On first run in a repo, MCP declarations, rules and instruction
 files are imported from `.mcp.json`, `.claude`, `.cursor`, `.vscode`,
@@ -245,33 +245,33 @@ spent on the verify ladder, and it produces something strictly worse than
 the format that already has content published for it. Compatibility means
 Superpowers and every other published skill pack works on day one, and a
 repo already carrying a `CLAUDE.md` is already configured. This is the
-cheapest available differentiator: Harness becomes the agent that runs
+cheapest available differentiator: Varuna becomes the agent that runs
 everyone else's configuration on any backend, which is a genuine advantage
 over a single-vendor tool and costs a parser rather than an ecosystem. It
 is also what makes the auto-provisioning layer in the plan possible at all
 — that layer assumes an existing marketplace format.
 
 **Alternatives considered:**
-- *Design a native format tuned to Harness's own needs.* Rejected — the
+- *Design a native format tuned to Varuna's own needs.* Rejected — the
   marginal fit is small and the ecosystem cost is total.
 - *Support both a native and an imported format.* Rejected — two formats
   means two parsers, two sets of documentation, and drift between them.
 
-**Open risk:** this couples Harness to formats it does not control. If they
+**Open risk:** this couples Varuna to formats it does not control. If they
 change incompatibly, the import layer absorbs the change — that is an
 accepted maintenance cost, not an unforeseen one.
 
 ---
 
-## Harness ships as an MCP server as well as a client — 2026-09-05
+## Varuna ships as an MCP server as well as a client — 2026-09-05
 
-**Decision:** `harness mcp serve` exposes Harness's own tool surface — the
+**Decision:** `varuna mcp serve` exposes Varuna's own tool surface — the
 anchored editor, repo map, verify ladder, forge layer — as an MCP server,
 alongside the client that consumes third-party servers.
 
 **Rationale:** The normalizer makes this cheap: `ToolCall` already exists
 as an internal contract, so exposing it outward is largely a transport.
-The payoff is that Harness becomes usable *inside* the ecosystem rather
+The payoff is that Varuna becomes usable *inside* the ecosystem rather
 than only as a replacement for it — Claude Code, Cursor or Zed can drive
 its editor and verify ladder, which is a low-friction way for the work to
 be used before anyone adopts the CLI wholesale. Bidirectional support is
@@ -341,7 +341,7 @@ MCP server, which is also the test of whether that layer is good enough.
 
 ## Stay Python; defer any native extension to a measurement — 2026-09-05
 
-**Decision:** Harness remains Python end to end. No Rust core, no Rust/Python
+**Decision:** Varuna remains Python end to end. No Rust core, no Rust/Python
 split, and no R in the runtime. Startup latency — the most-felt performance
 number in a CLI — is addressed as a packaging problem: ship PyInstaller
 `--onedir` rather than `--onefile`, import the backend adapters (and the LSP,
@@ -407,7 +407,7 @@ failed attempts' transcripts.
 
 **Rationale:** Turn-centric state — where the message history *is* the
 state — is correct when one provider serves an entire session, which is why
-single-vendor agents are built that way. It does not survive Harness's
+single-vendor agents are built that way. It does not survive Varuna's
 premise. A step here may be re-attempted on a different backend with a
 different context window, different cache semantics and a different native
 tool-call format; a transcript accumulated against one provider is the
@@ -528,13 +528,13 @@ ranges) and only involve a model in the comparison where those disagree.
 ## The repository is indexed once and queried, and sessions are scoped — 2026-09-05
 
 **Decision:** Repository structure is a persistent, incrementally-updated
-index under `.harness/`, invalidated per file by content hash — not a
+index under `.varuna/`, invalidated per file by content hash — not a
 per-session discovery pass. The index is queried, never loaded; only a
 scoped slice enters context. A monorepo is decomposed into detected
 workspaces, each indexed separately with its own stack detection and verify
 commands. Session scope is **inferred from task text, git state, prior
 similar tasks and any referenced issue, then presented for confirmation**
-with a one-keystroke override and a cost estimate — Harness asks outright
+with a one-keystroke override and a cost estimate — Varuna asks outright
 only when inference is genuinely ambiguous. Durable repo facts persist
 across sessions as entries keyed to workspace and path, retrieved by
 relevance. Scope cannot be silently widened mid-session.
@@ -585,7 +585,7 @@ relocates the error somewhere harder to see.
 
 ## The code graph is a built-in, always-on substrate — 2026-09-05
 
-**Decision:** Harness maintains a typed knowledge graph of the codebase as
+**Decision:** Varuna maintains a typed knowledge graph of the codebase as
 core infrastructure: nodes for code entities, documentation concepts and
 design rationale from intent comments; edges for `calls`, `imports`,
 `inherits`, `uses`, `references`, `depends_on`, `method`, resolved across
@@ -597,7 +597,7 @@ and checkout. Always on — a session that has not indexed the repo is not a
 supported state. **A structural question is answered by a graph query;
 `grep` is the fallback when the query misses or the question is textual.**
 Graph *construction* is taken as a dependency on `graphify` rather than
-reimplemented; Harness owns the query layer, storage lifecycle, scoping
+reimplemented; Varuna owns the query layer, storage lifecycle, scoping
 policy, provenance handling, and the integration into context assembly,
 verification, review and permissions.
 
@@ -664,7 +664,7 @@ flag, never a timeout or an inferred yes.
 **Rationale:** Section 16 deliberately imports configuration from the
 repository, including other agents' config directories. That is a genuine
 adoption advantage and a genuine supply-chain hole: without a gate, cloning
-a repository and starting Harness in it executes code that the repository
+a repository and starting Varuna in it executes code that the repository
 chose, before the user has read anything. The split is on *executability*,
 not on origin — instruction files are already handled as untrusted data, so
 they need no gate, while a hook is a program.
@@ -739,9 +739,9 @@ to run concurrently.
 expensive model's work." It is: **how much of the gap between a cheap
 coding model and an expensive one is closable by deterministic
 infrastructure, by which mechanism, and at what cost?** The deliverable is
-a curve — cheap raw, cheap in Harness, mid raw, mid in Harness, strong raw
+a curve — cheap raw, cheap in Varuna, mid raw, mid in Varuna, strong raw
 — plus the section 23 ablation table attributing movement to mechanisms.
-Positioning changes to match: Harness is a **model-agnostic control plane
+Positioning changes to match: Varuna is a **model-agnostic control plane
 for coding agents**, and Claude Code and Codex are backends it wraps, not
 competitors it replaces.
 
@@ -758,7 +758,7 @@ discount mechanism, which is a better product and a different pitch.
 
 The positioning change fixes a contradiction that had been sitting in the
 document: the hero described a "personal Claude Code alternative" while
-phase 4 wraps the `claude` CLI as a backend and section 16 exposes Harness
+phase 4 wraps the `claude` CLI as a backend and section 16 exposes Varuna
 over MCP. The architecture had already outgrown the pitch. Naming Claude
 Code and Codex as backends also removes the losing framing — competing
 feature-for-feature against better-resourced single-vendor teams on
@@ -798,7 +798,7 @@ it may never change what the step record contains.** Capability handling
 lives in the adapter, never as a branch in the loop.
 
 **Rationale:** A strict intersection-of-all-backends contract would reduce
-every provider to its least capable form, making Harness reliably worse
+every provider to its least capable form, making Varuna reliably worse
 than using any of those providers directly — which would turn the
 multi-backend design from the project's advantage into its tax. But
 unconstrained per-provider divergence destroys the properties everything
@@ -827,14 +827,14 @@ document as written did read as lowest-common-denominator.
 
 **Decision:** Backends split into two classes rather than one list.
 
-- **Model backends** return a `ToolCall` that Harness executes. The loop,
+- **Model backends** return a `ToolCall` that Varuna executes. The loop,
   verify ladder, step record, anchored editor and graph all apply.
   Interchangeable **per step**. Reached by metered API key *or* by
   connecting the operator's subscription account through an OAuth provider
   registry.
 - **Agent backends** are whole coding agents behind a command
   (`claude -p`, `codex exec`). They own their loop, tools and context and
-  return a finished result. Harness delegates a task and verifies what
+  return a finished result. Varuna delegates a task and verifies what
   comes back. Interchangeable **per task**, never per step.
 
 Account connection is its own subsystem, parallel to the adapters rather
@@ -843,7 +843,7 @@ paste fallback; credentials in the OS keyring; one shared transparent
 refresh per provider; expired grants surfaced as "reconnect this account"
 rather than as a model error.
 
-**Reverses:** the v0 position recorded in `harness-build-plan(1).html`
+**Reverses:** the v0 position recorded in `varuna-build-plan.html`
 §09 — *"Wrapping the official, already-authenticated CLI is less code and
 more durable. Treat direct OAuth reimplementation as an opt-in stretch
 mode, not the default."* That reasoning was about durability and it is
@@ -852,7 +852,7 @@ still correct on its own terms; it was answering the wrong question.
 **Rationale:** Wrapping a vendor CLI does not give access to a *model* on a
 subscription — it gives access to that vendor's *entire agent*. `claude -p`
 runs Claude Code's loop, its tools, its prompt and its context management.
-Nothing of Harness's scaffolding operates inside it. So a CLI-wrapped
+Nothing of Varuna's scaffolding operates inside it. So a CLI-wrapped
 subscription backend cannot be a step-level backend at all, and more
 importantly it cannot carry the thesis: if the step runs inside someone
 else's agent, their scaffolding is what is being measured. A project whose
@@ -867,7 +867,7 @@ cheap tier economically real rather than a metered-API line item.
 
 Agent backends are kept, repositioned as delegation targets. Their
 flagship use is the thing no single-vendor tool can assemble: one vendor's
-agent implements, a *different* vendor's agent reviews, with Harness owning
+agent implements, a *different* vendor's agent reviews, with Varuna owning
 the spec, the verify ladder, the git history and the decision.
 
 **Alternatives considered:**
@@ -890,7 +890,7 @@ the spec, the verify ladder, the git history and the decision.
    must back off against real measured numbers.
 3. **Terms.** Provider terms govern what a non-vendor client may do with
    subscription credentials; they differ per provider and they change.
-   Harness is scoped to personal use with the operator's own accounts.
+   Varuna is scoped to personal use with the operator's own accounts.
    Before any public release, each provider's terms are checked
    individually and any that do not permit this ship API-key-only. This is
    a release gate.
@@ -898,7 +898,7 @@ the spec, the verify ladder, the git history and the decision.
 **Two consequences recorded elsewhere:**
 - Agent backends are **excluded from the section 23 gradient** — a run
   through another agent measures that agent's version, not a fixed harness.
-  Reported as "Harness orchestrating X", never "Harness on model M".
+  Reported as "Varuna orchestrating X", never "Varuna on model M".
 - Invoking an agent backend in a directory **requires the section 14
   project-trust decision first**, because a wrapped agent generally loads
   the repository's own hooks, settings and MCP servers, and its
@@ -922,7 +922,7 @@ account.** A revoked grant, rotated client or changed flow degrades that
 backend to metered billing and leaves the harness working. Auth state is a
 property of a backend, never a precondition of the loop.
 
-**Rationale:** Harness is built by using Harness. Leaving subscription
+**Rationale:** Varuna is built by using Varuna. Leaving subscription
 access until phase 4 means three phases of metered dogfooding, and the
 predictable result is a tool used less than it should be and fewer
 experiments run — which attacks the project where it is weakest, since the

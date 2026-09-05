@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${CLAUDE_PROJECT_DIR}/.claude/hooks/harness-post-edit-hygiene.py\""
+            "command": "python \"${CLAUDE_PROJECT_DIR}/.claude/hooks/varuna-post-edit-hygiene.py\""
           }
         ]
       }
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/harness-session-reminder\""
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/varuna-session-reminder\""
           }
         ]
       },
@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/harness-session-reminder\""
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/varuna-session-reminder\""
           }
         ]
       },
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/harness-session-reminder\""
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/varuna-session-reminder\""
           }
         ]
       },
@@ -64,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/harness-session-reminder\""
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/varuna-session-reminder\""
           }
         ]
       }

@@ -1,6 +1,6 @@
 # Project Claude Instructions
 
-Building **Harness**: a model-agnostic control plane for coding agents.
+Building **Varuna**: a model-agnostic control plane for coding agents.
 Claude Code and Codex are backends it wraps, not competitors to replace.
 The claim under test is a gradient — *how much of the cheap-to-expensive
 model gap is closable by deterministic infrastructure, by which mechanism,
@@ -8,7 +8,7 @@ at what cost* — never a parity claim. Scaffolding fixes **execution**
 failures, not **judgment** failures; architectural disagreement goes to the
 user, not to escalation.
 
-Full architecture: `harness-build-plan(1).html` (**v1**, 25 sections) —
+Full architecture: `varuna-build-plan.html` (**v1**, 25 sections) —
 source of truth for scope. Append-only logs: `specifications.md` (specs),
 `decisions.md` (architectural calls), `memory.md` (task history).
 
@@ -51,27 +51,27 @@ even on an unrelated task.
   native format into it. The loop, logging and eval never branch on which
   backend produced it.
 - **Two backend classes, not one list.** *Model backends* (Claude, Codex,
-  Gemini, DeepSeek, local Hermes) return `ToolCall`, Harness executes it,
+  Gemini, DeepSeek, local Hermes) return `ToolCall`, Varuna executes it,
   interchangeable **per step** — reached by API key *or* by connecting the
   operator's subscription account via the OAuth registry (PKCE /
   device-code / manual paste, keyring storage, one shared refresh per
   provider). *Agent backends* (`claude -p`, `codex exec`) own their own
-  loop; Harness delegates a task and verifies the result, interchangeable
+  loop; Varuna delegates a task and verifies the result, interchangeable
   **per task only**. Never route a step to an agent backend.
 - **Wrapping a vendor CLI gets you their whole agent, not their model** —
   so it can't carry the thesis (their scaffolding would be what's
   measured). Hence account OAuth is the subscription path; CLI wrapping is
   for delegation, and its flagship use is one vendor's agent implementing
   while a different vendor's reviews.
-- Agent backends are **excluded from the gradient** ("Harness orchestrating
-  X", never "Harness on model M"), and invoking one in a directory needs a
+- Agent backends are **excluded from the gradient** ("Varuna orchestrating
+  X", never "Varuna on model M"), and invoking one in a directory needs a
   project-trust decision first — a wrapped agent loads that repo's hooks
   and MCP servers with no trust prompt of its own.
 - Subscription capacity is **exhaustible**, not free. An auth failure
   surfaces as "reconnect this account", never as a model error — otherwise
   escalation pays for a stronger model to solve a login problem.
-- **Account connection ships phase 1.5, multi-provider**, because Harness is
-  built by using Harness and because two uncorrelated families are a
+- **Account connection ships phase 1.5, multi-provider**, because Varuna is
+  built by using Varuna and because two uncorrelated families are a
   *precondition* of cross-review, not an enhancement. Credentials are a
   **set**: `{id, provider, value}` with `value` a union of `OAuth` or
   `Key`. Many providers, many accounts per provider; backends bind to a
@@ -123,7 +123,7 @@ even on an unrelated task.
   tier; only test assertions are the real escalation case.
 - **Index the repo once; query it, never load it.** A typed **code graph**
   (built in, always on, construction from `graphify`), hash-invalidated
-  under `.harness/`, per workspace. Only a scoped subgraph enters context.
+  under `.varuna/`, per workspace. Only a scoped subgraph enters context.
   **Graph query first, `grep` as fallback.** Scope is *inferred and
   confirmed*, not interrogated. Cold-start context must not scale with repo
   size. `INFERRED` edges are hypotheses — verify before acting.
@@ -158,7 +158,7 @@ even on an unrelated task.
   per step. A rung whose tooling is missing reports as *skipped*, never as
   passed.
 - Adapter discipline is not just for backends: GitHub sits behind a
-  `forge` interface, and MCP runs in both directions (`harness mcp serve`
+  `forge` interface, and MCP runs in both directions (`varuna mcp serve`
   exposes our own tools). Never hardcode one vendor into the commit,
   review, or escalation paths.
 - **Adopt formats, don't invent them.** Skills, hooks, slash commands and
@@ -196,7 +196,7 @@ Not yet scaffolded (phase 0/1 work) — update to the real commands once
 - Lint/format: `ruff check .` and `ruff format .` (or `black` if `ruff
   format` proves insufficient — decide once code exists, log it in
   `decisions.md`)
-- Build the exe: `pyinstaller --onedir --name harness harness/cli.py`
+- Build the exe: `pyinstaller --onedir --name varuna varuna/cli.py`
   (`--onedir`, **not** `--onefile` — onefile re-extracts the whole bundle
   to temp on every run, the dominant startup cost. Needs `--hidden-import`
   for the backend-adapter layer.)
@@ -252,7 +252,7 @@ no install needed. Same for any other installed skill (`update-config`,
 `code-review`, `security-review`) — check for a fit before improvising.
 
 ## graphify
-Knowledge graph at `graphify-out/`. Same graph-first rule Harness itself
+Knowledge graph at `graphify-out/`. Same graph-first rule Varuna itself
 enforces (plan §11) — apply it here too:
 - Codebase questions: `graphify query "<q>"`, `graphify path "<A>" "<B>"`,
   `graphify explain "<concept>"` before grepping. They return a scoped

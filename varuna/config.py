@@ -1,8 +1,8 @@
-"""Layered configuration and the on-disk locations Harness owns.
+"""Layered configuration and the on-disk locations Varuna owns.
 
 Precedence, lowest to highest: built-in defaults, user config, project
 config, environment, command line. Nothing here touches credentials -
-those live in the OS keyring behind :mod:`harness.auth` (plan section 09).
+those live in the OS keyring behind :mod:`varuna.auth` (plan section 09).
 """
 
 from __future__ import annotations
@@ -11,11 +11,11 @@ from pathlib import Path
 
 from platformdirs import user_config_path, user_data_path
 
-APP_NAME = "harness"
+APP_NAME = "varuna"
 
 #: Per-project runtime state: session database, graph index, checkpoints.
 #: Gitignored - per-developer, rebuilt on clone.
-PROJECT_STATE_DIRNAME = ".harness"
+PROJECT_STATE_DIRNAME = ".varuna"
 
 
 def user_config_dir() -> Path:

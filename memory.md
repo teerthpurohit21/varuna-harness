@@ -29,12 +29,12 @@ in the code itself. Omit if genuinely none.
 task-completion protocol, subagent usage, Superpowers skill usage,
 graphify wiring), and `.claude/settings.json` (SessionStart reminder hook
 + a best-effort post-edit hygiene check for Python files).
-**Why:** The build plan (`harness-build-plan(1).html`) defines a seven-file
+**Why:** The build plan (`varuna-build-plan.html`) defines a seven-file
 state/log doc system and an auto-provisioned subagent layer as core to the
 project's actual bet — that scaffolding, not the model, carries reliability.
 Setting the same discipline up for *this* meta-repo (the one building
-Harness) before Phase 1 starts means the work of building Harness follows
-the same rules Harness itself will enforce.
+Varuna) before Phase 1 starts means the work of building Varuna follows
+the same rules Varuna itself will enforce.
 **Gotchas:** `.claude/agents/` already had 150+ subagents pre-installed
 (matches the VoltAgent catalog in the build plan's "Auto-provisioned
 subagents" section) before this session started — that provisioning step
@@ -66,7 +66,7 @@ are actually opened instead of consuming context every session. Content
 was synthesized from three references the user shared mid-task: a
 UT CS314 hygiene guide (magic numbers, method length, variable scope),
 a Parasoft coding-standards overview (mostly MISRA/CERT/C++-specific and
-not applicable — kept only the injection/secrets angle, since Harness's
+not applicable — kept only the injection/secrets angle, since Varuna's
 subprocess-wrapping architecture is a real instance of that), and a
 teammate's Java coding-practices summary (SOLID/clean-code sections were
 left out as generic OOP wisdom Claude already applies; exception-handling
@@ -96,7 +96,7 @@ rules — Claude already applies it without being told. Only pulled the
 handful of items not already covered by the existing three rule files
 and specific enough to be checkable: F.I.R.S.T., one-assert-per-test,
 comment hygiene, and concurrency principles (genuinely relevant here
-since Harness's backend-adapter layer is asyncio-based).
+since Varuna's backend-adapter layer is asyncio-based).
 **Gotchas:** If a future session is tempted to paste more of either book
 in and "incorporate all of it," push back the same way — the ask was
 already answered by extraction, not transcription. Don't re-litigate
@@ -112,7 +112,7 @@ touched: Meaningful Names, Comments, Formatting, Objects & Data
 Structures, Classes, Systems (construction-vs-use separation), Emergence
 (simple design rules), Boundaries, and the general/Law-of-Demeter/
 feature-envy heuristics from the smells catalog. All content is original
-synthesis in my own words, adapted to Python and Harness's actual
+synthesis in my own words, adapted to Python and Varuna's actual
 architecture (backend adapters, `ToolCall`, the doc system) — not
 transcribed or lightly-reworded book text.
 **Why:** Reproducing the book's copyrighted text (verbatim or with
@@ -132,7 +132,7 @@ actually touched.
 **Did:** Added a "Built-in default standards pack" entry to
 `specifications.md` and created `decisions.md` (didn't exist yet) with
 the corresponding architectural decision entry. Together they specify
-that Harness itself — not just Claude Code working in this meta-repo —
+that Varuna itself — not just Claude Code working in this meta-repo —
 bundles a versioned default standards pack (naming, comments, formatting,
 error handling, testing, class/module design, boundary-wrapping) and
 applies it automatically during its own verify step on any project,
@@ -141,10 +141,10 @@ precedence on conflict.
 **Why:** The user asked for these rules to be written "in the spec of
 our harness" so "our harness would follow these rules by itself" — a
 distinct ask from the earlier `.claude/rules/` work, which only governs
-this session's behavior while building Harness. This makes the standards
+this session's behavior while building Varuna. This makes the standards
 a first-class product feature (part of what Phase 1+ actually builds),
 not just local guidance for the assistant.
-**Gotchas:** This is a spec, not an implementation — no `harness/
+**Gotchas:** This is a spec, not an implementation — no `varuna/
 standards/` package exists yet since Phase 1 hasn't started. When Phase 1
 work begins, this spec entry is what defines the acceptance criteria for
 that piece; don't let it go stale relative to whatever the actual
@@ -152,7 +152,7 @@ verify-step design ends up being, and update `decisions.md` (append, not
 edit) if the design changes materially from what's recorded here.
 
 ## 2026-09-05 — Build plan expanded to v1 (full coding agent)
-**Did:** Rewrote `harness-build-plan(1).html` from 11 sections to 24
+**Did:** Rewrote `varuna-build-plan.html` from 11 sections to 24
 (51KB → 138KB), keeping the existing design system and every v0 section.
 Added: control plane (prompt layering/precedence, cache-stable assembly),
 query loop (cross-iteration state object, input-governance-before-model,
@@ -238,7 +238,7 @@ append a new `decisions.md` entry **and** remove the corresponding
 since it is read every session while the decision log is not.
 
 ## 2026-09-05 — Language decision: stay Python, defer native extension
-**Did:** User asked whether Harness should be a Python/Rust hybrid, or use
+**Did:** User asked whether Varuna should be a Python/Rust hybrid, or use
 R. Answered with analysis rather than a change, then took the call through
 `AskUserQuestion`; user chose "Python only, revisit later". Wired that in:
 rewrote the plan's Standalone .exe subsection (§19) to specify `--onedir`
@@ -277,7 +277,7 @@ Claude Code rather than reproduce them. Audited my own v1 additions and
 found one section genuinely transcribed rather than derived: §04's state
 object was Claude Code's field list (`autoCompactTracking`,
 `hasAttemptedReactiveCompact`, `pendingToolUseSummary`, turn count) and its
-input-governance pipeline in order. Rewrote §04 around Harness's actual
+input-governance pipeline in order. Rewrote §04 around Varuna's actual
 unit — a **step** with attempts across tiers — with a five-scope state
 table (task / plan / step / attempt / backends / approval), the phase gate
 as a loop-level state check, and five added stop conditions. Extended §16
@@ -292,7 +292,7 @@ agreement rate, escalation precision).
 Claude Code is turn-centric because one provider serves the whole session,
 and that shape cannot express escalation, tiers, or the phase gate. The
 central derived insight: **in a single-vendor agent the message history
-*is* the state; in Harness a step can be retried on a different backend
+*is* the state; in Varuna a step can be retried on a different backend
 with a different window, cache and tool-call format, so history is
 per-attempt and disposable while the structured step record is what
 survives.** That falls out of being multi-backend and neither book reaches
@@ -325,10 +325,10 @@ confirm session scoping, cross-session repo memory keyed by workspace+path,
 staleness discipline, and cache alignment. (3) Renumbered the plan 24 → 25
 sections and remapped 48 prose cross-references. (4) Extended phase 2 of
 the build order and added two open items (graphify extend-vs-wrap; whether
-`.harness/` index state is gitignored or committed). (5) Appended a
+`.varuna/` index state is gitignored or committed). (5) Appended a
 `specifications.md` entry that supersedes the `repo_map` criterion from the
 earlier tool-surface entry. (6) Added five boundary bullets to `CLAUDE.md`.
-**Why:** User's point was that Harness burns tokens grepping out project
+**Why:** User's point was that Varuna burns tokens grepping out project
 structure every session, and that on a big multi-stack repo (backend /
 frontend / node) it should hold indexed context, scope the session to the
 relevant part, and carry memory across sessions the way claude-mem and
@@ -382,7 +382,7 @@ Created `.claude/rules/runtime-safety.md` and extended
 `.claude/rules/testing.md`.
 **Why:** User asked that the graph be a built-in feature serving every
 section, and that the design take inspiration from stable, industry-standard
-products so Harness is the most stable of them. The defensive-patterns and
+products so Varuna is the most stable of them. The defensive-patterns and
 tool-pipeline docs in deepseek-harness are exactly that: defect classes
 that actually shipped, stated as the rule preventing recurrence. Not worth
 rediscovering by shipping the same bugs.
@@ -431,7 +431,7 @@ was a trap — it makes any result short of parity read as failure and
 creates an incentive to report the number charitably, which is corrosive in
 a project about verification. And the plan contained a live contradiction:
 the hero sold a "Claude Code alternative" while phase 4 wraps the `claude`
-CLI as a backend and §16 exposes Harness over MCP. The architecture had
+CLI as a backend and §16 exposes Varuna over MCP. The architecture had
 outgrown the pitch.
 **Gotchas:**
 - Roughly a third of that review described things already in the document
@@ -472,7 +472,7 @@ valve, ends that loop.
 **Gotchas:**
 - Mid-task I briefly interpreted the ask as 350 *words* and cut the file to
   335 words, moving Tech Stack + Architecture Boundaries into a new
-  `.claude/rules/harness-architecture.md`. That was reverted: the content
+  `.claude/rules/varuna-architecture.md`. That was reverted: the content
   is back in `CLAUDE.md` and **that rules file was deleted**. Do not
   recreate it — having the same invariants in two places is a drift hazard,
   and the note from the earlier session applies (a stale boundary bullet is
@@ -492,7 +492,7 @@ valve, ends that loop.
 ## 2026-09-05 — Backends split into two classes; account OAuth is now primary
 **Did:** Rewrote plan §09 ("Backends & account connection", retitled from
 "Backend & auth matrix") around two backend *classes*: **model backends**
-(return `ToolCall`, Harness executes, interchangeable per step, reached by
+(return `ToolCall`, Varuna executes, interchangeable per step, reached by
 API key or account OAuth) and **agent backends** (`claude -p`, `codex
 exec` — own their loop, delegated per task, verified on return). Added the
 OAuth provider registry design (PKCE / device-code / manual paste, keyring
@@ -503,7 +503,7 @@ OAuth go/no-go open item with a per-provider terms release gate and a
 subscription-consumption measurement item; added the agent-backend
 exclusion to §23. Logged a `decisions.md` entry marked as a **reversal**,
 plus a `specifications.md` entry, plus five `CLAUDE.md` boundary bullets.
-**Why:** User asked whether Harness can connect Claude/Codex/Gemini
+**Why:** User asked whether Varuna can connect Claude/Codex/Gemini
 accounts, then confirmed the direct-OAuth path. Verified both mechanisms
 against primary sources before answering: Claude Code's headless docs
 (`-p` uses subscription login; `--bare` is API-key-only and never reads
@@ -524,7 +524,7 @@ carry the thesis, because the scaffolding being measured would be theirs.
   its `.mcp.json` servers *with no trust dialog* — and `--bare` is exactly
   the mode that doesn't use the subscription. So invoking an agent backend
   transitively executes repo-controlled config and bypasses our own
-  project-trust gate. Harness must resolve trust before spawning one.
+  project-trust gate. Varuna must resolve trust before spawning one.
 - **Agent backends must never enter the §23 gradient.** A run through
   another agent measures that agent's current version, not a fixed
   harness — mixing them in would invalidate the model-held-fixed
@@ -549,8 +549,8 @@ account-suspension risk (not just flow breakage) to the risk callout.
 Logged a `decisions.md` entry and a `specifications.md` entry that
 supersedes only the sequencing of the earlier backend entry.
 **Why:** User pushed back that subscription login matters from the get-go.
-They're right and I'd under-weighted it: Harness is built *by using*
-Harness, so three phases of metered dogfooding means a tool used less than
+They're right and I'd under-weighted it: Varuna is built *by using*
+Varuna, so three phases of metered dogfooding means a tool used less than
 it should be and — worse — fewer ablation and regression runs, which is
 exactly the work the project's evidence depends on. That cost is paid
 continuously and is invisible in a plan document. Two independent reasons
@@ -577,7 +577,7 @@ while the surrounding code is small.
   than a person typing. Recorded in §09 and `decisions.md` so it's a known
   accepted risk rather than a later surprise.
 - Where I said I'd stop: architecture and risk analysis yes, but not
-  extracting a vendor's official-client OAuth constants so Harness can
+  extracting a vendor's official-client OAuth constants so Varuna can
   present itself as their first-party client. That's impersonation and
   it's also the most likely trigger for account action.
 - Script bug worth remembering: a `must()` call missing its `label` arg
@@ -629,7 +629,7 @@ has its own id and OAuth/Key are peers in one union.
 
 ## 2026-09-05 — Phase 0 scaffolded: package skeleton, build config, git
 **Did:** Wrote `plan.md` first (the phase gate applies to us too), then
-scaffolded: 22 package directories under `harness/` each with an
+scaffolded: 22 package directories under `varuna/` each with an
 `__init__.py` docstring naming the plan section it implements; `tests/`
 mirroring; `pyproject.toml` (hatchling, `[project.scripts]`, deps split
 core / per-provider / phase-gated extras, ruff + pytest config);
@@ -641,7 +641,7 @@ since it's pure data and the design was just settled), `auth/store.py`,
 `tests/test_smoke.py`. `git init` on `main`, everything staged, **not
 committed** (commits only when asked).
 **Verified, not assumed:** `pip install -e ".[dev]"` succeeds,
-`harness --version` prints, `pytest` 2 passed, `ruff check` clean,
+`varuna --version` prints, `pytest` 2 passed, `ruff check` clean,
 `ruff format --check` clean on 221 files.
 **Why:** User asked for the folder structure. Depth follows need rather
 than ambition — first level for every subsystem (cheap, and it stops
@@ -649,16 +649,16 @@ ad-hoc placement later), second level only where phases 0–1.5 will
 actually write (`auth/flows`, `backends/model`, `tools/{fs,shell,flow}`).
 Deeper structure gets created by the phase that needs it.
 **Gotchas:**
-- **`harness/tools/exec` and `harness/eval` shadow Python builtins.** Both
+- **`varuna/tools/exec` and `varuna/eval` shadow Python builtins.** Both
   renamed before anything imported them → `tools/shell` and `evaluation`.
   Don't rename them back.
 - **`license = { file = "LICENSE" }` broke the build** — no LICENSE exists
   and picking one is an open item that interacts with the personal-use
   subscription scope. The field is now commented out with that reasoning,
   not filled in with a guess. Set it before the repo goes public.
-- Distribution name is the placeholder `harness-agent`; the *import*
-  package stays `harness`. One-line change once a PyPI name is confirmed.
-- Ruff flagged S603/S607 in `.claude/hooks/harness-post-edit-hygiene.py` —
+- Distribution name is the placeholder `varuna-agent`; the *import*
+  package stays `varuna`. One-line change once a PyPI name is confirmed.
+- Ruff flagged S603/S607 in `.claude/hooks/varuna-post-edit-hygiene.py` —
   false positives for a script whose job is to shell out. Scoped via
   `per-file-ignores` for `.claude/**` rather than inline `# noqa`, so the
   hook stays formatted and checked for everything else.
@@ -667,13 +667,13 @@ Deeper structure gets created by the phase that needs it.
 - Stubs raise `NotImplementedError` with the phase name rather than
   returning defaults — a missing piece must fail loudly, not silently
   return something wrong.
-- The user checked whether building under `harness/` would put code
+- The user checked whether building under `varuna/` would put code
   outside CLAUDE.md's reach. It doesn't: `.claude/` and `CLAUDE.md` are at
   the repo root and govern the whole tree, and the path-scoped rules
-  (`paths: ["**/*.py"]`) match `harness/**/*.py`. Worth re-stating if it
+  (`paths: ["**/*.py"]`) match `varuna/**/*.py`. Worth re-stating if it
   comes up again.
 
-## 2026-09-05 — Repo published: github.com/TeerthPurohit/harness (public)
+## 2026-09-05 — Repo published: github.com/TeerthPurohit/varuna (public)
 **Did:** Committed the phase-0 scaffold (`5fbedae`, 227 files, 42,764
 insertions) and pushed to a new **public** GitHub repo under the
 `TeerthPurohit` account, `main` tracking `origin/main`.
@@ -690,7 +690,7 @@ visibility was put to the user rather than assumed.
   is now more urgent, not less.**
 - `decisions.md` (including the subscription-OAuth ToS reasoning) and the
   full build plan are public. Nothing sensitive — verified no `.env`,
-  keys or `.harness/` state was ever staged — but be aware the
+  keys or `.varuna/` state was ever staged — but be aware the
   architecture and its rationale are now visible.
 - **Ordering trap that nearly lost work:** `git add -A` ran *before* the
   memory.md and plan.md updates were written, so the first commit captured
@@ -700,3 +700,46 @@ visibility was put to the user rather than assumed.
 - Two GitHub accounts are authenticated in `gh` (`TeerthPurohit` active,
   another also logged in). The active one was used. Check
   `gh auth status` before any future repo-creating operation.
+
+## 2026-09-05 — Renamed the project Harness → **Varuna**
+**Did:** Whole-project rename at the user's request, on branch
+`feature/rename-to-varuna`.
+- **Code:** `git mv harness varuna`; every import, `APP_NAME`, CLI name,
+  `HarnessError` → `VarunaError`, and the per-project state dir
+  `.harness/` → `.varuna/`.
+- **Build:** `[project.scripts]` now `varuna = "varuna.cli:app"`; wheel
+  packages, ruff `src`, coverage `source` all follow.
+- **Distribution name resolved.** Bare `varuna` is *taken* on PyPI
+  (checked 2026-09-05, returns 200); `varuna-agent` is free and
+  `pyproject.toml` now claims it. This closes plan.md's phase-0 open
+  question — it is no longer a placeholder.
+- **Files renamed:** `harness-build-plan(1).html` →
+  `varuna-build-plan.html` (the `(1)` download artifact dropped, every
+  reference updated); both `.claude/hooks/harness-*` hooks, with
+  `.claude/settings.json` pointed at the new paths.
+- **GitHub:** `TeerthPurohit/harness` → `TeerthPurohit/varuna`, remote
+  URL updated. GitHub keeps a redirect from the old name, so old clones
+  and links still resolve — but they resolve *silently*, so don't treat a
+  working `git push` as proof a remote was updated.
+**Why:** User decision on naming. No architectural content changed, so
+nothing was added to `decisions.md`.
+**Gotchas:**
+- **"harness" is also a common noun, and this project is one.** A blanket
+  find/replace corrupts real sentences — "a harness that still fails",
+  "an eval harness", "Testing an agent harness specifically". The rule
+  applied, and the one to keep applying: **capitalized `Harness` is always
+  the product; lowercase `harness` is the product only when it is
+  identifier-shaped** (backtick-quoted, or preceded by `.` `/` `` ` ``).
+  Prose lowercase was left alone — ~35 such uses survive on purpose and
+  are *not* misses.
+- **`deepseek-harness` is a third-party project name** (THIRD_PARTY.md,
+  memory.md ×2). It must never be renamed. Any future sweep needs to
+  exclude it explicitly.
+- The three append-only logs *were* rewritten for product-name mentions,
+  which is a deliberate exception to the append-only rule, taken with the
+  user's explicit sign-off. Prefer appending a rename note next time.
+- Reinstall after the package move: the old editable install pointed at
+  `harness/`. `pip uninstall harness-agent && pip install -e .`
+- Verified green after the rename: `varuna --version`, `python -m varuna
+  --version`, `pytest` 2 passed, `ruff check` clean, `ruff format --check`
+  clean over 221 files.

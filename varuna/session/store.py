@@ -1,6 +1,6 @@
 """The session database (plan section 12).
 
-One SQLite file per project under ``.harness/``. Holds the **durable**
+One SQLite file per project under ``.varuna/``. Holds the **durable**
 channel - turns, steps, tool calls and results, diffs, approvals, verify
 runs, escalation events, the cost ledger. Live status is not stored here,
 and nothing resumes from presentation state (plan section 04).

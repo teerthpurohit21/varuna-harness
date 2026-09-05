@@ -33,7 +33,7 @@ paths:
   commands from repo paths and task text.
 - Never bake API keys or tokens into source — read from env vars or a
   config file at runtime, per the Packaging section of
-  `harness-build-plan(1).html`.
+  `varuna-build-plan.html`.
 - No commented-out code, and no changelog/journal-style comments in
   source (`# 2026-09-10: changed this because...`) — that history
   belongs in git and in `memory.md`/`decisions.md`, not embedded in the
@@ -41,7 +41,7 @@ paths:
 
 ## Concurrency
 
-Harness runs concurrent backend calls and subprocess orchestration via
+Varuna runs concurrent backend calls and subprocess orchestration via
 `asyncio`, not threads — but the same defense principles apply:
 
 - Give each concurrent task a single responsibility; don't let one

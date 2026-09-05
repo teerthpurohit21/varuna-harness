@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Harness — Build Plan</title>
+<title>Varuna — Build Plan</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -235,7 +235,7 @@
 <body>
 
 <div class="topbar">
-  <div class="mark"><span class="dot"></span>harness — build plan</div>
+  <div class="mark"><span class="dot"></span>varuna — build plan</div>
   <details class="toc">
     <summary>Contents</summary>
     <div class="menu">
@@ -273,10 +273,10 @@
 
   <div class="hero">
     <span class="tag">build plan · v1</span>
-    <h1>Harness</h1>
+    <h1>Varuna</h1>
     <p class="lead">The question: <strong>how much of the gap between a cheap coding model and an expensive one is closable by deterministic infrastructure?</strong> Not whether scaffolding makes a small model equal to a large one — how far it moves, which mechanisms move it, and what that costs.</p>
     <p class="lead2">Delivered as a CLI you wire to any backend — Claude, Codex, Antigravity, DeepSeek, or a model on your own machine — through one normalized tool-calling protocol.</p>
-    <p class="lead2"><strong>Claude Code and Codex are not the competition — they are backends.</strong> Harness wraps their CLIs alongside raw APIs and local models, and adds the layer none of them has a reason to build: provider-neutral state, cross-model review, and routing that picks a model per step. Where they are strong, use them. Where they are structurally limited — because a single-vendor agent cannot obtain a reviewer with uncorrelated failure modes — that is the ground worth holding.</p>
+    <p class="lead2"><strong>Claude Code and Codex are not the competition — they are backends.</strong> Varuna wraps their CLIs alongside raw APIs and local models, and adds the layer none of them has a reason to build: provider-neutral state, cross-model review, and routing that picks a model per step. Where they are strong, use them. Where they are structurally limited — because a single-vendor agent cannot obtain a reviewer with uncorrelated failure modes — that is the ground worth holding.</p>
     <p class="lead2">v1 adds what v0 assumed: the tool surface, the loop that drives it, context and recovery governance, version control and the forge, MCP in both directions, and the measurement apparatus the benchmark claim depends on.</p>
 
     <div class="pins">
@@ -331,7 +331,7 @@
 
     <div class="callout bet">
       <span class="label">the goal</span>
-      <p>Harnesses are now benchmarked independently of the model they run — the same model can swing 15 to 20+ points across different harnesses on both boards. The goal here isn't to beat an internal baseline: it's to submit this harness, model held fixed, and top both the Terminal-Bench leaderboard and the SWE-bench Pro harness-comparison view outright. The bar moves fast and should be re-checked at build time, not read off this document, but as of this writing the mark to beat on Terminal-Bench 2.0 is roughly 74.7%, and on SWE-bench Pro under a native harness roughly 55%.</p>
+      <p>Varunaes are now benchmarked independently of the model they run — the same model can swing 15 to 20+ points across different harnesses on both boards. The goal here isn't to beat an internal baseline: it's to submit this harness, model held fixed, and top both the Terminal-Bench leaderboard and the SWE-bench Pro harness-comparison view outright. The bar moves fast and should be re-checked at build time, not read off this document, but as of this writing the mark to beat on Terminal-Bench 2.0 is roughly 74.7%, and on SWE-bench Pro under a native harness roughly 55%.</p>
     </div>
   </section>
 
@@ -425,8 +425,8 @@
     <h3>Where order lives</h3>
     <p>There are two coherent ways to build a harness, and they are visible as distinct lineages in the tools that exist. One puts order in <strong>runtime discipline</strong>: a strong main loop that governs its own input, absorbs failure close to where it happens, and negotiates with reality every turn. The other puts order in an <strong>explicit control layer</strong>: typed instruction fragments, tool schemas, a policy language for execution boundaries, and session state as declared infrastructure. The first is faster to adapt and harder to formalise; the second is easier to govern and heavier to carry.</p>
     <div class="callout risk">
-      <span class="label">Harness does not get to pick one</span>
-      <p>Stating this plainly because it sets the true cost of the project. Harness is <strong>multi-backend</strong>, which forces the explicit layer — a normalized <code>ToolCall</code>, declared role bindings, and permission rules that read the same regardless of which model produced the request are not stylistic preferences here, they are what makes five backends interchangeable at all. And Harness is <strong>betting on weak models</strong>, which forces the runtime discipline — verification, recovery, the interrupt ledger and the escalation policy are the mechanisms the entire thesis is made of. So both skeletons have to be built, and the plan should not pretend otherwise. What can be sequenced is the order: the loop and the verify ladder first, because nothing can be measured without them; the fuller explicit layer alongside the normalizer, because that is the phase where five backends make it unavoidable anyway.</p>
+      <span class="label">Varuna does not get to pick one</span>
+      <p>Stating this plainly because it sets the true cost of the project. Varuna is <strong>multi-backend</strong>, which forces the explicit layer — a normalized <code>ToolCall</code>, declared role bindings, and permission rules that read the same regardless of which model produced the request are not stylistic preferences here, they are what makes five backends interchangeable at all. And Varuna is <strong>betting on weak models</strong>, which forces the runtime discipline — verification, recovery, the interrupt ledger and the escalation policy are the mechanisms the entire thesis is made of. So both skeletons have to be built, and the plan should not pretend otherwise. What can be sequenced is the order: the loop and the verify ladder first, because nothing can be measured without them; the fuller explicit layer alongside the normalizer, because that is the phase where five backends make it unavoidable anyway.</p>
     </div>
     <div class="callout risk">
       <span class="label">the third road, which is a trap</span>
@@ -476,7 +476,7 @@
     <p>Most agent runtimes are turn-centric: the conversation advances, and the message history <em>is</em> the state. That is the correct design when one provider serves the whole session. It is the wrong one here, and the difference is the most consequential structural choice in this document.</p>
     <div class="callout bet">
       <span class="label">history is per-attempt and disposable; the step record is what survives</span>
-      <p>A Harness step can be re-attempted on a <strong>different backend</strong> — different context window, different cache semantics, different native tool-call format, no shared conversation. A transcript accumulated against one provider is the wrong size and the wrong shape to hand to another, and re-sending it wastes the very budget escalation is trying to justify. So conversation history is scoped to an attempt and thrown away when the attempt ends. What persists is a <strong>structured step record</strong>: the goal and success criteria, the diffs each attempt produced, the exact verify output that rejected each one, and the lessons those failures generated. That record is provider-neutral by construction, so a step moves between tiers without translation. Being multi-backend forces this, and it is not a constraint a single-vendor runtime would ever discover.</p>
+      <p>A Varuna step can be re-attempted on a <strong>different backend</strong> — different context window, different cache semantics, different native tool-call format, no shared conversation. A transcript accumulated against one provider is the wrong size and the wrong shape to hand to another, and re-sending it wastes the very budget escalation is trying to justify. So conversation history is scoped to an attempt and thrown away when the attempt ends. What persists is a <strong>structured step record</strong>: the goal and success criteria, the diffs each attempt produced, the exact verify output that rejected each one, and the lessons those failures generated. That record is provider-neutral by construction, so a step moves between tiers without translation. Being multi-backend forces this, and it is not a constraint a single-vendor runtime would ever discover.</p>
     </div>
 
     <h3>What the state object carries</h3>
@@ -705,7 +705,7 @@
     <h3>Normalize the contract, not the capabilities</h3>
     <div class="callout risk">
       <span class="label">the lowest-common-denominator trap</span>
-      <p>"One protocol, five interchangeable backends" has an obvious failure mode: if the internal contract is the intersection of what every backend supports, Harness reduces each provider to its least capable form and reliably underperforms using any of them directly. Extended reasoning modes, provider-side prompt caching semantics, native parallel tool calls, structured output guarantees, long-context handling — these are real advantages that a strict intersection discards, and discarding them would make the multi-backend design a <em>cost</em> rather than a feature.</p>
+      <p>"One protocol, five interchangeable backends" has an obvious failure mode: if the internal contract is the intersection of what every backend supports, Varuna reduces each provider to its least capable form and reliably underperforms using any of them directly. Extended reasoning modes, provider-side prompt caching semantics, native parallel tool calls, structured output guarantees, long-context handling — these are real advantages that a strict intersection discards, and discarding them would make the multi-backend design a <em>cost</em> rather than a feature.</p>
       <p>So the normalizer is layered. The <strong>contract</strong> is universal and non-negotiable: <code>ToolCall</code>, the durable event shapes, the permission decision, the step record, the cost ledger. The <strong>capabilities</strong> are declared per adapter and used opportunistically — an adapter advertises what it supports, the router uses what is there, and the core has a correct path when it is absent.</p>
     </div>
     <p>The discipline that keeps this from fragmenting into five special cases is a single rule: <strong>a capability may change how a step is executed; it may never change what the step record contains.</strong> Extended thinking can improve an attempt; it cannot add a field the next backend will not have. Native parallel tool calls can change scheduling; the resulting tool results are shaped identically either way. This is what preserves the properties the rest of the design depends on — a step stays portable across tiers (section 04), and two backends stay comparable in divergence checking (section 17), which would be meaningless if their outputs were not measured on the same terms.</p>
@@ -870,7 +870,7 @@
 
     <div class="callout bet">
       <span class="label">model backends vs agent backends</span>
-      <p>A <strong>model backend</strong> returns a <code>ToolCall</code> and Harness executes it. The loop, the verify ladder, the step record, the anchored editor and the graph all apply. These are interchangeable <em>per step</em>, which is what routing and escalation require. An <strong>agent backend</strong> is a whole coding agent behind a command — it owns its own loop, tools and context, and returns a finished result. Harness delegates a task and verifies what comes back, but cannot reach inside. These are interchangeable <em>per task</em>, never per step.</p>
+      <p>A <strong>model backend</strong> returns a <code>ToolCall</code> and Varuna executes it. The loop, the verify ladder, the step record, the anchored editor and the graph all apply. These are interchangeable <em>per step</em>, which is what routing and escalation require. An <strong>agent backend</strong> is a whole coding agent behind a command — it owns its own loop, tools and context, and returns a finished result. Varuna delegates a task and verifies what comes back, but cannot reach inside. These are interchangeable <em>per task</em>, never per step.</p>
       <p>Both earn their place. But only model backends can carry the thesis: if a step runs inside someone else's agent, their scaffolding is the thing being measured. That is why subscription access as a <strong>model</strong> backend is the primary path, and CLI wrapping is retained for delegation rather than as the way to reach a subscription.</p>
     </div>
 
@@ -905,23 +905,23 @@
 
     <div class="callout bet">
       <span class="label">account connection is never load-bearing</span>
-      <p>It ships early — phase 1.5, alongside the first working loop — because Harness is built <em>by using</em> Harness, and metered dogfooding through three phases means a tool used less than it should be and fewer experiments run. Shipping it early makes one guarantee mandatory rather than optional: <strong>every model backend keeps a working API-key path, and nothing may depend on a connected account.</strong> A revoked grant, a rotated client, a changed flow — any of these degrades that backend to metered billing and leaves the harness working. Auth state is a property of a backend, never a precondition of the loop.</p>
+      <p>It ships early — phase 1.5, alongside the first working loop — because Varuna is built <em>by using</em> Varuna, and metered dogfooding through three phases means a tool used less than it should be and fewer experiments run. Shipping it early makes one guarantee mandatory rather than optional: <strong>every model backend keeps a working API-key path, and nothing may depend on a connected account.</strong> A revoked grant, a rotated client, a changed flow — any of these degrades that backend to metered billing and leaves the harness working. Auth state is a property of a backend, never a precondition of the loop.</p>
       <p>Two consequences worth stating. The <strong>local backend is the true floor</strong>: no auth, no rate limit, nothing anyone can revoke — and a gap-closure result demonstrated on a local model is one no vendor decision can take away. And the <strong>section 23 measurements run on API keys regardless</strong>, for reproducibility and declared model config. So account connection is an operating-cost optimisation for daily use, not a dependency of the experiment — which is what bounds the blast radius of everything in the next paragraph.</p>
     </div>
 
     <div class="callout risk">
       <span class="label">this path is fragile, rate-limited, and needs its terms checked per provider</span>
-      <p>Three costs, stated plainly because the case for this path is strong enough not to need them hidden. <strong>Fragility:</strong> vendor flows change without notice and break silently; each connected provider is ongoing maintenance, and the reference implementations that do this carry roughly twenty of them. <strong>Rate limits:</strong> a subscription is sized for a person typing, and an automated harness consumes that budget far faster — a connected account is not free inference, and the cost model must count subscription capacity as a real, exhaustible resource rather than treating it as zero. <strong>Account exposure:</strong> the downside of a detected non-official client is not only that a flow stops working — it is that the <em>account</em> can be rate-limited or suspended, and an automated harness produces a traffic pattern far more conspicuous than a person typing. <strong>Terms:</strong> provider terms govern what a non-vendor client may do with subscription credentials, they differ per provider, and they change. Harness is scoped to personal use with the operator's own accounts; before any public release, each provider's current terms get checked individually and the ones that do not permit it are shipped as API-key-only. That check is a release gate, not a footnote.</p>
+      <p>Three costs, stated plainly because the case for this path is strong enough not to need them hidden. <strong>Fragility:</strong> vendor flows change without notice and break silently; each connected provider is ongoing maintenance, and the reference implementations that do this carry roughly twenty of them. <strong>Rate limits:</strong> a subscription is sized for a person typing, and an automated harness consumes that budget far faster — a connected account is not free inference, and the cost model must count subscription capacity as a real, exhaustible resource rather than treating it as zero. <strong>Account exposure:</strong> the downside of a detected non-official client is not only that a flow stops working — it is that the <em>account</em> can be rate-limited or suspended, and an automated harness produces a traffic pattern far more conspicuous than a person typing. <strong>Terms:</strong> provider terms govern what a non-vendor client may do with subscription credentials, they differ per provider, and they change. Varuna is scoped to personal use with the operator's own accounts; before any public release, each provider's current terms get checked individually and the ones that do not permit it are shipped as API-key-only. That check is a release gate, not a footnote.</p>
     </div>
 
     <h3>Agent backends</h3>
-    <p>Retained, and repositioned. <code>claude -p</code>, <code>codex exec</code> and equivalents are wrapped as <strong>delegation targets</strong>: Harness hands over a scoped task and treats the result like any other candidate diff — verified, reviewed, and recorded. The integration surface is good enough to make this genuinely useful rather than a black box: streaming JSON exposes their tool calls and results, a schema flag returns a structured result instead of prose, tool and permission flags constrain what they may do, and per-invocation cost lands in the ledger.</p>
-    <p>The flagship use is the one no single-vendor tool can assemble: <strong>one vendor's agent implements, a different vendor's agent reviews</strong>, with Harness owning the spec, the verify ladder, the git history and the decision. Section 17's cross-review, applied at the agent tier instead of the model tier.</p>
+    <p>Retained, and repositioned. <code>claude -p</code>, <code>codex exec</code> and equivalents are wrapped as <strong>delegation targets</strong>: Varuna hands over a scoped task and treats the result like any other candidate diff — verified, reviewed, and recorded. The integration surface is good enough to make this genuinely useful rather than a black box: streaming JSON exposes their tool calls and results, a schema flag returns a structured result instead of prose, tool and permission flags constrain what they may do, and per-invocation cost lands in the ledger.</p>
+    <p>The flagship use is the one no single-vendor tool can assemble: <strong>one vendor's agent implements, a different vendor's agent reviews</strong>, with Varuna owning the spec, the verify ladder, the git history and the decision. Section 17's cross-review, applied at the agent tier instead of the model tier.</p>
 
     <div class="callout risk">
       <span class="label">two traps specific to agent backends</span>
-      <p><strong>They break the measurement.</strong> A benchmark run through another agent measures <em>that agent's current version</em>, not a fixed harness — so agent backends are excluded from the section 23 gradient, and any result involving them is reported as "Harness orchestrating X", never as "Harness on model M". Conflating the two would invalidate the one claim this project exists to make.</p>
-      <p><strong>They can bypass our project-trust gate.</strong> A wrapped agent invoked in a repository generally loads that repository's own hooks, settings and MCP servers — and its non-interactive mode typically shows no trust prompt at all. So invoking an agent backend in a directory is itself an action requiring the section 14 trust decision, made by Harness before the process starts. Otherwise the guard holds for our tools and is silently absent for theirs, which is worse than not having it.</p>
+      <p><strong>They break the measurement.</strong> A benchmark run through another agent measures <em>that agent's current version</em>, not a fixed harness — so agent backends are excluded from the section 23 gradient, and any result involving them is reported as "Varuna orchestrating X", never as "Varuna on model M". Conflating the two would invalidate the one claim this project exists to make.</p>
+      <p><strong>They can bypass our project-trust gate.</strong> A wrapped agent invoked in a repository generally loads that repository's own hooks, settings and MCP servers — and its non-interactive mode typically shows no trust prompt at all. So invoking an agent backend in a directory is itself an action requiring the section 14 trust decision, made by Varuna before the process starts. Otherwise the guard holds for our tools and is silently absent for theirs, which is worse than not having it.</p>
     </div>
 
   </section>
@@ -1023,11 +1023,11 @@
         </tbody>
       </table>
     </div>
-    <p>Stored under <code>.harness/</code> beside the session database, gitignore-aware, rebuilt incrementally on changed files only, and refreshed automatically on commit and checkout so it is never a step the user has to remember. <strong>Always on, no install, no opt-in</strong> — a session that has not indexed the repo is not a supported state.</p>
+    <p>Stored under <code>.varuna/</code> beside the session database, gitignore-aware, rebuilt incrementally on changed files only, and refreshed automatically on commit and checkout so it is never a step the user has to remember. <strong>Always on, no install, no opt-in</strong> — a session that has not indexed the repo is not a supported state.</p>
 
     <div class="callout bet">
       <span class="label">graph first, grep as the fallback</span>
-      <p>Other tools bolt a graph on and <em>nudge</em> the model toward querying it before searching. In Harness the ordering is structural rather than advisory: a structural question is answered by a graph query, and <code>grep</code> is what runs when the query misses or the question is genuinely textual. The reason is the bet. Grep-and-read is a search strategy that spends context to compensate for not knowing where things are, and a cheap model is exactly the one that can least afford to pay that and least reliably judges when to stop. A query returns a <strong>bounded, relevant subgraph</strong>; grep returns however many matches there happen to be. One of those has a predictable context cost.</p>
+      <p>Other tools bolt a graph on and <em>nudge</em> the model toward querying it before searching. In Varuna the ordering is structural rather than advisory: a structural question is answered by a graph query, and <code>grep</code> is what runs when the query misses or the question is genuinely textual. The reason is the bet. Grep-and-read is a search strategy that spends context to compensate for not knowing where things are, and a cheap model is exactly the one that can least afford to pay that and least reliably judges when to stop. A query returns a <strong>bounded, relevant subgraph</strong>; grep returns however many matches there happen to be. One of those has a predictable context cost.</p>
     </div>
 
     <p>Three query shapes cover nearly everything the loop needs: <strong>ask</strong> a plain-language structural question and get a scoped subgraph; <strong>path</strong> between two entities to see how they are actually connected, with the intermediate hops; and <strong>explain</strong> one entity — its definition, its degree, its immediate neighbours. All three are first-class tools in section 05, and all three return structured results the loop can act on rather than prose the model must re-parse.</p>
@@ -1040,7 +1040,7 @@
     <p>The graph is an <strong>internal artifact</strong>: queried, never loaded. What enters the window is a scoped slice — the workspace's <code>project_context.md</code>, the subgraph the current step actually touches, and the design rationale attached to it.</p>
 
     <h3>Build it in, but do not rebuild it</h3>
-    <p>"Built in" means always present, always current, and never an install step — not that Harness writes its own extractors for forty languages. Graph <em>construction</em> is a solved problem with a mature implementation in <code>graphify</code>, and reimplementing tree-sitter extraction, cross-file resolution and community detection would be the same mistake the plan already rejects for skill and hook formats in section 16: rebuilding infrastructure instead of the thing that is actually differentiated. Harness owns the parts that are its own — the query layer wired into context assembly, the storage lifecycle, the scoping policy, provenance handling, and the integration into verify, review and permissions. It takes construction as a dependency, in-process rather than shelled out per query, since a graph consulted several times per step cannot afford process startup on each call.</p>
+    <p>"Built in" means always present, always current, and never an install step — not that Varuna writes its own extractors for forty languages. Graph <em>construction</em> is a solved problem with a mature implementation in <code>graphify</code>, and reimplementing tree-sitter extraction, cross-file resolution and community detection would be the same mistake the plan already rejects for skill and hook formats in section 16: rebuilding infrastructure instead of the thing that is actually differentiated. Varuna owns the parts that are its own — the query layer wired into context assembly, the storage lifecycle, the scoping policy, provenance handling, and the integration into verify, review and permissions. It takes construction as a dependency, in-process rather than shelled out per query, since a graph consulted several times per step cannot afford process startup on each call.</p>
 
     <h3>What the graph serves</h3>
     <p>It is not a feature of this section. It is the substrate several other mechanisms turn out to need, which is the argument for making it always-on rather than optional:</p>
@@ -1061,10 +1061,10 @@
     </div>
 
     <h3>A repository is not one context</h3>
-    <p>A monorepo with a Python backend, a React frontend and a Node service is three working contexts with different stacks, different verify commands, different language servers and different conventions. Treating it as one produces the worst of both: a repo map too coarse to be useful and a context window full of code the task will never touch. So Harness detects workspace boundaries — <code>package.json</code> workspaces, <code>pyproject.toml</code>, <code>go.mod</code>, Cargo members, <code>tsconfig</code> references, Nx/Turbo/Lerna layouts, Maven modules, Compose services, submodules — and indexes each separately, with its own stack detection and its own entry in the doc system.</p>
+    <p>A monorepo with a Python backend, a React frontend and a Node service is three working contexts with different stacks, different verify commands, different language servers and different conventions. Treating it as one produces the worst of both: a repo map too coarse to be useful and a context window full of code the task will never touch. So Varuna detects workspace boundaries — <code>package.json</code> workspaces, <code>pyproject.toml</code>, <code>go.mod</code>, Cargo members, <code>tsconfig</code> references, Nx/Turbo/Lerna layouts, Maven modules, Compose services, submodules — and indexes each separately, with its own stack detection and its own entry in the doc system.</p>
 
     <h3>Scoping a session: propose, don't interrogate</h3>
-    <p>The obvious design is to ask "which part of the repo?" at every session start. That is friction paid on every single run, and friction of that shape trains people to answer reflexively, which produces a wrong scope more often than no scope. Harness instead <strong>infers a scope and asks for confirmation</strong>:</p>
+    <p>The obvious design is to ask "which part of the repo?" at every session start. That is friction paid on every single run, and friction of that shape trains people to answer reflexively, which produces a wrong scope more often than no scope. Varuna instead <strong>infers a scope and asks for confirmation</strong>:</p>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>Signal</th><th>Contributes</th></tr></thead>
@@ -1076,7 +1076,7 @@
         </tbody>
       </table>
     </div>
-    <p>The proposal is shown with a one-keystroke override and a cost estimate for the scope, so widening it is a deliberate choice rather than an accident. Harness asks outright <em>only</em> when inference is genuinely ambiguous — which is the case where the answer matters most, and where a question is therefore worth its friction. A task that legitimately spans workspaces (a schema change crossing backend and frontend) loads both, and says so.</p>
+    <p>The proposal is shown with a one-keystroke override and a cost estimate for the scope, so widening it is a deliberate choice rather than an accident. Varuna asks outright <em>only</em> when inference is genuinely ambiguous — which is the case where the answer matters most, and where a question is therefore worth its friction. A task that legitimately spans workspaces (a schema change crossing backend and frontend) loads both, and says so.</p>
 
     <h3>Cross-session memory of the repository</h3>
     <p>Durable facts accumulate: where a subsystem lives, what a module is responsible for, that the integration tests need a container running first, that this team writes migrations a particular way, and every correction the user has made. These are stored as <strong>retrievable entries keyed to workspace and path</strong>, in the same store as the lessons log, and pulled by relevance to the current step. They are deliberately not appended to a growing flat file — a memory file that only grows becomes a context cost that only grows, which is the problem this section exists to solve, reintroduced one layer up.</p>
@@ -1096,32 +1096,32 @@
     <p class="dek">v0 named SQLite as the storage choice without saying what it stores or what it enables. Persistence is not bookkeeping — resume, undo and crash recovery are what make a long autonomous run survivable, and an agent that cannot be undone cannot safely be given a wide permission grant.</p>
 
     <h3>What is stored</h3>
-    <p>One SQLite file per project under <code>.harness/</code>: sessions, turns and messages, every tool call with its arguments and result, every diff proposed and its approval outcome, verify runs and their results, escalation events with reasons, token and cost ledger entries, and the lessons log. The transcript is the source of truth for the eval harness in section 23, so it is written in a form that exports to JSONL without re-derivation.</p>
+    <p>One SQLite file per project under <code>.varuna/</code>: sessions, turns and messages, every tool call with its arguments and result, every diff proposed and its approval outcome, verify runs and their results, escalation events with reasons, token and cost ledger entries, and the lessons log. The transcript is the source of truth for the eval harness in section 23, so it is written in a form that exports to JSONL without re-derivation.</p>
 
     <h3>Continuity</h3>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>Command</th><th>Effect</th></tr></thead>
         <tbody>
-          <tr><td><code>harness --continue</code></td><td>Resume the most recent session in this project, context rebuilt from the stored transcript.</td></tr>
-          <tr><td><code>harness --resume &lt;id&gt;</code></td><td>Pick any prior session, including one from a previous machine if the file travelled with the repo.</td></tr>
-          <tr><td><code>harness fork &lt;id&gt;</code></td><td>Branch a session at a turn to try a different approach without losing the original — the conversational analogue of a git branch.</td></tr>
-          <tr><td><code>harness rewind &lt;turn&gt;</code></td><td>Drop exploratory context back to a chosen turn while keeping a written summary of what was learned, so a long dead-end costs context but not knowledge.</td></tr>
-          <tr><td><code>harness undo</code></td><td>Restore the working tree to the last accepted checkpoint.</td></tr>
+          <tr><td><code>varuna --continue</code></td><td>Resume the most recent session in this project, context rebuilt from the stored transcript.</td></tr>
+          <tr><td><code>varuna --resume &lt;id&gt;</code></td><td>Pick any prior session, including one from a previous machine if the file travelled with the repo.</td></tr>
+          <tr><td><code>varuna fork &lt;id&gt;</code></td><td>Branch a session at a turn to try a different approach without losing the original — the conversational analogue of a git branch.</td></tr>
+          <tr><td><code>varuna rewind &lt;turn&gt;</code></td><td>Drop exploratory context back to a chosen turn while keeping a written summary of what was learned, so a long dead-end costs context but not knowledge.</td></tr>
+          <tr><td><code>varuna undo</code></td><td>Restore the working tree to the last accepted checkpoint.</td></tr>
         </tbody>
       </table>
     </div>
 
     <div class="callout bet">
       <span class="label">checkpoints must work in a non-git directory</span>
-      <p>Every accepted diff writes a workspace checkpoint. In a git repo that is a ref in a shadow namespace, so checkpoints never pollute the user's branches, reflog or stash. In a directory that is <em>not</em> a git repo, Harness maintains its own private object store under <code>.harness/</code> rather than refusing to work or silently offering no undo. Undo has to be unconditional: it is the safety property that justifies granting the agent write access at all, and it cannot be contingent on the user having run <code>git init</code>.</p>
+      <p>Every accepted diff writes a workspace checkpoint. In a git repo that is a ref in a shadow namespace, so checkpoints never pollute the user's branches, reflog or stash. In a directory that is <em>not</em> a git repo, Varuna maintains its own private object store under <code>.varuna/</code> rather than refusing to work or silently offering no undo. Undo has to be unconditional: it is the safety property that justifies granting the agent write access at all, and it cannot be contingent on the user having run <code>git init</code>.</p>
     </div>
 
     <h3>Crash recovery</h3>
     <p>Each tool call is journalled before it executes and marked complete after. A crash or a killed terminal leaves an unambiguous record of what had started, so resume can report "this write was in flight" rather than replaying it blindly or losing it. Background jobs are re-adopted where the process is still alive and reported as orphaned where it is not.</p>
 
     <h3>Concurrency</h3>
-    <p>Two Harness sessions in one repo is a normal situation, not an error. The session store uses WAL mode; the working tree is guarded by an advisory lock held only across a write-and-verify sequence, so a read-only session never blocks. Subagents operating in isolated worktrees are exempt, which is a large part of why isolation is worth the cost.</p>
+    <p>Two Varuna sessions in one repo is a normal situation, not an error. The session store uses WAL mode; the working tree is guarded by an advisory lock held only across a write-and-verify sequence, so a read-only session never blocks. Subagents operating in isolated worktrees are exempt, which is a large part of why isolation is worth the cost.</p>
   </section>
 
   <section id="recovery">
@@ -1222,13 +1222,13 @@
     <h3>Project trust</h3>
     <div class="callout risk">
       <span class="label">a repo's config is executable content, and section 16 imports it</span>
-      <p>Harness deliberately reads project settings, hooks, skills, slash commands and MCP server declarations from the repository — including from other agents' config directories. That is a real adoption advantage and a real supply-chain hole: cloning a repository and starting an agent in it would otherwise run code that repository chose, before the user has looked at anything. So loading project-local <em>executable</em> resources requires a <strong>trust decision for that directory</strong>, taken once and saved by canonical path, with the closest decision on the current or parent path applying.</p>
-      <p>Until trust resolves, Harness loads only global configuration and instruction files. The split is on executability, not on origin: <code>CLAUDE.md</code>-style instruction files load either way because they are read as <em>data</em> that passes through the untrusted envelope below, while hooks, extensions, project settings and MCP server launches do not run at all. In non-interactive runs there is nobody to ask, so an unresolved project is <strong>untrusted by default</strong> and its resources are skipped; granting trust in CI is an explicit flag, never a timeout or an inferred yes.</p>
+      <p>Varuna deliberately reads project settings, hooks, skills, slash commands and MCP server declarations from the repository — including from other agents' config directories. That is a real adoption advantage and a real supply-chain hole: cloning a repository and starting an agent in it would otherwise run code that repository chose, before the user has looked at anything. So loading project-local <em>executable</em> resources requires a <strong>trust decision for that directory</strong>, taken once and saved by canonical path, with the closest decision on the current or parent path applying.</p>
+      <p>Until trust resolves, Varuna loads only global configuration and instruction files. The split is on executability, not on origin: <code>CLAUDE.md</code>-style instruction files load either way because they are read as <em>data</em> that passes through the untrusted envelope below, while hooks, extensions, project settings and MCP server launches do not run at all. In non-interactive runs there is nobody to ask, so an unresolved project is <strong>untrusted by default</strong> and its resources are skipped; granting trust in CI is an explicit flag, never a timeout or an inferred yes.</p>
       <p>Stated plainly so it is not oversold: <strong>project trust is an input-loading guard, not a sandbox.</strong> It stops a repository from silently reconfiguring the agent before you approve it. It does nothing about prompt injection from repository files once you are working, and nothing about what the model asks tools to do afterwards. That is what the container profile above is for.</p>
     </div>
 
     <h3>Process hygiene</h3>
-    <p>Three concrete rules for anything Harness spawns, each closing a disclosure path that costs nothing to prevent and is invisible when it goes wrong:</p>
+    <p>Three concrete rules for anything Varuna spawns, each closing a disclosure path that costs nothing to prevent and is invisible when it goes wrong:</p>
     <ul>
       <li><strong>Scrub the child environment.</strong> Subprocesses inherit the parent's environment by default, which means every provider key the harness holds is visible to any command the model runs — and to anything that command's output is pasted into. Variables matching key, secret, token and password patterns are dropped from the child environment unless a rule explicitly passes one through. A test runner does not need the Anthropic key.</li>
       <li><strong>Private, unpredictable temp files.</strong> Scratch and spill files live in a directory created owner-only, with random names, opened exclusively so an existing path is an error rather than a silent reuse. Predictable world-readable temp paths invite both symlink races and plain disclosure.</li>
@@ -1253,7 +1253,7 @@
     <h3>Git</h3>
     <ul>
       <li><strong>Read</strong> — status, diff (worktree, staged, and against any ref), log, blame, show, and per-hunk inspection. Diffs are served hunk-addressed so a review or a commit split can operate on a hunk rather than a whole file.</li>
-      <li><strong>Branch discipline</strong> — a task opens a branch named from its spec slug. Harness never commits to a default branch by default; the deny rules in section 14 make that a policy, not a habit.</li>
+      <li><strong>Branch discipline</strong> — a task opens a branch named from its spec slug. Varuna never commits to a default branch by default; the deny rules in section 14 make that a policy, not a habit.</li>
       <li><strong>Atomic commit splitting</strong> — at the end of a task the working tree is partitioned into topical commits ordered by dependency, rather than one "implement feature" blob. Each commit's message is generated by the <code>commit</code> role in Conventional Commits form from the spec plus that commit's own hunks. A reviewable history is a verification aid for the human, which is the same argument as everything else on this page.</li>
       <li><strong>Pull and rebase</strong> — <code>pull --rebase</code> with conflict handling as a first-class flow: each conflict is addressed individually and resolved as ours, theirs, or a merged hunk, and <strong>verify must pass after resolution</strong> before the rebase is allowed to continue. An agent that resolves conflicts without re-running tests is a liability.</li>
       <li><strong>Push</strong> — to the task branch, with upstream tracking set on first push. Verify runs pre-push. Force-push is denied to protected branches and requires explicit approval anywhere else.</li>
@@ -1269,7 +1269,7 @@
           <tr><td>Pull requests</td><td>Create (draft by default) with title and body generated from the spec, plan and diff; view, list, diff, comment, request review, mark ready, merge. The PR body cites the success criteria from <code>specifications.md</code>, so the reviewer sees what it was supposed to do next to what it did.</td></tr>
           <tr><td>Issues</td><td>List, view, create, comment, close. Drives the <strong>issue-to-PR flow</strong>: an issue becomes a spec entry, which gates a plan, which gates a branch, which produces a PR that closes the issue — the doc system's phase gate applied end to end to an externally-sourced task.</td></tr>
           <tr><td>Checks and Actions</td><td>List runs, watch status, fetch failed-job logs. <strong>A red CI run is a verify failure signal</strong> and feeds the same escalation policy as a local test failure — the same mechanism, a slower feedback loop, no new machinery.</td></tr>
-          <tr><td>Review</td><td><code>harness review &lt;pr&gt;</code> runs the section 17 cross-review against someone else's branch, posting inline comments ranked by severity. Cross-review was already the differentiator; pointing it at a human's PR is the cheapest way to make that visible.</td></tr>
+          <tr><td>Review</td><td><code>varuna review &lt;pr&gt;</code> runs the section 17 cross-review against someone else's branch, posting inline comments ranked by severity. Cross-review was already the differentiator; pointing it at a human's PR is the cheapest way to make that visible.</td></tr>
           <tr><td>Code search and raw API</td><td>Repository and org-wide code search for finding prior art, plus a raw API escape hatch so an unimplemented endpoint never blocks a task.</td></tr>
         </tbody>
       </table>
@@ -1284,17 +1284,17 @@
   <section id="mcp">
     <p class="num">16</p>
     <h2>MCP &amp; extensibility</h2>
-    <p class="dek">MCP was absent from v0 entirely. It belongs at the centre: it is how Harness reaches every tool it does not ship, how Harness itself becomes reachable from other agents, and — because <code>ToolCall</code> already exists as an internal contract — it is a small amount of work sitting on an interface that was designed for it.</p>
+    <p class="dek">MCP was absent from v0 entirely. It belongs at the centre: it is how Varuna reaches every tool it does not ship, how Varuna itself becomes reachable from other agents, and — because <code>ToolCall</code> already exists as an internal contract — it is a small amount of work sitting on an interface that was designed for it.</p>
 
     <h3>Client: consuming servers</h3>
-    <p>Servers are declared in <code>.harness/mcp.json</code> at project or user scope. On first run in a repo, Harness imports existing declarations from <code>.mcp.json</code>, <code>.claude</code>, <code>.cursor</code>, <code>.vscode</code>, <code>.gemini</code> and <code>.codex</code> rather than asking the user to restate what they have already configured — adoption cost is a feature.</p>
+    <p>Servers are declared in <code>.varuna/mcp.json</code> at project or user scope. On first run in a repo, Varuna imports existing declarations from <code>.mcp.json</code>, <code>.claude</code>, <code>.cursor</code>, <code>.vscode</code>, <code>.gemini</code> and <code>.codex</code> rather than asking the user to restate what they have already configured — adoption cost is a feature.</p>
     <div class="tbl-wrap">
       <table>
-        <thead><tr><th>Capability</th><th>How Harness uses it</th></tr></thead>
+        <thead><tr><th>Capability</th><th>How Varuna uses it</th></tr></thead>
         <tbody>
           <tr><td>Tools</td><td>Each server tool is namespaced <code>mcp__&lt;server&gt;__&lt;tool&gt;</code> and its JSON Schema is translated into the same <code>ToolCall</code> object the native tools produce. The loop, the approval gate, the permission rules and the logging cannot tell an MCP tool from a built-in — which is the entire payoff of having a normalizer.</td></tr>
           <tr><td>Resources</td><td>Addressable and read lazily on demand, never bulk-loaded into context. Contents cross the untrusted boundary in section 14.</td></tr>
-          <tr><td>Prompts</td><td>Surfaced as slash commands, so a server's authored workflows appear beside Harness's own.</td></tr>
+          <tr><td>Prompts</td><td>Surfaced as slash commands, so a server's authored workflows appear beside Varuna's own.</td></tr>
           <tr><td>Server-requested input</td><td>Handled through the multi-round-trip request flow (see below). A server asking for a model completion is routed by the section 07 role policy and is permission-gated — a third-party server must not be able to spend the user's tokens unprompted.</td></tr>
         </tbody>
       </table>
@@ -1305,19 +1305,19 @@
       <p>MCP changed shape materially in the <strong>2026-07-28</strong> revision and most published integration guidance predates it. Building to the older model would mean rewriting the client almost immediately, so the target is: <strong>stateless request/response</strong> — no <code>initialize</code>/<code>initialized</code> handshake and no <code>Mcp-Session-Id</code>, with protocol version, client identity and capabilities carried per-request in <code>_meta</code>; <strong>stdio and Streamable HTTP</strong> as the transports, with the legacy HTTP+SSE transport deprecated on a stated offramp; required <code>Mcp-Method</code> and <code>Mcp-Name</code> headers so gateways can route without parsing bodies; <strong>MRTR</strong> (a <code>resultType: "input_required"</code> result answered by retrying with <code>inputResponses</code>) replacing the server-initiated elicitation, sampling and roots calls that used to need a held-open stream; and <code>ttlMs</code>/<code>cacheScope</code> on list and read results. On authorization: RFC 9207 issuer validation, credentials bound to their issuer with no cross-server reuse, and Client ID Metadata Documents in place of the now-deprecated Dynamic Client Registration. Roots, sampling and logging are deprecated but still functional, so support them defensively and do not design around them. Re-read the current revision at build time — the same discipline this plan already applies to the benchmark numbers.</p>
     </div>
 
-    <p><strong>Lazy tool loading is mandatory here, not optional.</strong> A dozen connected servers is hundreds of tool schemas — enough to consume the context window of exactly the small models this project is betting on before the task is even stated. Harness keeps a searchable catalogue and admits schemas into context on demand, and caches the catalogue using the <code>ttlMs</code>/<code>cacheScope</code> hints so the tool block stays byte-stable and the section 07 prompt cache prefix survives.</p>
+    <p><strong>Lazy tool loading is mandatory here, not optional.</strong> A dozen connected servers is hundreds of tool schemas — enough to consume the context window of exactly the small models this project is betting on before the task is even stated. Varuna keeps a searchable catalogue and admits schemas into context on demand, and caches the catalogue using the <code>ttlMs</code>/<code>cacheScope</code> hints so the tool block stays byte-stable and the section 07 prompt cache prefix survives.</p>
 
-    <h3>Server: exposing Harness</h3>
-    <p><code>harness mcp serve</code> publishes Harness's own tool surface — the anchored editor, the repo map, the verify ladder, the forge layer — as an MCP server, so Claude Code, Cursor, Zed or another agent can drive it. Bidirectional support is what "MCP compatible" should mean, and it makes Harness usable inside the ecosystem rather than only as a replacement for it.</p>
+    <h3>Server: exposing Varuna</h3>
+    <p><code>varuna mcp serve</code> publishes Varuna's own tool surface — the anchored editor, the repo map, the verify ladder, the forge layer — as an MCP server, so Claude Code, Cursor, Zed or another agent can drive it. Bidirectional support is what "MCP compatible" should mean, and it makes Varuna usable inside the ecosystem rather than only as a replacement for it.</p>
 
     <h3>The rest of the extensibility layer</h3>
     <div class="tbl-wrap">
       <table>
         <thead><tr><th>Mechanism</th><th>Design</th></tr></thead>
         <tbody>
-          <tr><td>Hooks</td><td>Shell or Python handlers on <code>SessionStart</code>, <code>UserPromptSubmit</code>, <code>PreToolUse</code>, <code>PostToolUse</code>, <code>PreCompact</code>, <code>SubagentStop</code> and <code>Stop</code>. JSON on stdin; a handler may allow, block, or rewrite the pending call. This is how a project enforces something deterministically rather than asking a model to remember it — the same reason this repo already uses hooks while building Harness.</td></tr>
-          <tr><td>Slash commands</td><td>Markdown files under <code>.harness/commands/</code> with frontmatter for arguments, permitted tools and model role. Existing <code>.claude/commands/</code> definitions are imported unmodified.</td></tr>
-          <tr><td>Skills</td><td>A <code>SKILL.md</code> plus progressive disclosure, <strong>format-compatible with the Claude Code skill format</strong>. This is a deliberate compatibility choice, not a coincidence: it means Superpowers and every other published skill pack works on day one, and Harness inherits an ecosystem instead of bootstrapping one.</td></tr>
+          <tr><td>Hooks</td><td>Shell or Python handlers on <code>SessionStart</code>, <code>UserPromptSubmit</code>, <code>PreToolUse</code>, <code>PostToolUse</code>, <code>PreCompact</code>, <code>SubagentStop</code> and <code>Stop</code>. JSON on stdin; a handler may allow, block, or rewrite the pending call. This is how a project enforces something deterministically rather than asking a model to remember it — the same reason this repo already uses hooks while building Varuna.</td></tr>
+          <tr><td>Slash commands</td><td>Markdown files under <code>.varuna/commands/</code> with frontmatter for arguments, permitted tools and model role. Existing <code>.claude/commands/</code> definitions are imported unmodified.</td></tr>
+          <tr><td>Skills</td><td>A <code>SKILL.md</code> plus progressive disclosure, <strong>format-compatible with the Claude Code skill format</strong>. This is a deliberate compatibility choice, not a coincidence: it means Superpowers and every other published skill pack works on day one, and Varuna inherits an ecosystem instead of bootstrapping one.</td></tr>
           <tr><td>Plugins &amp; marketplaces</td><td>The existing marketplace manifest format is reused, which is what makes the section 08 auto-provisioning layer possible at all.</td></tr>
           <tr><td>Config inheritance</td><td>On first run, rules and instructions files from other agents' conventions are read as context. A repo already carrying a <code>CLAUDE.md</code> is a configured repo.</td></tr>
         </tbody>
@@ -1326,7 +1326,7 @@
 
     <div class="callout bet">
       <span class="label">compatibility is the cheapest possible differentiator</span>
-      <p>Every hour spent inventing a skill format, a hook schema or a marketplace manifest is an hour not spent on the verify ladder — and it produces something strictly worse than adopting the format that already has content published for it. Harness should be the agent that reads everyone else's configuration and runs everyone else's skills, on any backend. That is a genuine advantage over a single-vendor tool, and it costs a parser rather than an ecosystem.</p>
+      <p>Every hour spent inventing a skill format, a hook schema or a marketplace manifest is an hour not spent on the verify ladder — and it produces something strictly worse than adopting the format that already has content published for it. Varuna should be the agent that reads everyone else's configuration and runs everyone else's skills, on any backend. That is a genuine advantage over a single-vendor tool, and it costs a parser rather than an ecosystem.</p>
     </div>
   </section>
 
@@ -1366,7 +1366,7 @@
 
     <h3>Cross-review</h3>
     <p>A second backend reviews the first's diff before the human sees it. Two rules make it worth its cost: the reviewer must be a <strong>different provider family</strong> from the editor, since two instances of the same model share the same blind spots and produce agreeable, uninformative reviews; and the reviewer gets the diff, the spec's success criteria and the verify output, but <em>not</em> the editor's reasoning transcript — reading the author's justification is how a reviewer gets talked into a bad change.</p>
-    <p>Output is structured findings with severity P0–P3, each naming a file, a line and a concrete failure scenario, not prose. P0 and P1 findings loop back to the editor for one automatic revision pass before anything reaches the human; P2 and P3 are attached to the diff as annotations. The same machinery, pointed at a branch instead of a working tree, is the <code>harness review</code> command in section 15.</p>
+    <p>Output is structured findings with severity P0–P3, each naming a file, a line and a concrete failure scenario, not prose. P0 and P1 findings loop back to the editor for one automatic revision pass before anything reaches the human; P2 and P3 are attached to the diff as annotations. The same machinery, pointed at a branch instead of a working tree, is the <code>varuna review</code> command in section 15.</p>
 
     <h3>Not every failure deserves a stronger model</h3>
     <p>"Escalate after two verify failures" is still too blunt, because verify failures are not one kind of thing. The rung that failed says what sort of help the step actually needs, and routing on it keeps the expensive tier for the cases that are genuinely about reasoning:</p>
@@ -1414,12 +1414,12 @@
       <table>
         <thead><tr><th>Mode</th><th>Invocation</th><th>Purpose</th></tr></thead>
         <tbody>
-          <tr><td>Interactive</td><td><code>harness</code></td><td>The default. Rich-rendered diffs, streaming output, approval prompts, live cost and context meters, interrupt and steer. Rich is sufficient at first; a move to Textual is a later call driven by whether the layout actually needs it.</td></tr>
-          <tr><td>One-shot</td><td><code>harness -p "…"</code></td><td>Prompt in, answer out, exit. The scripting primitive everything else composes from.</td></tr>
+          <tr><td>Interactive</td><td><code>varuna</code></td><td>The default. Rich-rendered diffs, streaming output, approval prompts, live cost and context meters, interrupt and steer. Rich is sufficient at first; a move to Textual is a later call driven by whether the layout actually needs it.</td></tr>
+          <tr><td>One-shot</td><td><code>varuna -p "…"</code></td><td>Prompt in, answer out, exit. The scripting primitive everything else composes from.</td></tr>
           <tr><td>Structured</td><td><code>--output-format json</code> / <code>stream-json</code></td><td>Machine-readable turns, tool calls, diffs, costs and verify results. <strong>This is what the benchmark adapters drive</strong>, so it is not an afterthought — it is a phase-1 requirement disguised as an output flag.</td></tr>
           <tr><td>Non-interactive policy</td><td><code>--permission-mode</code>, <code>--allow</code>, <code>--deny</code></td><td>Section 14's rules supplied up front, since there is nobody present to answer a prompt. Meaningful exit codes so a CI job can branch on the outcome.</td></tr>
-          <tr><td>SDK</td><td><code>from harness import Agent</code></td><td>Embed the loop in another Python program. Also how the eval harness runs in-process instead of shelling out per task.</td></tr>
-          <tr><td>Editor</td><td>Agent Client Protocol over JSON-RPC</td><td>Drive Harness from an ACP-speaking editor. Pairs with <code>harness mcp serve</code> from section 16: MCP exposes the tools, ACP exposes the agent.</td></tr>
+          <tr><td>SDK</td><td><code>from varuna import Agent</code></td><td>Embed the loop in another Python program. Also how the eval harness runs in-process instead of shelling out per task.</td></tr>
+          <tr><td>Editor</td><td>Agent Client Protocol over JSON-RPC</td><td>Drive Varuna from an ACP-speaking editor. Pairs with <code>varuna mcp serve</code> from section 16: MCP exposes the tools, ACP exposes the agent.</td></tr>
           <tr><td>CI</td><td>GitHub Action wrapper</td><td>A mention on an issue or PR triggers a headless run that pushes commits and comments back. Reuses the forge layer and the structured-output mode — no new surface, just a thin wrapper.</td></tr>
         </tbody>
       </table>
@@ -1458,7 +1458,7 @@
 
     <div class="callout bet">
       <span class="label">"works for every task" is mostly a stack-detection claim</span>
-      <p>Task-type generality does not come from special-casing task types. It comes from the verify ladder being language-agnostic and command-detected, the tool surface being text- and AST-based rather than Python-specific, and the doc system carrying whatever a repo's conventions happen to be. The stacks Harness handles are the stacks whose lint, type-check and test commands it can detect and whose language server it can start — so <strong>stack detection coverage is the real generality metric</strong>, and it is worth tracking as one.</p>
+      <p>Task-type generality does not come from special-casing task types. It comes from the verify ladder being language-agnostic and command-detected, the tool surface being text- and AST-based rather than Python-specific, and the doc system carrying whatever a repo's conventions happen to be. The stacks Varuna handles are the stacks whose lint, type-check and test commands it can detect and whose language server it can start — so <strong>stack detection coverage is the real generality metric</strong>, and it is worth tracking as one.</p>
     </div>
   </section>
 
@@ -1561,14 +1561,14 @@
 
     <h3>pip install</h3>
     <ul>
-      <li><code>pyproject.toml</code> with a build backend (hatchling), plus a <code>[project.scripts]</code> entry point so <code>harness</code> lands on PATH after install</li>
+      <li><code>pyproject.toml</code> with a build backend (hatchling), plus a <code>[project.scripts]</code> entry point so <code>varuna</code> lands on PATH after install</li>
       <li><code>pip install .</code> locally, <code>pip install -e .</code> for development</li>
       <li>PyPI publish later via <code>twine upload</code> once a unique package name is confirmed available</li>
     </ul>
 
     <h3>Standalone .exe</h3>
     <ul>
-      <li>PyInstaller as the default, built <strong><code>--onedir</code>, not <code>--onefile</code></strong>: <code>pyinstaller --onedir --name harness harness/cli.py</code></li>
+      <li>PyInstaller as the default, built <strong><code>--onedir</code>, not <code>--onefile</code></strong>: <code>pyinstaller --onedir --name varuna varuna/cli.py</code></li>
       <li>Nuitka as an alternative if startup latency is still felt after the measures below — more setup cost, and only worth it once it has been measured rather than assumed</li>
     </ul>
 
@@ -1596,7 +1596,7 @@
   <section id="adoption">
     <p class="num">21</p>
     <h2>Adoption &amp; defaults</h2>
-    <p class="dek">Harness is scoped as a personal tool, and that is the right first scope. But its defaults are what a second user inherits, and the difference between a tool that survives contact with someone else's repo and one that only works in the hands of the person who built it is almost entirely a question of what is on by default and what has to be understood first.</p>
+    <p class="dek">Varuna is scoped as a personal tool, and that is the right first scope. But its defaults are what a second user inherits, and the difference between a tool that survives contact with someone else's repo and one that only works in the hands of the person who built it is almost entirely a question of what is on by default and what has to be understood first.</p>
 
     <h3>The order that matters</h3>
     <p>The sequencing below is not aspirational governance — it is the order in which the failures actually show up, which is the only order worth building in:</p>
@@ -1609,11 +1609,11 @@
     </ol>
 
     <h3>What the instruction file should and should not carry</h3>
-    <p>Harness reads a repo's existing instruction files (section 16) rather than demanding its own. The guidance it applies to them is the guidance it needs applied to itself: an instruction file should hold <strong>stable, low-dispute rules</strong> — forbidden paths, dangerous command classes, the verification floor, collaboration discipline. It should not accumulate procedural detail that belongs in a command, a skill or a script. An instruction file that has grown encyclopedic has stopped being credible: nobody can tell which rules are current, and the system starts treating obsolete norms as active law. <strong>Stability, not length, is what makes it load-bearing.</strong></p>
+    <p>Varuna reads a repo's existing instruction files (section 16) rather than demanding its own. The guidance it applies to them is the guidance it needs applied to itself: an instruction file should hold <strong>stable, low-dispute rules</strong> — forbidden paths, dangerous command classes, the verification floor, collaboration discipline. It should not accumulate procedural detail that belongs in a command, a skill or a script. An instruction file that has grown encyclopedic has stopped being credible: nobody can tell which rules are current, and the system starts treating obsolete norms as active law. <strong>Stability, not length, is what makes it load-bearing.</strong></p>
 
     <div class="callout bet">
       <span class="label">the honest test for whether this is finished</span>
-      <p>Not "does it top the leaderboard" — that is section 23's claim and it is a single sample of a moving target. The test is whether someone who did not build it can run it on their own repo, understand what it did, and undo it. If using Harness requires knowing which flags are load-bearing and which failures are normal, then the reliability lives in the operator, not in the harness — which is precisely the claim this whole project exists to disprove.</p>
+      <p>Not "does it top the leaderboard" — that is section 23's claim and it is a single sample of a moving target. The test is whether someone who did not build it can run it on their own repo, understand what it did, and undo it. If using Varuna requires knowing which flags are load-bearing and which failures are normal, then the reliability lives in the operator, not in the harness — which is precisely the claim this whole project exists to disprove.</p>
     </div>
   </section>
 
@@ -1634,7 +1634,7 @@
 
     <div class="phase">
       <div class="n">1.5</div>
-      <div><h4>Account connection</h4><p>The section 09 credential store — many credentials, OAuth and key as peers, one selector per backend — plus flows for <strong>every provider the operator actually holds an account with</strong>. Multi-provider from the start, not one: two uncorrelated families are a <em>precondition</em> of divergence checking and cross-review, so connecting only one would leave the flagship mechanism unexercised until phase 4. Deliberately early rather than late: Harness is built <em>by using</em> Harness, and metered dogfooding through three phases means a tool used less than it should be and fewer experiments run. Building it now also forces the credential interface to exist before the routing layer hardens around its absence, and surfaces flow fragility while it is still cheap to design around. Exotic providers and agent backends stay at phase 4.</p></div>
+      <div><h4>Account connection</h4><p>The section 09 credential store — many credentials, OAuth and key as peers, one selector per backend — plus flows for <strong>every provider the operator actually holds an account with</strong>. Multi-provider from the start, not one: two uncorrelated families are a <em>precondition</em> of divergence checking and cross-review, so connecting only one would leave the flagship mechanism unexercised until phase 4. Deliberately early rather than late: Varuna is built <em>by using</em> Varuna, and metered dogfooding through three phases means a tool used less than it should be and fewer experiments run. Building it now also forces the credential interface to exist before the routing layer hardens around its absence, and surfaces flow fragility while it is still cheap to design around. Exotic providers and agent backends stay at phase 4.</p></div>
     </div>
 
     <div class="phase">
@@ -1664,7 +1664,7 @@
 
     <div class="phase">
       <div class="n">6</div>
-      <div><h4>MCP and extensibility</h4><p>MCP client against the current spec revision with lazy tool loading, plus <code>harness mcp serve</code>. Hooks, slash commands, Claude-Code-compatible skills, config import, and the auto-provisioning layer resolving stack signals to a handful of personas rather than a category.</p></div>
+      <div><h4>MCP and extensibility</h4><p>MCP client against the current spec revision with lazy tool loading, plus <code>varuna mcp serve</code>. Hooks, slash commands, Claude-Code-compatible skills, config import, and the auto-provisioning layer resolving stack signals to a handful of personas rather than a category.</p></div>
     </div>
 
     <div class="phase">
@@ -1692,9 +1692,9 @@
     <h3>Measure the gap before building the thing meant to close it</h3>
     <div class="callout bet">
       <span class="label">phase 0 experiment, before the loop exists</span>
-      <p>The gap this project proposes to close can be measured <em>today</em>, with no Harness code written: run a frozen task set against a cheap model raw, the same cheap model inside an existing agent, a mid model, and a strong model. That produces the curve the whole project is arguing about, and it costs a few days rather than months.</p>
+      <p>The gap this project proposes to close can be measured <em>today</em>, with no Varuna code written: run a frozen task set against a cheap model raw, the same cheap model inside an existing agent, a mid model, and a strong model. That produces the curve the whole project is arguing about, and it costs a few days rather than months.</p>
       <p>Three reasons it goes first. It establishes the <strong>baseline the harness must beat</strong>, without which "58%" is a number with nothing to compare to. It sizes the opportunity honestly — if a good existing agent already recovers most of the gap on a cheap model, the interesting work is elsewhere and it is far better to learn that in week one. And it forces the task set, the runner and the scoring to exist before there is any incentive to tune them, which is the only point at which they can be chosen without knowing which choice flatters the result.</p>
-      <p>The same harness runs later against Harness itself, so the comparison is like-for-like rather than reconstructed. <strong>Agent backends are excluded from this gradient</strong> — a run through another agent measures that agent's current version, not a fixed harness, so those results are reported separately as "Harness orchestrating X" and never mixed into the model-held-fixed curve.</p>
+      <p>The same harness runs later against Varuna itself, so the comparison is like-for-like rather than reconstructed. <strong>Agent backends are excluded from this gradient</strong> — a run through another agent measures that agent's current version, not a fixed harness, so those results are reported separately as "Varuna orchestrating X" and never mixed into the model-held-fixed curve.</p>
     </div>
 
     <h3>Trajectory logging</h3>
@@ -1772,12 +1772,12 @@
       <li><span class="box"></span>Profile repo-map construction and the gitignore-aware walk at phase 2 on a large repository. Only if they are genuinely the bottleneck does a single native extension for that computation get considered — with a pure-Python fallback, so a source install never requires a Rust toolchain. Decided against pre-emptively; see <code>decisions.md</code>.</li>
       <li><span class="box"></span>Re-read the current MCP specification revision at the start of phase 6 — it changed shape materially in 2026-07-28 and most published integration guidance predates it.</li>
       <li><span class="box"></span>Confirm the container sandbox story on Windows, since it is the primary development platform and it gates both <code>autonomous</code> mode and reproducible benchmark runs.</li>
-      <li><span class="box"></span>Decide whether the anchored-edit hunk format is Harness's own or an existing one, before it is baked into the adapter layer and every backend's prompt.</li>
+      <li><span class="box"></span>Decide whether the anchored-edit hunk format is Varuna's own or an existing one, before it is baked into the adapter layer and every backend's prompt.</li>
       <li><span class="box"></span>Choose the cross-review provider pairing policy — which backend reviews which — and confirm the pairs actually have uncorrelated failure modes rather than merely different vendors.</li>
       <li><span class="box"></span>Verify the licence terms of every bundled binary and marketplace before publishing, including <code>ripgrep</code>, the tree-sitter grammars and the language servers, alongside the existing marketplace attribution check.</li>
       <li><span class="box"></span>Write the untrusted-content threat model explicitly before the forge and MCP layers land in phases 5 and 6 — both of them widen the injection surface substantially and it is much harder to retrofit a boundary than to build to one.</li>
       <li><span class="box"></span>Decide the index's storage format and whether <code>graphify</code> is extended or wrapped — it is the obvious substrate for the section 11 reference graph, and building a second one would be duplicated work.</li>
-      <li><span class="box"></span>Decide whether <code>.harness/</code> index state is gitignored (per-developer, rebuilt on clone) or committed (shared, but a merge-conflict surface). Rebuild cost on a large repo decides this — measure before choosing.</li>
+      <li><span class="box"></span>Decide whether <code>.varuna/</code> index state is gitignored (per-developer, rebuilt on clone) or committed (shared, but a merge-conflict surface). Rebuild cost on a large repo decides this — measure before choosing.</li>
       <li><span class="box"></span>Decide what happens when stack detection fails on a repo — the degradation path defines the generality claim in section 18, and it must never be a false pass.</li>
     </ul>
   </section>

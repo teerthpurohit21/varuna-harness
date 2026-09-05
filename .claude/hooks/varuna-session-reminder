@@ -3,7 +3,7 @@
 # /clear and /compact, not just the first read of CLAUDE.md.
 # Installed by the project scaffolding task, 2026-09-04. See CLAUDE.md.
 cat << 'REMINDER'
-Harness project rules (full detail: CLAUDE.md):
+Varuna project rules (full detail: CLAUDE.md):
 - Doc system: state files (project_context/plan/flow/backend/frontend.md)
   get overwritten; log files (specifications/decisions/memory.md) are
   append-only. No source writes until plan.md exists and is approved.

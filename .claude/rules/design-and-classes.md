@@ -7,7 +7,7 @@ paths:
 
 ## Single responsibility
 A class or module should have one reason to change. If describing what a
-class does requires "and," it's probably two classes. In Harness this
+class does requires "and," it's probably two classes. In Varuna this
 shows up concretely: a backend adapter's only job is translating one
 vendor's wire format to `ToolCall` — it does not also decide routing
 policy, log to the lessons file, or manage the approval gate. When you

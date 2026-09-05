@@ -1,9 +1,9 @@
-# Harness
+# Varuna
 
 A model-agnostic control plane for coding agents.
 
 Claude Code and Codex are backends it wraps, not competitors it replaces.
-Harness adds the layer none of them has a reason to build: provider-neutral
+Varuna adds the layer none of them has a reason to build: provider-neutral
 state, cross-model review, and routing that picks a model per step.
 
 **Status: pre-alpha.** Phase 0 — the package skeleton exists, the
@@ -17,7 +17,7 @@ a missing piece fails loudly instead of silently returning a wrong default.
 > cost?
 
 Not a parity claim. The deliverable is a curve — cheap raw, cheap in
-Harness, mid raw, mid in Harness, strong raw — plus an ablation table
+Varuna, mid raw, mid in Varuna, strong raw — plus an ablation table
 attributing the movement to specific mechanisms. Every outcome is
 informative, including the one where scaffolding turns out to help less
 than hoped.
@@ -30,7 +30,7 @@ human, not to a stronger model.
 
 ## Design
 
-Full architecture: [`harness-build-plan(1).html`](harness-build-plan\(1\).html)
+Full architecture: [`varuna-build-plan.html`](varuna-build-plan.html)
 — 25 sections, the source of truth for scope. Alongside it, three
 append-only logs: [`specifications.md`](specifications.md) (what each piece
 must do), [`decisions.md`](decisions.md) (architectural calls, with the
@@ -42,7 +42,7 @@ implements, so the architecture is navigable from the directory listing.
 
 ## Scope and disclaimer
 
-Harness can authenticate to providers by connecting **your own**
+Varuna can authenticate to providers by connecting **your own**
 subscription accounts. This is scoped to personal use with your own
 accounts: not resale, not multi-user serving.
 

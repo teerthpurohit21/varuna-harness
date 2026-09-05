@@ -3,15 +3,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-# NOTE: distribution name is a placeholder — "harness" is almost certainly
-# taken on PyPI. The import package stays `harness`; only this line changes.
-name = "harness-agent"
+# The import package and CLI command are both `varuna`; the bare `varuna`
+# distribution name is already taken on PyPI, so the wheel ships as
+# `varuna-agent` (verified available, 2026-09-05).
+name = "varuna-agent"
 version = "0.0.0"
 description = "A model-agnostic control plane for coding agents"
 readme = "README.md"
 requires-python = ">=3.11"
 # license: intentionally unset. Picking one is an open item in
-# harness-build-plan(1).html, and it interacts with the personal-use
+# varuna-build-plan.html, and it interacts with the personal-use
 # scope of subscription auth. Set it before the repo goes public.
 classifiers = [
   "Development Status :: 1 - Planning",
@@ -52,17 +53,17 @@ dev = [
 ]
 
 [project.scripts]
-harness = "harness.cli:app"
+varuna = "varuna.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["harness"]
+packages = ["varuna"]
 
 # ---------------------------------------------------------------------------
 
 [tool.ruff]
 line-length = 88
 target-version = "py311"
-src = ["harness", "tests"]
+src = ["varuna", "tests"]
 
 [tool.ruff.lint]
 select = [
@@ -103,5 +104,5 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["harness"]
+source = ["varuna"]
 branch = true

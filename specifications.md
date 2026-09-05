@@ -18,13 +18,13 @@ Template for a new entry:
 
 ---
 
-## Harness v0 — 2026-09-04
-**Goal:** Build "Harness" — a personal, model-agnostic CLI coding agent
+## Varuna v0 — 2026-09-04
+**Goal:** Build "Varuna" — a personal, model-agnostic CLI coding agent
 (Claude Code alternative) whose reliability comes from the scaffolding
 (scoped tasks, curated context, mandatory verification, escalation on
 failure, cross-review, a lessons log, pre-scoped subagent personas) rather
 than from always running the most expensive model. Full architecture is
-locked in `harness-build-plan(1).html` — treat that file as the source of
+locked in `varuna-build-plan.html` — treat that file as the source of
 truth for scope; this entry just anchors it in the spec log.
 
 **Success criteria:**
@@ -46,7 +46,7 @@ truth for scope; this entry just anchors it in the spec log.
   earlier in this log).
 
 **Open items tracked separately:** see the "Open items" checklist at the
-end of `harness-build-plan(1).html` (Atlas scope-overlap check, OAuth
+end of `varuna-build-plan.html` (Atlas scope-overlap check, OAuth
 reimplementation go/no-go, license + personal-use disclaimer, marketplace
 attribution check) — resolve those before their respective phases, not
 after.
@@ -54,33 +54,33 @@ after.
 ---
 
 ## Built-in default standards pack — 2026-09-04
-**Goal:** Harness ships with its own bundled set of coding/design
+**Goal:** Varuna ships with its own bundled set of coding/design
 standards (naming, comments, formatting, error handling, testing,
 class/module design, boundary-wrapping) and applies them to *itself*
 during the verify step of the plan → act → observe loop — a project
-Harness operates on gets these defaults automatically, with no per-repo
+Varuna operates on gets these defaults automatically, with no per-repo
 setup required, the same way this meta-repo's `.claude/rules/` currently
-gives Claude Code that context by hand while Harness itself is being
+gives Claude Code that context by hand while Varuna itself is being
 built.
 
 **Success criteria:**
-- A `harness/standards/` (or equivalent) package ships a default rule
+- A `varuna/standards/` (or equivalent) package ships a default rule
   set covering the same categories now drafted as this repo's working
   reference in `.claude/rules/` (naming, comments, formatting, error
   handling, testing, class/module design, boundary-wrapping,
   general smells) — written generically enough to apply across the
-  languages Harness targets, not hard-coded to Python.
+  languages Varuna targets, not hard-coded to Python.
 - The verify step checks a generated diff against this default set
   before showing it for approval: lint/format rules run through
   existing language tooling where available (ruff, etc.); structural
   checks that need no external tool (function length, duplicated
-  blocks, magic numbers, naming) run as Harness's own lightweight
+  blocks, magic numbers, naming) run as Varuna's own lightweight
   static checks.
 - A target project's own linter config, style guide, or
-  `.claude/rules/`-equivalent overrides Harness's bundled defaults
+  `.claude/rules/`-equivalent overrides Varuna's bundled defaults
   wherever the two conflict — the built-in pack is a floor, not a
   ceiling, and never fights an explicit project convention.
-- Harness's own source code (from Phase 1 onward) is held to this same
+- Varuna's own source code (from Phase 1 onward) is held to this same
   bundled pack — the harness enforces on itself exactly what it enforces
   on the code it writes for others. No separate, looser standard for
   "our own code."
@@ -89,18 +89,18 @@ built.
   standards violation is distinguishable from a failure caused by
   incorrect logic.
 
-**Supersedes:** none. This generalizes, for the Harness product itself,
+**Supersedes:** none. This generalizes, for the Varuna product itself,
 the standards-drafting work recorded in `memory.md`'s 2026-09-04 entries
 and currently expressed as this meta-repo's `.claude/rules/` files.
 
 ---
 
-## Harness v1 — full-agent scope — 2026-09-05
-**Goal:** Expand Harness from a routing-and-docs layer into a complete
+## Varuna v1 — full-agent scope — 2026-09-05
+**Goal:** Expand Varuna from a routing-and-docs layer into a complete
 coding agent. v0 specified the policy machinery (cheap-by-default routing,
 escalation, cross-review, the seven-file doc system) and assumed the
 capability layer; v1 specifies the capability layer and the runtime that
-drives it. Source of truth remains `harness-build-plan(1).html`, now at
+drives it. Source of truth remains `varuna-build-plan.html`, now at
 v1 with 24 sections.
 
 **Success criteria:**
@@ -114,7 +114,7 @@ v1 with 24 sections.
   the tool is usable at the end of each, and with instrumentation shipping
   in phase 1 rather than before the benchmark run.
 
-**Supersedes:** the phase breakdown in "Harness v0 — 2026-09-04" (its
+**Supersedes:** the phase breakdown in "Varuna v0 — 2026-09-04" (its
 six phases are replaced by the ten in plan §21). The bet, the thesis, the
 backend set and the doc system from that entry all stand unchanged.
 
@@ -193,7 +193,7 @@ runtime, and said nothing about compaction, interrupts or limit failures.
 ---
 
 ## Permissions, isolation & untrusted input — 2026-09-05
-**Goal:** Give Harness a permission model that holds when nobody is
+**Goal:** Give Varuna a permission model that holds when nobody is
 watching. v0 had a human approval gate and nothing else, which answers
 "did a human see this?" but not "what is this process allowed to do?".
 
@@ -223,7 +223,7 @@ watching. v0 had a human approval gate and nothing else, which answers
 ---
 
 ## Version control & the forge — 2026-09-05
-**Goal:** Make Harness a collaborator rather than a code generator — it
+**Goal:** Make Varuna a collaborator rather than a code generator — it
 opens the pull request, reads the failing CI job, and fixes what CI found.
 v0 listed "git ops" as one tool among three.
 
@@ -242,13 +242,13 @@ v0 listed "git ops" as one tool among three.
   → branch → PR that closes the issue.
 - A red CI run is routed into the verify signal and drives the same
   escalation policy as a local test failure.
-- `harness review <pr>` applies cross-review to an existing PR, posting
+- `varuna review <pr>` applies cross-review to an existing PR, posting
   inline findings ranked P0–P3.
 
 ---
 
 ## MCP, in both directions — 2026-09-05
-**Goal:** Make Harness reach every tool it does not ship, and be reachable
+**Goal:** Make Varuna reach every tool it does not ship, and be reachable
 from other agents. MCP was absent from v0 entirely.
 
 **Success criteria:**
@@ -268,7 +268,7 @@ from other agents. MCP was absent from v0 entirely.
 - Tool schemas load **lazily** from a searchable catalogue; a dozen
   connected servers must not consume the window before the task is stated,
   and the cached catalogue must keep the tool block byte-stable.
-- `harness mcp serve` exposes Harness's own tools as an MCP server.
+- `varuna mcp serve` exposes Varuna's own tools as an MCP server.
 - Server declarations, hooks, slash commands, skills and instruction files
   are imported from existing `.mcp.json`, `.claude`, `.cursor`, `.vscode`,
   `.gemini` and `.codex` configurations on first run.
@@ -311,7 +311,7 @@ the repo the task concerns rather than to "the repo", which in a monorepo
 is several unrelated working contexts.
 
 **Success criteria:**
-- A persistent index under `.harness/`, invalidated per-file by content
+- A persistent index under `.varuna/`, invalidated per-file by content
   hash: gitignore-aware tree, per-file symbol tables, the import/reference
   graph with centrality weights, detected stacks and entry points, resolved
   run/test/lint/build commands, and a one-line module summary refreshed
@@ -328,7 +328,7 @@ is several unrelated working contexts.
   indexed separately with its own stack detection and verify commands.
 - Scope is **inferred and confirmed, not interrogated**: from task text,
   git state, prior scope for similar tasks, and any referenced issue/PR.
-  Shown with a one-keystroke override and a cost estimate. Harness asks
+  Shown with a one-keystroke override and a cost estimate. Varuna asks
   outright only when inference is genuinely ambiguous.
 - A task that legitimately spans workspaces loads all of them and says so.
 - Durable repo facts (where a subsystem lives, that tests need a container
@@ -429,13 +429,13 @@ that argues for mandatory verification cannot itself be flaky.
 ## Thesis reframe & phase-0 baseline — 2026-09-05
 **Goal:** Restate the project's claim as a measurable gradient rather than
 a binary, and establish the baseline it is measured against before any
-Harness code exists.
+Varuna code exists.
 
 **Success criteria:**
 - The claim under test is "how much of the cheap-to-expensive gap is
   closable by deterministic infrastructure, by which mechanism, at what
-  cost" — evaluated as a curve (cheap raw / cheap + Harness / mid raw /
-  mid + Harness / strong raw), not as a parity claim.
+  cost" — evaluated as a curve (cheap raw / cheap + Varuna / mid raw /
+  mid + Varuna / strong raw), not as a parity claim.
 - A **phase-0 baseline runs before the loop is built**: a frozen task set
   against a cheap model raw, that same model inside an existing agent, a
   mid model, and a strong model. Task set, runner and scoring exist and
@@ -450,7 +450,7 @@ Harness code exists.
   failures, not judgment failures. Architectural disagreement routes to a
   human rather than to escalation.
 
-**Supersedes:** the framing in "Harness v0 — 2026-09-04" ("Haiku doing
+**Supersedes:** the framing in "Varuna v0 — 2026-09-04" ("Haiku doing
 Opus-grade work" / "top both leaderboards outright"). Benchmark submission
 remains a goal; it is no longer the definition of success, because a
 single leaderboard position is one sample of a moving target while the
@@ -479,13 +479,13 @@ the least capable one, without fragmenting into per-provider special cases.
 ---
 
 ## Backend classes & account connection — 2026-09-05
-**Goal:** Reach subscription models as *model* backends — Harness driving
+**Goal:** Reach subscription models as *model* backends — Varuna driving
 the loop — rather than by delegating whole tasks to a vendor's agent, and
 make the two kinds of backend architecturally distinct.
 
 **Success criteria:**
 - Two backend classes exist with different contracts. **Model backends**
-  return `ToolCall`, are executed by Harness, and are interchangeable per
+  return `ToolCall`, are executed by Varuna, and are interchangeable per
   step. **Agent backends** own their own loop and are interchangeable per
   task only. No code path treats one as substitutable for the other.
 - An OAuth provider registry sits parallel to the adapters, with one
@@ -509,7 +509,7 @@ make the two kinds of backend architecturally distinct.
   ledger; the cross-agent review flow (one vendor implements, a different
   vendor reviews) works end to end.
 - **Agent backends are excluded from the gradient measurement** and
-  reported separately as "Harness orchestrating X".
+  reported separately as "Varuna orchestrating X".
 - **Invoking an agent backend in a directory requires a project-trust
   decision first**, since a wrapped agent loads that repo's hooks,
   settings and MCP servers and its non-interactive mode shows no trust
@@ -518,7 +518,7 @@ make the two kinds of backend architecturally distinct.
   providers whose terms don't permit third-party subscription clients ship
   API-key-only.
 
-**Supersedes:** the subscription-path criteria in "Harness v0 —
+**Supersedes:** the subscription-path criteria in "Varuna v0 —
 2026-09-04" (phase 4, "wrap `claude`, `codex`, and `agy` as
 subscription-mode backends"). CLI wrapping remains, repositioned as
 delegation rather than as the route to a subscription.
@@ -527,7 +527,7 @@ delegation rather than as the route to a subscription.
 
 ## Account connection sequencing & independence — 2026-09-05
 **Goal:** Make subscription login available from the first working loop, so
-Harness is affordable to build with and to run experiments on, without
+Varuna is affordable to build with and to run experiments on, without
 letting anything depend on it.
 
 **Success criteria:**
@@ -577,7 +577,7 @@ divergence checking and cross-review are exercisable immediately.
 - Phase 1.5 connects every provider the operator holds an account with; at
   least two uncorrelated families must be connectable, since that is a
   precondition of cross-review and divergence checking.
-- `harness auth` lists, adds, names, and removes credentials; connecting a
+- `varuna auth` lists, adds, names, and removes credentials; connecting a
   third provider requires no code change.
 
 **Supersedes:** the "exactly one provider flow" criterion in "Account

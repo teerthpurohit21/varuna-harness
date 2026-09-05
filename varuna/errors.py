@@ -1,30 +1,30 @@
 """Exception hierarchy.
 
-One root so callers can catch everything Harness raises deliberately
+One root so callers can catch everything Varuna raises deliberately
 without also swallowing bugs from the standard library. Subclasses exist
 where a caller would plausibly branch on the distinction, not one per
 error message.
 """
 
 
-class HarnessError(Exception):
-    """Base for every error Harness raises deliberately."""
+class VarunaError(Exception):
+    """Base for every error Varuna raises deliberately."""
 
 
-class ConfigError(HarnessError):
+class ConfigError(VarunaError):
     """Malformed or contradictory configuration."""
 
 
-class CredentialError(HarnessError):
+class CredentialError(VarunaError):
     """No usable credential for a provider.
 
     Deliberately distinct from a backend failure: an auth problem must
-    never reach the escalation policy, or Harness pays for a stronger
+    never reach the escalation policy, or Varuna pays for a stronger
     model to solve a login problem (plan section 09).
     """
 
 
-class BackendUnavailable(HarnessError):
+class BackendUnavailable(VarunaError):
     """A backend cannot serve a request right now.
 
     Transport-level, and therefore answered by a recovery ladder on the
@@ -32,9 +32,9 @@ class BackendUnavailable(HarnessError):
     """
 
 
-class PermissionDenied(HarnessError):
+class PermissionDenied(VarunaError):
     """A rule, a guard, or a human denied a tool call (plan section 14)."""
 
 
-class PhaseGateError(HarnessError):
+class PhaseGateError(VarunaError):
     """A source write was attempted before an approved plan existed."""

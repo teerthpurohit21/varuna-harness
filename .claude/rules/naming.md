@@ -23,7 +23,7 @@ paths:
 - One word per concept, used consistently project-wide. Don't let
   `fetch`, `retrieve`, and `get` coexist as synonyms for the same kind of
   operation across different modules — pick one verb and use it
-  everywhere in Harness (`get_backend`, not `fetch_backend` in one file
+  everywhere in Varuna (`get_backend`, not `fetch_backend` in one file
   and `retrieve_backend` in another).
 - Classes and Pydantic models get noun names (`ToolCall`, `BackendAdapter`).
   Functions and methods get verb or verb-phrase names

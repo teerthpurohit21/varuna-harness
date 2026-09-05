@@ -1,7 +1,7 @@
-# Harness runtime state — per-project, rebuilt on clone.
+# Varuna runtime state — per-project, rebuilt on clone.
 # (Whether the graph index should be committed is an open item; for now it
-#  is per-developer. See harness-build-plan(1).html -> Open items.)
-.harness/
+#  is per-developer. See varuna-build-plan.html -> Open items.)
+.varuna/
 
 # Secrets — credentials live in the OS keyring, never in the tree.
 .env
@@ -29,7 +29,7 @@ htmlcov/
 
 # PyInstaller
 *.spec
-!harness.spec
+!varuna.spec
 
 # Editors / OS
 .vscode/

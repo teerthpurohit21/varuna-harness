@@ -6,12 +6,12 @@ paths:
 # Boundaries and general code smells
 
 ## Wrapping third-party and external code
-Harness leans on external boundaries constantly — the `claude`/`codex`/
+Varuna leans on external boundaries constantly — the `claude`/`codex`/
 `agy`/`ollama` CLIs, HTTP clients for backend APIs, the eventual
 SQLite session store. Don't let a third-party API's shape leak through
 your whole codebase:
 
-- Wrap it behind a narrow interface shaped for what Harness actually
+- Wrap it behind a narrow interface shaped for what Varuna actually
   needs, not the vendor's full surface. `BackendAdapter` exists so the
   rest of the system never imports an `openai`/`anthropic`/vendor SDK
   type directly.

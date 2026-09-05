@@ -1,4 +1,4 @@
-# Deterministic line endings regardless of platform. Harness is developed
+# Deterministic line endings regardless of platform. Varuna is developed
 # on Windows but ships POSIX-shaped files; without this, every file git
 # touches produces a CRLF warning and diffs churn between machines.
 * text=auto eol=lf

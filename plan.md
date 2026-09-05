@@ -5,9 +5,9 @@ current task's step-by-step plan, gated by the phase rule in `CLAUDE.md`:
 no source writes until this exists and is approved.
 
 **Task:** Scaffold the repository — package layout, build config, git,
-and the phase-0 foundations from `harness-build-plan(1).html` §22.
+and the phase-0 foundations from `varuna-build-plan.html` §22.
 
-**Spec:** "Harness v1 — full-agent scope" (`specifications.md`, 2026-09-05)
+**Spec:** "Varuna v1 — full-agent scope" (`specifications.md`, 2026-09-05)
 and the phase-0 line of the build order: *git init, package skeleton,
 layered config, the SQLite session store, structured logging, the cost
 ledger, and the keyring-backed credential store.*
@@ -16,8 +16,8 @@ ledger, and the keyring-backed credential store.*
 
 ## Success criteria
 
-- [x] `pip install -e .` succeeds and puts `harness` on PATH
-- [x] `harness --version` runs
+- [x] `pip install -e .` succeeds and puts `varuna` on PATH
+- [x] `varuna --version` runs
 - [x] `pytest` runs green (on a trivial first test)
 - [x] `ruff check .` and `ruff format --check .` pass
 - [x] Repo is a git repo with a working `.gitignore`
@@ -40,10 +40,10 @@ Directory depth follows need, not ambition:
 
 ## Steps
 
-1. `git init`, `.gitignore` (Python, `.harness/`, `.env`, build artifacts)
+1. `git init`, `.gitignore` (Python, `.varuna/`, `.env`, build artifacts)
 2. `pyproject.toml` — hatchling, `[project.scripts]`, deps split into
    core / dev / backend extras; ruff + pytest config
-3. `harness/` package tree with section-referencing docstrings
+3. `varuna/` package tree with section-referencing docstrings
 4. Phase-0 module stubs with real signatures and `NotImplementedError`:
    `config.py`, `session/store.py`, `auth/credential.py`, `auth/store.py`,
    `routing/budget.py` (cost ledger), `errors.py`
@@ -58,8 +58,9 @@ The loop, tools, backends, graph, verify ladder — phases 1–2. Stubs raise
 rather than half-work, so a missing piece fails loudly instead of silently
 returning a wrong default.
 
-## Open question for the user
+## Open question for the user — **resolved**
 
-**Distribution name.** The import package is `harness`; the PyPI name
-almost certainly is not available. Not blocking — `pyproject.toml` uses a
-placeholder and it is a one-line change later.
+**Distribution name.** The import package and CLI command are both
+`varuna`. The bare `varuna` distribution name is taken on PyPI; checked
+2026-09-05, `varuna-agent` is free and `pyproject.toml` now claims it. No
+longer a placeholder.

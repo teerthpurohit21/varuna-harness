@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from harness.auth.credential import Credential, CredentialSelector
+from varuna.auth.credential import Credential, CredentialSelector
 
 
 class CredentialStore:
