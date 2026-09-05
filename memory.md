@@ -743,3 +743,11 @@ nothing was added to `decisions.md`.
 - Verified green after the rename: `varuna --version`, `python -m varuna
   --version`, `pytest` 2 passed, `ruff check` clean, `ruff format --check`
   clean over 221 files.
+- **Folder rename is the one step left, and it cannot be done from inside
+  a session running in that folder** — Windows returns "Device or resource
+  busy" because Claude Code's own process holds it as cwd. Close the
+  session, then from `Teerth Projects`: `Rename-Item "Harness-build"
+  "Varuna"`, then `pip install -e .` from the new path (the editable
+  install writes an *absolute* path into
+  `_editable_impl_varuna_agent.pth`, so `import varuna` breaks after any
+  move until it is reinstalled).
