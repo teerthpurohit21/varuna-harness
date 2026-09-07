@@ -1,0 +1,52 @@
+{
+  "description": "Codex port of Harness-build's Claude lifecycle hooks.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Users/teert/.local/bin/graphify.EXE hook-guard search",
+            "timeout": 5,
+            "statusMessage": "Checking graph-first search policy"
+          },
+          {
+            "type": "command",
+            "command": "C:/Users/teert/.local/bin/graphify.EXE hook-guard read",
+            "timeout": 5,
+            "statusMessage": "Checking graph-first read policy"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$(git rev-parse --show-toplevel)/.claude/hooks/varuna-post-edit-hygiene.py\"",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do py -3 \"%i\\.claude\\hooks\\varuna-post-edit-hygiene.py\"",
+            "timeout": 30,
+            "statusMessage": "Running Python hygiene check"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/session_reminder.py\"",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do py -3 \"%i\\.codex\\hooks\\session_reminder.py\"",
+            "timeout": 5,
+            "statusMessage": "Loading Varuna project guidance"
+          }
+        ]
+      }
+    ]
+  }
+}

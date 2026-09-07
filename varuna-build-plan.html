@@ -693,6 +693,7 @@
           <tr><td><code>edit</code></td><td>The main act step — the default workhorse</td><td>Cheap and fast; this is the role the bet is about</td></tr>
           <tr><td><code>search</code></td><td>Read-only exploration, subagent fan-out, grep triage</td><td>Cheapest available; high parallelism</td></tr>
           <tr><td><code>review</code></td><td>Cross-review of a diff before approval</td><td>A <em>different</em> provider from <code>edit</code> — correlated errors defeat the point</td></tr>
+          <tr><td><code>qa</code></td><td>Independent behavioral test design, execution and test-quality review</td><td>Yama; use a different provider family from <code>edit</code> for high-risk review when available</td></tr>
           <tr><td><code>compact</code></td><td>Schema-driven session summarisation</td><td>Cheap, long context, high instruction-following</td></tr>
           <tr><td><code>commit</code></td><td>Commit messages, PR titles and bodies</td><td>Cheapest; strictly formatted output</td></tr>
           <tr><td><code>vision</code></td><td>Screenshots, design comps, rendered UI</td><td>Multimodal capability</td></tr>
@@ -1368,6 +1369,26 @@
     <p>A second backend reviews the first's diff before the human sees it. Two rules make it worth its cost: the reviewer must be a <strong>different provider family</strong> from the editor, since two instances of the same model share the same blind spots and produce agreeable, uninformative reviews; and the reviewer gets the diff, the spec's success criteria and the verify output, but <em>not</em> the editor's reasoning transcript — reading the author's justification is how a reviewer gets talked into a bad change.</p>
     <p>Output is structured findings with severity P0–P3, each naming a file, a line and a concrete failure scenario, not prose. P0 and P1 findings loop back to the editor for one automatic revision pass before anything reaches the human; P2 and P3 are attached to the diff as annotations. The same machinery, pointed at a branch instead of a working tree, is the <code>varuna review</code> command in section 15.</p>
 
+    <h3>Yama — quality assurance and verification specialist</h3>
+    <p>Yama is Varuna's independent quality-engineering role. It is <strong>not</strong> a ceremonial test command run only after a task finishes, and it is not authority to accept a diff. Its job is to turn the approved <code>TaskSpec</code> into observable behavioural contracts, challenge the implementation with the smallest high-value test portfolio, run the available verifiers, and return evidence rather than reassurance. The editor repairs production code; Yama reports a reproducible defect and re-tests the repair. A claim of decades of testing experience is a role description, not evidence: the real mechanism is its typed contract, bounded authority and measurable effect.</p>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>When</th><th>Yama action</th><th>Required output</th></tr></thead>
+        <tbody>
+          <tr><td>Planning, before writes</td><td>Derive behavioural acceptance criteria, input partitions, boundary/negative cases, invariants, likely failure modes and adequate oracles from the TaskSpec.</td><td><code>QualityPlan</code>; unanswered requirements are explicit questions, never invented tests.</td></tr>
+          <tr><td>Before or during implementation</td><td>For a bug, demand a minimal reproducing regression first. For deterministic core logic, propose test-first behaviour/contract cases. For integrations, define the real boundary and fixture.</td><td>Prioritised test cases and a test-double rationale.</td></tr>
+          <tr><td>After each meaningful edit</td><td>Consume the deterministic verify ladder and select only additional targeted tests justified by changed behaviour or risk.</td><td>Structured pass/fail/skipped/inconclusive evidence.</td></tr>
+          <tr><td>Before acceptance or commit</td><td>Perform an adversarial independent pass over the diff, touched subgraph, success criteria and verification record; do not receive the editor's reasoning transcript.</td><td>Severity-ranked findings with a concrete failure scenario and minimal reproducer.</td></tr>
+          <tr><td>After confirmed repair</td><td>Promote the smallest stable regression and its provenance into project memory; quarantine flakes instead of normalising them.</td><td>Regression candidate or an explicit reason it cannot be automated.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>QualityPlan contract.</strong> It contains behavioural contracts; a risk matrix with impact, likelihood and affected boundary; scenarios with setup, action and observable expected outcome; oracle definitions; required commands; coverage gaps; and, for every stub or mock, why the real dependency is not affordable or controllable. It tests public behaviour, state changes and necessary external interactions—not private method order or the editor's implementation choreography.</p>
+    <p><strong>QualityReport contract.</strong> It contains <code>pass</code>, <code>fail</code>, <code>skipped</code> or <code>inconclusive</code>; exact command/environment; durable output handle; assertion against real state where possible; findings with severity, confidence, behavioural impact and reproduction steps; test-quality findings such as brittleness, over-mocking, weak oracle or flakiness; and one recommendation: accept, repair-and-retest, escalate or ask the human. A verifier that cannot run is skipped or inconclusive, never passed.</p>
+    <p><strong>Authority and isolation.</strong> Yama has read access to the TaskSpec, diff, graph slice, existing tests, prior regressions and tool evidence. It may run only policy-approved, bounded verification commands. It cannot grant permissions, accept its own claims, silently change production code, or turn a missing oracle into success. Writing tests and fixtures is an ordinary governed edit; production repair remains with the editor or another explicitly assigned agent. For high-risk changes, QA is routed to a provider family different from the editor where available.</p>
+    <p><strong>Test selection.</strong> Yama selects the smallest useful mix: behavioural unit tests for pure policy; property tests for invariants such as event ordering and idempotence; adapter/MCP/CLI contracts; real-boundary integration tests for SQLite, filesystem, subprocess and keyring behaviour; end-to-end task flows; regression tests for confirmed defects; and controlled fault injection for timeout, malformed output, partial edit, rate limit and interruption. Line coverage is a gap-finding signal, never an acceptance target. Tests are reviewed as production code: readable, local in their data, deterministic, and resistant to harmless refactors.</p>
+    <p><strong>Varuna invariants Yama must exercise.</strong> A denied call never reaches a tool; every emitted call receives one terminal result even after interruption; compaction rebuilds from durable evidence rather than UI state; recovery is not escalation; stale anchored edits fail safely; adapters yield the same canonical record; a missing verifier never reports pass; and untrusted content cannot authorize an action. These tests assess real filesystem, process, Git and SQLite state where practical—not the harness's self-report.</p>
+
     <h3>Not every failure deserves a stronger model</h3>
     <p>"Escalate after two verify failures" is still too blunt, because verify failures are not one kind of thing. The rung that failed says what sort of help the step actually needs, and routing on it keeps the expensive tier for the cases that are genuinely about reasoning:</p>
     <div class="tbl-wrap">
@@ -1629,7 +1650,7 @@
 
     <div class="phase">
       <div class="n">1</div>
-      <div><h4>Loop, tools and the permission model</h4><p>The query loop of section 04 with its state object, input governance, streaming and interrupt ledger. Tool surface v1 — <code>read</code>, <code>write</code>, <code>edit</code> (anchored), <code>glob</code>, <code>grep</code>, <code>bash</code>, <code>todo</code>, <code>ask</code>. The three-valued permission layer and the approval gate. Checkpoints and <code>undo</code>. <strong>Also in this phase: <code>--output-format json</code></strong>, because the eval adapters drive it and it is far cheaper to build in than to retrofit.</p></div>
+      <div><h4>Loop, tools and the permission model</h4><p>The query loop of section 04 with its state object, input governance, streaming and interrupt ledger. Tool surface v1 — <code>read</code>, <code>write</code>, <code>edit</code> (anchored), <code>glob</code>, <code>grep</code>, <code>bash</code>, <code>todo</code>, <code>ask</code>. The three-valued permission layer and the approval gate. Checkpoints and <code>undo</code>. <strong>Also in this phase: <code>--output-format json</code> and the typed <code>QualityPlan</code> input</strong>, because the eval adapters and Yama need an observable contract before an edit is made.</p></div>
     </div>
 
     <div class="phase">
@@ -1639,7 +1660,7 @@
 
     <div class="phase">
       <div class="n">2</div>
-      <div><h4>Verification and repo intelligence</h4><p>The verify ladder of section 17, LSP diagnostics on every edit, test-impact selection, the lessons log. Also the section 11 layer: the persistent workspace index with hash-based invalidation, workspace-boundary detection, inferred session scoping, and the ranked repo map served from that index rather than rebuilt per session. This is the phase where the bet becomes testable rather than asserted — the first ablation runs here, on one backend, and the harness starts producing evidence about itself.</p></div>
+      <div><h4>Verification, Yama and repo intelligence</h4><p>The verify ladder of section 17, LSP diagnostics on every edit, test-impact selection, the lessons log, and <strong>Yama</strong>: behavioural test planning from the TaskSpec, risk-based test selection, deterministic evidence reports, regression promotion and test-quality review. Also the section 11 layer: the persistent workspace index with hash-based invalidation, workspace-boundary detection, inferred session scoping, and the ranked repo map served from that index rather than rebuilt per session. This is the phase where the bet becomes testable rather than asserted — the first ablation runs here, on one backend, and the harness starts producing evidence about itself.</p></div>
     </div>
 
     <div class="callout bet">
@@ -1669,7 +1690,7 @@
 
     <div class="phase">
       <div class="n">7</div>
-      <div><h4>Subagents, cross-review and escalation</h4><p>The <code>task</code> tool with cache-safe forks, isolated worktrees, declared result schemas and lifecycle ownership. Cross-review on a different provider family. The bounded escalation policy, instrumented. Every mechanism in section 01 is now implemented and individually measurable.</p></div>
+      <div><h4>Subagents, cross-review and escalation</h4><p>The <code>task</code> tool with cache-safe forks, isolated worktrees, declared result schemas and lifecycle ownership. Cross-review on a different provider family. Yama becomes a routable independent specialist for high-risk QA passes. The bounded escalation policy, instrumented. Every mechanism in section 01 is now implemented and individually measurable.</p></div>
     </div>
 
     <div class="phase">
@@ -1713,6 +1734,8 @@
           <tr><td><strong>Cheap-tier agreement rate</strong> — how often two different cheap providers produce equivalent diffs for the same step</td><td>A calibration signal no single-vendor harness can collect. Where it is high, verification can be relaxed; where it is low, those step types are the ones worth spending on. It also bounds how much of the bet is really being carried by the escalation path.</td></tr>
           <tr><td><strong>Escalation precision</strong> — share of escalations that actually resolved the step</td><td>Escalation rate alone can be gamed by escalating less. Pairing it with precision catches a policy that is merely stingy rather than well-targeted.</td></tr>
           <tr><td><strong>Stack detection coverage</strong></td><td>The generality claim from section 18, as a number.</td></tr>
+          <tr><td><strong>Yama defect yield, false-positive rate and flake rate</strong></td><td>Shows whether the specialist finds real behavioural defects without becoming a noisy gate.</td></tr>
+          <tr><td><strong>Behavioural-criterion coverage and regression promotion rate</strong></td><td>Measures coverage against the TaskSpec and whether confirmed failures become durable protection, rather than rewarding line count.</td></tr>
         </tbody>
       </table>
     </div>
@@ -1732,6 +1755,7 @@
       <span class="label">the ablation table is the actual deliverable</span>
       <p>Turn each of the seven mechanisms off individually and measure the delta on the same frozen tasks with the same model. That table — "verification off costs N points, cross-review off costs M, the lessons log off costs K" — is stronger evidence than a leaderboard position, because a leaderboard number is a single sample of a moving target while an ablation isolates <em>which</em> scaffolding is carrying the weight. It is also the thing worth writing up publicly, and it is the answer to the obvious question of whether the whole thing is just the strong model doing the work through the escalation path. If a mechanism ablates to zero, that is a finding, and it should be reported rather than quietly dropped.</p>
     </div>
+    <p>Yama is measured, not presumed valuable. Its ablation keeps the frozen task suite, pinned model, tool permissions and deterministic verify ladder fixed, then compares Yama enabled versus disabled. Report accepted and verified outcome, escaped defects on an adversarial follow-up set, false positives, flaky-test rate, cost, latency, human intervention and regression-maintenance burden. It operationalises mandatory verification and cross-review; it does not become an unmeasured eighth mechanism.</p>
 
     <h3>Public benchmarks</h3>
     <p>Adapters for Terminal-Bench and SWE-bench Pro drive the structured-output mode from section 18 against each board's container entrypoint. Confirm each board's current submission protocol — locked-model requirements, disclosure rules, permitted network access — before building the adapter rather than after a completed run turns out to be ineligible. Re-check the actual bar at submission time; the figures quoted in section 01 are from drafting and should be assumed stale.</p>

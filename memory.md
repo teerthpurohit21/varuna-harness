@@ -751,3 +751,58 @@ nothing was added to `decisions.md`.
   install writes an *absolute* path into
   `_editable_impl_varuna_agent.pth`, so `import varuna` breaks after any
   move until it is reinstalled).
+
+## 2026-09-06 — Codex compatibility layer
+**Did:** Added repository-native `AGENTS.md`, `.codex/hooks.json`, and the
+`claude-specialist` custom Codex agent. Codex now routes to the canonical
+`CLAUDE.md`, append-only `decisions.md` and `memory.md`, relevant
+`.claude/rules/` guidance, the existing Claude specialist catalog, and the
+ported session/graph/hygiene hooks.
+**Why:** The project wraps Codex as a supported backend, so its own build
+governance must be applied consistently in Codex sessions without copying
+canonical documents and letting the two configurations diverge.
+**Gotchas:** The 150+ existing `.claude/agents/` briefs stay canonical. Use
+the Codex `claude-specialist` role with an explicit catalog role name; it
+loads the matching original brief. Trust the local hook definitions through
+Codex's `/hooks` UI before expecting lifecycle hooks to execute.
+
+## 2026-09-06 — Codex Python-rule discovery
+**Did:** Added the `varuna-python-rules` project skill under `.agents/skills/`
+and made it mandatory in `AGENTS.md` for any Python source or test change.
+**Why:** Claude's path-scoped rule loading has no direct Codex equivalent;
+the skill gives Codex native, automatic task-based discovery while retaining
+the nine `.claude/rules/` files as the sole canonical text.
+
+## 2026-09-06 — Yama quality-specialist architecture approved
+**Did:** User approved Yama as Varuna's independent quality assurance and
+verification specialist. Added the detailed architecture and phase placement to
+the source-of-truth build plan; appended an implementation specification and
+architectural decision; added a small repository-native Yama Claude-agent brief
+and Codex-discoverable skill for use while building Varuna.
+**Why:** Testing must create behavioural evidence throughout a task, not be a
+late ceremonial suite run. Yama derives testable contracts from TaskSpecs,
+selects a risk-based portfolio, reports reproducible findings, and promotes
+only confirmed regressions into memory.
+**Gotchas:** Yama is not a magical authority or autonomous fixer. It cannot
+grant permissions, accept its own output, silently modify production code or
+call unavailable verification a pass. It operationalises existing verification
+and cross-review pillars, so phase-9 measurement must ablate it rather than
+claiming an unmeasured eighth mechanism.
+**Gotchas:** This is not a second standards pack. Update the original
+`.claude/rules/` files when a Python rule changes; the skill intentionally
+only routes Codex to them.
+
+## 2026-09-06 — Security-Books collection audit
+**Did:** Performed a read-only manifest and quality audit of
+`mizazhaider-ceh/Security-Books` at Git tree
+`2675d69fa6061d1f62274840c98e0513f746dbf5`. Reconciled the README's 164
+catalogue rows with the complete tree: 234 learning files (228 PDFs, five
+EPUBs, one spreadsheet), 227 distinct contents after duplicate removal, and
+82 learning files not linked from the README. Checked the core framework and
+certification claims against current primary sources.
+**Why:** The user asked for complete, detailed study without silently omitting
+unlisted titles or treating a title catalogue as authoritative course content.
+**Gotchas:** The collection declares no repository license, includes files
+explicitly marked Z-Library, and includes certification exam-dump files. It
+is useful as a topic-discovery index, not a lawful or current source of truth;
+use official, current material for NIST, OWASP, MITRE, and certification prep.

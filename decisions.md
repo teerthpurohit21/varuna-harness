@@ -1089,3 +1089,49 @@ bounded tail in the live view while the full output goes to the durable log
 with a rehydrate handle, never stalling loop or renderer. Degradation — a
 non-TTY, narrow terminal or screen reader gets the same events rendered
 plainly; no capability is reachable only through the rich view.
+
+---
+
+## Yama is an independent QA role, not an end-of-task command — 2026-09-06
+
+**Decision:** Add Yama as Varuna's quality assurance and verification
+specialist. It derives a typed `QualityPlan` from an approved TaskSpec before
+meaningful edits; selects and executes evidence-backed tests during the task;
+performs an independent acceptance QA pass; and promotes only confirmed,
+stable regressions into scoped project memory. Yama operationalises the
+existing mandatory-verification and cross-review mechanisms rather than adding
+an eighth unmeasured pillar.
+
+**Authority:** Yama may read task, diff, graph, tests and durable evidence; it
+may run policy-approved bounded verification. It cannot grant permissions,
+accept a diff, silently repair production code, convert unavailable verification
+into a pass, or leave resources running beyond its parent step. Test and fixture
+edits remain ordinary governed edits. High-risk QA uses a different provider
+family from the editor when available.
+
+**Rationale:** A final suite run is too late to shape the specification,
+identify a missing oracle, produce a reproducing regression or distinguish a
+test fault from a product fault. Treating an agent's self-report as proof also
+contradicts Varuna's core thesis that observable state, not a model claim, is
+evidence. The role therefore participates at planning, per-edit verification,
+acceptance and regression promotion, while deterministic checks remain the
+first gate.
+
+**Alternatives considered:**
+- *Run Yama only at task completion.* Rejected — it discovers defects after
+  the cheap feedback window and cannot influence testable design.
+- *Require TDD for every change.* Rejected — test-first is valuable for
+  deterministic behaviour and bug reproduction but is not a substitute for
+  acceptance criteria, integration contracts or human product judgment.
+- *Use line coverage as Yama's quality gate.* Rejected — coverage locates
+  possible gaps but does not establish behavioural value or oracle quality.
+- *Let Yama repair code autonomously.* Rejected — conflates independent QA with
+  implementation, weakens review independence and expands authority.
+- *Treat the senior-tester persona as evidence of capability.* Rejected — the
+  quality mechanism is a typed contract, guardrails, executable evidence and
+  an ablation, not a biographical prompt.
+
+**Measurement:** Phase 9 runs Yama on/off against the frozen, pinned-model
+suite and reports accepted and verified outcomes, adversarial escaped defects,
+false positives, flakes, behavioural-criterion coverage, regression promotion,
+cost, latency, intervention and maintenance burden.

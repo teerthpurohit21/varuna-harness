@@ -620,3 +620,134 @@ debugged, or cost-managed.
   handle.
 - Degradation: non-TTY, narrow terminal and screen reader get the same
   events rendered plainly; no capability is rich-view-only.
+
+---
+
+## Yama — independent quality assurance and verification specialist — 2026-09-06
+
+**Decision status:** accepted by the user. Detailed scope is authoritative with
+`varuna-build-plan.html` §17; this entry is the implementation specification.
+
+**Goal:** Make testing a first-class, independent engineering function in
+Varuna. Yama turns an approved `TaskSpec` into behavioural evidence before,
+during and after a change. It does not merely run the existing suite at the end
+of a task, and it does not use model self-report as evidence.
+
+**Non-goals:** Yama does not repair production code, grant permissions,
+approve a diff, invent an oracle for an ambiguous requirement, or make a
+universal test-first mandate appropriate for every kind of work. It is a
+specialist role with a structured contract, not proof that a model has human
+experience.
+
+### Lifecycle
+
+1. **Planning:** Consume the approved `TaskSpec`, relevant graph slice and
+   existing tests. Produce a `QualityPlan` before meaningful source writes.
+   Missing or contradictory requirements are returned as questions.
+2. **Implementation support:** For a confirmed bug, require a minimal
+   reproducing regression before repair. For deterministic core behaviour,
+   propose behaviour/contract tests first. For integrations, identify the real
+   boundary, fixture, controllable failure modes and acceptable doubles.
+3. **Per-edit verification:** Consume the deterministic verify-ladder record
+   and select only additional tests justified by changed behaviour or risk.
+4. **Acceptance QA:** Review the diff, touched graph subgraph, success criteria
+   and verification evidence independently. Withhold the editor's reasoning
+   transcript to prevent justification anchoring. Use another provider family
+   from the editor for high-risk QA when available.
+5. **Learning:** After a confirmed repair, propose the smallest stable
+   regression test and a scoped lesson with provenance. Flakes are quarantined;
+   they are never silently converted into green evidence or an escalation
+   signal.
+
+### `QualityPlan` schema
+
+Every plan is durable, provider-neutral and linked to its step record:
+
+- `behavioural_contracts`: externally observable outcomes derived from the
+  TaskSpec, including explicit non-goals.
+- `risk_matrix`: failure mode, affected boundary, impact, likelihood and
+  priority.
+- `scenarios`: setup, action, observable expected result, input partition,
+  boundary/negative case and selected test level.
+- `invariants` and `properties`: relations that must hold across inputs or
+  state transitions, not only hand-picked examples.
+- `oracles`: exact pass/fail evidence. Prefer real filesystem, process, Git,
+  database and API state over a tool or model saying it succeeded.
+- `commands` and `fixtures`: detected/project-approved command, isolation and
+  teardown requirements.
+- `double_rationale`: why a stub, fake or mock is necessary. Mocks may verify a
+  required external interaction, but must not mirror private implementation
+  choreography.
+- `coverage_gaps`: untestable behaviour, missing environment, inadequate
+  oracle, or a question that needs a human decision.
+
+### `QualityReport` schema
+
+- `outcome`: exactly `pass`, `fail`, `skipped`, or `inconclusive`.
+- `evidence`: command, environment, timestamp, durable output handle, changed
+  state inspected and result of each assertion.
+- `findings`: severity, confidence, behavioural impact, affected contract,
+  minimal reproducer and recommendation.
+- `test_quality`: brittleness, mystery data, excessive setup, implementation
+  coupling, over-mocking, weak oracle, duplication and flakiness findings.
+- `recommendation`: exactly `accept`, `repair_and_retest`, `escalate`, or
+  `ask_human`.
+
+Unavailable tooling is `skipped`; an inadequate oracle is `inconclusive`; both
+are visible and neither is a pass.
+
+### Test selection and quality rules
+
+- Prefer behaviour and observable state over private methods, implementation
+  order or mock call count.
+- Use specification-derived partitions and boundaries first; use coverage only
+  to discover potential gaps, never as an acceptance target.
+- Select the smallest useful portfolio: behavioural unit tests for pure policy;
+  property tests for ordering, idempotence and state-machine invariants;
+  contract tests for adapters/MCP/CLI streams; integration tests for real
+  boundaries; end-to-end task flows; regression tests for confirmed defects;
+  and controlled fault injection for timeout, malformed output, partial edit,
+  rate limit and interruption.
+- Tests are production-quality assets: named for behaviour, local in their
+  fixture data, deterministic, isolated, readable and resistant to harmless
+  refactoring.
+- A failed test does not prove a product defect until the oracle, fixture and
+  reproduction are credible; Yama must report its confidence and false-
+  positive risk.
+
+### Authority and safety
+
+Yama receives read access to the TaskSpec, diff, graph slice, test suite,
+session evidence and relevant memory. It may execute only policy-approved,
+bounded verification commands. Test/fixture edits use the ordinary edit and
+permission pipeline. Yama cannot grant a permission, accept its own output,
+silently alter production code, or leave a test subprocess/temporary resource
+running after its parent step ends.
+
+### Varuna runtime obligations
+
+Yama must exercise, at minimum: three-valued permission denial prevents tool
+execution; every emitted call has one terminal result after completion,
+exception or interruption; compaction rebuilds from durable state; recovery is
+not escalation; stale anchored edits fail safely; backend adapters normalize to
+the canonical record; missing verifiers never pass; credential revocation
+degrades safely; and untrusted content cannot authorize a call.
+
+### Delivery and measurement
+
+- Phase 1 persists and streams `QualityPlan` references plus deterministic
+  verifier events.
+- Phase 2 implements Yama, risk-based test selection, reports, regression
+  promotion and test-quality review.
+- Phase 7 enables Yama as a routable independent subagent.
+- Phase 9 measures Yama enabled versus disabled with the frozen suite,
+  pinned model, fixed permissions and fixed deterministic ladder. Report
+  accepted/verified outcomes, escaped defects on an adversarial follow-up set,
+  false positives, flake rate, behavioural-criterion coverage, regression
+  promotion, latency, cost, human intervention and maintenance burden.
+
+**Research basis:** Vladimir Khorikov, *Unit Testing Principles, Practices,
+and Patterns*; Maurício Aniche, *Effective Software Testing*; Roy Osherove,
+*The Art of Unit Testing*; Kent Beck, *Test-Driven Development: By Example*;
+and Gerard Meszaros, *xUnit Test Patterns*. These inform Yama's testing
+discipline; implementation decisions remain measurable Varuna decisions.

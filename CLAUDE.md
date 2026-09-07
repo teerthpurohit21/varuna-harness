@@ -157,6 +157,12 @@ even on an unrelated task.
   edit, not once per task. Verification only changes outcomes if it happens
   per step. A rung whose tooling is missing reports as *skipped*, never as
   passed.
+- **Yama is the independent QA specialist, not an end-of-task ritual.** It
+  derives a typed behavioural `QualityPlan` before meaningful edits, returns
+  evidence-backed `QualityReport` findings after them, and promotes only
+  confirmed regressions into memory. It cannot grant permission, silently
+  repair production code, or convert a missing oracle into a pass; its effect
+  is measured by ablation, not assumed from the persona.
 - Adapter discipline is not just for backends: GitHub sits behind a
   `forge` interface, and MCP runs in both directions (`varuna mcp serve`
   exposes our own tools). Never hardcode one vendor into the commit,

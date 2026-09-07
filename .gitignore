@@ -6,6 +6,7 @@
 # Secrets — credentials live in the OS keyring, never in the tree.
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 

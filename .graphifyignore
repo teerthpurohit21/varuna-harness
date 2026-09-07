@@ -1,0 +1,9 @@
+# Vendored third-party subagent catalog (VoltAgent, 158 persona files).
+# Reference data, not Varuna design — including it makes community detection
+# cluster on agent personas instead of the architecture. The design discussion
+# about the catalog lives in varuna-build-plan.html section 09, which IS indexed.
+.claude/agents/
+
+# Other tools' config; not Varuna source.
+.codex/
+.agents/
