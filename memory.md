@@ -788,6 +788,16 @@ grant permissions, accept its own output, silently modify production code or
 call unavailable verification a pass. It operationalises existing verification
 and cross-review pillars, so phase-9 measurement must ablate it rather than
 claiming an unmeasured eighth mechanism.
+
+## 2026-09-07 — Yama runtime package placement
+**Did:** Added the Phase-2 package-only placeholder at
+`varuna/agents/yama/`, with a mirrored `tests/agents/yama/` package. Updated
+the current plan and Yama specification to name the runtime location.
+**Why:** User requested that the specialist exist in Varuna's actual folder
+structure, not only in the build documents and local agent/skill catalogs.
+**Gotchas:** This is intentionally not an implementation. The package exposes
+no service, policy or test logic before Phase 2; Python syntax validates, while
+the active Python environment has neither `pytest` nor `ruff` installed.
 **Gotchas:** This is not a second standards pack. Update the original
 `.claude/rules/` files when a Python rule changes; the skill intentionally
 only routes Codex to them.
@@ -806,3 +816,47 @@ unlisted titles or treating a title catalogue as authoritative course content.
 explicitly marked Z-Library, and includes certification exam-dump files. It
 is useful as a topic-discovery index, not a lawful or current source of truth;
 use official, current material for NIST, OWASP, MITRE, and certification prep.
+
+## 2026-09-07 — Shani independent security specialist
+**Did:** Preserved Yama unchanged and added Shani as Varuna's independent
+security-assurance specialist. Defined the `SecurityPlan`/`SecurityReport`,
+lifecycle, authority boundaries, redaction rules, repository-local evaluation
+fixture and metrics in `varuna-build-plan.html`, `specifications.md`, and the
+user-approved `decisions.md` entry. Added the project-native specialist at
+`.claude/agents/shani.md`, its Codex-discoverable skill, the `security` role,
+and the concise constitutional boundary in `CLAUDE.md`. Ran `graphify update .`
+and document-structure/diff validation.
+**Why:** Varuna needs an independent security argument for trust boundaries,
+secrets, permissions, dependencies and change exposure; behavioural QA alone
+does not establish that posture. The role must add evidence without becoming an
+authority bypass or autonomous offensive agent.
+**Gotchas:** Shani complements Yama and must never replace or subsume it. It is
+not the permission gate: dynamic checks, network access, writes, secret access
+and every external target still require ordinary scope and three-valued
+authorisation. `graphify update .` confirmed no AST topology change; its local
+CLI does not semantically extract document changes without the assistant graph
+update flow.
+
+## 2026-09-07 â€” Narada web-research architecture and discovery routing
+**Did:** Added the user-approved Narada plan/spec/decision and canonical-plan
+coverage for a native, provider-neutral research surface. Narada uses Crawl4AI
+for selected-page retrieval, not as the general web index. Its discovery order
+is: sanctioned connected-provider grounding; operator-configured self-hosted
+SearXNG; user-scoped Crawl4AI URL/domain discovery; then an explicit ask. The
+plan also includes the user-requested domain mapping, trusted hooks,
+credential/cookie sessions, proxy profiles, expert browser arguments and
+owner-approved private-network targets as policy tiers.
+**Why:** A usable no-Narada-key research path needs a genuine discovery source,
+while Crawl4AI is strongest at rendering and structuring known candidate pages.
+The advanced crawler capabilities are required for legitimate authenticated and
+intranet workflows, but must not silently turn a knowledge miss into broad
+network reachability or executable configuration.
+**Gotchas:** A ChatGPT/Claude subscription must not be assumed to expose an API
+web-search capability; only a resolved, officially supported credential can
+activate provider grounding, and it may be metered. Do not use public SearXNG
+instances implicitly or scrape search-engine result UIs. Crawl4AI's historic
+SSRF/proxy/hook/browser-argument vulnerabilities make a pinned post-review
+version, Varuna-side DNS/redirect enforcement, keyring references and container
+gating mandatory even when its own upstream protections exist. `graphify update
+.` found no code-topology change; its CLI cannot semantically ingest the doc
+updates without an assistant graph-update flow.

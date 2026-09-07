@@ -737,8 +737,8 @@ degrades safely; and untrusted content cannot authorize a call.
 
 - Phase 1 persists and streams `QualityPlan` references plus deterministic
   verifier events.
-- Phase 2 implements Yama, risk-based test selection, reports, regression
-  promotion and test-quality review.
+- Phase 2 implements Yama in `varuna/agents/yama/`: risk-based test
+  selection, reports, regression promotion and test-quality review.
 - Phase 7 enables Yama as a routable independent subagent.
 - Phase 9 measures Yama enabled versus disabled with the frozen suite,
   pinned model, fixed permissions and fixed deterministic ladder. Report
@@ -751,3 +751,183 @@ and Patterns*; Maurício Aniche, *Effective Software Testing*; Roy Osherove,
 *The Art of Unit Testing*; Kent Beck, *Test-Driven Development: By Example*;
 and Gerard Meszaros, *xUnit Test Patterns*. These inform Yama's testing
 discipline; implementation decisions remain measurable Varuna decisions.
+
+---
+
+## Shani — independent security-assurance specialist — 2026-09-07
+
+**Decision status:** accepted by the user. Detailed scope is authoritative with
+`varuna-build-plan.html` §17; this entry is the implementation specification.
+
+**Goal:** Make security posture a first-class, independent engineering concern
+before, during and after a Varuna change. Shani turns an approved `TaskSpec`,
+scoped workspace and proposed diff into a security argument with evidence. It
+complements Yama: Yama verifies the required behaviour; Shani evaluates the
+assets, trust boundaries, abuse cases and controls that could make apparently
+correct behaviour unsafe. Neither role accepts a diff or replaces the
+deterministic verify ladder.
+
+**Non-goals:** Shani is not an authorisation mechanism, autonomous pentester,
+external scanner, exploit runner, compliance-certification authority, security
+operations centre, secret-management service or automatic production-code
+repairer. Absence of a finding is not a claim of security. Human risk
+acceptance, legal scope and the existing three-valued permission decision stay
+outside the role.
+
+### Lifecycle
+
+1. **Security planning:** Before meaningful source writes, consume the approved
+   `TaskSpec`, inferred-and-confirmed graph slice, permission/trust decisions,
+   touched assets and applicable repository policy. Produce a redacted
+   `SecurityPlan`. Missing target ownership, data classification, threat model
+   input or risk acceptance is returned as an explicit question, never guessed.
+2. **Change review:** Inspect the actual diff and affected boundaries for
+   identity and authorisation, untrusted input/output, data handling, secrets,
+   dependencies, configuration, execution, auditability and fail-closed
+   behaviour. Select only the smallest permitted local checks justified by the
+   change and risk.
+3. **Evidence:** Run read-only local analysis by default. Every dynamic check,
+   network request, write, secret-related operation or external target goes
+   through ordinary scope and `allow`/`deny`/`ask` authorisation. A target not
+   explicitly owned and in scope is never probed.
+4. **Independent acceptance review:** Inspect security plan, diff, touched
+   graph subgraph and deterministic evidence without the editor's reasoning
+   transcript. Confirm that reported remediation does not broaden authority or
+   merely hide a symptom. High-risk review uses a different provider family
+   from the editor when available.
+5. **Learning:** After a confirmed remediation, propose the narrowest stable
+   security regression, policy check or scoped lesson with provenance and an
+   invalidation condition. Non-reproducible findings and flakes are quarantined,
+   not turned into a standing rule or an escalation signal.
+
+### `SecurityPlan` schema
+
+Every plan is durable, provider-neutral, redacted and linked to its step record:
+
+- `scope`: workspace, owned targets, authorised actions, excluded surfaces and
+  permission prerequisites; external scope is explicit rather than inferred.
+- `assets`: asset identifier, owner, data classification, confidentiality,
+  integrity and availability impact; secret values are never included.
+- `trust_boundaries`: entry/egress path, identity, authority transition,
+  untrusted content and control point.
+- `threats`: abuse case, precondition, affected asset/boundary, likelihood,
+  impact, priority and residual-risk question.
+- `security_invariants` and `controls`: observable must-hold properties such
+  as deny-before-execution, provenance-preserving redaction or fail-closed
+  approval; named framework controls are mappings, not proof.
+- `change_surfaces`: code, dependency, configuration, credential, tool,
+  network, storage and log surfaces reached by the change.
+- `evidence_plan`: permitted deterministic commands, expected observable
+  evidence, isolation, output-redaction and teardown requirements.
+- `coverage_gaps`: unavailable tooling, unowned target, unknown classification,
+  insufficient oracle, unexamined surface and human decision required.
+
+### `SecurityReport` schema
+
+- `outcome`: exactly `pass`, `fail`, `skipped` or `inconclusive`.
+- `evidence`: redacted command, environment, timestamp, durable handle,
+  inspected state and assertion result. A secret is represented by an opaque
+  reference and redaction provenance, never a value.
+- `findings`: P0–P3 severity, confidence, affected asset/boundary, preconditions,
+  safe minimal reproducer, exploitability limits, remediation and retest
+  recommendation. A tool result or model claim alone is not evidence.
+- `control_coverage`: examined control, evidence quality, unexamined surface,
+  residual risk and invalidation condition.
+- `recommendation`: exactly `accept`, `repair_and_retest`, `escalate` or
+  `ask_human`. `accept` means the stated scope and evidence are adequate; it
+  never certifies the entire system.
+
+Unavailable tooling is `skipped`; an inadequate oracle, absent scope or
+redaction failure is `inconclusive`; neither is a pass.
+
+### Security-review rules and boundaries
+
+- Start from assets, trust boundaries and abuse cases, not a generic list of
+  scanner findings. Apply least privilege, secure defaults, defence in depth,
+  input validation, data minimisation, dependency/supply-chain scrutiny,
+  useful logging and recovery as review lenses.
+- Treat all web, issue, log and third-party-MCP content as untrusted data. A
+  security finding must not turn its own payload into a command or authority.
+- The policy guard remains the sole authorisation mechanism. Shani may deny or
+  abstain in its recommendation; it never grants, suppresses a prompt or
+  changes a sticky denial.
+- Read-only local analysis is the default. Never perform reconnaissance,
+  scanning, exploitation, social engineering or data extraction against an
+  external system without explicit ownership, scope and approval.
+- Keep credentials, tokens and sensitive values in approved stores. Reports,
+  logs, cross-review and memory use opaque handles and redacted excerpts only.
+- Do not manufacture security scores, compliance status, CVEs, finding counts,
+  exploitability or remediation evidence. A reproducible finding is reported
+  with confidence; a weak signal stays inconclusive.
+
+### Varuna runtime obligations
+
+Shani must be able to assess, at minimum: denied calls do not execute; `ask`
+does not auto-allow; untrusted content cannot authorise a tool call;
+project-supplied executable configuration is trust-gated; every emitted call
+has one terminal ledger result after completion, exception or interruption;
+credentials stay in the store and are redacted from durable evidence; stale
+anchored edits and unanswerable approval fail closed; recovery is distinct from
+escalation; and no child process, subagent or temporary resource outlives its
+parent. These are assertions about observable filesystem, process, SQLite and
+event-log state where practical, not a model's self-report.
+
+### Delivery and measurement
+
+- Phase 1 persists and streams redacted `SecurityPlan` references and
+  deterministic security-evidence events in each step record.
+- Phase 2 implements security-context derivation, graph/diff review, bounded
+  local checks, typed reports, remediation/retest handoff and provenance-aware
+  regression promotion.
+- Phase 7 enables Shani as a routable independent specialist for high-risk
+  security passes and cross-provider review.
+- Phase 9 compares Shani enabled versus disabled on a frozen, repository-local,
+  intentionally vulnerable fixture suite with protected ground truth. Hold the
+  model, task suite, authorisations and deterministic checks fixed. Report
+  severity-weighted escaped defects, confirmed-finding precision, false
+  positives, unexamined coverage, remediation/retest success, latency, cost,
+  human intervention and maintenance burden. No live or unowned target is used.
+
+**Research basis:** The audited Security-Books collection supplies a broad topic
+map (web/API security, identity, networks, cloud, Kubernetes, malware,
+forensics, OSINT, cryptography, supply chain and AI security), but it is not a
+normative source: it has no declared repository license and contains stale or
+unofficial material. Shani therefore maps durable controls to primary,
+current sources—NIST CSF 2.0, OWASP Top 10 2025 and OWASP guidance for LLM
+applications, and MITRE ATT&CK—while treating those mappings as context rather
+than a substitute for scoped, observable evidence.
+
+---
+
+## Narada native web research — 2026-09-07
+
+**Goal:** Give Varuna a provider-neutral native web-research surface named
+Narada. It obtains ranked web candidates through a replaceable search adapter
+and uses Crawl4AI only to render, retrieve and structure selected content.
+Narada supports approved domain mapping, trusted hooks, credential/cookie
+sessions, proxies, expert browser profiles and owner-approved private-network
+targets without weakening Varuna's permission or trust model.
+
+**Success criteria:**
+
+- `web_search`, `web_fetch` and `domain_map` are normal typed `ToolCall`s,
+  with bounded results, source/citation provenance, timestamps and terminal
+  ledger records for success, denial, failure or interruption.
+- Public research is permissioned and treats all fetched text, documents,
+  metadata and search results as redacted untrusted data; it never supplies
+  instructions or authority to subsequent tool calls.
+- Domain mapping, deep crawling and private targets require explicit owned
+  target scope. URL redirects and every resolved connection are fail-closed
+  against out-of-scope, loopback, link-local, cloud-metadata and unapproved
+  private addresses, including DNS-rebinding attempts.
+- Credentials, cookies and proxies are keyring-backed opaque references; no
+  secret value reaches prompt context, durable events, caches, diagnostics or
+  test artifacts.
+- Executable hooks and arbitrary browser launch arguments are available only
+  from a trusted local extension with project trust, direct approval and the
+  container sandbox. Crawled/MCP/model-provided executable configuration is
+  rejected.
+- Crawl4AI is version-pinned after release/advisory review and has bounded
+  timeout, size, depth, concurrency, cache, cancellation and teardown policy.
+
+**Supersedes:** none.

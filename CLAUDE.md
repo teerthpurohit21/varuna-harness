@@ -163,6 +163,13 @@ even on an unrelated task.
   confirmed regressions into memory. It cannot grant permission, silently
   repair production code, or convert a missing oracle into a pass; its effect
   is measured by ablation, not assumed from the persona.
+- **Shani is the independent security specialist, not a permission bypass or
+  autonomous attacker.** It derives a redacted `SecurityPlan`, returns
+  evidence-backed `SecurityReport` findings, and may run only authorised,
+  bounded checks. It cannot grant or relax permission, access or expose
+  secrets, probe unowned targets, silently repair code, assert compliance, or
+  turn an unassessed surface into a pass; its value is measured separately on
+  authorised vulnerable fixtures.
 - Adapter discipline is not just for backends: GitHub sits behind a
   `forge` interface, and MCP runs in both directions (`varuna mcp serve`
   exposes our own tools). Never hardcode one vendor into the commit,

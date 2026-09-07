@@ -1135,3 +1135,105 @@ first gate.
 suite and reports accepted and verified outcomes, adversarial escaped defects,
 false positives, flakes, behavioural-criterion coverage, regression promotion,
 cost, latency, intervention and maintenance burden.
+
+---
+
+## Shani is an independent security role, not a permission bypass or autonomous attacker — 2026-09-07
+
+**Decision:** Preserve Yama as Varuna's independent QA specialist and add
+Shani as its complementary security-assurance specialist. Shani derives a
+redacted, provider-neutral `SecurityPlan` before meaningful edits; reviews
+assets, trust boundaries, abuse cases, change surfaces and required controls;
+runs only authorised bounded checks; and returns a typed `SecurityReport`.
+Yama establishes behavioural quality; Shani establishes security posture.
+Neither accepts a diff, and the three-valued permission pipeline remains the
+sole authority that can allow execution.
+
+**Authority:** Shani reads approved scope, task, diff, graph slice, policy
+decisions and redacted durable evidence. It defaults to read-only local
+analysis. Network access, dynamic testing, writes, secrets or external targets
+need normal permission and explicit ownership/scope. It cannot grant or relax
+permission, alter policy, access or expose secret values, probe an unowned
+target, accept a diff, silently repair production code, claim compliance, or
+call an unassessed surface safe. A skipped or inconclusive check is visible,
+never a pass.
+
+**Rationale:** The existing permission, trust, ledger and verify mechanisms
+prevent classes of unsafe action, but they do not independently ask whether a
+proposed change creates a new trust-boundary, identity, input, data,
+dependency, configuration, execution or observability risk. Treating generic
+security advice as a late checklist produces unprioritised scanner noise;
+treating an agent as an attacker expands authority exactly where the system is
+designed to constrain it. The structured plan/report makes risk reasoning
+durable, scopes evidence, preserves secret redaction and makes the specialist's
+incremental value measurable without crediting it for controls supplied by the
+runtime.
+
+**Alternatives considered:**
+- *Fold security into Yama.* Rejected — a behavioural oracle and an
+  asset/trust-boundary argument are distinct disciplines; combining them makes
+  neither independently reviewable and turns every QA task into a vague
+  security scan.
+- *Make Shani the permission gate.* Rejected — model judgment cannot grant
+  authority. Existing guards may deny or abstain but never grant, and that
+  property must remain structural.
+- *Give Shani autonomous scanning or exploitation tools.* Rejected — security
+  assessment without explicit ownership and scope is unsafe; dynamic actions
+  remain ordinary permissioned tool calls, not persona privileges.
+- *Use a compliance score or zero-finding result as acceptance.* Rejected —
+  they obscure scope and unknowns. Findings need reproducible evidence, and
+  absence of evidence is not evidence of security.
+- *Replace Yama with Shani.* Rejected — security posture does not establish
+  behavioural correctness. The two roles are complementary and separately
+  measured.
+
+**Measurement:** Phase 9 runs Shani on/off on frozen, repository-local,
+intentionally vulnerable fixtures with protected ground truth, holding model,
+authorisations and deterministic checks fixed. Report severity-weighted escaped
+defects, confirmed-finding precision, false positives, unexamined coverage,
+remediation/retest success, cost, latency, intervention and maintenance burden.
+Never evaluate against unowned live systems.
+
+---
+
+## Narada is a native web-research surface, with privileged crawling separated from public research â€” 2026-09-07
+
+**Decision:** Add Narada as Varuna's native provider-neutral web-research
+capability. It has replaceable discovery/search and Crawl4AI retrieval layers,
+normalised into the existing `ToolCall` pipeline. Narada includes domain
+mapping, trusted custom hooks, keyring-backed cookie/credential sessions,
+proxy profiles, expert browser launch profiles and owner-approved private
+targets, but they are separate policy tiers rather than ambient web-search
+rights.
+
+**Authority:** Public search/fetch remains three-valued permissioned work.
+Mapping and deep crawl require an explicit owned target scope. Credentials and
+proxies are opaque keyring references. Hooks must be trusted local extensions;
+web/MCP/model-derived executable code is forbidden. Advanced browser arguments
+require project trust, direct approval and the container profile. A private
+target needs verified ownership, an approved host/CIDR scope and connection-
+time DNS/IP enforcement on every redirect; loopback, link-local, metadata and
+unapproved private ranges remain denied. Nothing returned by Narada can grant
+the next call authority.
+
+**Rationale:** Crawl4AI is valuable for JavaScript-capable, LLM-ready page
+retrieval, but it is not a broad public-web index. Separating discovery from
+retrieval preserves vendor choice and makes search quality measurable. The
+advanced features are important for legitimate authenticated documentation,
+intranet and testing workflows, but collapse the network, code-execution and
+secret boundaries if offered as unscoped crawler parameters. Tiering keeps
+those workflows usable without turning a research fallback into an SSRF,
+reconnaissance or remote-code-execution path.
+
+**Alternatives considered:**
+
+- *Expose Crawl4AI's full API directly to the model.* Rejected â€” raw hooks,
+  browser arguments, URLs, cookies and proxy configuration would bypass typed
+  policy and leak a third-party API into the durable contract.
+- *Use Crawl4AI as the sole web search engine.* Rejected â€” it retrieves and
+  discovers URLs but does not supply an independent general-web result index.
+- *Omit authenticated, mapping and private-network features.* Rejected by the
+  user â€” they are necessary for legitimate research; they remain gated by
+  ownership, scope, trust, sandboxing and redaction.
+- *Allow advanced profiles automatically after a knowledge miss.* Rejected â€”
+  a model's uncertainty cannot expand network reachability or execute code.
