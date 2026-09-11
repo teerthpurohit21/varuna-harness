@@ -1,0 +1,52 @@
+# VAR-19 — MCP trust boundary, subagents, cross-review, and escalation
+
+- Owner: Teerth Purohit
+- Linear: [VAR-19](https://linear.app/varuna/issue/VAR-19/w8-teerth-mcp-trust-boundary-subagents-cross-review-and-escalation)
+- Status: Backlog · Milestone: Subagents, cross-review, escalation · Estimate: 8 points
+- Branch: `teerth2108/var-19-w8-teerth-mcp-trust-boundary-subagents-cross-review-and`
+- HTML source: §§08, 14, 16–17, 23
+
+## Outcome
+
+Complete the extensibility and independent-review layer while preserving tool
+authority, project trust, lifecycle ownership, and measurable escalation.
+
+## Work slices
+
+1. Implement current-spec MCP client lazy discovery/invocation and
+   `varuna mcp serve` through the normal tool pipeline.
+2. Import hooks, skills, and configs only through declared precedence and gate
+   project-supplied executable configuration on trust.
+3. Add cache-safe subagents in isolated worktrees with typed delegation contracts.
+4. Implement different-provider-family cross-review without editor transcripts.
+5. Add bounded escalation only after configured verification failure, carrying
+   provider-neutral step evidence and cost delta.
+6. Integrate Shani's redacted `SecurityPlan`/`SecurityReport` boundary for
+   authorized high-risk review.
+7. Prove cancellation and cleanup reach quiescence.
+
+## Acceptance checks
+
+- Trusted MCP tools are lazily listed and invoked through policy and ledger.
+- Untrusted executable config is denied before launch.
+- Cancelled subagents leave no child, worktree, or temporary resource.
+- A different-family reviewer returns independently reproducible evidence.
+- Escalation records trigger, source/target tiers, cost delta, and outcome.
+- Shani cannot grant permission, silently repair code, or claim untested safety.
+
+## Evidence gate
+
+```powershell
+python -m pytest tests/mcp tests/subagents tests/review tests/escalation tests/agents/shani -q
+python -m varuna mcp serve --help
+python -m pytest -q
+python -m ruff check varuna tests
+python -m ruff format --check varuna tests
+```
+
+## Checkpoint and handoff
+
+Handoff MCP revision evidence, trust decisions, delegation/review schemas,
+cleanup proofs, escalation trajectories, cost and intervention metrics, and
+canary rollback criteria to the distribution/evaluation integration.
+

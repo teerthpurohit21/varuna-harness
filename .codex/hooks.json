@@ -26,8 +26,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$(git rev-parse --show-toplevel)/.claude/hooks/varuna-post-edit-hygiene.py\"",
-            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do py -3 \"%i\\.claude\\hooks\\varuna-post-edit-hygiene.py\"",
+            "command": "python .claude/hooks/varuna-post-edit-hygiene.py",
+            "commandWindows": "python .claude/hooks/varuna-post-edit-hygiene.py",
             "timeout": 30,
             "statusMessage": "Running Python hygiene check"
           }
@@ -40,8 +40,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/session_reminder.py\"",
-            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do py -3 \"%i\\.codex\\hooks\\session_reminder.py\"",
+            "command": "python .codex/hooks/session_reminder.py",
+            "commandWindows": "python .codex/hooks/session_reminder.py",
             "timeout": 5,
             "statusMessage": "Loading Varuna project guidance"
           }

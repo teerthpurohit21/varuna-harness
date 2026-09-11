@@ -860,3 +860,42 @@ version, Varuna-side DNS/redirect enforcement, keyring references and container
 gating mandatory even when its own upstream protections exist. `graphify update
 .` found no code-topology change; its CLI cannot semantically ingest the doc
 updates without an assistant graph-update flow.
+
+## 2026-09-12 — Repair Codex Windows hook launcher
+**Did:** Changed both Windows commands in `.codex/hooks.json` from the broken
+`py -3` launcher to the working `python` executable. Validated the JSON and
+executed the SessionStart and PostToolUse commands; both returned exit code 0.
+**Why:** The Windows Python launcher resolved to a Microsoft Store interpreter
+that the Codex sandbox could not start, causing the SessionStart hook to fail.
+**Gotchas:** The advisory PostToolUse fallback may still print a sandbox warning
+when `py_compile` cannot create `__pycache__`; its hook deliberately returns 0,
+so this warning does not block edits or reproduce the SessionStart failure.
+
+## 2026-09-12 — Complete Codex Windows hook command repair
+**Did:** Replaced shell-dependent Git-root expansion in both Codex hook commands
+with repository-relative Python script paths. Verified SessionStart and
+PostToolUse through both PowerShell and `cmd.exe`; all four executions exited 0.
+**Why:** Codex executed the generic `command` field on Windows, and its quoted
+`$(git rev-parse --show-toplevel)` result was split at spaces in the workspace
+path. Python therefore received the repository directory instead of the hook
+script and exited 1.
+**Gotchas:** Testing only `commandWindows` is insufficient in this Codex host.
+Keep hook commands shell-neutral and relative to the repository root.
+
+## 2026-09-12 — Linear-split implementation plans for Teerth and Manvi
+**Did:** Created `plans/linear/README.md` and one Markdown execution plan for
+each of the 16 current Varuna Linear issues: eight assigned to Teerth and eight
+assigned to Manvi. Each task file preserves live Linear ownership, status,
+milestone, estimate, branch, acceptance checks and verification commands; maps
+the task to relevant `varuna-build-plan.html` sections; and adds bounded work
+slices, healthy-checkpoint criteria and an evidence-oriented handoff derived
+from `long_running_agent_harnesses.md`.
+**Why:** The user requested that the HTML build plan become task-sized Markdown
+plans aligned to the actual Linear work split for both owners.
+**Gotchas:** These files are derived execution views, not replacements for the
+canonical HTML, approved root `plan.md`, specifications, or decisions. The
+2026-09-12 Linear snapshot contains 16 Backlog issues, no completed/cancelled or
+unassigned issues, and no explicit blocker relations. The README's weekly
+cross-owner sequence is therefore an integration view from the canonical build
+order, not Linear dependency metadata. Re-query Linear before relying on status
+or ownership later.
