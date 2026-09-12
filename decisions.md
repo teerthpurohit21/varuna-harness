@@ -1237,3 +1237,40 @@ reconnaissance or remote-code-execution path.
   ownership, scope, trust, sandboxing and redaction.
 - *Allow advanced profiles automatically after a knowledge miss.* Rejected â€”
   a model's uncertainty cannot expand network reachability or execute code.
+
+---
+
+## JSONL is canonical session truth; SQLite is a rebuildable projection — 2026-09-12
+
+**Decision:** Store each Varuna session as an ordered append-only JSONL event
+stream and treat that stream as the sole durable source of truth for resume,
+recovery, undo, export, and evaluation. SQLite may index and normalize those
+events for fast search and cross-session queries, but it is optional derived
+state. It must be deterministically rebuildable from JSONL. Whenever JSONL and
+SQLite disagree, JSONL wins and the projection is repaired, quarantined, or
+rebuilt.
+
+**Rationale:** Append-only JSONL keeps the complete trajectory inspectable,
+portable, stream-friendly, and recoverable without binding the durable
+contract to a database schema. A derived SQLite projection retains efficient
+queries without creating two competing authorities. This preserves Varuna's
+durable-versus-live boundary and ledger invariant while adopting the useful
+session-log shape established by coding-agent harnesses.
+
+**Consequences:** Events require a versioned envelope, authoritative
+session-local sequence, strict replay validation, explicit writer ownership,
+and bounded tail recovery. Projection cursors must detect drift and rebuilding
+must not mutate valid JSONL history. Projection failure is visible but cannot
+invalidate a successful canonical append. Schema evolution uses readers or
+upcasters rather than rewriting prior event lines.
+
+**Alternatives considered:**
+
+- *SQLite as source of truth with JSONL only as export.* Rejected because
+  resume/evaluation would depend on mutable normalized state and the exported
+  trajectory could disagree with the database that produced it.
+- *Maintain JSONL and SQLite as co-equal stores.* Rejected because partial
+  failure creates an ambiguous split-brain recovery decision.
+- *Use JSONL only and omit SQLite permanently.* Rejected because optional
+  derived indexing materially improves search and cross-session queries while
+  remaining safe when it is rebuildable.

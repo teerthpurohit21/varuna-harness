@@ -931,3 +931,36 @@ targets without weakening Varuna's permission or trust model.
   timeout, size, depth, concurrency, cache, cancellation and teardown policy.
 
 **Supersedes:** none.
+
+---
+
+## W1 durable foundations and CLI shell — 2026-09-12
+
+**Goal:** Deliver VAR-5 and VAR-6 as one CLI-first foundation: a runnable,
+provider-neutral Python CLI backed by typed configuration and credential
+boundaries, deterministic event rendering, canonical append-only JSONL session
+history, a closed tool-call ledger, and optional rebuildable SQLite queries.
+
+**Success criteria:**
+
+- Per-session JSONL events are the only canonical durable source for resume,
+  recovery, export, undo, and evaluation; sequence numbers define their order.
+- SQLite contains derived query projections only, can be rebuilt
+  deterministically from JSONL, and never overrides JSONL when they disagree.
+- The CLI can run help, version, non-secret config inspection, credential
+  listing, and OpenAI/Anthropic auth preflight without opening a database or
+  importing a model backend.
+- OAuth work is limited to provider-neutral preflight in W1; browser login,
+  token exchange, persistence, refresh, and revocation remain VAR-11.
+- Every emitted tool call has exactly one terminal result after success,
+  failure, denial, cancellation, or interruption, including after restart
+  recovery.
+- Configuration rejects invalid input before execution; persistent secrets use
+  the OS keyring, environment secrets remain ephemeral, and no secret value is
+  written to config, JSONL, SQLite, logs, reports, exceptions, or CLI output.
+- Checked-in event fixtures render as stable terminal text and semantically
+  equivalent JSON without live storage, credentials, network, or a model.
+
+**Supersedes:** the SQLite-as-canonical storage portions of `Varuna v0` and the
+VAR-5 derived work slice. Existing append-only-event, ledger, credential,
+streaming, and provider-neutrality requirements remain in force.

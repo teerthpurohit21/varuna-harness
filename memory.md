@@ -899,3 +899,22 @@ unassigned issues, and no explicit blocker relations. The README's weekly
 cross-owner sequence is therefore an integration view from the canonical build
 order, not Linear dependency metadata. Re-query Linear before relying on status
 or ownership later.
+
+## 2026-09-12 — W1 VAR-5/VAR-6 contract and draft root plan
+
+**Did:** Preserved the previously approved Narada root plan byte-for-byte as
+`narada_plan.md`; replaced the root state plan with a combined, CLI-first
+VAR-5/VAR-6 draft; appended the approved decision and matching specification
+that canonical sessions are per-session JSONL while SQLite is an optional,
+rebuildable query projection. No Python source or tests were changed.
+
+**Why:** Teerth is implementing both W1 issues and needs an executable CLI
+walking skeleton before configuration and authentication preflight can be
+tested, while session truth must remain inspectable and independent of the
+query index.
+
+**Gotchas:** The new `plan.md` is explicitly `DRAFT — AWAITING APPROVAL`; the
+source-write phase gate remains closed until the user approves it. OAuth in W1
+means preflight only, not browser/token lifecycle. When JSONL and SQLite
+disagree, JSONL wins; never add a write path that makes the projection a second
+authority.

@@ -1,142 +1,233 @@
-# plan.md — Narada native web research · APPROVED
+# plan.md — W1 VAR-5 + VAR-6 foundations · DRAFT — AWAITING APPROVAL
 
-**State file.** The user approved the Narada capability and its expanded
-scope on 2026-09-07: Crawl4AI-backed retrieval plus domain mapping, trusted
-custom hooks, authenticated sessions/cookies, proxies, advanced browser
-arguments, and owner-approved private-network targets. This plan defines the
-capability without weakening Varuna's permission, project-trust, untrusted
-content, secret-redaction, or sandbox invariants.
+**State file.** This plan combines Teerth's VAR-5 durable-foundations work and
+Manvi's VAR-6 CLI-shell work because Teerth is implementing both during W1. It
+uses a CLI-first vertical sequence so configuration and authentication can be
+exercised before the full durable runtime exists. No Python source or tests may
+change until the user explicitly approves this plan.
 
-## Decision
+The previous approved Narada plan is preserved unchanged as `narada_plan.md`.
 
-Narada is Varuna's native, provider-neutral web-research surface. It exposes
-`web_search`, `web_fetch`, and `domain_map` as normal `ToolCall`s; an adapter
-gets ranked public-web candidates, while Crawl4AI renders and extracts selected
-pages into bounded, cited Markdown. Crawl4AI is a retrieval/crawling engine,
-not the generic search index, so the search adapter remains independently
-replaceable. Its API is never exposed directly to a model.
+## Outcome
 
-## Discovery routing
+Deliver a runnable Python package and Typer CLI with deterministic text/JSON
+output, typed configuration and credential boundaries, testable OpenAI and
+Anthropic authentication preflight, canonical JSONL session events, a closed
+tool-call ledger, restart recovery, and an optional rebuildable SQLite query
+projection.
 
-Narada selects a discovery provider by declared capability rather than by a
-provider name embedded in the loop. Its default order is:
+## Accepted storage contract
 
-1. **Connected-provider grounding.** When a selected model backend's resolved
-   credential and official API both declare a usable web-search/grounding
-   capability, Narada calls that sanctioned provider tool, captures its cited
-   sources, and may use Crawl4AI to retrieve selected pages. An ordinary
-   ChatGPT/Claude subscription is not assumed to be an API credential or to
-   confer this capability; it is usable only after the account integration and
-   provider terms explicitly establish it.
-2. **Self-hosted SearXNG.** If no eligible provider capability is available,
-   use an operator-configured local or self-hosted SearXNG JSON endpoint. This
-   is the no-Narada-key general-search fallback; its instance, upstream engines
-   and availability remain explicit operator configuration rather than a
-   silently selected public endpoint.
-3. **Known-domain Crawl4AI.** If no discovery index is available but the user
-   supplied an approved URL/domain, use Crawl4AI URL seeding, sitemap/Common
-   Crawl discovery or bounded deep crawling within that scope.
-4. **Ask, never scrape a search-engine UI.** If none of the above is
-   available, report that broad web search is unavailable and ask the user for
-   a provider, a SearXNG endpoint, or a target URL/domain. Narada never treats
-   brittle scraping of Google/Bing/DuckDuckGo result pages as its search
-   provider.
-
-Provider grounding is metered according to the connected provider's terms and
-tool billing, even where the user has a subscription elsewhere. The normalized
-Narada result records discovery provider, capability path, source URLs and
-cost/usage evidence separately from Crawl4AI retrieval.
+- Per-session JSONL event files are the canonical durable source of truth.
+- SQLite is optional derived state for fast search and cross-session queries;
+  it must be deletable and deterministically rebuildable from JSONL.
+- If JSONL and SQLite disagree, JSONL wins.
+- Live presentation state is ephemeral and is never used for resume.
+- Every emitted tool call receives exactly one terminal result, synthetic when
+  execution was interrupted or abandoned.
 
 ## Scope
 
-1. Add a pinned, reviewed Crawl4AI dependency behind an optional Narada extra
-   and install browser assets only in an isolated Narada runtime profile.
-2. Define typed requests/results, source provenance, canonical URL handling,
-   size/time/page/depth/concurrency budgets, cache metadata and structured
-   error outcomes. Returned content is a redacted untrusted-data envelope, not
-   an instruction or authority.
-3. Implement an interchangeable search-provider interface and a Crawl4AI
-   fetch adapter. Implement connected-provider grounding, self-hosted SearXNG,
-   known-domain Crawl4AI and ask-user fallbacks in that order. A research
-   result always identifies its search provider, capability path, fetched URL,
-   retrieval time, usage/cost evidence and truncation/citation locations.
-4. Add `domain_map` and deep crawling only for an explicitly approved target
-   scope; it is never automatic fallback research or broad reconnaissance.
-5. Support cookies/credentials through Varuna credential references and
-   keyring-backed session profiles only. Secret values never enter prompts,
-   durable events, cache keys, reports or logs.
-6. Support proxies through named, policy-controlled profiles; proxy credentials
-   are references, never raw tool arguments.
-7. Support user custom hooks only from a trusted, locally installed and
-   project-trusted extension. Web/MCP/agent-supplied hook code is rejected.
-   Declarative built-in hooks are preferred; executable hooks run only in the
-   container profile and are separately permissioned.
-8. Support advanced browser launch arguments only in a typed expert browser
-   profile, with project trust, direct approval, container isolation and an
-   immutable audit record. They are denied in the normal research profile.
-9. Support private-network targets only after canonical DNS/IP classification,
-   explicit user ownership and CIDR/host scope approval, DNS-rebinding-safe
-   connection enforcement, and an isolated egress profile. Loopback, link
-   local, cloud metadata and unapproved RFC1918/ULA targets stay denied.
-10. Add permission categories, project-trust checks, preflight URL/network
-    validation, robots policy, rate limits, cancellation/teardown, and a
-    complete ledger result for every attempted Narada call.
-11. Add focused behavioural/security tests, including redirect/URL-parser
-    bypasses, DNS rebinding, proxy and cookie redaction, unsafe hook rejection,
-    launch-argument gating, output injection containment, limits, cancellation
-    and unowned-target denial.
+Included:
 
-## Trigger policy
+- Typer shell, help, version, init, config inspection, auth commands, stable
+  exit codes, and deterministic Rich/plain/JSON rendering.
+- Strict layered TOML configuration, source-aware errors, central redaction,
+  secret-free credential summaries, ephemeral environment credentials, and
+  OS-keyring-backed persistent credentials.
+- OpenAI and Anthropic OAuth preflight and API-key probe boundaries, verified
+  with injected fake transports.
+- Versioned JSONL events, writer ownership, recovery, ledger closure, cost
+  records, and the optional SQLite projection/rebuild path.
 
-Narada runs when the user asks for current/external research or the model
-explicitly records knowledge insufficiency. It does not silently replace
-reasoning based on a subjective claim that the model lacks an answer. Each
-trigger is visible in the durable step record and has the normal three-valued
-permission decision.
+Excluded:
 
-## Security plan (Shani)
+- Browser OAuth execution, PKCE/device-code exchange, callback servers, token
+  persistence/refresh/revocation; these remain VAR-11.
+- Model calls, routing policy, the agent loop, tool execution, TUI, and MCP.
+- Live provider/network smoke tests as a required acceptance condition.
+- SQLite, rendered output, or live state acting as canonical history.
 
-**Assets:** operator credentials/cookies, private-network reachability,
-workstation/containers, prompt integrity, crawl-cache contents and research
-provenance. **Boundaries:** model → ToolCall; Varuna policy → Narada; Narada →
-DNS/proxy/browser/Crawl4AI; browser → target; fetched content → model context.
+## Shared contracts to freeze first
 
-**Required controls:** fail-closed URL and resolved-address policy before each
-connection/redirect; approved-scope-only mapping; no raw secrets or raw proxy
-arguments; project trust plus sandbox for executable hooks/advanced arguments;
-bounded resource use; no persistent authenticated browser context outside its
-owner; content envelope/redaction/citation provenance; and cleanup of browser,
-proxy and cache handles when the parent step ends.
+1. Event envelope: `schema_version`, `event_id`, `session_id`, session-local
+   integer `sequence`, UTC `recorded_at`, `type`, and typed `payload`.
+2. Ordering: sequence is authoritative; timestamps are informational.
+3. Terminal outcomes: `success`, `error`, `denied`, `cancelled`, and
+   `interrupted`.
+4. Credential boundary: durable summaries/references contain no secret;
+   secret-bearing values exist only at the adapter boundary.
+5. Rendering: one event fixture produces stable, semantically equivalent text
+   and JSON without opening storage or importing a backend.
+6. Expected configuration, credential, session, projection, and ledger failures
+   are typed and map to stable CLI exit codes.
 
-**Excluded:** unowned private/public targets, credential harvesting, bypassing
-site access controls, autonomous scanning/exploitation, CAPTCHA evasion, and
-executing code supplied by crawled content.
+## Contract choices proposed for approval with this plan
+
+- Config precedence: defaults < user TOML < shared project TOML < local project
+  TOML < environment < CLI. Unknown keys fail, lists replace, and read-only
+  inspection creates nothing.
+- Persistent secrets require the OS keyring. Environment credentials are
+  ephemeral; there is no plaintext fallback. A non-secret atomic catalog makes
+  keyring entries selectable.
+- Credential selection uses explicit CLI selector, resumed-session binding,
+  backend selector, then a single usable candidate. Non-interactive ambiguity
+  is an error; auth failure never causes model escalation.
+- Sessions allow many readers and one advisory-lock-protected writer. A second
+  writer receives `SessionBusyError`; W1 has no force bypass.
+- Append compact UTF-8 JSON lines, flush each event, and `fsync` ledger-critical
+  boundaries. Large payloads use SHA-256 blobs made durable before reference.
+- Only an incomplete final line is auto-recoverable. Interior malformed lines,
+  sequence gaps/duplicates, and conflicting identities raise
+  `SessionCorruptError`. Preserve a rejected tail artifact, append a recovery
+  event, and never rewrite valid history.
+- Schema evolution uses in-memory upcasters. Projection cursors detect drift;
+  corrupt SQLite files/sidecars are quarantined and rebuilt. Projection failure
+  is visible but cannot invalidate a canonical append.
+- Cost events use integer token/latency fields, decimal-string monetary cost,
+  billing kind, pricing revision, and provider request ID. Unknown/subscription
+  cost is null, not zero.
+- W1 performs no automatic deletion. Archive is reversible and deletion is
+  explicit, confirmed, and supports dry-run. Durable exports are redacted.
+- Required auth tests use fake HTTP transports. Real network/credential checks
+  are separate, explicitly authorised, redacted live evidence.
+
+## Implementation sequence
+
+### 0. Documentation and phase gate
+
+1. Preserve the Narada plan as `narada_plan.md`.
+2. Append the W1 JSONL specification amendment and approved decision.
+3. Obtain explicit approval of this plan.
+4. Establish the issue-aligned working branch from current `main`.
+
+### 1. CLI walking skeleton
+
+5. Add behavioural tests for clean help/version execution and lazy imports.
+6. Make `python -m varuna --help` and `python -m varuna --version` work.
+7. Register lazy `config`, `auth`, and future `session` command groups.
+8. Add typed CLI error translation, stable exit codes, and a deterministic
+   JSON-output envelope.
+
+First checkpoint:
+
+```powershell
+python -m varuna --help
+python -m varuna --version
+```
+
+### 2. Configuration, errors, and redaction
+
+9. Test configuration precedence, unknown/malformed values, provenance, and
+   read-only inspection that leaves the filesystem unchanged.
+10. Implement frozen typed config models, TOML discovery, injected environment
+    and CLI overrides, and secret-safe actionable errors.
+11. Implement redaction before serialization, logging, exceptions, persistence,
+    and CLI rendering.
+12. Implement `varuna config show` and non-secret `varuna init`.
+
+### 3. Credentials and OAuth preflight
+
+13. Test fake-keyring behaviour: multiple accounts, selection ambiguity,
+    missing keyring, partial writes, and deletion.
+14. Separate secret-free credential summaries from secret-bearing resolved
+    credentials; implement an injected secret backend and atomic catalog.
+15. Implement environment discovery and deterministic credential selection.
+16. Implement provider-neutral auth/preflight registries, `auth list`, and:
+
+```powershell
+python -m varuna auth connect --provider openai --preflight
+python -m varuna auth connect --provider anthropic --preflight
+```
+
+At this checkpoint the OAuth boundary is testable; actual login is not W1.
+
+### 4. API-key probes
+
+17. Contract-test success, rejection, timeout, malformed response, ambiguous
+    credentials, and redacted diagnostics with fake httpx transports.
+18. Implement minimal provider adapters and `auth test --provider ...` through
+    one provider-neutral protocol.
+19. Keep live smoke tests separately marked and skipped unless explicitly
+    enabled and authorised.
+
+### 5. Canonical JSONL sessions
+
+20. Test ordered append, reopen/resume, locks, strict replay, incomplete-tail
+    recovery, hard corruption, and content-addressed blobs.
+21. Implement filesystem layout, event codec, advisory writer ownership,
+    durable append, strict replay/recovery artifacts, blobs, and
+    create/open/read/resume/export operations.
+
+### 6. Ledger, recovery, and costs
+
+22. Test gap-free ordering, exactly one result, idempotent identical
+    finalization, conflicting finalization, repeated interruption recovery,
+    pending-call completion rejection, and cost totals.
+23. Implement durable call emission before dispatch, terminal/synthetic
+    results, explicit locked-session recovery, and precise cost aggregation.
+
+### 7. Optional SQLite projection
+
+24. Test a real temporary database for projection, cursors, restart, drift,
+    corruption quarantine/sidecars, and deterministic rebuild.
+25. Implement forward-only projection migrations and typed queries for
+    sessions, steps, attempts, calls, results, costs, and event cursors.
+26. Prove projection failure cannot overwrite or outrank canonical JSONL.
+
+### 8. Renderers and integrated acceptance
+
+27. Add versioned fixtures for session, call, result, error, routing, recovery,
+    and cost events.
+28. Implement deterministic Rich/plain and JSON renderers over the same events;
+    verify that neither SQLite nor a backend is required.
+29. Measure clean startup/import behaviour and remove eager heavy imports.
+30. Run secret-sentinel scans across JSONL, blobs, SQLite, logs, config, stdout,
+    stderr, reports, and exception text.
+31. Run focused and full test/lint/format gates, update state documents, append
+    `memory.md`, and run `graphify update .`.
 
 ## Acceptance evidence
 
-- A user can search/fetch public HTTPS material and receives bounded Markdown
-  with URL, title, timestamp, provenance and citations.
-- A scoped owner-approved domain map works within page/rate budgets; equivalent
-  unapproved mapping is denied before network activity.
-- Cookies and proxy credentials work by reference without appearing in model
-  context, events, caches or test artifacts.
-- Trusted hooks and expert launch arguments require trust, explicit approval
-  and sandbox; all other forms are denied.
-- Private-target approval is enforced after DNS resolution and every redirect;
-  tests prove loopback, metadata, RFC1918/ULA and rebinding bypasses cannot
-  escape declared scope.
-- Every failure and cancellation produces a typed, redacted ledger result and
-  closes browser/background resources.
+- Help/version and read-only config inspection work in a clean environment;
+  `init` emits valid non-secret project configuration.
+- OpenAI/Anthropic preflight requires no browser, network, or token persistence.
+- Auth probes are fully tested with fakes; live checks are explicitly marked.
+- A session survives close/reopen and resumes from canonical JSONL.
+- Interruption leaves exactly one terminal result per emitted call, even after
+  repeated recovery.
+- Tail recovery never rewrites valid history; interior corruption fails loudly.
+- SQLite can be removed/rebuilt and never changes JSONL interpretation.
+- Repeated fixture rendering produces stable text and equivalent valid JSON.
+- Secret sentinels appear in no durable or presented artifact.
 
-## Sequencing
+## Verification gates
 
-1. Lock the dependency provenance/version only after an advisory and release
-   review; do not install an affected build. Establish protocol and policy
-   tests first.
-2. Build the public search/fetch path with bounded results and content
-   envelopes.
-3. Add scoped domain mapping and controlled authenticated/proxy profiles.
-4. Add trusted hooks, expert launch profiles and owner-approved private network
-   profiles in the container-sandbox path.
-5. Run behavioural and security evidence, update the graph/state docs and
-   record the final dependency/version, residual risk and implementation notes.
+```powershell
+python -m pytest tests/cli tests/ui -q
+python -m pytest tests/config tests/credentials -q
+python -m pytest tests/session -q
+python -m pytest -q
+python -m ruff check varuna tests
+python -m ruff format --check varuna tests
+python -m varuna --help
+python -m varuna --version
+```
+
+Unavailable tooling is skipped/inconclusive, never passed. Tests inspect real
+observable files, database rows, command results, and streams rather than
+accepting self-report.
+
+## Quality, security, and handoff
+
+Yama derives behavioural contracts before meaningful source slices and reviews
+acceptance evidence. Shani reviews credentials, redaction, filesystem, locks,
+recovery, projection, and optional-network boundaries; dynamic/network checks
+need explicit authorisation. No secret-bearing object may leak through reprs,
+validation, logs, exceptions, events, or fixtures, and no owned resource may
+outlive its operation.
+
+The handoff records the event schema, JSONL layout, projection migration,
+public repository/renderer interfaces, CLI and exit-code contract, fixture IDs,
+startup measurement, verification evidence, skipped live checks, residual
+risks, and exact W2/VAR-11 integration actions.
