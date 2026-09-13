@@ -14,8 +14,9 @@ storage or credential implementation detail.
 ## Work slices
 
 1. Freeze typed configuration precedence, validation, and actionable errors.
-2. Define SQLite records for sessions, steps, attempts, calls, results, costs,
-   and ordered durable events; add migrations and restart-safe repositories.
+2. Define canonical per-session JSONL events for sessions, steps, attempts,
+   calls, results, and costs; add strict replay, recovery, and restart-safe
+   repositories. Keep SQLite as an optional rebuildable query projection.
 3. Enforce the ledger invariant with typed synthetic interrupted results.
 4. Add structured redacted logs and the root Varuna exception hierarchy.
 5. Define the keyring-backed credential reference/store boundary and API-key
@@ -25,10 +26,11 @@ storage or credential implementation detail.
 
 ## Acceptance checks
 
-- A session survives process restart and can be resumed and queried.
+- A session survives process restart and can be resumed from JSONL and queried
+  through an optional rebuildable SQLite projection.
 - Invalid configuration is rejected before execution with a typed error.
 - Simulated interruption leaves exactly one terminal result for every call.
-- SQLite, events, logs, reports, and config contain references, never secrets.
+- JSONL, SQLite, logs, reports, and config contain references, never secrets.
 - Redacted live API-key smoke calls authenticate OpenAI and Anthropic.
 - OAuth preflight reaches each approved connection flow without secret leakage.
 
@@ -39,8 +41,8 @@ python -m pytest tests/session tests/config tests/credentials -q
 python -m varuna --version
 python -m varuna auth test --provider openai
 python -m varuna auth test --provider anthropic
-python -m varuna auth connect --provider openai
-python -m varuna auth connect --provider anthropic
+python -m varuna auth connect --provider openai --preflight
+python -m varuna auth connect --provider anthropic --preflight
 python -m pytest -q
 python -m ruff check varuna tests
 python -m ruff format --check varuna tests
@@ -51,4 +53,3 @@ python -m ruff format --check varuna tests
 Checkpoint only after the restart, interruption, and redaction fixtures pass.
 Handoff the schema/migration version, public repository interfaces, fixture IDs,
 live-smoke evidence references, open risks, and the exact W2 wiring action.
-

@@ -918,3 +918,19 @@ source-write phase gate remains closed until the user approves it. OAuth in W1
 means preflight only, not browser/token lifecycle. When JSONL and SQLite
 disagree, JSONL wins; never add a write path that makes the projection a second
 authority.
+
+## 2026-09-12 — Correct active W1 scope to VAR-5 only
+
+**Did:** Created the issue-aligned VAR-5 branch before further edits, replaced
+the combined VAR-5/VAR-6 root plan with a VAR-5-only draft, updated the derived
+VAR-5 task view for JSONL-canonical storage and explicit preflight commands,
+and appended a specification correction without rewriting prior log history.
+
+**Why:** The user clarified that this implementation is Teerth's work only;
+Manvi's VAR-6 deliverables must remain separate even though VAR-5 exposes a
+minimal auth CLI seam for acceptance testing.
+
+**Gotchas:** `main` already pointed at commit `08b277a` containing the earlier
+combined draft before this correction branch was created. Do not rewrite or
+remove that main history. The active `plan.md` is still awaiting explicit user
+approval, so Python source writes remain gated.
