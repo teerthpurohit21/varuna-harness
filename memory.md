@@ -946,3 +946,42 @@ the hygiene hook, CLI version, two tests, Ruff lint/format, JSON parsing and
 **Follow-up:** The README bootstrap explicitly installs `graphifyy>=0.9.61`
 alongside the project extras, ensuring the PATH-resolved hook command is present
 after either contributor activates the project environment.
+
+## 2026-09-15 - VAR-6 version contract checkpoint
+
+**Did:** Recorded user approval of the combined W1 VAR-5/VAR-6 plan. Moved the
+existing CLI version smoke coverage into `tests/cli/test_version.py` and
+strengthened it to verify the exact public output tuple (exit code, stdout and
+stderr) through `python -m varuna`. Added a fresh-process assertion that the
+version option does not import session or backend modules. Production code was
+unchanged because `varuna --version` already satisfied the required contract.
+
+**Why:** VAR-6 needs a small, independently verifiable CLI checkpoint before
+configuration and renderer contracts are introduced. Characterising the
+existing behavior prevents later command registration from breaking startup or
+pulling heavy runtime dependencies into eager imports.
+
+**Gotchas:** The distribution version in `pyproject.toml` and runtime
+`varuna.__version__` remain manually duplicated; changing version-source
+architecture is outside this checkpoint. Verification passed for the focused
+and full pytest suites, Ruff lint and format checks, and real help/version
+invocations. No graph artifact exists, so no graph update was required.
+
+## 2026-09-15 - VAR-6 help contract checkpoint
+
+**Did:** Added `tests/cli/test_help.py` to verify that the public `--help`
+entry point exits successfully, writes no error output, and describes Varuna,
+its help/version options, and the existing auth group. Added a shared,
+secret-scrubbing CLI subprocess helper and fresh-process checks proving that
+help and version do not import session or backend modules. Production CLI code
+remained unchanged because the existing Typer shell met the contract.
+
+**Why:** Help is the stable discovery surface for every later VAR-6 command.
+Protecting its content and import boundary now prevents future command
+registration from making basic CLI startup depend on the durable runtime.
+
+**Gotchas:** The tests intentionally assert stable semantic markers rather
+than Rich's complete whitespace-heavy help layout. This preserves the public
+contract without coupling the suite to harmless terminal-width or dependency
+formatting changes. Focused and full pytest, Ruff lint/format, and the real
+help invocation all passed; no graph artifact exists to update.

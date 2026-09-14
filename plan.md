@@ -1,10 +1,10 @@
-# plan.md — W1 VAR-5 + VAR-6 foundations · DRAFT — AWAITING APPROVAL
+# plan.md — W1 VAR-5 + VAR-6 foundations · APPROVED 2026-09-15
 
 **State file.** This plan combines Teerth's VAR-5 durable-foundations work and
 Manvi's VAR-6 CLI-shell work because Teerth is implementing both during W1. It
 uses a CLI-first vertical sequence so configuration and authentication can be
-exercised before the full durable runtime exists. No Python source or tests may
-change until the user explicitly approves this plan.
+exercised before the full durable runtime exists. The user approved this plan
+on 2026-09-15.
 
 The previous approved Narada plan is preserved unchanged as `narada_plan.md`.
 
