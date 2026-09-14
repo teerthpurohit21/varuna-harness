@@ -918,3 +918,31 @@ source-write phase gate remains closed until the user approves it. OAuth in W1
 means preflight only, not browser/token lifecycle. When JSONL and SQLite
 disagree, JSONL wins; never add a write path that makes the projection a second
 authority.
+
+## 2026-09-14 - Portable complete developer environment
+
+**Did:** Replaced user-specific Graphify executable paths in the Claude and
+Codex hook JSON with the PATH-resolved `graphify` command. Repointed Claude's
+SessionStart hooks from the Bash reminder to the existing Python reminder, so
+the same repository configuration works for Sonim and Teerth without embedded
+home-directory paths or a directly invoked Bash executable. Installed every
+declared optional, development and build dependency in the active local
+environment, and documented the repository-relative `uv` bootstrap in the
+README.
+
+**Why:** Both contributors need one reproducible setup that supports every
+currently declared provider and subsystem extra, while checked-in hooks must
+not depend on either contributor's username or machine-specific installation
+path.
+
+**Gotchas:** Each clone still owns its local `venv`; contributors must run the
+documented `uv` setup themselves. The portable Graphify hook assumes the
+`graphify` executable is on PATH (activating the documented environment does
+this when Graphify is installed there). Verified all declared requirements and
+feature imports, `uv pip check` across 112 packages, both session-hook paths,
+the hygiene hook, CLI version, two tests, Ruff lint/format, JSON parsing and
+`git diff --check`. No graph artifact existed, so no graph update was required.
+
+**Follow-up:** The README bootstrap explicitly installs `graphifyy>=0.9.61`
+alongside the project extras, ensuring the PATH-resolved hook command is present
+after either contributor activates the project environment.

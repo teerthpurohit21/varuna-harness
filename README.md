@@ -61,11 +61,21 @@ OAuth credential revoked. The local backend needs no auth at all.
 
 ## Development
 
-```bash
-pip install -e ".[dev]"
+Create the project environment and install the complete development feature set.
+All paths are repository-relative, so the same commands work for every Windows
+contributor:
+
+```powershell
+uv venv --python 3.11 venv
+.\venv\Scripts\Activate.ps1
+uv pip install -e ".[anthropic,openai,google,repo,graph,mcp,dev]" hatchling "graphifyy>=0.9.61"
 pytest
-ruff check . && ruff format --check .
+ruff check .
+ruff format --check .
 ```
+
+Provider credentials remain optional and must be supplied through the
+environment or OS keyring, never committed to the repository.
 
 Attributions for adapted design in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 Licence is not yet chosen — an open item, since it interacts with the

@@ -7,13 +7,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:/Users/teert/.local/bin/graphify.EXE hook-guard search",
+            "command": "graphify hook-guard search",
             "timeout": 5,
             "statusMessage": "Checking graph-first search policy"
           },
           {
             "type": "command",
-            "command": "C:/Users/teert/.local/bin/graphify.EXE hook-guard read",
+            "command": "graphify hook-guard read",
             "timeout": 5,
             "statusMessage": "Checking graph-first read policy"
           }
