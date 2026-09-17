@@ -934,3 +934,25 @@ minimal auth CLI seam for acceptance testing.
 combined draft before this correction branch was created. Do not rewrite or
 remove that main history. The active `plan.md` is still awaiting explicit user
 approval, so Python source writes remain gated.
+
+## 2026-09-17 — Integrate evidence-backed security, review, and research skills
+
+**Did:** Extended the local Shani skill with explicit guidance/full-audit modes,
+coverage states, independent validation, and sandbox prerequisites. Added
+`change-review` for deterministic review inventory, current-anchor validation,
+and evidence-only cross-review; added `narada-research` for provenance,
+immutable evidence snapshots, explicit uncertainty, and bounded decisions.
+Annotated VAR-19, the approved Narada plan, and VAR-20 as their owning future
+workstreams. Ran all local skill/plan contract checks, `uv run pytest -q` (2
+passed), Ruff check/format, and `graphify update .`.
+
+**Why:** Cloudflare Security Audit, Alibaba OpenCodeReview, and alphaXiv
+OpenResearch provide useful evidence disciplines, but Varuna must retain its own
+provider-neutral tool, permission, redaction, ledger, and independent-review
+boundaries rather than importing third-party runtimes.
+
+**Gotchas:** No upstream installer, CLI, service, credential format, telemetry,
+network authority, or runtime dependency was added. Full security audits and
+dynamic checks still require ordinary explicit authorisation and an
+OS-enforced local sandbox. A zero-finding review or unverified research result
+is coverage evidence, never a security or verification pass.
