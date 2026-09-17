@@ -55,6 +55,11 @@ cost/usage evidence separately from Crawl4AI retrieval.
    size/time/page/depth/concurrency budgets, cache metadata and structured
    error outcomes. Returned content is a redacted untrusted-data envelope, not
    an instruction or authority.
+2a. For every research-derived conclusion, use `narada-research`: record the
+    question, authorised scope, source provenance, evidence snapshot,
+    observed/inferred/unknown classification, limitations, and bounded next
+    decision. This record is evidence for the durable step, not a replacement
+    for Narada's typed result or permission decision.
 3. Implement an interchangeable search-provider interface and a Crawl4AI
    fetch adapter. Implement connected-provider grounding, self-hosted SearXNG,
    known-domain Crawl4AI and ask-user fallbacks in that order. A research
@@ -127,6 +132,9 @@ executing code supplied by crawled content.
   escape declared scope.
 - Every failure and cancellation produces a typed, redacted ledger result and
   closes browser/background resources.
+- Research conclusions identify their cited evidence, retrieval/provenance path,
+  uncertainty, and next decision; later conclusions preserve rather than rewrite
+  prior evidence snapshots.
 
 ## Sequencing
 
