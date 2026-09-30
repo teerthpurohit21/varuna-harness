@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Annotated
+
 import typer
 
 from varuna import __version__
@@ -13,8 +16,14 @@ app = typer.Typer(
     add_completion=False,
 )
 
+config_app = typer.Typer(help="Inspect project configuration.")
+app.add_typer(config_app, name="config")
+
 auth_app = typer.Typer(help="Connect and manage provider accounts.")
 app.add_typer(auth_app, name="auth")
+
+events_app = typer.Typer(help="Read and render versioned session events.")
+app.add_typer(events_app, name="events")
 
 
 def _version_callback(value: bool) -> None:
@@ -37,6 +46,49 @@ def main(
     """Varuna."""
 
 
+@app.command()
+def init() -> None:
+    """Create a non-secret project configuration in the current directory."""
+    from varuna.config import initialize_project
+
+    try:
+        config_path, created = initialize_project(Path.cwd())
+    except OSError as error:
+        typer.echo(
+            f"Unable to initialize project: {error.strerror or 'file error'}", err=True
+        )
+        raise typer.Exit(1) from error
+
+    status = "Created" if created else "Already exists"
+    typer.echo(f"{status}: {config_path}")
+
+
+@config_app.command("show")
+def config_show(
+    user_config_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--user-config-dir",
+            help="Directory containing the user-wide config.toml.",
+        ),
+    ] = None,
+) -> None:
+    """Show validated user and project settings without changing files."""
+    from varuna.config import load
+    from varuna.errors import ConfigError
+
+    try:
+        settings = load(Path.cwd(), user_config_root=user_config_root)
+    except ConfigError as error:
+        typer.echo(f"Configuration error: {error}", err=True)
+        raise typer.Exit(1) from error
+
+    if settings.output_format == "json":
+        typer.echo(settings.model_dump_json())
+    else:
+        typer.echo(f'output_format = "{settings.output_format}"')
+
+
 @auth_app.command("list")
 def auth_list() -> None:
     """List connected credentials."""
@@ -47,3 +99,39 @@ def auth_list() -> None:
 def auth_add(provider: str, label: str | None = None) -> None:
     """Connect a provider account, or add an API key."""
     raise NotImplementedError("phase 1.5")
+
+
+@events_app.command("render")
+def events_render(
+    event_path: Path,
+    output_format: Annotated[
+        str, typer.Option("--output-format", help="Render as text or json.")
+    ] = "text",
+) -> None:
+    """Render a session JSONL event file without opening runtime state."""
+    from pydantic import ValidationError
+
+    from varuna.protocol.events import parse_event
+    from varuna.ui.events import render_events
+
+    if output_format not in ("text", "json"):
+        typer.echo("Output format must be text or json.", err=True)
+        raise typer.Exit(2)
+
+    events = []
+    try:
+        with event_path.open(encoding="utf-8") as event_file:
+            for line_number, line in enumerate(event_file, start=1):
+                try:
+                    events.append(parse_event(line))
+                except ValidationError as error:
+                    typer.echo(f"Invalid event at line {line_number}.", err=True)
+                    raise typer.Exit(2) from error
+    except OSError as error:
+        typer.echo(f"Unable to read event file: {event_path}", err=True)
+        raise typer.Exit(1) from error
+    except UnicodeError as error:
+        typer.echo(f"Event file is not UTF-8: {event_path}", err=True)
+        raise typer.Exit(2) from error
+
+    typer.echo(render_events(events, output_format=output_format), nl=False)

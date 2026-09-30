@@ -8,6 +8,16 @@ on 2026-09-15.
 
 The previous approved Narada plan is preserved unchanged as `narada_plan.md`.
 
+**Progress checkpoint (2026-09-16):** CLI help, version, the non-secret `init`
+project-config marker, the strict `output_format` settings schema, and read-only
+project TOML parsing/validation plus the `config show` command are
+implemented and verified. User-wide `config.toml` loading and precedence below
+shared `varuna.toml` are also verified. Local TOML, environment and CLI value
+overrides, provenance, credential commands, durable sessions, and event
+writing remain. Versioned fixture events and deterministic plain-text/JSON
+rendering are implemented through `events render`; live event wiring and Rich
+terminal presentation remain.
+
 ## Outcome
 
 Deliver a runnable Python package and Typer CLI with deterministic text/JSON

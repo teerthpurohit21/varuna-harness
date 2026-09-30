@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -36,7 +37,9 @@ class ImportProbeResult(BaseModel):
     loaded: list[str]
 
 
-def run_varuna(*arguments: str) -> subprocess.CompletedProcess[str]:
+def run_varuna(
+    *arguments: str, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     """Invoke the public module entry point in a clean child environment."""
     return subprocess.run(
         [sys.executable, "-m", "varuna", *arguments],
@@ -44,6 +47,7 @@ def run_varuna(*arguments: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
         env=_scrubbed_environment(),
+        cwd=cwd,
     )
 
 
@@ -67,4 +71,5 @@ def _scrubbed_environment() -> dict[str, str]:
         if not any(marker in name.upper() for marker in SENSITIVE_ENV_MARKERS)
     }
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
     return environment

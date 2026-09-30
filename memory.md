@@ -985,3 +985,204 @@ than Rich's complete whitespace-heavy help layout. This preserves the public
 contract without coupling the suite to harmless terminal-width or dependency
 formatting changes. Focused and full pytest, Ruff lint/format, and the real
 help invocation all passed; no graph artifact exists to update.
+
+## 2026-09-15 - VAR-6 non-secret init checkpoint
+
+**Did:** Added `python -m varuna init` to create `varuna.toml` in the current
+directory using exclusive creation. Repeating the command reports the existing
+file and preserves its contents. Added real CLI tests that parse the generated
+TOML and check the no-overwrite behavior; updated CLI help coverage and user
+documentation. Full pytest (seven tests), Ruff lint/format, real help, and
+`git diff --check` passed.
+
+**Why:** W1 needs a concrete, non-secret project configuration entry point
+before layered loading and account connection can be wired to the CLI.
+
+**Gotchas:** The generated TOML intentionally contains only a comment and no
+settings: the strict configuration schema and loader are still unimplemented.
+Treat it as a project marker, not an active configuration or agent-provisioning
+step. Future config loading must use the same `varuna.toml` path. No
+`graphify-out/graph.json` artifact exists to update.
+
+## 2026-09-15 - W1 first typed configuration setting
+
+**Did:** Added frozen, strict Pydantic `VarunaSettings` with one non-secret
+setting: `output_format` defaults to `text` and also accepts `json`. Unknown
+keys, unsupported formats, and wrong types fail validation. Added five schema
+contract cases after observing an initial missing-model test failure. Full
+pytest (12 tests), Ruff lint/format, and `git diff --check` passed.
+
+**Why:** A small validated settings contract must exist before the planned
+read-only TOML loader can combine user, project, environment, and CLI sources.
+The values match the approved W1 text/JSON rendering target.
+
+**Gotchas:** This checkpoint defines values only. The current `init` template
+is still an empty TOML marker, `load()` is unimplemented, and the CLI does not
+apply `output_format` yet. No graph artifact exists to update.
+
+## 2026-09-16 - W1 read-only project TOML reader
+
+**Did:** Added `read_project_settings(project_root)` to parse the shared
+`varuna.toml` with Python's `tomllib`, validate it through `VarunaSettings`,
+return defaults for an absent file, and raise source-aware `ConfigError` for a
+missing directory, malformed TOML, unreadable file, or invalid settings. Hid
+Pydantic input values in validation exceptions. Added five real-filesystem
+behavior tests after observing the missing-reader failure. Full pytest (17
+tests), Ruff lint/format, `git diff --check`, and a read of the repository's
+existing marker all passed.
+
+**Why:** Configuration inspection needs a read-only, validated project-file
+boundary before it can merge other sources or render an effective view.
+
+**Gotchas:** The public `load()` placeholder still represents the future full
+layered loader and remains unimplemented. This slice only reads the shared
+project file; no CLI command consumes or displays it yet. The existing
+`varuna.toml` was preserved. No graph artifact exists to update.
+
+## 2026-09-16 - W1 project-only config inspection command
+
+**Did:** Registered a lazy `config` Typer command group with `show`. It reads
+the validated shared `varuna.toml` through `read_project_settings`, displays
+`output_format` as text or deterministic JSON according to the validated
+setting, and maps `ConfigError` to stderr and exit code 1 without exposing
+invalid values. Added three public-CLI tests for defaults with no writes, JSON
+from a real file, and a redacted invalid-file failure; updated root help
+coverage. Full pytest (20 tests), Ruff lint/format, real config help/show,
+and `git diff --check` passed.
+
+**Why:** The user needs a normal CLI path to inspect the first setting after
+testing the lower-level reader. It also exercises the agreed read-only config
+boundary before other sources are merged.
+
+**Gotchas:** `config show` currently reports only the shared project file and
+built-in default. It does not yet merge user/local TOML, environment, or CLI
+sources or report per-value provenance. The public layered `load()` placeholder
+remains unimplemented. The user's existing `varuna.toml` was not changed. No
+graph artifact exists to update.
+
+## 2026-09-16 - W1 user and project config precedence
+
+**Did:** Implemented the first two-source `load()` slice: optional user-wide
+`config.toml` under `user_config_dir()` and shared project `varuna.toml`.
+Validated each file independently, merged only explicitly set values, then
+applied `VarunaSettings` defaults; this preserves a user setting when the
+project file is absent and lets an explicit project value override it. Wired
+`config show` to the loader and added an optional `--user-config-dir` path for
+isolated inspection. Added four loader tests and one real-CLI user-fallback
+test; adjusted existing CLI tests to use temporary user config locations. Full
+pytest (25 tests), Ruff lint/format, real config show/help, and `git diff
+--check` passed.
+
+**Why:** The approved precedence requires user defaults below project settings,
+and read-only inspection must remain deterministic when a contributor has real
+user-wide settings outside the test workspace.
+
+**Gotchas:** The user file is `config.toml` inside the platformdirs-derived
+Varuna user config directory; `--user-config-dir` supplies an alternate
+directory, not a file. This loader still omits local TOML, environment and CLI
+value overrides and per-value provenance. Neither the user's project file nor
+any real user config was changed. No graph artifact exists to update.
+
+## 2026-09-16 - VAR-6 fixture event renderers
+
+**Did:** Added a strict, versioned Pydantic event contract under
+`varuna.protocol.events` for session, call, result, error, routing, cost, and
+recovery metadata. Added deterministic plain-text and JSON renderers under
+`varuna.ui.events` and the read-only `events render <JSONL path>` CLI command.
+Checked-in one seven-event fixture and public API/CLI tests, including unknown
+event rejection, forbidden raw tool output, malformed-file redaction, and a
+fresh-process check that rendering does not import session or backend modules.
+Full pytest (36 tests), Ruff lint/format, real text/JSON command invocations,
+help/version, and `git diff --check` passed. No graph artifact exists to update.
+
+**Why:** VAR-6 needs observable event views that can be checked before the
+durable session writer and model loop exist. One typed event stream now feeds
+both presentations, keeping the CLI output independent of live state.
+
+**Gotchas:** The v1 payloads intentionally contain only non-secret metadata;
+raw tool output and arbitrary error text are rejected, pending the central
+redaction and durable blob paths. `events render` is a fixture/JSONL viewer,
+not a session replay validator. Live JSONL production and Rich terminal
+styling still need integration in later W1 slices.
+
+## 2026-09-30 - VAR-6 startup measurement
+
+**Did:** Measured CLI startup with no code changes. Ten fresh-process runs per
+case after one warm-up, median wall time, Windows 11, Python 3.11.16, typer
+0.27.2, pydantic 2.13.5: `python -c pass` floor 63 ms; `--version` 174 ms;
+`--help` 444 ms (min 357, max 518); `events render` on the v1 fixture 513 ms.
+`-X importtime` shows `typer` (~100 ms cumulative under the profiler) and
+`varuna.cli` (~134 ms) dominate `--version`; `events render` adds
+`varuna.protocol.events` (~158 ms, mostly pydantic). Module checks: `--version`
+loads none of rich/httpx/sqlite3/pydantic/keyring/pygments or
+varuna.session/backends/auth; `--help` loads rich and pygments (help
+rendering); `events render` loads pydantic but not rich, session or backends.
+
+**Why:** VAR-6 slice 5 requires a startup measurement as evidence that the
+lazy-import approach works, and a baseline so later commands cannot slow
+startup unnoticed. It is also a handoff item for VAR-8.
+
+**Gotchas:** Timings are machine- and load-dependent (help spread is wide), so
+they are a baseline to compare against, not a threshold to assert in tests;
+`-X importtime` figures include profiler overhead and are relative only. The
+bench script lived in the session scratchpad and is not in the repo. Nothing
+was changed, so the ~100 ms typer import is accepted for now; the phase-2
+profile and `--onedir` packaging remain the levers if startup needs work.
+Pydantic is imported eagerly by `events render` and config paths, which is
+expected. No graph artifact exists to update.
+
+## 2026-09-30 - VAR-6 handoff
+
+**Did:** Wrote `plans/linear/manvi/VAR-6-handoff.md`: CLI command contract and
+exit codes, event schema v1 with fixture `tests/ui/fixtures/events_v1.jsonl`,
+real text/JSON sample outputs, the 2026-09-30 startup measurement (copied from
+this log, not re-run), and the lazy Typer group-registration seam for VAR-8.
+It states that Rich presentation and live event wiring are deferred. Re-ran
+pytest (45 passed, 1 skipped: directory symlinks unavailable), Ruff lint and
+format, all clean. No source changed. No graph artifact exists to update.
+
+**Why:** VAR-6's plan requires a handoff for VAR-8 and the integration week.
+
+**Gotchas:** Running `session create` as a sample left an untracked, gitignored
+`.varuna/sessions/<id>/` in the repo root; a delete was denied, so it needs
+manual removal. `output_format` from config is honoured only by `config show`.
+`auth list/add` still raise an uncaught `NotImplementedError`.
+
+## 2026-09-30 - VAR-6 handoff (for VAR-8 and W1 Sunday wiring)
+
+**Did:** Fixed the one failing `ruff format --check` file
+(`tests/cli/test_session_create.py`), then ran the full VAR-6 evidence gate:
+`pytest tests/cli tests/ui` (26 passed), full `pytest` (all pass, 1 skip:
+directory symlinks unavailable on this Windows host), `ruff check`,
+`ruff format --check` (66 files), `--version`, and `git diff --check`. All green.
+
+**CLI contract:** `python -m varuna` with `--help`, `--version/-V` and command
+groups registered lazily in `varuna/cli.py`: `init`, `config show
+[--user-config-dir]`, `auth list|add`, `events render <jsonl>
+[--output-format text|json]`, `session create`. `output_format` accepts `text`
+or `json` only. Errors go to stderr with exit code 1 and never echo invalid or
+secret values.
+
+**Event schema:** `schema_version` 1 (`varuna/protocol/events.py`); types
+session, call, result, error, routing, cost, recovery; payloads are non-secret
+metadata only. Fixture: `tests/ui/fixtures/events_v1.jsonl` (seven events).
+Text sample: `[3] Result call-1: success`, `[5] Routing review to local
+(verify_failure)`, `[6] Cost: 120 in, 30 out, 400 ms, 0.0012 metered`. JSON
+output is a compact, key-sorted array of the same events.
+
+**Registry seam for VAR-8:** commands attach through
+`app.add_typer(<group>, name=...)` and per-command lazy imports inside the
+function body; VAR-8 tools should register the same way and must not add
+top-level imports of session or backend modules to `cli.py`.
+
+**Startup:** see the 2026-09-30 measurement entry above (`--version` 174 ms
+median, `--help` 444 ms, `events render` 513 ms vs a 63 ms interpreter floor).
+
+**Deferred, not done:** Rich terminal presentation and live event wiring (the
+user chose to leave them; `plan.md` still lists them as remaining). No live
+event producer exists until the VAR-5 session writer lands.
+
+**Gotchas:** The working tree also holds VAR-5 work (`varuna/session/files.py`,
+`session create`, `tests/config/`), which belongs to Teerth's task and should
+not ship on the VAR-6 branch unseparated. VAR-8 needs its own approved
+`plan.md` before source changes. No graph artifact exists to update.

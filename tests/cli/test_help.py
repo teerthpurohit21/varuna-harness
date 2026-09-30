@@ -9,6 +9,8 @@ HELP_MARKERS = (
     "A model-agnostic control plane for coding agents.",
     "--version",
     "--help",
+    "init",
+    "config",
     "auth",
 )
 
