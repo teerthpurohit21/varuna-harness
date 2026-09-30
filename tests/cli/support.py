@@ -51,6 +51,17 @@ def run_varuna(
     )
 
 
+def start_varuna(*arguments: str) -> subprocess.Popen[str]:
+    """Start the public entry point without waiting, for long-running commands."""
+    return subprocess.Popen(
+        [sys.executable, "-m", "varuna", *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_scrubbed_environment(),
+    )
+
+
 def probe_cli_imports(*arguments: str) -> tuple[int, int, list[str], str]:
     """Return process, CLI, import, and stderr evidence for an invocation."""
     result = subprocess.run(

@@ -1209,3 +1209,33 @@ style. Files here use CRLF, so multi-line scripted replaces can silently miss;
 use Edit. `session create` still only accepts text|json. The stray
 `.varuna/sessions/` sample dir still needs manual removal. No graph artifact
 exists to update.
+
+## 2026-09-30 - VAR-6 events render --follow
+
+**Did:** Added `events render --follow [--idle-timeout SECONDS]`. New
+`varuna/ui/follow.py` (`follow_events`) yields validated events from a growing
+JSONL file: it only releases newline-terminated lines (a partly written last
+line waits), requires sequence 1 then +1 each event, and stops after the file
+has been quiet for the idle timeout (or on Ctrl+C). `varuna/ui/events.py` gained
+`render_event` for one event; batch text output is byte-identical because it now
+joins `render_event`. Follow prints text lines or JSON Lines (one compact sorted
+object per line); the batch JSON array is unchanged. Rich cannot be followed and
+`--idle-timeout` without `--follow` is rejected, both exit 2. Bad line or
+sequence gap raises the new `EventStreamError` (exit 2, message names the line,
+never echoes content). Tests written first and watched fail: `tests/ui/test_follow.py`
+(fake clock and sleep, deterministic), `tests/ui/test_render_event.py`,
+`tests/cli/test_events_follow.py` (real subprocess, appends from a thread).
+Full pytest passes, Ruff lint/format clean, manual live demo appended events
+appeared about a second later.
+
+**Why:** Live visibility is a stated architecture requirement; this proves the
+streaming read path against a real file before the VAR-5 writer exists, ahead of
+Sunday integration.
+
+**Gotchas:** Streaming JSON is JSON Lines while batch JSON is one array; agree
+this contract with Teerth before anything consumes it. Nothing produces live
+events yet, so this follows a file only. `--follow` uses polling (0.1 s). The
+closing-the-file test only proves a leak on Windows, where an open handle blocks
+deletion. Editing files here through the shell can corrupt backslash escapes;
+prefer the Edit or Write tools. `varuna/cli.py` still holds uncommitted VAR-5
+`session create` code; commit VAR-6 hunks only. No graph artifact exists to update.

@@ -15,8 +15,10 @@ implemented and verified. User-wide `config.toml` loading and precedence below
 shared `varuna.toml` are also verified. Local TOML, environment and CLI value
 overrides, provenance, credential commands, durable sessions, and event
 writing remain. Versioned fixture events and deterministic plain-text/JSON/Rich
-table rendering are implemented through `events render`; live event wiring and
-richer presentation (cards, diffs, meters, live rosters) remain.
+table rendering are implemented through `events render`, including
+`--follow` to render events as they are appended to a JSONL file. Connecting the
+follower to the real session writer (VAR-5) at Sunday integration, and richer
+presentation (cards, diffs, meters, live rosters), remain.
 
 ## Outcome
 

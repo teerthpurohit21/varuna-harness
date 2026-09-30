@@ -107,16 +107,67 @@ def events_render(
     output_format: Annotated[
         str, typer.Option("--output-format", help="Render as text, json or rich.")
     ] = "text",
+    follow: Annotated[
+        bool,
+        typer.Option("--follow", help="Keep rendering events as they are appended."),
+    ] = False,
+    idle_timeout: Annotated[
+        float | None,
+        typer.Option(
+            "--idle-timeout",
+            min=0.0,
+            help="With --follow, stop after this many quiet seconds.",
+        ),
+    ] = None,
 ) -> None:
     """Render a session JSONL event file without opening runtime state."""
+    if output_format not in ("text", "json", "rich"):
+        typer.echo("Output format must be text, json or rich.", err=True)
+        raise typer.Exit(2)
+    if idle_timeout is not None and not follow:
+        typer.echo("--idle-timeout requires --follow.", err=True)
+        raise typer.Exit(2)
+    if follow and output_format == "rich":
+        typer.echo("The rich view cannot be followed; use text or json.", err=True)
+        raise typer.Exit(2)
+
+    if follow:
+        _follow_event_file(event_path, output_format, idle_timeout)
+    else:
+        _render_event_file(event_path, output_format)
+
+
+def _follow_event_file(
+    event_path: Path, output_format: str, idle_timeout: float | None
+) -> None:
+    from contextlib import closing
+
+    from varuna.errors import EventStreamError
+    from varuna.ui.events import render_event
+    from varuna.ui.follow import follow_events
+
+    try:
+        with closing(follow_events(event_path, idle_timeout=idle_timeout)) as stream:
+            for event in stream:
+                typer.echo(render_event(event, output_format=output_format), nl=False)
+    except EventStreamError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(2) from error
+    except OSError as error:
+        typer.echo(f"Unable to read event file: {event_path}", err=True)
+        raise typer.Exit(1) from error
+    except UnicodeError as error:
+        typer.echo(f"Event file is not UTF-8: {event_path}", err=True)
+        raise typer.Exit(2) from error
+    except KeyboardInterrupt:
+        return
+
+
+def _render_event_file(event_path: Path, output_format: str) -> None:
     from pydantic import ValidationError
 
     from varuna.protocol.events import parse_event
     from varuna.ui.events import render_events
-
-    if output_format not in ("text", "json", "rich"):
-        typer.echo("Output format must be text, json or rich.", err=True)
-        raise typer.Exit(2)
 
     events = []
     try:

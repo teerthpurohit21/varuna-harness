@@ -32,9 +32,17 @@ def render_events(
     if output_format == "json":
         values = [event.model_dump(mode="json") for event in ordered_events]
         return json.dumps(values, sort_keys=True, separators=(",", ":")) + "\n"
-    return "".join(
-        f"[{event.sequence}] {describe_event(event)}\n" for event in ordered_events
-    )
+    return "".join(render_event(event) for event in ordered_events)
+
+
+def render_event(
+    event: Event, *, output_format: Literal["text", "json"] = "text"
+) -> str:
+    """Render one event as a text line or one compact JSON object per line."""
+    if output_format == "json":
+        value = event.model_dump(mode="json")
+        return json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+    return f"[{event.sequence}] {describe_event(event)}\n"
 
 
 def describe_event(event: Event) -> str:
