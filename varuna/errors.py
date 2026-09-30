@@ -38,3 +38,7 @@ class PermissionDenied(VarunaError):
 
 class PhaseGateError(VarunaError):
     """A source write was attempted before an approved plan existed."""
+
+
+class EventStreamError(VarunaError):
+    """A followed event stream held an invalid event or broke its ordering."""
