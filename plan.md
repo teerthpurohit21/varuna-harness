@@ -16,7 +16,9 @@ shared `varuna.toml` are also verified. Local TOML, environment and CLI value
 overrides, provenance, credential commands, durable sessions, and event
 writing remain. Versioned fixture events and deterministic plain-text/JSON/Rich
 table rendering are implemented through `events render`, including
-`--follow` to render events as they are appended to a JSONL file. Connecting the
+`--follow` to render events as they are appended to a JSONL file. Typed errors
+now translate to stable exit codes (0, 1 environment, 2 invalid input) in one
+place (`varuna/cli_errors.py`); the JSON output envelope remains. Connecting the
 follower to the real session writer (VAR-5) at Sunday integration, and richer
 presentation (cards, diffs, meters, live rosters), remain.
 

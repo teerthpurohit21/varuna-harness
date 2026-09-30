@@ -74,14 +74,11 @@ def config_show(
     ] = None,
 ) -> None:
     """Show validated user and project settings without changing files."""
+    from varuna.cli_errors import translated_errors
     from varuna.config import load
-    from varuna.errors import ConfigError
 
-    try:
+    with translated_errors():
         settings = load(Path.cwd(), user_config_root=user_config_root)
-    except ConfigError as error:
-        typer.echo(f"Configuration error: {error}", err=True)
-        raise typer.Exit(1) from error
 
     if settings.output_format == "json":
         typer.echo(settings.model_dump_json())
@@ -142,17 +139,15 @@ def _follow_event_file(
 ) -> None:
     from contextlib import closing
 
-    from varuna.errors import EventStreamError
+    from varuna.cli_errors import translated_errors
     from varuna.ui.events import render_event
     from varuna.ui.follow import follow_events
 
     try:
-        with closing(follow_events(event_path, idle_timeout=idle_timeout)) as stream:
+        stream = follow_events(event_path, idle_timeout=idle_timeout)
+        with translated_errors(), closing(stream):
             for event in stream:
                 typer.echo(render_event(event, output_format=output_format), nl=False)
-    except EventStreamError as error:
-        typer.echo(str(error), err=True)
-        raise typer.Exit(2) from error
     except OSError as error:
         typer.echo(f"Unable to read event file: {event_path}", err=True)
         raise typer.Exit(1) from error

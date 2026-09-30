@@ -1239,3 +1239,27 @@ closing-the-file test only proves a leak on Windows, where an open handle blocks
 deletion. Editing files here through the shell can corrupt backslash escapes;
 prefer the Edit or Write tools. `varuna/cli.py` still holds uncommitted VAR-5
 `session create` code; commit VAR-6 hunks only. No graph artifact exists to update.
+
+## 2026-09-30 - VAR-6 shared CLI error translation (small version)
+
+**Did:** Added `varuna/cli_errors.py` with `translated_errors()`, a context
+manager that catches a typed `VarunaError`, prints it to stderr and raises
+`typer.Exit` with a stable code (original error chained as the cause). Exit-code
+table, also pinned by a test: 0 success, 1 environment/file/config, 2 invalid
+input. `ConfigError` maps to 1 with the existing "Configuration error: " prefix;
+`EventStreamError` maps to 2; any unmapped `VarunaError` defaults to 1. Errors
+that are not Varuna's own propagate untouched so bugs stay loud. Applied to
+`config show` and `events render --follow`; user-visible messages and codes are
+unchanged (existing CLI tests pass unmodified). Tests first:
+`tests/cli/test_error_translation.py` (7 cases). Full pytest passes, Ruff clean.
+
+**Why:** `plan.md` step 8 asks for typed error translation and stable exit
+codes; each command was hand-rolling try/except and exit numbers. This is the
+smallest shared seam that later commands (VAR-8 tools) can reuse.
+
+**Gotchas:** Deliberately not done: the JSON output envelope (a cross-owner
+contract to agree with Teerth), migrating the batch `events render` and `init`
+error paths, and the `auth` stubs, which still raise an uncaught
+`NotImplementedError`. The root exception hierarchy is a VAR-5 slice; this only
+adds `EventStreamError` and reads `VarunaError`, so check for overlap when
+Teerth's `errors.py` lands. No graph artifact exists to update.
