@@ -105,7 +105,7 @@ def auth_add(provider: str, label: str | None = None) -> None:
 def events_render(
     event_path: Path,
     output_format: Annotated[
-        str, typer.Option("--output-format", help="Render as text or json.")
+        str, typer.Option("--output-format", help="Render as text, json or rich.")
     ] = "text",
 ) -> None:
     """Render a session JSONL event file without opening runtime state."""
@@ -114,8 +114,8 @@ def events_render(
     from varuna.protocol.events import parse_event
     from varuna.ui.events import render_events
 
-    if output_format not in ("text", "json"):
-        typer.echo("Output format must be text or json.", err=True)
+    if output_format not in ("text", "json", "rich"):
+        typer.echo("Output format must be text, json or rich.", err=True)
         raise typer.Exit(2)
 
     events = []

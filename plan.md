@@ -14,9 +14,9 @@ project TOML parsing/validation plus the `config show` command are
 implemented and verified. User-wide `config.toml` loading and precedence below
 shared `varuna.toml` are also verified. Local TOML, environment and CLI value
 overrides, provenance, credential commands, durable sessions, and event
-writing remain. Versioned fixture events and deterministic plain-text/JSON
-rendering are implemented through `events render`; live event wiring and Rich
-terminal presentation remain.
+writing remain. Versioned fixture events and deterministic plain-text/JSON/Rich
+table rendering are implemented through `events render`; live event wiring and
+richer presentation (cards, diffs, meters, live rosters) remain.
 
 ## Outcome
 

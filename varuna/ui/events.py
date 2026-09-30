@@ -22,39 +22,43 @@ def render_events(
     events: Iterable[Event], *, output_format: Literal["text", "json"] = "text"
 ) -> str:
     """Render ordered events without storage, a model backend, or live state."""
-    if output_format not in ("text", "json"):
-        raise ValueError("Output format must be text or json")
+    if output_format not in ("text", "json", "rich"):
+        raise ValueError("Output format must be text, json or rich")
     ordered_events = tuple(events)
+    if output_format == "rich":
+        from varuna.ui.rich_events import render_rich
+
+        return render_rich(ordered_events)
     if output_format == "json":
         values = [event.model_dump(mode="json") for event in ordered_events]
         return json.dumps(values, sort_keys=True, separators=(",", ":")) + "\n"
-    return "".join(_render_text(event) + "\n" for event in ordered_events)
+    return "".join(
+        f"[{event.sequence}] {describe_event(event)}\n" for event in ordered_events
+    )
 
 
-def _render_text(event: Event) -> str:
-    prefix = f"[{event.sequence}]"
+def describe_event(event: Event) -> str:
+    """Describe one event without its sequence number."""
     if isinstance(event, SessionEvent):
-        return f"{prefix} Session {event.payload.action} ({event.session_id})"
+        return f"Session {event.payload.action} ({event.session_id})"
     if isinstance(event, CallEvent):
-        return f"{prefix} Call {event.payload.call_id}: {event.payload.tool_name}"
+        return f"Call {event.payload.call_id}: {event.payload.tool_name}"
     if isinstance(event, ResultEvent):
-        return f"{prefix} Result {event.payload.call_id}: {event.payload.outcome}"
+        return f"Result {event.payload.call_id}: {event.payload.outcome}"
     if isinstance(event, ErrorEvent):
-        return f"{prefix} Error: {event.payload.code}"
+        return f"Error: {event.payload.code}"
     if isinstance(event, RoutingEvent):
         payload = event.payload
-        return (
-            f"{prefix} Routing {payload.role} to {payload.backend} ({payload.trigger})"
-        )
+        return f"Routing {payload.role} to {payload.backend} ({payload.trigger})"
     if isinstance(event, CostEvent):
         payload = event.payload
         cost = (
             "unknown" if payload.monetary_cost is None else str(payload.monetary_cost)
         )
         return (
-            f"{prefix} Cost: {payload.input_tokens} in, {payload.output_tokens} out, "
+            f"Cost: {payload.input_tokens} in, {payload.output_tokens} out, "
             f"{payload.latency_ms} ms, {cost} {payload.billing_kind}"
         )
     if isinstance(event, RecoveryEvent):
-        return f"{prefix} Recovery: {event.payload.action}"
+        return f"Recovery: {event.payload.action}"
     raise ValueError("Unsupported event type")

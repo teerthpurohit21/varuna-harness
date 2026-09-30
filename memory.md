@@ -1186,3 +1186,26 @@ event producer exists until the VAR-5 session writer lands.
 `session create`, `tests/config/`), which belongs to Teerth's task and should
 not ship on the VAR-6 branch unseparated. VAR-8 needs its own approved
 `plan.md` before source changes. No graph artifact exists to update.
+
+## 2026-09-30 - VAR-6 Rich event table
+
+**Did:** Added `events render --output-format rich`: `varuna/ui/rich_events.py`
+renders a Seq/Type/Detail table through a Rich `Console` writing to a
+`StringIO` (fixed 100-column width, no colour, `box.ASCII`). Extracted
+`describe_event` from the text renderer so text and Rich share one description
+per event; plain text output is byte-identical. `render_events` and the CLI
+accept `rich` and import it lazily. Tests: `tests/ui/test_rich_events.py`,
+extra cases in `tests/cli/test_events_render.py` (exact rows, repeatability
+across processes, no ANSI, no session/backend imports, text/json do not load
+rich). Suite 55 passed, 1 skipped; Ruff lint and format clean. Startup median
+(10 runs): text 457 ms, rich 530 ms.
+
+**Why:** VAR-6's outcome promises deterministic Rich/JSON views; only plain
+text existed. Config `output_format` stays text|json on purpose.
+
+**Gotchas:** Rich's default Unicode box glyphs raise `UnicodeEncodeError` on a
+Windows cp1252 stdout, so the ASCII box is a correctness requirement, not
+style. Files here use CRLF, so multi-line scripted replaces can silently miss;
+use Edit. `session create` still only accepts text|json. The stray
+`.varuna/sessions/` sample dir still needs manual removal. No graph artifact
+exists to update.
