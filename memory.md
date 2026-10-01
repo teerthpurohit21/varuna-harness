@@ -1263,3 +1263,82 @@ error paths, and the `auth` stubs, which still raise an uncaught
 `NotImplementedError`. The root exception hierarchy is a VAR-5 slice; this only
 adds `EventStreamError` and reads `VarunaError`, so check for overlap when
 Teerth's `errors.py` lands. No graph artifact exists to update.
+
+## 2026-09-16 — VAR-5 durable foundations completed
+
+**Did:** Implemented the approved VAR-5 durability and verification scope:
+credential catalog/keyring selection including resumed-session binding;
+OpenAI/Anthropic API-key probes with injected `httpx` transports; OAuth
+preflight only; canonical versioned JSONL events with sequence validation,
+writer locks, fsync, tail artifacts/recovery, root-contained identifiers and
+content-addressed blobs; exact-one terminal tool results with synthetic
+interruption closure and cost records; and a rebuildable, cursor-verified
+SQLite projection that quarantines corrupt databases. Added focused
+filesystem, restart/recovery, ledger, projection, fake-transport, and
+sentinel-secret tests. Ran `uv run pytest -q` (40 passed), Ruff check/format,
+and `graphify update .`.
+
+**Why:** JSONL is the authoritative resume/trajectory record; SQLite remains
+derived and disposable. The ledger makes crash recovery measurable rather than
+leaving pending calls. Fake transports establish provider protocol behaviour
+without sending any credential externally.
+
+**Gotchas:** `varuna auth test --provider ...` intentionally refuses to call a
+provider unless `--live` is explicitly supplied; no live credential test was
+authorised or run. OAuth browser/token lifecycle remains VAR-11. Session
+payload/blob redaction can replace registered exact secrets and conservative
+secret-named fields, but unknown opaque secrets still depend on the caller
+registering active values at the durable boundary; local artifact
+confidentiality also depends on operating-system file permissions. The
+security/QA review also recommends a future inter-process crash/lock fixture
+and explicit SQLite WAL/SHM sidecar quarantine coverage.
+
+## 2026-09-17 — Complete VAR-5 auth list CLI seam
+
+**Did:** Implemented `python -m varuna auth list` as a typed, secret-free JSON
+summary of the global credential catalog and currently present OpenAI/Anthropic
+environment credentials. The command uses `platformdirs`-backed
+`user_data_dir() / "credentials.json"`, sorts by provider/source/id/kind/label,
+and reports catalog failures without a traceback.
+
+**Why:** VAR-5 acceptance includes only the narrow auth command registration
+seam; listing both persistent references and ephemeral environment credentials
+makes the existing credential boundary observable without OAuth login or live
+network activity.
+
+**Gotchas:** The output contains summaries only (`id`, `provider`, `kind`,
+`label`, `persistent`); it must never resolve keyring secrets. Missing catalog
+state is read-only and renders as `[]`. OAuth lifecycle remains VAR-11.
+
+## 2026-10-01 - VAR-5 integrated draft PR checkpoint
+
+**Did:** Integrated the approved VAR-5 implementation in an isolated worktree
+on main commit 7d11c47, preserving Manvi's merged VAR-6 command, configuration,
+error-translation, renderer and test contracts. Added local auth list/probe/
+preflight seams, layered configuration with provenance, durable JSONL/blob
+storage, the recovery/cost ledger and disposable SQLite projection. Fixed
+writer-lock cleanup, redacted-result retry idempotence, invalid terminal/cost
+values, sidecar quarantine and projection teardown. Independent security review
+found credential-validation and payload-key secret leaks; both were reproduced,
+fixed and retested. Added the owner handoff and preserved the detailed approved
+VAR-5 plan separately while retaining main's combined W1 state plan.
+
+**Evidence:** Full integrated pytest: 163 passed. Ruff check and format passed
+(86 files); Python compileall and git diff --check passed. Yama independently
+passed five high-risk session regressions; Shani passed 16 focused cases and
+its original fake-secret reproducers. graphify update . refreshed the PR
+worktree artifact (1035 nodes, 1834 edges); generated artifacts remain ignored.
+No live provider calls or real credential values were read or logged.
+
+**Why:** The user requested completion and a PR while explicitly preserving
+Manvi's VAR-6 work. Missing provider credentials led the user to select a draft
+PR with live acceptance pending. The original mixed, uncommitted workspace was
+preserved; only VAR-5 implementation and handoff changes belong to this PR.
+
+**Gotchas:** Direct OpenAI and Anthropic live smoke evidence is still pending;
+OpenRouter does not substitute for the Anthropic check. Real production keyring
+operation is unassessed. Durable and presentation event payloads have different
+shapes; the handoff records the explicit UI projection integration action.
+The user will merge the PR and then inform Codex; do not update Linear or
+represent the issue as closed before that confirmation. Active unknown secret
+values must be registered at the durable redaction boundary.

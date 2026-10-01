@@ -20,9 +20,11 @@ The first typed setting is `output_format`, which permits `text` (the default)
 or `json`. The project-settings reader now parses and validates `varuna.toml`
 without creating or changing files. Run `python -m varuna config show` to see
 the validated value: text output for `text`, or a JSON object for `json`.
-This command combines built-in defaults, user-wide settings, and the shared
-project file. Local files, environment overrides, and CLI value overrides
-remain W1 work.
+The configuration loader now combines defaults, user `config.toml`, shared
+`varuna.toml`, local `varuna.local.toml`, `VARUNA_` environment values, and
+programmatic CLI overrides, in that order. `config show` preserves its existing
+`output_format` text/JSON contract. Integrators can use `load_with_provenance()`
+for winning-source evidence and `load_typed()` for a feature-specific schema.
 
 User-wide settings now load from `config.toml` inside Varuna's user config
 directory. Find its location with:
@@ -43,8 +45,26 @@ python -m varuna events render tests/ui/fixtures/events_v1.jsonl
 python -m varuna events render tests/ui/fixtures/events_v1.jsonl --output-format json
 ```
 
-This currently displays typed, non-secret event metadata. Live session event
-writing and tool-output rendering are still W1 work.
+This displays VAR-6's typed, non-secret presentation metadata. VAR-5 now provides
+canonical JSONL session writing, recovery, a tool/cost ledger, and a rebuildable
+SQLite projection through its Python interfaces. Presentation fixtures and
+canonical history have distinct payload shapes; wiring the durable events into
+the presentation schema remains explicit integration work, described in the
+[VAR-5 handoff](plans/linear/teerth/VAR-5-handoff.md).
+
+Credential commands are available without starting an agent or model loop:
+
+```powershell
+python -m varuna auth list
+python -m varuna auth connect --provider openai --preflight
+python -m varuna auth connect --provider anthropic --preflight
+```
+
+`auth list` displays credential references only. Persistent secrets are stored
+in the OS keyring; environment credentials are ephemeral. Live API-key probes
+require `--live` and use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` locally. Required
+tests use fake HTTP transports; live smoke evidence remains pending for the
+VAR-5 draft PR. OAuth login and token lifecycle remain VAR-11.
 
 ## The question
 

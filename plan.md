@@ -1,5 +1,16 @@
 # plan.md — W1 VAR-5 + VAR-6 foundations · APPROVED 2026-09-15
 
+**VAR-5 integration checkpoint (2026-10-01):** The approved durable-foundations
+implementation is integrated on top of Manvi's merged VAR-6 work. The detailed
+VAR-5-only plan approved on 2026-09-13 is preserved in
+`plans/linear/teerth/VAR-5-implementation-plan.md`; its source and credential
+boundaries govern this implementation. Existing CLI/config/event-renderer
+contracts and tests remain. Draft PR acceptance is local and fake-transport
+based; live OpenAI and Anthropic smoke evidence is pending because no matching
+API keys are configured. The user explicitly selected a draft PR and asked
+that Linear remain unchanged until they confirm the merge to `main`.
+Handoff and verification evidence: `plans/linear/teerth/VAR-5-handoff.md`.
+
 **State file.** This plan combines Teerth's VAR-5 durable-foundations work and
 Manvi's VAR-6 CLI-shell work because Teerth is implementing both during W1. It
 uses a CLI-first vertical sequence so configuration and authentication can be
