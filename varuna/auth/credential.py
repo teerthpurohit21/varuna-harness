@@ -1,79 +1,62 @@
-"""The credential model (plan section 09).
-
-Credentials are a **set**, not one per provider. Each carries its own id,
-and OAuth grants and API keys are peers in one union rather than two code
-paths. Three properties follow from that shape, each of which would
-otherwise have to be bolted on later:
-
-* several providers connect at once, because the store is a collection;
-* several accounts per provider, which is what makes credential rotation
-  implementable rather than aspirational;
-* a revoked OAuth grant resolves to another credential for the same
-  provider instead of taking a different branch, which makes the
-  independence invariant a property of the data model rather than a
-  discipline someone has to remember.
-
-Adapted from opencode (MIT); see THIRD_PARTY.md.
-"""
+"""Secret-free credential records and adapter-bound resolved values."""
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
 from typing import Literal
 
-#: Seconds of remaining validity below which a grant is refreshed rather
-#: than used. Covers clock skew plus the round trip of the request itself.
-REFRESH_LEEWAY_SECONDS = 120
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+CredentialKind = Literal["api_key"]
 
 
-@dataclass(frozen=True, slots=True)
-class OAuthValue:
-    """An OAuth grant."""
+class CredentialSummary(BaseModel):
+    """Persistent credential metadata that is safe to serialize and display."""
 
-    refresh: str
-    access: str
-    expires: int
-    """Unix seconds at which ``access`` stops being valid."""
-    metadata: dict[str, str] = field(default_factory=dict)
-    """Provider-specific fields: account, org, project, endpoint."""
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    kind: Literal["oauth"] = "oauth"
-
-    def needs_refresh(self, *, now: float | None = None) -> bool:
-        """Whether the access token must be refreshed before use."""
-        current = time.time() if now is None else now
-        return self.expires - REFRESH_LEEWAY_SECONDS <= current
-
-
-@dataclass(frozen=True, slots=True)
-class KeyValue:
-    """A metered API key. A peer of :class:`OAuthValue`, not a fallback."""
-
-    key: str
-    metadata: dict[str, str] = field(default_factory=dict)
-
-    kind: Literal["key"] = "key"
-
-
-CredentialValue = OAuthValue | KeyValue
-
-
-@dataclass(frozen=True, slots=True)
-class Credential:
-    """One way of authenticating to one provider."""
-
-    id: str
-    provider: str
-    value: CredentialValue
+    id: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    kind: CredentialKind = "api_key"
     label: str | None = None
-    """Human-chosen name, so two accounts on one provider stay tellable apart."""
+    persistent: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class CredentialSelector:
-    """What a backend declares. Backends bind to these, never to a token."""
+class CredentialInput(BaseModel):
+    """Secret-bearing input accepted only at the credential-store boundary."""
 
-    provider: str
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    id: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    secret: SecretStr
     label: str | None = None
-    """When set, prefer this named account; otherwise any usable credential."""
+    kind: CredentialKind = "api_key"
+
+    def summary(self, *, persistent: bool = True) -> CredentialSummary:
+        """Create the durable, secret-free metadata record."""
+        return CredentialSummary(
+            id=self.id,
+            provider=self.provider,
+            kind=self.kind,
+            label=self.label,
+            persistent=persistent,
+        )
+
+
+class ResolvedCredential(BaseModel):
+    """A credential value released only to an authenticated provider adapter."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    summary: CredentialSummary
+    secret: SecretStr
+
+
+class CredentialSelector(BaseModel):
+    """A backend's non-secret selection request."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    provider: str = Field(min_length=1)
+    credential_id: str | None = None
+    label: str | None = None

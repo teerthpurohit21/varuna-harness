@@ -14,8 +14,9 @@ storage or credential implementation detail.
 ## Work slices
 
 1. Freeze typed configuration precedence, validation, and actionable errors.
-2. Define SQLite records for sessions, steps, attempts, calls, results, costs,
-   and ordered durable events; add migrations and restart-safe repositories.
+2. Define canonical JSONL events and restart-safe repositories; keep SQLite
+   as an optional, disposable query projection under the approved 2026-09-12
+   storage decision.
 3. Enforce the ledger invariant with typed synthetic interrupted results.
 4. Add structured redacted logs and the root Varuna exception hierarchy.
 5. Define the keyring-backed credential reference/store boundary and API-key
@@ -37,10 +38,10 @@ storage or credential implementation detail.
 ```powershell
 python -m pytest tests/session tests/config tests/credentials -q
 python -m varuna --version
-python -m varuna auth test --provider openai
-python -m varuna auth test --provider anthropic
-python -m varuna auth connect --provider openai
-python -m varuna auth connect --provider anthropic
+python -m varuna auth test --provider openai --live
+python -m varuna auth test --provider anthropic --live
+python -m varuna auth connect --provider openai --preflight
+python -m varuna auth connect --provider anthropic --preflight
 python -m pytest -q
 python -m ruff check varuna tests
 python -m ruff format --check varuna tests
@@ -52,3 +53,11 @@ Checkpoint only after the restart, interruption, and redaction fixtures pass.
 Handoff the schema/migration version, public repository interfaces, fixture IDs,
 live-smoke evidence references, open risks, and the exact W2 wiring action.
 
+## Local implementation and PR checkpoint — 2026-10-01
+
+Implemented the approved durable foundations and integrated them with Manvi's
+merged VAR-6 CLI. See `VAR-5-handoff.md` for interfaces, layouts, regression
+evidence, and remaining acceptance. The PR is draft: live OpenAI and Anthropic
+authentication checks are pending; OpenRouter does not substitute for the
+direct Anthropic check. Linear remains Backlog until the user confirms merge;
+this checkpoint does not close the issue or imply that live checks passed.

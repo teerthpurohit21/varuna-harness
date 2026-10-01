@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
 from varuna import __version__
+
+if TYPE_CHECKING:
+    from varuna.auth.credential import CredentialSummary
+    from varuna.auth.store import CredentialStore
+
+CREDENTIAL_CATALOG_FILENAME = "credentials.json"
 
 app = typer.Typer(
     name="varuna",
@@ -81,21 +89,109 @@ def config_show(
         settings = load(Path.cwd(), user_config_root=user_config_root)
 
     if settings.output_format == "json":
-        typer.echo(settings.model_dump_json())
+        typer.echo(settings.model_dump_json(include={"output_format"}))
     else:
         typer.echo(f'output_format = "{settings.output_format}"')
 
 
 @auth_app.command("list")
 def auth_list() -> None:
-    """List connected credentials."""
-    raise NotImplementedError("phase 1.5")
+    """List persistent and environment credentials as secret-free JSON."""
+    from varuna.cli_errors import translated_errors
+
+    with translated_errors():
+        summaries = _credential_summaries()
+    payload = [summary.model_dump(mode="json") for summary in summaries]
+    typer.echo(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+
+
+def _credential_summaries() -> tuple[CredentialSummary, ...]:
+    """Collect persistent references and ephemeral environment summaries."""
+    from varuna.auth.store import environment_credentials
+
+    persistent = tuple(_credential_store())
+    ephemeral = tuple(
+        credential.summary for credential in environment_credentials(dict(os.environ))
+    )
+    return tuple(
+        sorted(
+            (*persistent, *ephemeral),
+            key=lambda summary: (
+                summary.provider,
+                not summary.persistent,
+                summary.id,
+                summary.kind,
+                summary.label or "",
+            ),
+        )
+    )
+
+
+def user_data_dir() -> Path:
+    """Locate credential metadata without loading auth during CLI startup."""
+    from varuna.config import user_data_dir as config_user_data_dir
+
+    return config_user_data_dir()
+
+
+def _credential_store() -> CredentialStore:
+    """Construct the global store without creating directories."""
+    from varuna.auth.store import CredentialStore
+
+    return CredentialStore(user_data_dir() / CREDENTIAL_CATALOG_FILENAME)
 
 
 @auth_app.command("add")
 def auth_add(provider: str, label: str | None = None) -> None:
     """Connect a provider account, or add an API key."""
     raise NotImplementedError("phase 1.5")
+
+
+@auth_app.command("test")
+def auth_test(
+    provider: str = typer.Option(..., "--provider"),
+    live: bool = typer.Option(False, "--live"),
+) -> None:
+    """Probe an environment API key only with explicit live authorization."""
+    from varuna.auth.probe import probe_api_key
+    from varuna.auth.store import environment_credentials
+    from varuna.cli_errors import translated_errors
+
+    if not live:
+        typer.echo("Live API-key probes require explicit --live approval.")
+        raise typer.Exit(code=2)
+    credential = next(
+        (
+            candidate
+            for candidate in environment_credentials(dict(os.environ))
+            if candidate.summary.provider == provider.lower()
+        ),
+        None,
+    )
+    if credential is None:
+        typer.echo(f"No environment API key is available for '{provider}'.")
+        raise typer.Exit(code=2)
+    with translated_errors():
+        result = probe_api_key(provider, credential)
+    typer.echo(f"{result.provider}: {result.status} - {result.message}")
+    if result.status != "success":
+        raise typer.Exit(code=1)
+
+
+@auth_app.command("connect")
+def auth_connect(
+    provider: str = typer.Option(..., "--provider"),
+    preflight: bool = typer.Option(False, "--preflight"),
+) -> None:
+    """Describe OAuth preflight without launching or persisting anything."""
+    from varuna.auth.provider import get_provider_preflight
+    from varuna.cli_errors import translated_errors
+
+    if not preflight:
+        raise typer.BadParameter("Only --preflight is implemented in VAR-5.")
+    with translated_errors():
+        description = get_provider_preflight(provider)
+    typer.echo(f"{description.provider}: {description.flow} preflight ready")
 
 
 @events_app.command("render")
