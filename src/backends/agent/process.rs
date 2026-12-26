@@ -133,6 +133,23 @@ fn kill_each(pids: &[i32]) {
     }
 }
 
+/// A process without a terminal, so not the user's shell, whose working directory is in `dir`.
+/// A Varuna that was killed outright leaves its agents running there.
+// shortcut: Linux only, always `None` without /proc; use `lsof -d cwd` when macOS needs it.
+pub(crate) fn at_work_in(dir: &std::path::Path) -> Option<i32> {
+    let dir = dir.canonicalize().ok()?;
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let cwd = std::fs::read_link(entry.path().join("cwd")).ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let terminal = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
+            (cwd.starts_with(&dir) && terminal == "0").then_some(pid)
+        })
+}
+
 /// `(pid, parent)` of every process.
 fn processes() -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {

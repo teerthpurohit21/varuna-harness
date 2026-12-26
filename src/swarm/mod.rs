@@ -1,6 +1,7 @@
 //! Many agents, one goal: isolated worktrees, verified results, sequential merges.
 
 mod exec;
+mod journal;
 mod planner;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::protocol::{DelegationResult, LiveSink};
+use crate::protocol::{DelegateStatus, DelegationResult, LiveSink, Usage};
 use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
@@ -47,19 +48,38 @@ pub struct Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
+    /// Not started, or waiting for another attempt.
+    Pending,
+    /// Its agent, checks, review or merge had begun.
+    Running,
     /// Verified and merged into the integration branch.
     Merged,
     /// Finished without changing anything.
     NoChange,
     AgentFailed,
     VerifyFailed,
+    /// The reviewing agent turned it down.
+    Rejected,
+    /// The review gave no verdict, which is neither a yes nor a no.
+    NotReviewed,
     Conflict,
     /// A task it needs did not merge.
     Blocked,
     Cancelled,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One run of a vendor agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRun {
+    pub agent: String,
+    /// `None` when Varuna stopped before the run ended.
+    pub status: Option<DelegateStatus>,
+    pub usage: Option<Usage>,
+    pub session_ref: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskReport {
     pub id: String,
     pub agent: String,
@@ -67,13 +87,35 @@ pub struct TaskReport {
     /// Kept whenever the work did not merge, so nothing is lost.
     pub branch: Option<String>,
     pub worktree: Option<PathBuf>,
+    /// Of the latest attempt.
     pub result: Option<DelegationResult>,
+    /// Oldest first.
+    pub attempts: Vec<AgentRun>,
+    pub reviews: Vec<AgentRun>,
     pub evidence: Vec<Evidence>,
+    /// Changed in the user's own checkout while this task ran, by it or by anyone else.
+    pub outside: Vec<String>,
     pub note: String,
+}
+
+impl TaskReport {
+    /// What every attempt and review reported together, and whether all of them reported.
+    pub fn tokens(&self) -> (u64, bool) {
+        let runs = self.attempts.iter().chain(&self.reviews);
+        runs.fold((0, true), |(sum, all), run| match run.usage {
+            Some(u) => {
+                let cached = u.cache_read_tokens + u.cache_write_tokens;
+                (sum + u.input_tokens + u.output_tokens + cached, all)
+            }
+            None => (sum, false),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SwarmReport {
+    /// Names the swarm for `--resume`.
+    pub id: String,
     /// Holds the merged work. The user's own branch is never touched.
     pub integration_branch: String,
     pub tasks: Vec<TaskReport>,
@@ -164,4 +206,45 @@ pub async fn run(
         cancel,
     )
     .await
+}
+
+/// A swarm that did not finish. Holds its lock, so no other process can resume it meanwhile.
+#[derive(Debug)]
+pub struct Interrupted(journal::Journal);
+
+impl Interrupted {
+    pub fn id(&self) -> String {
+        self.0.state().id
+    }
+
+    /// One line per task: what `resume` will do with it. Show it before resuming.
+    pub fn describe(&self) -> Vec<String> {
+        self.0
+            .state()
+            .tasks
+            .iter()
+            .map(journal::Record::next)
+            .collect()
+    }
+}
+
+/// Open a saved swarm by id, or with "latest" the newest one that still has work to do.
+pub fn interrupted(id: &str, workspace: &Workspace) -> Result<Interrupted> {
+    journal::Journal::open(workspace, id).map(Interrupted)
+}
+
+/// Carry on where the swarm stopped. Merged tasks are kept as they are; the others continue
+/// in their worktree and vendor session.
+///
+/// The caller must have checked project trust for the workspace.
+pub async fn resume(
+    swarm: Interrupted,
+    workspace: &Workspace,
+    config: &Config,
+    live: LiveSink,
+    cancel: CancellationToken,
+) -> Result<SwarmReport> {
+    let ladder = exec::project_ladder(config.verify.clone());
+    let agents = backends::agents();
+    exec::resume(swarm.0, workspace, config, agents, ladder, live, cancel).await
 }

@@ -88,6 +88,8 @@ pub struct Config {
     pub max_steps: u32,
     /// Agents running at once in a swarm.
     pub swarm_parallel: usize,
+    /// An agent from another vendor must approve each swarm task before it merges.
+    pub swarm_review: bool,
 }
 
 impl Default for Config {
@@ -105,6 +107,7 @@ impl Default for Config {
             escalate_after: 2,
             max_steps: 100,
             swarm_parallel: 4,
+            swarm_review: false,
         }
     }
 }
@@ -152,13 +155,14 @@ fn user_dir(platform: Option<PathBuf>) -> PathBuf {
 }
 
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
-const ENV_FIELDS: [&str; 6] = [
+const ENV_FIELDS: [&str; 7] = [
     "model",
     "mode",
     "require_plan",
     "escalate_after",
     "max_steps",
     "swarm_parallel",
+    "swarm_review",
 ];
 
 fn load_from(
