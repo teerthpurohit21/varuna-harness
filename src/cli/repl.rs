@@ -177,7 +177,7 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             } else if engine.skills.get(name).is_some() {
                 format!("Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}", engine.skills.load(name)?)
             } else {
-                return Err(Error::Config(format!("there is no /{name}. See /help and /skills")));
+                return Err(Error::Other(format!("there is no /{name}. See /help and /skills")));
             };
             return talk(&prompt, engine, cx, ui, last_plan).await;
         }
