@@ -186,6 +186,7 @@ pub struct Delegation {
     pub workdir: PathBuf,
     pub access: DelegateAccess,
     pub timeout: Duration,
+    /// A model, an effort, or both: `opus`, `high`, `opus:high`.
     #[serde(default)]
     pub model: Option<String>,
     /// Vendor session to continue.

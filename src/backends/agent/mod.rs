@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::effort;
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
@@ -23,6 +24,8 @@ use parse::Parsed;
 use process::{End, clip};
 
 const MAX_TRACE: usize = 20 << 20;
+/// `agy models` goes to the network and takes about six seconds.
+const ASK_LIMIT: Duration = Duration::from_secs(20);
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Ordinary build and test commands claude may run while editing; everything else is refused.
@@ -107,7 +110,9 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     if !allowed.is_empty() {
         args.push(format!("--allowedTools={}", allowed.join(",")));
     }
-    args.extend(task.model.iter().map(|m| format!("--model={m}")));
+    let (model, effort) = effort::of_agent(task.model.as_deref());
+    args.extend(model.map(|m| format!("--model={m}")));
+    args.extend(effort.map(|e| format!("--effort={e}")));
     args.extend(task.resume.iter().map(|r| format!("--resume={r}")));
     args.into_iter().map(Into::into).collect()
 }
@@ -136,7 +141,12 @@ fn codex_args(task: &Delegation) -> Vec<OsString> {
             args.push(format!("mcp_servers.varuna.{key}={value}").into());
         }
     }
-    args.extend(task.model.iter().map(|m| format!("--model={m}").into()));
+    let (model, effort) = effort::of_agent(task.model.as_deref());
+    args.extend(model.map(|m| format!("--model={m}").into()));
+    if let Some(effort) = effort {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort=\"{effort}\"").into());
+    }
     // `resume` has no --sandbox of its own, so the flags above must come first.
     match &task.resume {
         Some(id) => args.extend(["resume", id, "-"].map(OsString::from)),
@@ -153,7 +163,9 @@ fn agy_args(task: &Delegation) -> Vec<OsString> {
     let mut args: Vec<String> = ["--output-format", "stream-json", "--mode", mode]
         .map(String::from)
         .into();
-    args.extend(task.model.iter().map(|m| format!("--model={m}")));
+    let (model, effort) = effort::of_agent(task.model.as_deref());
+    args.extend(model.map(|m| format!("--model={m}")));
+    args.extend(effort.map(|e| format!("--effort={e}")));
     args.extend(task.resume.iter().map(|r| format!("--conversation={r}")));
     args.into_iter().map(Into::into).collect()
 }
@@ -202,6 +214,27 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
             }) as Arc<dyn AgentBackend>
         })
         .collect()
+}
+
+/// Asks a vendor's program about itself. `None` when it is missing, fails or is slow.
+/// Runs outside the project, whose own settings and hooks it would otherwise load.
+pub async fn ask(id: &str, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(id);
+    process::scrub_env(&mut command);
+    let output = command
+        .args(args)
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(ASK_LIMIT, output).await.ok()?.ok()?;
+    (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The vendor's own sign-in command, such as `claude auth login`.
+pub fn sign_in(id: &str) -> Option<Vec<&'static str>> {
+    let cli = CLIS.iter().find(|cli| cli.id == id)?;
+    Some(cli.login.trim_matches('`').split(' ').collect())
 }
 
 /// Looked up on every call so a CLI installed mid-session is found.

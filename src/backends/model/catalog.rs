@@ -202,6 +202,13 @@ static MODELS: &[Model] = &[
     ),
 ];
 
+pub(super) fn ids(provider: &str) -> impl Iterator<Item = &'static str> {
+    MODELS
+        .iter()
+        .filter(move |model| model.provider == provider)
+        .map(|model| model.id)
+}
+
 pub(super) fn find(provider: &str, id: &str) -> Option<&'static Model> {
     MODELS
         .iter()

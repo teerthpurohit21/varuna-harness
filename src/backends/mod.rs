@@ -9,6 +9,8 @@ use crate::protocol::{AgentBackend, ModelBackend, Usage};
 use crate::session::CostRecord;
 
 pub mod agent;
+pub mod choices;
+pub mod effort;
 pub mod model;
 
 /// Build the adapter for `provider/model`. Resolves the credential.
@@ -27,7 +29,8 @@ pub fn agent(name: &str) -> Option<Arc<dyn AgentBackend>> {
     agents().into_iter().find(|a| a.id() == id)
 }
 
-/// `claude:opus` is an agent and the model it should use. `ollama/qwen3:8b` is a model, colon and all.
+/// `claude:opus` is an agent and the model it should use, which may carry an effort (`opus:high`).
+/// `ollama/qwen3:8b` is a model, colon and all.
 pub fn split(name: &str) -> (&str, Option<&str>) {
     match name.split_once(':') {
         Some((id, model)) if !id.contains('/') && !model.is_empty() => (id, Some(model)),
@@ -49,7 +52,7 @@ fn an_agent_name_may_carry_a_model() {
 
 /// What a whole-task run cost. A vendor agent uses its subscription; a model has a price.
 pub fn agent_cost(name: &str, usage: Usage, took: Duration) -> CostRecord {
-    let model = name.split_once('/');
+    let model = effort::split(name).0.split_once('/');
     let cost_usd = model.and_then(|(provider, id)| price_usd(provider, id, &usage));
     let billing = match (model, &cost_usd) {
         (None, _) => "subscription",

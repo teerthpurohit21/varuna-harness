@@ -794,3 +794,38 @@ fn settings_override_known_limits() {
     settings.max_output = Some(9);
     assert_eq!(read(&settings).max_output, 9);
 }
+
+#[tokio::test]
+async fn an_effort_goes_out_in_each_providers_own_field() {
+    for (spec, field, value) in [
+        (
+            "anthropic/m:high",
+            "output_config",
+            json!({"effort": "high"}),
+        ),
+        ("openrouter/a/m:low", "reasoning", json!({"effort": "low"})),
+        ("deepseek/m:max", "reasoning_effort", json!("max")),
+        // A size, not an effort.
+        ("ollama/m:medium", "reasoning_effort", json!(null)),
+    ] {
+        let server = serve(sse(&[])).await;
+        let adapter = at(spec, &server.uri(), &["k"], STALL);
+        let _ = collect(&adapter).await;
+        let sent = server.received_requests().await.unwrap();
+        let body: serde_json::Value = sent[0].body_json().unwrap();
+        assert_eq!(body[field], value, "{spec}");
+        assert!(!body["model"].as_str().unwrap().contains("high"), "{spec}");
+    }
+}
+
+#[test]
+fn an_openai_model_with_an_effort_uses_the_responses_api() {
+    let build = |spec| adapter(spec, &ProviderConfig::default(), vec![key("k")], None, "").unwrap();
+    assert!(!build("openai/gpt-6-sol").responses);
+    let mut body = json!({});
+    let adapter = build("openai/gpt-6-sol:low");
+    adapter.set_effort(&mut body);
+    assert!(adapter.responses);
+    assert_eq!(adapter.model, "gpt-6-sol");
+    assert_eq!(body, json!({"reasoning": {"effort": "low"}}));
+}

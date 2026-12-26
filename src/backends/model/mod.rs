@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::{Value, json};
 
+use super::effort;
 use crate::auth::{Credential, CredentialSummary};
 use crate::config::{Config, ProviderConfig};
 use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
@@ -23,7 +25,7 @@ mod sse;
 use catalog::{OLLAMA, PROVIDERS};
 
 pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>> {
-    let (provider, model) = split(spec)?;
+    let (provider, model) = split(effort::split(spec).0)?;
     let settings = config.providers.get(provider).cloned().unwrap_or_default();
     if !knows(provider, config) {
         let known: Vec<&str> = PROVIDERS.iter().map(|(id, ..)| *id).collect();
@@ -71,6 +73,19 @@ pub fn knows(provider: &str, config: &Config) -> bool {
         || configured.is_some_and(|p| p.base_url.is_some())
 }
 
+/// The built-in providers that take an API key.
+pub fn providers() -> impl Iterator<Item = &'static str> {
+    PROVIDERS.iter().map(|(id, ..)| *id)
+}
+
+/// Models of a provider that Varuna knows the price and limits of, or that Ollama has installed.
+pub async fn offered(provider: &str, config: &Config) -> Vec<String> {
+    if provider == OLLAMA {
+        return ollama::with_tools(&ollama::root(config)).await;
+    }
+    catalog::ids(provider).map(Into::into).collect()
+}
+
 /// `provider/model` specs that can run right now, best default first. Never fails; empty when none.
 pub async fn usable(config: &Config) -> Vec<String> {
     let saved = crate::auth::list().unwrap_or_default();
@@ -111,6 +126,7 @@ struct Adapter {
     direct: bool,
     /// Uses OpenAI's Responses API instead of Chat Completions.
     responses: bool,
+    effort: Option<String>,
 }
 
 fn adapter(
@@ -120,6 +136,7 @@ fn adapter(
     installed: Option<ollama::Installed>,
     ollama_root: &str,
 ) -> Result<Adapter> {
+    let (spec, effort) = effort::split(spec);
     let (provider, model) = split(spec)?;
     let url = if provider == "anthropic" {
         let base = settings
@@ -137,7 +154,9 @@ fn adapter(
     let mut url =
         url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
     let direct = settings.base_url.is_none();
-    let responses = direct && provider == "openai" && responses::needed(model);
+    // Several models take an effort together with tools only through Responses.
+    let responses =
+        direct && provider == "openai" && (responses::needed(model) || effort.is_some());
     if responses {
         url = url.replace("/chat/completions", "/responses");
     }
@@ -147,6 +166,7 @@ fn adapter(
         endpoint: http::Endpoint::new(provider, url, credentials)?,
         direct,
         responses,
+        effort: effort.map(Into::into),
         provider: provider.into(),
         model: model.into(),
     })
@@ -178,6 +198,22 @@ fn capabilities(
     }
 }
 
+impl Adapter {
+    /// One setting with three spellings.
+    fn set_effort(&self, body: &mut Value) {
+        let Some(effort) = &self.effort else {
+            return;
+        };
+        if self.provider == "anthropic" {
+            body["output_config"] = json!({"effort": effort});
+        } else if self.responses || self.provider == "openrouter" {
+            body["reasoning"] = json!({"effort": effort});
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
+    }
+}
+
 #[async_trait]
 impl ModelBackend for Adapter {
     fn provider(&self) -> &str {
@@ -204,7 +240,8 @@ impl ModelBackend for Adapter {
             request.max_tokens.min(most)
         };
         if self.provider == "anthropic" {
-            let body = anthropic::body(&self.model, &request, max_tokens, self.direct);
+            let mut body = anthropic::body(&self.model, &request, max_tokens, self.direct);
+            self.set_effort(&mut body);
             let headers = anthropic::headers(self.direct);
             return self
                 .endpoint
@@ -212,11 +249,13 @@ impl ModelBackend for Adapter {
                 .await;
         }
         if self.responses {
-            let body = responses::body(&self.model, &request, max_tokens);
+            let mut body = responses::body(&self.model, &request, max_tokens);
+            self.set_effort(&mut body);
             let decoder = responses::Decoder::default();
             return self.endpoint.stream(&body, &[], decoder).await;
         }
-        let body = openai_compat::body(&self.provider, &self.model, &request, max_tokens);
+        let mut body = openai_compat::body(&self.provider, &self.model, &request, max_tokens);
+        self.set_effort(&mut body);
         let decoder = openai_compat::Decoder::new(&self.provider, &self.model, &request);
         self.endpoint.stream(&body, &[], decoder).await
     }

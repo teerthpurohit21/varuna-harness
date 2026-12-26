@@ -539,3 +539,22 @@ echo '{"type":"result","result":"done","is_error":false,"session_id":"s1"}'"#;
         DelegateStatus::Completed
     );
 }
+
+#[test]
+fn an_effort_becomes_each_programs_own_flag() {
+    let line = |id: &str, model: &str| {
+        let cli = CLIS.iter().find(|c| c.id == id).unwrap();
+        let mut task = task(Path::new("/w"), DelegateAccess::ReadOnly);
+        task.model = Some(model.into());
+        let args = (cli.args)(&task);
+        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+        args.join(" ")
+    };
+    assert!(line("claude", "opus:high").contains("--model=opus --effort=high"));
+    assert!(line("agy", "m:low").contains("--model=m --effort=low"));
+    let codex = line("codex", "max");
+    assert!(
+        codex.contains(r#"-c model_reasoning_effort="max""#) && !codex.contains("--model"),
+        "{codex}"
+    );
+}

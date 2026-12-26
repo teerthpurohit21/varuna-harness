@@ -1464,3 +1464,20 @@ agent was known to the other two.
 - Claude Code asks for our tool by the name `mcp__varuna__agent`. Allowing the
   whole server would also allow a project's own server called `varuna`.
 - Not built: typing in the chat while helpers work.
+
+## 2026-12-27 - Effort levels for every model and agent
+
+**Did:** An effort can follow any name: `claude:opus:high`, `codex:low`,
+`openai/gpt-6-sol:low` (`backends/effort.rs`). `backends/choices.rs` lists what
+a menu can offer: the models behind a source and the levels each one takes.
+
+**Evidence:** 386 tests pass, clippy clean. Run live: claude, codex and agy each
+answered with an effort set.
+
+**Gotchas:**
+- For Ollama an effort only counts after a tag, because `phi3:medium` is a size.
+- `agy models` goes to the network and takes about 6 s. `codex debug models` is
+  local and instant.
+- An agy name that already holds a level refuses `--effort`, so those lines are
+  grouped into one model.
+- OpenAI only takes tools together with an effort on the Responses API.
