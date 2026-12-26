@@ -1,0 +1,504 @@
+//! The credential set: a secret-free catalog on disk, values in the OS keyring or the environment.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use super::{Credential, CredentialSummary, ENV_KEYS, Secret, fix};
+use crate::{Error, Result};
+
+const SERVICE: &str = "varuna";
+const CATALOG: &str = "credentials.json";
+const LOCK: &str = "credentials.lock";
+/// Long enough to type an unlock password.
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(60);
+const KNOWN_SECRETS_WAIT: Duration = Duration::from_secs(2);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Placeholder keys such as `none` or `dummy` would redact ordinary words.
+const MIN_REDACTED_LEN: usize = 8;
+
+/// Secret storage by credential id. `get` is `None` when nothing is stored; `delete` of nothing is fine.
+pub(super) trait SecretBackend: Send + Sync {
+    fn get(&self, id: &str) -> Result<Option<String>>;
+    fn set(&self, id: &str, value: &str) -> Result<()>;
+    fn delete(&self, id: &str) -> Result<()>;
+}
+
+struct Keyring;
+
+impl Keyring {
+    /// On its own thread: the crate blocks on a private tokio runtime, which panics inside ours,
+    /// and an unlock prompt nobody answers would block for ever.
+    fn run<T: Send + 'static>(
+        id: &str,
+        call: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        let id = id.to_owned();
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(keyring::Entry::new(SERVICE, &id).and_then(call));
+        })?;
+        match receive.recv_timeout(KEYRING_TIMEOUT) {
+            Ok(Ok(value)) => Ok(Some(value)),
+            Ok(Err(keyring::Error::NoEntry)) => Ok(None),
+            Ok(Err(error)) => Err(Error::Credential(format!("the OS keyring failed: {error}"))),
+            Err(_) => Err(Error::Credential(
+                "the OS keyring did not answer; unlock it".into(),
+            )),
+        }
+    }
+}
+
+impl SecretBackend for Keyring {
+    fn get(&self, id: &str) -> Result<Option<String>> {
+        Self::run(id, |entry| entry.get_password())
+    }
+
+    fn set(&self, id: &str, value: &str) -> Result<()> {
+        let value = value.to_owned();
+        Self::run(id, move |entry| entry.set_password(&value)).map(drop)
+    }
+
+    fn delete(&self, id: &str) -> Result<()> {
+        Self::run(id, |entry| entry.delete_credential()).map(drop)
+    }
+}
+
+type Env = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// `(provider, refresh token)` to the next `Secret::OAuth`, which must carry the next refresh token.
+type Refresh = Box<dyn Fn(String, String) -> BoxFuture<'static, Result<Secret>> + Send + Sync>;
+
+pub(super) struct Store {
+    dir: PathBuf,
+    secrets: Box<dyn SecretBackend>,
+    env: Env,
+    refresh: Refresh,
+    /// Every value this process has read or written, by credential id. An id is present once a read
+    /// was tried, so redaction asks the keyring for each credential at most once.
+    seen: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// A second caller waits for the first read instead of returning a list without its values.
+    reading: Mutex<()>,
+}
+
+impl Store {
+    pub fn system() -> &'static Arc<Store> {
+        static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
+            Arc::new(Store {
+                dir: crate::config::user_data_dir(),
+                secrets: Box::new(Keyring),
+                env: Box::new(|name| std::env::var(name).ok()),
+                // The one sanctioned login (OpenRouter) returns a plain key, so nothing renews yet.
+                refresh: Box::new(|_, _| {
+                    Box::pin(async { Err(Error::Credential("the sign-in expired".into())) })
+                }),
+                seen: Mutex::default(),
+                reading: Mutex::default(),
+            })
+        });
+        &STORE
+    }
+
+    pub fn list(&self) -> Result<Vec<CredentialSummary>> {
+        let mut all = self.catalog()?;
+        all.extend(
+            self.environment()
+                .into_iter()
+                .map(|credential| credential.summary),
+        );
+        all.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
+        Ok(all)
+    }
+
+    pub async fn resolve(
+        self: &Arc<Self>,
+        provider: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<Credential>> {
+        let provider = provider.trim().to_lowercase();
+        let environment = self.environment();
+        let stored = match self.catalog() {
+            // A damaged catalog must not take a working environment key down with it.
+            Err(error) if !environment.iter().any(|c| c.summary.provider == provider) => {
+                return Err(error);
+            }
+            catalog => catalog.unwrap_or_default(),
+        };
+        let mut order: Vec<(CredentialSummary, Option<Secret>)> = environment
+            .into_iter()
+            .map(|credential| (credential.summary, Some(credential.secret)))
+            .chain(stored.into_iter().map(|summary| (summary, None)))
+            .filter(|(summary, _)| summary.provider == provider)
+            .collect();
+        order.sort_by_key(|(summary, in_env)| {
+            let selected = selector.is_some_and(|s| s == summary.id || s == summary.label);
+            (!selected, in_env.is_none(), summary.label.clone())
+        });
+
+        let mut usable = Vec::new();
+        let mut problems = Vec::new();
+        for (summary, in_env) in order {
+            let secret = match in_env {
+                Some(secret) => Ok(secret),
+                None => self.load(&summary).await,
+            };
+            match secret {
+                Ok(secret) => usable.push(Credential { summary, secret }),
+                Err(Error::Credential(reason)) => {
+                    problems.push(format!("{}: {reason}", summary.id))
+                }
+                Err(error) => problems.push(format!("{}: {error}", summary.id)),
+            }
+        }
+        if usable.is_empty() {
+            let detail = match problems.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", problems.join("; ")),
+            };
+            return Err(Error::Credential(format!(
+                "no usable {provider} credential{detail}; {}",
+                fix(&provider)
+            )));
+        }
+        Ok(usable)
+    }
+
+    pub fn known_secrets(self: &Arc<Self>) -> Vec<String> {
+        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let unread: Vec<_> = {
+            let mut seen = self.seen();
+            let mut stored = self.catalog().unwrap_or_default();
+            stored.retain(|summary| !seen.contains_key(&summary.id));
+            seen.extend(
+                stored
+                    .iter()
+                    .map(|summary| (summary.id.clone(), BTreeSet::new())),
+            );
+            stored
+        };
+        if !unread.is_empty() {
+            let store = self.clone();
+            let (done, wait) = mpsc::channel::<()>();
+            // A locked keyring may prompt. Do not wait for the user; a late answer counts next time.
+            let reader = std::thread::Builder::new().spawn(move || {
+                for summary in &unread {
+                    let _ = store.read(summary);
+                }
+                drop(done);
+            });
+            if reader.is_ok() {
+                let _ = wait.recv_timeout(KNOWN_SECRETS_WAIT);
+            }
+        }
+        let mut all: BTreeSet<String> = self.seen().values().flatten().cloned().collect();
+        all.extend(
+            self.environment()
+                .iter()
+                .map(|credential| credential.secret.bearer().into()),
+        );
+        all.into_iter()
+            .filter(|value| value.len() >= MIN_REDACTED_LEN)
+            .collect()
+    }
+
+    /// Adds the credential, or replaces the one with the same provider and label.
+    pub fn save(&self, provider: &str, label: &str, secret: Secret) -> Result<CredentialSummary> {
+        let provider = provider.trim().to_lowercase();
+        let label = match label.trim() {
+            "" => "default",
+            label => label,
+        };
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if provider.is_empty() || !provider.chars().all(plain) {
+            return Err(Error::Other(
+                "a provider id has only letters, digits, `-`, `_` and `.`, such as `openai`".into(),
+            ));
+        }
+        let secret = tidy(secret)?;
+        if label.chars().any(char::is_control) || label.contains(secret.bearer()) {
+            return Err(Error::Other(
+                "the label must be a short name such as `work`, never the key itself".into(),
+            ));
+        }
+        let summary = CredentialSummary {
+            id: format!("{provider}/{label}"),
+            kind: match secret {
+                Secret::Key(_) => "key".into(),
+                Secret::OAuth { .. } => "oauth".into(),
+            },
+            label: label.into(),
+            source: "keyring".into(),
+            provider,
+        };
+
+        let _lock = self.lock()?;
+        let mut entries = self.catalog()?;
+        let previous = self.keyring_ready(&summary.provider, &summary.id)?;
+        self.secrets
+            .set(&summary.id, &encode(&secret)?)
+            .map_err(|error| not_saved(&summary.provider, &error))?;
+        entries.retain(|entry| entry.id != summary.id);
+        entries.push(summary.clone());
+        if let Err(error) = self.write_catalog(&entries) {
+            // Best effort: the write error is the one the user has to fix.
+            let _ = match previous {
+                Some(value) => self.secrets.set(&summary.id, &value),
+                None => self.secrets.delete(&summary.id),
+            };
+            return Err(error);
+        }
+        self.note(&summary.id, &secret);
+        Ok(summary)
+    }
+
+    /// The stored value, or an error that says how to go on without a keyring.
+    pub fn keyring_ready(&self, provider: &str, id: &str) -> Result<Option<String>> {
+        self.secrets
+            .get(id)
+            .map_err(|error| not_saved(provider, &error))
+    }
+
+    pub fn remove(&self, id: &str) -> Result<()> {
+        if let Some(name) = id.strip_prefix("env:") {
+            return Err(Error::Other(format!(
+                "{id} comes from the environment; unset {name} in your shell to remove it"
+            )));
+        }
+        let _lock = self.lock()?;
+        let mut entries = self.catalog()?;
+        let before = entries.len();
+        entries.retain(|entry| entry.id != id);
+        if entries.len() == before {
+            return Err(Error::Other(format!(
+                "there is no saved credential `{id}`; `varuna auth list` shows the ids"
+            )));
+        }
+        // Secret first: a failure leaves the entry visible, so the user can try again.
+        self.secrets.delete(id)?;
+        self.write_catalog(&entries)
+    }
+
+    fn environment(&self) -> Vec<Credential> {
+        let found = ENV_KEYS.iter().filter_map(|(provider, name)| {
+            let value = (self.env)(name)?.trim().to_owned();
+            (!value.is_empty()).then(|| Credential {
+                summary: CredentialSummary {
+                    id: format!("env:{name}"),
+                    provider: (*provider).into(),
+                    kind: "key".into(),
+                    label: (*name).into(),
+                    source: format!("env:{name}"),
+                },
+                secret: Secret::Key(value),
+            })
+        });
+        found.collect()
+    }
+
+    fn catalog(&self) -> Result<Vec<CredentialSummary>> {
+        let path = self.dir.join(CATALOG);
+        let text = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            text => text.map_err(|error| {
+                Error::Other(format!("cannot read {}: {error}", path.display()))
+            })?,
+        };
+        serde_json::from_slice(&text).map_err(|_| {
+            Error::Credential(format!(
+                "the credential list {} is damaged; delete it and add your credentials again",
+                path.display()
+            ))
+        })
+    }
+
+    fn write_catalog(&self, entries: &[CredentialSummary]) -> Result<()> {
+        // Created 0600, in the same directory so the rename is atomic.
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+        file.write_all(&serde_json::to_vec_pretty(entries)?)?;
+        file.as_file().sync_all()?;
+        file.persist(self.dir.join(CATALOG))
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    /// Held until the file is dropped. Excludes other processes and other callers in this one.
+    fn lock(&self) -> Result<std::fs::File> {
+        let open = || {
+            std::fs::create_dir_all(&self.dir)?;
+            let file = std::fs::File::create(self.dir.join(LOCK))?;
+            file.lock()?;
+            Ok(file)
+        };
+        open().map_err(|error: std::io::Error| {
+            Error::Other(format!("cannot write to {}: {error}", self.dir.display()))
+        })
+    }
+
+    fn read(&self, summary: &CredentialSummary) -> Result<Secret> {
+        let value = self
+            .secrets
+            .get(&summary.id)?
+            .ok_or_else(|| Error::Credential("its secret is no longer in the OS keyring".into()))?;
+        let secret = decode(&summary.kind, value)?;
+        self.note(&summary.id, &secret);
+        Ok(secret)
+    }
+
+    async fn load(self: &Arc<Self>, summary: &CredentialSummary) -> Result<Secret> {
+        let read = || {
+            let (store, summary) = (self.clone(), summary.clone());
+            blocking(move || store.read(&summary))
+        };
+        let secret = read().await?;
+        if !expired(&secret) {
+            return Ok(secret);
+        }
+        let store = self.clone();
+        let _lock = blocking(move || store.lock()).await?;
+        // Whoever held the lock before us may have refreshed it already.
+        let secret = read().await?;
+        if !expired(&secret) {
+            return Ok(secret);
+        }
+        let Secret::OAuth {
+            refresh: Some(token),
+            ..
+        } = secret
+        else {
+            return Err(Error::Credential("the sign-in expired".into()));
+        };
+        let renewed = (self.refresh)(summary.provider.clone(), token);
+        let fresh = tokio::time::timeout(REFRESH_TIMEOUT, renewed)
+            .await
+            .map_err(|_| Error::Credential("renewing the sign-in timed out".into()))??;
+        self.note(&summary.id, &fresh);
+        let (store, id, value) = (self.clone(), summary.id.clone(), encode(&fresh)?);
+        blocking(move || store.secrets.set(&id, &value)).await?;
+        Ok(fresh)
+    }
+
+    fn note(&self, id: &str, secret: &Secret) {
+        let mut seen = self.seen();
+        let values = seen.entry(id.into()).or_default();
+        values.insert(secret.bearer().into());
+        if let Secret::OAuth {
+            refresh: Some(refresh),
+            ..
+        } = secret
+        {
+            values.insert(refresh.clone());
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, HashMap<String, BTreeSet<String>>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => Err(Error::Other(format!(
+            "credential work stopped early: {error}"
+        ))),
+    }
+}
+
+fn not_saved(provider: &str, error: &Error) -> Error {
+    let reason = match error {
+        Error::Credential(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    let instead = match super::env_key(provider) {
+        Some(name) => format!("set {name} in your environment instead, or "),
+        None => String::new(),
+    };
+    Error::Credential(format!(
+        "nothing was saved because {reason}. To go on, {instead}\
+         start and unlock a keyring service (GNOME Keyring, KWallet)"
+    ))
+}
+
+fn expired(secret: &Secret) -> bool {
+    // A minute of margin, so a value does not expire on its way to the provider.
+    matches!(secret, Secret::OAuth { expires_at: Some(at), .. }
+        if *at <= Utc::now() + chrono::Duration::seconds(60))
+}
+
+/// Trims pasted whitespace and refuses what cannot travel in a header.
+fn tidy(secret: Secret) -> Result<Secret> {
+    let token = |value: String| {
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::Other(
+                "the key is empty or has spaces or other characters a key cannot have; copy it again"
+                    .into(),
+            ));
+        }
+        Ok(value.to_owned())
+    };
+    Ok(match secret {
+        Secret::Key(key) => Secret::Key(token(key)?),
+        Secret::OAuth {
+            access,
+            refresh,
+            expires_at,
+        } => Secret::OAuth {
+            access: token(access)?,
+            refresh: refresh.map(token).transpose()?,
+            expires_at,
+        },
+    })
+}
+
+/// How an OAuth value is kept in the keyring. A key is kept as it is.
+#[derive(Serialize, Deserialize)]
+struct StoredOAuth {
+    access: String,
+    refresh: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+fn encode(secret: &Secret) -> Result<String> {
+    match secret.clone() {
+        Secret::Key(key) => Ok(key),
+        Secret::OAuth {
+            access,
+            refresh,
+            expires_at,
+        } => Ok(serde_json::to_string(&StoredOAuth {
+            access,
+            refresh,
+            expires_at,
+        })?),
+    }
+}
+
+fn decode(kind: &str, value: String) -> Result<Secret> {
+    if kind != "oauth" {
+        return Ok(Secret::Key(value));
+    }
+    // The parser's own message could quote the secret.
+    let StoredOAuth {
+        access,
+        refresh,
+        expires_at,
+    } = serde_json::from_str(&value)
+        .map_err(|_| Error::Credential("its stored value is damaged".into()))?;
+    Ok(Secret::OAuth {
+        access,
+        refresh,
+        expires_at,
+    })
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+pub(super) mod tests;
