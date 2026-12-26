@@ -417,8 +417,26 @@ pub(super) async fn run_review(cx: &Context, by: Option<String>, base: Option<&s
     if !spoke {
         println!("{}", plain(&result.report));
     }
-    println!("\nQuality\n{}\n\nSecurity\n{}", serde_json::to_string_pretty(&result.quality)?, serde_json::to_string_pretty(&result.security)?);
+    println!("\n{}", review_notes(&result));
     Ok(())
+}
+
+/// What Varuna itself found, apart from the reviewer's opinion.
+fn review_notes(review: &review::Review) -> String {
+    let mut lines = Vec::new();
+    for finding in &review.quality.findings {
+        lines.push(format!("  failed: {}", finding.command));
+    }
+    if !review.quality.unverified.is_empty() {
+        lines.push(format!("  nothing proves: {}", review.quality.unverified.join(", ")));
+    }
+    for finding in &review.security.findings {
+        lines.push(format!("  security: {}:{} {}. {}", finding.path.display(), finding.line, finding.why, finding.fix));
+    }
+    if lines.is_empty() {
+        lines.push("  every check this change calls for passed, and the security patterns found nothing".into());
+    }
+    plain(&format!("Varuna's own checks:\n{}", lines.join("\n")))
 }
 
 pub(super) fn print_sessions(cx: &Context) -> Result<()> {
