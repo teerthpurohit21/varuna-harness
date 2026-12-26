@@ -15,6 +15,7 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         timeout: Duration::from_secs(20),
         model: Some("m".into()),
         resume: None,
+        started: None,
     }
 }
 
@@ -180,6 +181,7 @@ fn fake(dir: &Path, script: &str) -> CliAgent {
     CliAgent {
         cli: &CLIS[0],
         program,
+        idle: IDLE_LIMIT,
     }
 }
 
@@ -304,4 +306,43 @@ echo '{"type":"result","result":"done","is_error":false}'"#;
     let (dir, result) = run_fake(script, |_| {}).await;
     assert_eq!(result.unwrap().status, DelegateStatus::Completed);
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn silence_ends_a_run_but_steady_output_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = fake(dir.path(), "echo '{}'\nsleep 30 & echo $! > a.pid\nwait");
+    agent.idle = Duration::from_millis(400);
+    let run = |agent: CliAgent| async move {
+        agent.run(task(dir_of(&agent), DelegateAccess::ReadOnly), LiveSink::null(), CancellationToken::new()).await.unwrap()
+    };
+    let result = run(agent).await;
+    assert_eq!(result.status, DelegateStatus::TimedOut);
+    assert!(result.summary.contains("went silent"));
+    assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
+
+    let script = "for i in 1 2 3 4 5 6 7 8; do echo '{}'; sleep 0.1; done\necho '{\"type\":\"result\",\"result\":\"done\",\"is_error\":false}'";
+    let mut busy = fake(dir.path(), script);
+    busy.idle = Duration::from_millis(400);
+    assert_eq!(run(busy).await.status, DelegateStatus::Completed);
+}
+
+fn dir_of(agent: &CliAgent) -> &Path {
+    agent.program.parent().unwrap()
+}
+
+#[tokio::test]
+async fn the_session_id_is_reported_before_the_run_ends() {
+    let (tx, mut ids) = unbounded_channel();
+    let script = r#"echo '{"type":"system","subtype":"init","session_id":"s1"}'; while [ ! -f go ]; do sleep 0.02; done
+echo '{"type":"result","result":"done","is_error":false,"session_id":"s1"}'"#;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), script);
+    let mut task = task(dir.path(), DelegateAccess::ReadOnly);
+    task.started = Some(tx);
+    let run = tokio::spawn(async move { agent.run(task, LiveSink::null(), CancellationToken::new()).await });
+    assert_eq!(ids.recv().await.as_deref(), Some("s1"));
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert_eq!(run.await.unwrap().unwrap().status, DelegateStatus::Completed);
 }

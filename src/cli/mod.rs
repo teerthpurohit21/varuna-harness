@@ -92,7 +92,8 @@ enum Command {
     Graph { question: Vec<String> },
     /// Commit exactly these files
     Commit {
-        #[arg(short, long)]
+        // No short form: -m is --model everywhere.
+        #[arg(long)]
         message: String,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -183,6 +184,9 @@ impl Context {
         };
         let workspace = Workspace::detect(start)?;
         let trusted = trust::is_trusted(&workspace);
+        if trust::is_outdated(&workspace) {
+            eprintln!("This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`.");
+        }
         let mut overrides = global.set.clone();
         overrides.extend(global.model.iter().map(|m| format!("model={m}")));
         overrides.extend(global.mode.iter().map(|m| format!("mode={m}")));

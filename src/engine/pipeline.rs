@@ -119,7 +119,7 @@ impl Engine {
         }
         let changes = subjects.iter().any(|s| matches!(s, Subject::Write(_) | Subject::Exec(_) | Subject::External(_)));
         if changes && !tool.read_only() {
-            self.ensure_checkpoint(goal).await;
+            self.ensure_checkpoint(goal).await?;
         }
         let writes = subjects.into_iter().filter_map(|s| if let Subject::Write(p) = s { Some(p) } else { None }).collect();
         Ok(Ok(Ready { call: call.clone(), tool, writes }))
@@ -127,6 +127,10 @@ impl Engine {
 
     async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {
         let Ready { call, tool, writes } = ready;
+        // The user can cancel while the approval or the snapshot is still settling.
+        if cancel.is_cancelled() {
+            return Answer { result: synthetic(&call.id, Outcome::Cancelled, "Cancelled before it ran."), wrote: Vec::new() };
+        }
         let ctx = ToolCtx {
             workspace: self.workspace.clone(),
             state: self.state.clone(),

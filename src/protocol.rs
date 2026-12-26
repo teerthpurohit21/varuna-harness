@@ -181,6 +181,9 @@ pub struct Delegation {
     /// Vendor session to continue.
     #[serde(default)]
     pub resume: Option<String>,
+    /// Told the vendor's session id as soon as it is known.
+    #[serde(skip)]
+    pub started: Option<UnboundedSender<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -49,6 +49,7 @@ pub(super) async fn plan(
         timeout: TIMEOUT,
         model: None,
         resume: None,
+        started: None,
     };
     let mut retried = false;
     loop {

@@ -18,6 +18,8 @@ pub(crate) enum End {
     Exited,
     Cancelled,
     TimedOut,
+    /// No output for the whole idle limit.
+    Stalled,
 }
 
 pub(crate) struct Finished {
@@ -123,11 +125,12 @@ fn descendants(root: i32) -> Vec<i32> {
     found.split_off(1)
 }
 
-/// Run to completion, cancellation or timeout. The child is reaped and its group killed on return.
+/// Run to completion, cancellation, timeout or `idle` time without output. The child is reaped and its group killed on return.
 pub(crate) async fn run(
     mut command: Command,
     input: Option<Vec<u8>>,
     limit: Duration,
+    idle: Option<Duration>,
     cancel: &CancellationToken,
     mut on_line: impl FnMut(&[u8]) + Send,
 ) -> std::io::Result<Finished> {
@@ -173,13 +176,17 @@ pub(crate) async fn run(
     let mut line = Vec::new();
     let mut oversized = false;
     let mut deadline = Instant::now() + limit;
+    let quiet_until = |now: Instant| now + idle.unwrap_or(limit);
+    let mut stalled_at = quiet_until(Instant::now());
     let mut exited = false;
     let end = loop {
         tokio::select! {
             () = cancel.cancelled() => break End::Cancelled,
             () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
+            () = sleep_until(stalled_at), if idle.is_some() && !exited => break End::Stalled,
             read = stdout.read(&mut chunk) => {
                 let n = read?;
+                stalled_at = quiet_until(Instant::now());
                 if n == 0 {
                     break End::Exited;
                 }

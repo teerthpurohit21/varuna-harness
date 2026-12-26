@@ -28,6 +28,7 @@ pub mod plan;
 pub mod prompt;
 pub mod review;
 pub mod router;
+pub mod undo;
 
 use router::{Router, Target};
 
@@ -92,6 +93,8 @@ pub struct Engine {
     pending_context: Option<String>,
     /// Snapshot taken before the first change of this turn.
     checkpoint: Option<String>,
+    /// The files as they were when the last checks started.
+    tested: Option<String>,
 }
 
 impl Engine {
@@ -141,6 +144,7 @@ impl Engine {
             state: Arc::default(),
             agents_allowed: HashSet::new(),
             checkpoint: None,
+            tested: None,
             workspace,
             config,
             session,
@@ -165,6 +169,7 @@ impl Engine {
     /// Run one user request to an end state. Always leaves the ledger closed.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         self.checkpoint = None;
+        self.tested = None;
         let input = match self.pending_context.take() {
             Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
             None => input.to_string(),
@@ -177,11 +182,12 @@ impl Engine {
             Err(Error::Cancelled) => Ok(TurnOutcome {
                 stop: Stop::Cancelled,
                 text: String::new(),
-                changed: self.changed_this_turn("unknown").await,
+                changed: self.changed_this_turn().await,
                 checks: Status::Inconclusive,
             }),
             other => other,
         };
+        self.note_changes().await?;
         match &outcome {
             Ok(done) => {
                 self.session.append("turn_ended", json!({"stop": done.stop, "checks": done.checks}))?;
@@ -199,22 +205,24 @@ impl Engine {
         self.policy.mode = mode;
     }
 
-    /// Restore the state before the last change, or a given checkpoint.
+    /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
     pub async fn undo(&mut self, id: Option<&str>) -> Result<Vec<PathBuf>> {
-        let id = match (id, &self.checkpoint) {
-            (Some(id), _) => id.to_string(),
-            (None, Some(id)) => id.clone(),
-            (None, None) => {
-                return Err(Error::Other("nothing to undo in this session. `varuna undo --list` shows checkpoints".into()));
-            }
-        };
-        let changed = checkpoint::restore(&self.workspace, &id).await?;
-        self.session.append("undo", json!({"checkpoint": id, "files": changed}))?;
+        let changed = undo::undo(&self.workspace, &mut self.session, id).await?;
         if let Ok(mut state) = self.state.lock() {
             state.seen.clear();
         }
-        self.push_user("[I undid your last changes. Files are back to how they were before them.]", "undo")?;
+        push_user(&mut self.messages, undo::NOTE);
         Ok(changed)
+    }
+
+    /// What undo needs, recorded however the turn ended.
+    async fn note_changes(&mut self) -> Result<()> {
+        let Some(before) = self.checkpoint.clone() else { return Ok(()) };
+        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else { return Ok(()) };
+        if checkpoint::changed(&self.workspace, &before, &after.id).await.is_ok_and(|files| !files.is_empty()) {
+            self.session.append("turn_changed", json!({"before": before, "after": after.id}))?;
+        }
+        Ok(())
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
@@ -223,21 +231,43 @@ impl Engine {
         Ok(())
     }
 
-    async fn ensure_checkpoint(&mut self, label: &str) {
+    async fn ensure_checkpoint(&mut self, label: &str) -> Result<()> {
         if self.checkpoint.is_some() {
-            return;
+            return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => self.checkpoint = Some(point.id),
+            Ok(point) => {
+                self.session.append("checkpoint", json!({"id": point.id}))?;
+                self.checkpoint = Some(point.id);
+            }
             Err(error) => self.live.notice(format!("No undo point for this change: {error}")),
         }
+        Ok(())
     }
 
     /// Every file changed since this turn's checkpoint, including by shell commands and agents.
-    async fn changed_this_turn(&self, health: &str) -> Vec<PathBuf> {
+    async fn changed_this_turn(&mut self) -> Vec<PathBuf> {
         let Some(before) = &self.checkpoint else { return Vec::new() };
-        let Ok(after) = checkpoint::create(&self.workspace, "after turn", health).await else { return Vec::new() };
-        checkpoint::changed(&self.workspace, before, &after.id).await.unwrap_or_default()
+        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else { return Vec::new() };
+        let changed = checkpoint::changed(&self.workspace, before, &after.id).await.unwrap_or_default();
+        self.tested = Some(after.id);
+        changed
+    }
+
+    /// A pass only counts for the files that were tested, so anything edited meanwhile takes it back.
+    async fn finish(&mut self, stop: Stop, text: String, mut checks: Status) -> Result<TurnOutcome> {
+        let tested = self.tested.take();
+        let changed = self.changed_this_turn().await;
+        if checks == Status::Passed && let (Some(tested), Some(now)) = (tested, &self.tested) {
+            let moved = checkpoint::changed(&self.workspace, &tested, now).await?;
+            if moved.iter().any(|file| changed.contains(file)) {
+                self.live.notice("Files changed while the checks ran, so their result does not count. Run /verify again.");
+                checks = Status::Inconclusive;
+            } else if moved.is_empty() {
+                checkpoint::create(&self.workspace, "checks passed", "passed").await?;
+            }
+        }
+        Ok(TurnOutcome { stop, text, changed, checks })
     }
 
     async fn turn_diff(&self) -> String {

@@ -21,7 +21,7 @@ use crate::verify::{Evidence, Ladder, Rung, Status};
 use crate::workspace::{STATE_DIR, Workspace};
 use crate::{Error, Result};
 
-const AGENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const AGENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const VERIFY_TIMEOUT_SECS: u64 = 600;
 const MAX_ATTEMPTS: u32 = 2;
 
@@ -65,7 +65,7 @@ async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationT
     process::scrub_env(&mut command);
     let started = Instant::now();
     let mut output = String::new();
-    let finished = process::run(command, None, limit, cancel, |line| {
+    let finished = process::run(command, None, limit, None, cancel, |line| {
         output.push_str(&String::from_utf8_lossy(line));
         output.push('\n');
         if output.len() > 16 << 10 {
@@ -98,7 +98,7 @@ async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationT
             }
             evidence.status = match done.end {
                 End::Cancelled => Status::Inconclusive,
-                End::TimedOut => Status::TimedOut,
+                End::TimedOut | End::Stalled => Status::TimedOut,
                 End::Exited if done.status.success() => Status::Passed,
                 End::Exited if evidence.signal.is_some() => Status::Signalled,
                 End::Exited => Status::Failed,
@@ -234,6 +234,7 @@ async fn attempt(
         timeout: AGENT_TIMEOUT,
         model: None,
         resume: previous,
+        started: None,
     };
     std::fs::create_dir_all(&work.workdir)?;
     let result = match work.agent.run(task, agent_live, cancel.clone()).await {

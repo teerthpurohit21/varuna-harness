@@ -90,7 +90,7 @@ impl Engine {
             }
 
             // The model says it is done. Its word is not evidence.
-            let changed = if self.checkpoint.is_some() { self.changed_this_turn("unknown").await } else { Vec::new() };
+            let changed = if self.checkpoint.is_some() { self.changed_this_turn().await } else { Vec::new() };
             if changed.is_empty() || self.policy.mode == Mode::Plan {
                 return self.finish(Stop::Done, text, Status::Skipped).await;
             }
@@ -130,15 +130,6 @@ impl Engine {
             escalated = true;
         }
         self.finish(Stop::StepLimit, String::new(), Status::Inconclusive).await
-    }
-
-    async fn finish(&mut self, stop: Stop, text: String, checks: Status) -> Result<TurnOutcome> {
-        let health = match checks {
-            Status::Passed => "passed",
-            Status::Failed => "failed",
-            _ => "unknown",
-        };
-        Ok(TurnOutcome { stop, text, changed: self.changed_this_turn(health).await, checks })
     }
 
     /// Put the evidence on the last result, where the model reads it next.

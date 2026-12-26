@@ -118,6 +118,7 @@ async fn run_gh(dir: PathBuf, args: Vec<String>) -> Result<GhOutput> {
         command,
         None,
         Duration::from_secs(60),
+        None,
         &CancellationToken::new(),
         |line| {
             if stdout.len() < MAX_OUTPUT {

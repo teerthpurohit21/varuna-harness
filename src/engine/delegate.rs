@@ -37,7 +37,7 @@ impl Engine {
         let mut failures = 0;
         loop {
             if access == DelegateAccess::WorkspaceWrite {
-                self.ensure_checkpoint(input).await;
+                self.ensure_checkpoint(input).await?;
             }
             let call = ToolCall {
                 id: format!("agent_{}", uuid::Uuid::new_v4().simple()),
@@ -45,6 +45,7 @@ impl Engine {
                 arguments: json!({"agent": id, "objective": objective, "access": access}),
             };
             self.session.emit_call(&call)?;
+            let (sender, mut session_ids) = tokio::sync::mpsc::unbounded_channel();
             let task = Delegation {
                 objective: objective.clone(),
                 inputs: std::mem::take(&mut inputs),
@@ -54,9 +55,21 @@ impl Engine {
                 timeout: TASK_TIMEOUT,
                 model: None,
                 resume: self.agent_sessions.get(id).cloned(),
+                started: Some(sender),
             };
             let started = std::time::Instant::now();
-            let result = match agent.run(task, self.live.clone(), cancel.clone()).await {
+            let mut run = agent.run(task, self.live.clone(), cancel.clone());
+            let result = loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    // Saved right away, so a crash does not lose the vendor's conversation.
+                    Some(reference) = session_ids.recv() => {
+                        self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
+                    }
+                }
+            };
+            drop(run);
+            let result = match result {
                 Ok(result) => result,
                 Err(error) => {
                     self.session.record_result(&synthetic(&call.id, Outcome::Error, error.to_string()))?;
@@ -86,11 +99,10 @@ impl Engine {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
                 DelegateStatus::Failed | DelegateStatus::TimedOut => {
-                    let changed = self.changed_this_turn("unknown").await;
-                    return Ok(TurnOutcome { stop: Stop::AgentFailed, text, changed, checks: Status::Inconclusive });
+                    return self.finish(Stop::AgentFailed, text, Status::Inconclusive).await;
                 }
             }
-            let changed = self.changed_this_turn("unknown").await;
+            let changed = self.changed_this_turn().await;
             if changed.is_empty() {
                 return Ok(TurnOutcome { stop: Stop::Done, text, changed, checks: Status::Skipped });
             }
@@ -107,8 +119,7 @@ impl Engine {
             failures += u32::from(checks == Status::Failed);
             if checks != Status::Failed || failures >= self.config.escalate_after.max(1) {
                 let stop = if checks == Status::Failed { Stop::VerifyFailed } else { Stop::Done };
-                let health = if checks == Status::Passed { "passed" } else { "unknown" };
-                return Ok(TurnOutcome { stop, text, changed: self.changed_this_turn(health).await, checks });
+                return self.finish(stop, text, checks).await;
             }
             objective = format!(
                 "The checks failed after your change. Fix the cause. If a failure existed before your change, say so and stop.\n\n{note}"
@@ -226,6 +237,7 @@ impl Tool for AgentTool {
             timeout: TASK_TIMEOUT,
             model: None,
             resume: None,
+            started: None,
         };
         let result = installed(id)?.run(task, ctx.live.for_agent(id), ctx.cancel.clone()).await?;
         Ok(ToolOutput {

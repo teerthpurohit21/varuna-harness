@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -21,6 +22,8 @@ use parse::Parsed;
 use process::{End, clip};
 
 const MAX_TRACE: usize = 20 << 20;
+/// Longer than any single build or test an agent normally waits for.
+const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Ordinary build and test commands claude may run while editing; everything else is refused.
 const CLAUDE_COMMANDS: &str = "Bash(cargo build:*),Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),\
 Bash(cargo fmt:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm test:*),Bash(pnpm run:*),Bash(pytest:*),\
@@ -155,6 +158,7 @@ fn prompt(cli: &Cli, task: &Delegation) -> String {
 struct CliAgent {
     cli: &'static Cli,
     program: PathBuf,
+    idle: Duration,
 }
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
@@ -163,6 +167,7 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
             Arc::new(CliAgent {
                 cli,
                 program: cli.id.into(),
+                idle: IDLE_LIMIT,
             }) as Arc<dyn AgentBackend>
         })
         .collect()
@@ -278,13 +283,18 @@ impl AgentBackend for CliAgent {
         let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
         let mut traced = 0;
         let mut parsed = Parsed::default();
-        let finished = process::run(command, input, task.timeout, &cancel, |line| {
+        let finished = process::run(command, input, task.timeout, Some(self.idle), &cancel, |line| {
             if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {
                 traced += line.len() + 1;
                 let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
             }
             if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                let known = parsed.session.is_some();
                 (self.cli.parse)(&event, &mut parsed, &live);
+                if let (false, Some(id), Some(started)) = (known, &parsed.session, &task.started) {
+                    // Nobody listening just means nobody needs it early.
+                    let _ = started.send(id.clone());
+                }
             }
         })
         .await
@@ -297,13 +307,17 @@ impl AgentBackend for CliAgent {
         let answered = parsed.done || !parsed.summary.is_empty();
         let status = match finished.end {
             End::Cancelled => DelegateStatus::Cancelled,
-            End::TimedOut => DelegateStatus::TimedOut,
+            End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
             End::Exited if finished.status.success() && parsed.error.is_none() && answered => {
                 DelegateStatus::Completed
             }
             End::Exited => DelegateStatus::Failed,
         };
         let mut summary = parsed.summary;
+        if status == DelegateStatus::TimedOut {
+            let (why, limit) = if finished.end == End::Stalled { ("went silent for", self.idle) } else { ("ran longer than", task.timeout) };
+            summary = format!("{id} {why} {} minutes and was stopped.\n{summary}", limit.as_secs() / 60);
+        }
         if status == DelegateStatus::Failed {
             let why = parsed
                 .error

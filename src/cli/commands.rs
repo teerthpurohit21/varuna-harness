@@ -12,7 +12,7 @@ use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_al
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{Stop, review};
+use crate::engine::{Stop, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, checkpoint, trust};
@@ -106,21 +106,16 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&shani::scan(&cx.workspace, &changed))?);
         }
         Command::Undo { checkpoint: id, list } => {
-            let points = checkpoint::list(&cx.workspace).await?;
             if list {
-                for p in &points {
+                for p in checkpoint::list(&cx.workspace).await? {
                     println!("{}  {}  {:<8} {}", short(&p.id), p.created_at.format("%Y-%m-%d %H:%M"), p.health, plain(&p.label));
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            let target = match &id {
-                Some(id) => points.iter().find(|p| p.id.starts_with(id.as_str())),
-                // The newest snapshot is the state after the last turn; the one before it is the undo point.
-                None => points.iter().find(|p| p.label != "after turn"),
-            }
-            .ok_or_else(|| Error::Other("no such checkpoint. See `varuna undo --list`".into()))?;
-            let changed = checkpoint::restore(&cx.workspace, &target.id).await?;
-            println!("Went back to \"{}\" ({} files changed).", plain(&target.label), changed.len());
+            let store = cx.store();
+            let latest = store.list()?.into_iter().next().ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
+            let changed = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
+            println!("{} files put back.", changed.len());
         }
         Command::Graph { question } => {
             cx.prepare_state()?;
@@ -206,6 +201,10 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 return Err(Error::Config(format!("{} already exists", path.display())));
             }
             std::fs::write(&path, STARTER_CONFIG)?;
+            // Our own template is no reason to ask for trust again.
+            if cx.trusted {
+                trust::set_trusted(&cx.workspace, true)?;
+            }
             println!("Wrote {}", path.display());
         }
         Command::Config => {
@@ -423,7 +422,9 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
             if key.is_empty() {
                 return Err(Error::Credential("no key was entered".into()));
             }
-            let saved = auth::save(&provider, &label, Secret::Key(key))?;
+            // The keyring can wait for the user to unlock it.
+            let name = provider.clone();
+            let saved = blocking(move || auth::save(&name, &label, Secret::Key(key))).await?;
             println!("Saved {}. Check it with `varuna auth test {provider}`.", saved.id);
         }
         AuthCommand::Login { provider } => {
@@ -439,11 +440,16 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
             }
         }
         AuthCommand::Remove { id } => {
-            auth::remove(&id)?;
+            let target = id.clone();
+            blocking(move || auth::remove(&target)).await?;
             println!("Removed {id}.");
         }
     }
     Ok(())
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| Error::Other(e.to_string()))?
 }
 
 /// Read one line without echo, or from a pipe.

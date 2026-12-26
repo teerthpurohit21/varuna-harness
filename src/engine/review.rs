@@ -82,6 +82,7 @@ pub async fn review(
         timeout: REVIEW_TIMEOUT,
         model: None,
         resume: None,
+        started: None,
     };
     let result = delegate::installed(reviewer)?.run(task, live, cancel).await?;
     match result.status {

@@ -289,3 +289,62 @@ async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
     assert!(text.contains("## Goal") && text.contains("read the big file"));
     assert_ledger_closed(&engine);
 }
+
+/// Approves everything, and cancels the turn in the same moment.
+struct ApproveThenCancel(CancellationToken);
+
+#[async_trait]
+impl Approver for ApproveThenCancel {
+    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        self.0.cancel();
+        crate::permissions::Approval::Once
+    }
+}
+
+#[tokio::test]
+async fn cancelling_after_approval_still_stops_the_write() {
+    let script = vec![call("write", json!({"path": "new.txt", "content": "x"}))];
+    let mut b = bench(Config { mode: Mode::Ask, ..test_config() }, script, vec![]).await;
+    let cancel = CancellationToken::new();
+    b.engine.approver = Arc::new(ApproveThenCancel(cancel.clone()));
+    let outcome = b.engine.turn("write", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert!(!b.dir.path().join("new.txt").exists());
+    assert_ledger_closed(&b.engine);
+}
+
+#[tokio::test]
+async fn undo_goes_back_one_turn_at_a_time_and_never_over_later_edits() {
+    let write = |text: &str| call("write", json!({"path": "b.txt", "content": text}));
+    let edit = edit2("one", "two");
+    let script = vec![write("one"), say("done"), edit, say("done"), say("nothing changed")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    for turn in ["first", "second", "just talk"] {
+        b.engine.turn(turn, &CancellationToken::new()).await.unwrap();
+    }
+    let file = b.dir.path().join("b.txt");
+    let mine = b.dir.path().join("mine.txt");
+    std::fs::write(&mine, "my own edit").unwrap();
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    assert!(error.contains("mine.txt"), "{error}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+
+    std::fs::remove_file(&mine).unwrap();
+    b.engine.undo(None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+    b.engine.undo(None).await.unwrap();
+    assert!(!file.exists());
+    assert!(b.engine.undo(None).await.is_err());
+}
+
+#[tokio::test]
+async fn a_pass_does_not_count_when_files_change_during_the_checks() {
+    let script = vec![call("write", json!({"path": "b.txt", "content": "good"})), say("done")];
+    let mut config = test_config();
+    config.verify.test = Some("echo changed >> b.txt".into());
+    let mut b = bench(config, script, vec![]).await;
+    let outcome = b.engine.turn("make b good", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.checks, Status::Inconclusive);
+    let points = checkpoint::list(&b.engine.workspace).await.unwrap();
+    assert!(points.iter().all(|p| p.health != "passed"));
+}

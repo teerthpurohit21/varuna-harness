@@ -52,7 +52,7 @@ async fn exec(
         .env("GIT_EDITOR", "true");
     command.envs(envs.iter().copied());
     let mut stdout = Vec::new();
-    let finished = process::run(command, input, TIMEOUT, &CancellationToken::new(), |line| {
+    let finished = process::run(command, input, TIMEOUT, None, &CancellationToken::new(), |line| {
         if stdout.len() <= MAX_OUTPUT {
             stdout.extend_from_slice(line);
             stdout.push(b'\n');
