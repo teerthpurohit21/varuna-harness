@@ -1,6 +1,6 @@
 ---
 paths:
-  - "**/*.py"
+  - "**/*.rs"
 ---
 
 # Testing
@@ -26,25 +26,7 @@ paths:
   dependence), Self-validating (pass/fail, no reading log output to
   decide), Timely (written just before the code that makes it pass, per
   TDD above — not bolted on afterward).
-- Place `test_*.py` next to (or under `tests/` mirroring) the module it
-  covers.
-
-## Testing an agent harness specifically
-
-- **Verify the world, not the self-report.** Never assert on what the
-  harness said it did. A test that checks a tool returned "file written"
-  passes when the write silently failed; a test that reads the file back
-  does not. Assert against real state — the filesystem, the process table,
-  the git object store, the session database. This project's whole claim
-  is that a confident report is not evidence; the test suite does not get
-  an exemption from its own thesis.
-- **Test the real entry path.** Drive the CLI or the public API, not
-  internals. Most integration defects live in the wiring a unit test
-  skips.
-- **Prefer the real implementation to a mock** wherever affordable. A
-  mocked backend adapter cannot reproduce the error-shape divergence that
-  the normalization rule exists to absorb, so mocking it tests the mock.
-- **Test resource ownership explicitly**: that disposal reaches
-  quiescence, that no subagent or background job outlives its parent, that
-  temp directories are removed. These defects never surface in one run and
-  always surface in a long one.
+- Unit tests sit in the module they cover (`#[cfg(test)] mod tests`). A model
+  is faked by implementing `ModelBackend`; see `src/engine/tests.rs`.
+- Tests never touch the real home directory, keyring or network, and never
+  make a paid call.

@@ -1,5 +1,5 @@
 ---
-paths: ["**/*.py"]
+paths: ["**/*.rs"]
 ---
 
 # Runtime safety
@@ -8,7 +8,7 @@ Bug-class rules for lifecycle, concurrency, subprocess and teardown code —
 the places an agent harness actually breaks. Each one is a defect class
 that is cheap to prevent and expensive to diagnose. Architecture-level
 statements of the same ideas live in `CLAUDE.md`; this file is the
-mechanical form, and it loads only when Python is being touched.
+mechanical form, and it loads only when Rust is being touched.
 
 ## Subprocess and process hygiene
 

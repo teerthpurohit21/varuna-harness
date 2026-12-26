@@ -1,6 +1,6 @@
 ---
 paths:
-  - "**/*.py"
+  - "**/*.rs"
 ---
 
 # Class and module design

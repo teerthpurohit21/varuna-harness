@@ -261,7 +261,11 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let (cancel, _guard) = cancel_on_ctrl_c();
     let outcome = engine.turn(&prompt, &cancel).await;
     let spoke = ui.settle().await;
-    let outcome = outcome?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        // Already shown as an event.
+        Err(error) => return Ok(ExitCode::from(error.exit_code())),
+    };
     if cx.global.output_format == Format::Json {
         println!("{}", json!({
             "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,

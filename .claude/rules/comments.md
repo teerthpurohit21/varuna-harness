@@ -1,6 +1,6 @@
 ---
 paths:
-  - "**/*.py"
+  - "**/*.rs"
 ---
 
 # Comments
@@ -19,7 +19,7 @@ own — never a substitute for writing the code clearly in the first place.
 - Never leave a comment that just restates the line under it
   (`retries += 1  # increment retries`). It adds nothing and is one more
   thing to go stale.
-- No commented-out code, ever (covered in `python-style.md`) — and no
+- No commented-out code, ever (covered in `rust-style.md`) — and no
   comments that narrate history (`# changed this on 2026-09-10`,
   `# was previously X`). History belongs in git and `memory.md`.
 - A comment describing a *warning* or *consequence* is worth keeping —

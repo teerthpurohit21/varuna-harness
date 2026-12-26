@@ -1,13 +1,13 @@
 ---
 paths:
-  - "**/*.py"
+  - "**/*.rs"
 ---
 
 # Formatting
 
 Formatting is communication, not decoration — a consistent shape lets a
 reader's eye find what matters without conscious effort. Enforced via
-`ruff format` (see `python-style.md`); these are the conventions behind
+`cargo fmt` (see `rust-style.md`); these are the conventions behind
 that tooling and the judgment calls a formatter can't make for you.
 
 - **File size**: a source file that's grown past a few hundred lines is a
