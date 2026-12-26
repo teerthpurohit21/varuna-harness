@@ -90,24 +90,16 @@ alternatives that were rejected and why), and [`memory.md`](memory.md)
 Start reading at `src/engine/mod.rs` (the loop); every module says what it is
 for on its first line.
 
-## Scope and disclaimer
+## Accounts
 
-Varuna can authenticate to providers by connecting **your own**
-subscription accounts. This is scoped to personal use with your own
-accounts: not resale, not multi-user serving.
+Claude, ChatGPT and Google subscriptions are used only through their own
+signed-in command-line tools, which Varuna starts. It never takes their login
+or poses as them. Model providers are reached with an API key; OpenRouter also
+offers a browser login (`varuna auth login openrouter`). Ollama needs no
+account.
 
-Two things to understand before connecting an account:
-
-- Provider terms govern what a non-vendor client may do with subscription
-  credentials. They differ per provider and they change. Each is checked
-  individually before any public release; any provider whose terms don't
-  permit it ships API-key-only.
-- The downside of a detected non-official client is not only that a flow
-  stops working — the **account** can be rate-limited or suspended.
-
-Account connection is deliberately **never load-bearing**. Every model
-backend keeps a working API-key path, and the test suite passes with every
-OAuth credential revoked. The local backend needs no auth at all.
+This is for personal use with your own accounts: not resale, not serving other
+people. Each provider's terms still apply to what you run through it.
 
 ## Development
 
