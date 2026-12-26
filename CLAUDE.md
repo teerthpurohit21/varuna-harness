@@ -20,31 +20,21 @@ Scout Rule on code you touch: leave it a little cleaner than you found it,
 even on an unrelated task.
 
 ## Tech Stack
-- Language: Python 3.11+, end to end (async required for streaming
-  backends). **No Rust core, no R** — an agent loop is I/O-bound, so a
-  faster host language doesn't move the number that matters. A native
-  extension for the repo map is deferred to a phase-2 profile, not
-  pre-decided; startup cost is a packaging problem (`--onedir` + lazy
-  adapter imports), not a language one.
-- CLI framework: Typer; Terminal UI: Rich (diffs, tables, progress)
-- HTTP: httpx (async) for Claude / DeepSeek / Antigravity API calls
-- Subprocess orchestration: `asyncio.create_subprocess_exec` for wrapping
-  `claude` / `codex` / `agy` CLIs and plugin-install commands
-- Validation: Pydantic (the normalized `ToolCall` object, config files)
-- Repo awareness: GitPython + pathspec; edits applied as **content-anchored
-  hunks**, not line-numbered unified diff (`git apply` is kept only for
-  patches that genuinely arrive as diffs — see plan §05)
-- Search/AST: bundled `ripgrep` binary; tree-sitter (via `ast-grep`) for
-  structural search, rewrite, and the syntax rung of the verify ladder
-- Code intelligence: LSP over JSON-RPC to long-lived, stack-detected
-  language servers (pyright/tsserver/gopls/rust-analyzer/clangd)
-- Forge: `gh` CLI behind a `forge` interface (GitHub first, not hardcoded)
-- MCP: official Python SDK, current spec revision — client *and* server
-- Local inference: Ollama REST API (Hermes/Qwen, no auth, no network call)
-- Storage: SQLite (stdlib), one file per project; secrets in `keyring` or
-  env, never in a config file and never compiled into the binary
-- Testing: pytest
-- Packaging: hatchling (pip) + PyInstaller (standalone .exe)
+- Language: **Rust** (edition 2024, one crate, one binary). The Python version
+  was replaced on 2026-12-26 at the owner's direction (`decisions.md`); do not
+  bring it back. The point is one fast file to install, not loop speed: an
+  agent loop waits on the network.
+- Async: tokio. CLI: clap. HTTP: reqwest with rustls. Errors: thiserror.
+- Child processes get argument lists, never a string built from model text,
+  and are killed and reaped by a guard. Only the `bash` tool runs a command
+  line the model wrote, after the permission check.
+- Edits are **content-anchored**, never line-numbered diffs.
+- Search and syntax: the `ignore`/`grep` crates and tree-sitter, in process.
+- Diagnostics come from each language's own checker (`cargo check`, `tsc`,
+  `pyright`…). There is no long-lived language server yet.
+- Forge: `gh` behind the `Forge` trait. MCP: our own client and server.
+- Storage: JSONL per session under `.varuna/`. Secrets: OS keyring or env,
+  never a config file, never the binary.
 
 ## Architecture Boundaries
 - One internal protocol (`ToolCall`); adapter code translates a backend's
@@ -141,7 +131,7 @@ even on an unrelated task.
   sandbox; don't describe it as one.
 - No subagent, background job or temp dir outlives its parent. The
   mechanical rules for subprocess hygiene, teardown and error surfaces are
-  in `.claude/rules/runtime-safety.md` (path-scoped to `**/*.py`).
+  in `.claude/rules/runtime-safety.md` (path-scoped to `**/*.rs`).
 - When a stored fact disagrees with the current code, **the code wins** —
   correct or drop the entry. A confidently wrong index is worse than none.
 - **Invariants belong in mechanisms, not the prompt.** "Always run the
@@ -202,26 +192,19 @@ even on an unrelated task.
   phase gate, enforced in the loop, not left to convention.
 
 ## Build & Validation Commands
-Not yet scaffolded (phase 0/1 work) — update to the real commands once
-`pyproject.toml` lands. Planned:
-- Tests: `pytest` (prefer a single file while iterating, e.g.
-  `pytest tests/test_normalizer.py`)
-- Lint/format: `ruff check .` and `ruff format .` (or `black` if `ruff
-  format` proves insufficient — decide once code exists, log it in
-  `decisions.md`)
-- Build the exe: `pyinstaller --onedir --name varuna varuna/cli.py`
-  (`--onedir`, **not** `--onefile` — onefile re-extracts the whole bundle
-  to temp on every run, the dominant startup cost. Needs `--hidden-import`
-  for the backend-adapter layer.)
-- A `.claude/settings.json` PostToolUse hook runs a best-effort
-  lint/format check after editing `.py` files. Advisory, not a gate — a
-  clean run is not equivalent to running the test suite.
+- Everything: `cargo test` (one area while iterating: `cargo test --lib engine::`)
+- Before a commit: `cargo fmt` and `cargo clippy --all-targets -- -D warnings`
+- Try it: `cargo run -- doctor`. Install it: `cargo install --path .`
+- Tests never touch the network, the real home folder or the keyring. A fake
+  model lives in `src/engine/tests.rs`; reuse it.
+- A PostToolUse hook runs `rustfmt --check` after an edit. It is advice, not a
+  gate, and says nothing about the tests.
 
 ## Coding Standards & Style
-Mechanical Python style, error handling, testing and runtime-safety rules
-live in `.claude/rules/` — path-scoped to `**/*.py`, so they load only when
+Mechanical Rust style, error handling, testing and runtime-safety rules
+live in `.claude/rules/` — path-scoped to `**/*.rs`, so they load only when
 code is actually being touched rather than in every session:
-`python-style.md`, `naming.md`, `comments.md`, `formatting.md`,
+`rust-style.md`, `naming.md`, `comments.md`, `formatting.md`,
 `error-handling.md`, `design-and-classes.md`, `boundaries-and-smells.md`,
 `testing.md`, `runtime-safety.md` (subprocess/teardown/error-surface bug
 classes). What belongs here instead, because it is project-wide:
@@ -232,7 +215,6 @@ classes). What belongs here instead, because it is project-wide:
   passes it — a diff is not "done" until its test runs green.
 
 ## Repository Etiquette & PRs
-- Not a git repo yet — `git init` is phase-0 work; the rest applies after.
 - Branches `feature/<short-description>` or `fix/<short-description>`;
   commits follow Conventional Commits (`feat(loop): add verify-before-diff
   gate`, `fix(normalizer): handle empty tool_call text`).

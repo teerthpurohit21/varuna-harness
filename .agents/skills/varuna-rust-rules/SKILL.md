@@ -1,14 +1,14 @@
 ---
-name: varuna-python-rules
-description: Apply Varuna's canonical Python engineering rules before modifying Python source or tests. Use for any `.py` change in this repository; do not use for documentation-only or non-Python work.
+name: varuna-rust-rules
+description: Apply Varuna's canonical engineering rules before modifying Rust source or tests. Use for any `.rs` change in this repository; do not use for documentation-only or non-Rust work.
 ---
 
-# Varuna Python Rules
+# Varuna Rust Rules
 
-Before changing Python source or tests, read these canonical project rules in
+Before changing Rust source or tests, read these canonical project rules in
 `.claude/rules/` in full:
 
-- `python-style.md`
+- `rust-style.md`
 - `naming.md`
 - `comments.md`
 - `formatting.md`

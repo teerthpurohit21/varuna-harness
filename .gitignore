@@ -10,28 +10,6 @@
 *.pem
 *.key
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-*.egg-info/
-dist/
-build/
-.eggs/
-
-# Tooling
-.pytest_cache/
-.ruff_cache/
-.coverage
-.coverage.*
-htmlcov/
-.mypy_cache/
-
-# PyInstaller
-*.spec
-!varuna.spec
-
 # Editors / OS
 .vscode/
 .idea/

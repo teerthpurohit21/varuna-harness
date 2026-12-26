@@ -7,7 +7,7 @@ merely referenced.
 
 | Project | License | What Varuna takes |
 |---|---|---|
-| [opencode](https://github.com/anomalyco/opencode) | MIT | The credential model — a *set* of `{id, provider, value}` where value is a tagged union of OAuth or Key. See `varuna/auth/credential.py` and `decisions.md`. |
+| [opencode](https://github.com/anomalyco/opencode) | MIT | The credential model — a *set* of `{id, provider, value}` where value is a tagged union of OAuth or Key. See `src/auth/` and `decisions.md`. |
 | [oh-my-pi](https://github.com/can1357/oh-my-pi) | MIT | The shape of the OAuth provider registry: one interface, one module per provider, with PKCE / device-code / callback-server flows. |
 | [pi](https://github.com/earendil-works/pi) | MIT | Project trust as an input-loading guard on repository-supplied executable configuration. |
 | [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | MIT | Documented defect classes adopted as rules — see `.claude/rules/runtime-safety.md` — and the named-seam tool execution pipeline. |

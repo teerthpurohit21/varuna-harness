@@ -29,7 +29,7 @@
             "command": "python .claude/hooks/varuna-post-edit-hygiene.py",
             "commandWindows": "python .claude/hooks/varuna-post-edit-hygiene.py",
             "timeout": 30,
-            "statusMessage": "Running Python hygiene check"
+            "statusMessage": "Checking formatting"
           }
         ]
       }

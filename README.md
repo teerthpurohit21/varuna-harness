@@ -1,70 +1,64 @@
 # Varuna
 
-A model-agnostic control plane for coding agents.
+One harness for every coding agent and model.
 
-Claude Code and Codex are backends it wraps, not competitors it replaces.
-Varuna adds the layer none of them has a reason to build: provider-neutral
-state, cross-model review, and routing that picks a model per step.
+Varuna runs your task with a model you have a key for, a local model, or a
+coding agent you already use (Claude Code, Codex, Antigravity). It checks the
+result itself, can undo it, and can put several agents on one goal at once.
 
-**Status: pre-alpha.** The W1 CLI and configuration foundations are underway;
-the agent runtime subsystems are still placeholders. Missing pieces raise
-`NotImplementedError` rather than silently returning a wrong default.
+**Status: early, usable.** One Rust binary, tested on Linux. macOS and Windows
+are untested.
 
-The W1 CLI can initialize a repository with `python -m varuna init`. This
-creates a tracked, non-secret `varuna.toml` in the current directory and
-preserves an existing file. It is the shared project-config file; it does not
-connect an account, start a
-session, or provision agents yet.
+## Install
 
-The first typed setting is `output_format`, which permits `text` (the default)
-or `json`. The project-settings reader now parses and validates `varuna.toml`
-without creating or changing files. Run `python -m varuna config show` to see
-the validated value: text output for `text`, or a JSON object for `json`.
-The configuration loader now combines defaults, user `config.toml`, shared
-`varuna.toml`, local `varuna.local.toml`, `VARUNA_` environment values, and
-programmatic CLI overrides, in that order. `config show` preserves its existing
-`output_format` text/JSON contract. Integrators can use `load_with_provenance()`
-for winning-source evidence and `load_typed()` for a feature-specific schema.
-
-User-wide settings now load from `config.toml` inside Varuna's user config
-directory. Find its location with:
-
-```powershell
-python -c "from varuna.config import user_config_dir; print(user_config_dir() / 'config.toml')"
+```bash
+cargo install --path .     # needs Rust 1.91 or newer
+varuna doctor              # what is installed, signed in and ready
 ```
 
-The shared project's `varuna.toml` overrides the user setting when both set
-`output_format`. `config show` can inspect a different user config directory
-with `--user-config-dir <path>`; it never creates either config file.
+Nothing else is required if `claude`, `codex` or `agy` is installed and signed
+in. For direct model access, add a key (`varuna auth add deepseek`) or start
+Ollama.
 
-The event renderer can read a versioned JSONL file without a session database
-or model connection. The checked-in fixture demonstrates all W1 event views:
+## Use
 
-```powershell
-python -m varuna events render tests/ui/fixtures/events_v1.jsonl
-python -m varuna events render tests/ui/fixtures/events_v1.jsonl --output-format json
+```bash
+cd your-project
+varuna trust               # let agents, hooks and MCP servers run in this folder
+varuna                     # interactive; /help lists the commands
+varuna run "fix the failing test in src/parser.rs"
+varuna swarm "add CSV export with tests and docs"
+varuna review              # a different vendor's agent reviews your changes
+varuna undo                # put the files back
 ```
 
-This displays VAR-6's typed, non-secret presentation metadata. VAR-5 now provides
-canonical JSONL session writing, recovery, a tool/cost ledger, and a rebuildable
-SQLite projection through its Python interfaces. Presentation fixtures and
-canonical history have distinct payload shapes; wiring the durable events into
-the presentation schema remains explicit integration work, described in the
-[VAR-5 handoff](plans/linear/teerth/VAR-5-handoff.md).
+| You want to | Command |
+|---|---|
+| choose who does the work | `--model claude`, `--model codex`, `--model deepseek/deepseek-v4-pro`, `--model ollama/<name>` |
+| look without touching | `--mode plan` |
+| stop being asked about each edit | `--mode accept-edits` (commands still ask) |
+| continue yesterday's session | `varuna --resume` |
+| use it from a script | `--output-format json`: one event per line, exit code 0 only when done |
+| see what a delegated agent did | `varuna trace` |
+| use it from an editor | `varuna acp` (Agent Client Protocol) |
+| let another agent use its tools | `varuna mcp serve` |
+| measure models on your own tasks | `varuna eval suite.toml` |
 
-Credential commands are available without starting an agent or model loop:
+Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
+user config folder. `varuna config` shows each value and where it came from. A
+turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
 
-```powershell
-python -m varuna auth list
-python -m varuna auth connect --provider openai --preflight
-python -m varuna auth connect --provider anthropic --preflight
-```
+## Skills
 
-`auth list` displays credential references only. Persistent secrets are stored
-in the OS keyring; environment credentials are ephemeral. Live API-key probes
-require `--live` and use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` locally. Required
-tests use fake HTTP transports; live smoke evidence remains pending for the
-VAR-5 draft PR. OAuth login and token lifecycle remain VAR-11.
+Your installed Claude, Codex and agent skills are found automatically, and
+three are built in: `frontend`, `backend` and `code-review`. Each merges the
+separate skills and lessons this project grew out of. `varuna skills` lists
+them all; `/<skill> <task>` runs one.
+
+## What it does not protect you from
+
+Permissions stop mistakes, not attacks: there is no sandbox yet. A trusted
+project's agents and hooks run as you. Read what you trust.
 
 ## The question
 
@@ -93,8 +87,8 @@ must do), [`decisions.md`](decisions.md) (architectural calls, with the
 alternatives that were rejected and why), and [`memory.md`](memory.md)
 (task history).
 
-The tree mirrors the plan — every package's docstring names the section it
-implements, so the architecture is navigable from the directory listing.
+Start reading at `src/engine/mod.rs` (the loop); every module says what it is
+for on its first line.
 
 ## Scope and disclaimer
 
@@ -117,21 +111,14 @@ OAuth credential revoked. The local backend needs no auth at all.
 
 ## Development
 
-Create the project environment and install the complete development feature set.
-All paths are repository-relative, so the same commands work for every Windows
-contributor:
-
-```powershell
-uv venv --python 3.11 venv
-.\venv\Scripts\Activate.ps1
-uv pip install -e ".[anthropic,openai,google,repo,graph,mcp,dev]" hatchling "graphifyy>=0.9.61"
-pytest
-ruff check .
-ruff format --check .
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-Provider credentials remain optional and must be supplied through the
-environment or OS keyring, never committed to the repository.
+Provider keys stay in the environment or the OS keyring, never in the
+repository.
 
 Attributions for adapted design in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 Licence is not yet chosen — an open item, since it interacts with the

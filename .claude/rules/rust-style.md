@@ -16,7 +16,8 @@ paths:
 - Name a constant instead of a bare number, with its unit (`IDLE_LIMIT`,
   `MAX_LINE`).
 - Commands take argument lists. Never build a shell string from a path or from
-  model text. `sh -c` is only for command lines the user or project wrote.
+  model text. `sh -c` is only for command lines the user or project wrote, and
+  for the `bash` tool, whose command has passed the permission check.
 - `unsafe` is for libc calls the standard library lacks. Each block says why it
   is sound.
 - A deliberate shortcut is marked `// shortcut: <limit>, <when to upgrade>`.

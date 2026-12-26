@@ -12,7 +12,7 @@ constitution and takes precedence over generic habits. Then load selectively:
 - `project_context.md`, `plan.md`, and the tail of `decisions.md` by default.
 - `backend.md` or `frontend.md` for that area; `flow.md` and full
   `specifications.md` only for architecture or spec work.
-- The `varuna-python-rules` project skill is required for Python changes. It
+- The `varuna-rust-rules` project skill is required for Rust changes. It
   loads the matching canonical `.claude/rules/*.md` files for style, error
   handling, testing, runtime safety, and boundaries guidance.
 - The newest relevant `memory.md` entries before reporting status or changing
@@ -47,5 +47,5 @@ documents, and append an approved architectural decision to `decisions.md`.
 - `.codex/agents/claude-specialist.toml` is the native Codex gateway to the
   existing `.claude/agents/` catalog. Tell it the exact role to assume; it
   reads that canonical role brief before acting.
-- `.codex/hooks.json` ports the Claude session, graph-guard, and Python
-  hygiene hooks. Review and trust project hooks with `/hooks` in Codex.
+- `.codex/hooks.json` ports the Claude session, graph-guard, and `rustfmt`
+  hooks. Review and trust project hooks with `/hooks` in Codex.

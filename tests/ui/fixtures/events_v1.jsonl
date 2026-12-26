@@ -1,7 +1,0 @@
-{"schema_version":1,"event_id":"event-1","session_id":"session-1","sequence":1,"recorded_at":"2026-09-16T10:00:00Z","type":"session","payload":{"action":"started"}}
-{"schema_version":1,"event_id":"event-2","session_id":"session-1","sequence":2,"recorded_at":"2026-09-16T10:00:01Z","type":"call","payload":{"call_id":"call-1","tool_name":"read"}}
-{"schema_version":1,"event_id":"event-3","session_id":"session-1","sequence":3,"recorded_at":"2026-09-16T10:00:02Z","type":"result","payload":{"call_id":"call-1","outcome":"success"}}
-{"schema_version":1,"event_id":"event-4","session_id":"session-1","sequence":4,"recorded_at":"2026-09-16T10:00:03Z","type":"error","payload":{"code":"verify_failed"}}
-{"schema_version":1,"event_id":"event-5","session_id":"session-1","sequence":5,"recorded_at":"2026-09-16T10:00:04Z","type":"routing","payload":{"role":"review","backend":"local","trigger":"verify_failure"}}
-{"schema_version":1,"event_id":"event-6","session_id":"session-1","sequence":6,"recorded_at":"2026-09-16T10:00:05Z","type":"cost","payload":{"input_tokens":120,"output_tokens":30,"latency_ms":400,"monetary_cost":"0.0012","billing_kind":"metered","pricing_revision":"v1","provider_request_id":"request-1"}}
-{"schema_version":1,"event_id":"event-7","session_id":"session-1","sequence":7,"recorded_at":"2026-09-16T10:00:06Z","type":"recovery","payload":{"action":"interrupted_calls_closed"}}
