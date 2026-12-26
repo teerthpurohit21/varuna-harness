@@ -1,4 +1,4 @@
-//! One child process: own group, bounded output, honest status.
+//! One child process: own session, bounded output, honest status.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -9,6 +9,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::{Evidence, Rung, Status};
+use crate::backends::agent::process::{Group, detach};
 
 /// Kept from each end of each stream.
 const CAPTURE: usize = 32 * 1024;
@@ -43,23 +44,6 @@ impl Job {
             duration_ms: 0,
             scope: self.scope.clone(),
             output: output.into(),
-        }
-    }
-}
-
-/// Kills the whole process group, also when the future is dropped.
-struct Group(Option<u32>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self
-            .0
-            .and_then(|p| i32::try_from(p).ok())
-            .filter(|p| *p > 1)
-        {
-            // SAFETY: plain syscall on the group this process created; a missing group is ESRCH.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
 }
@@ -112,8 +96,7 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
+    detach(&mut command);
     // Project code runs here and its output is recorded: keep credentials out of reach.
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
@@ -262,4 +245,35 @@ fn trim(text: &str, status: Status) -> String {
     let skip = text.chars().count().saturating_sub(room);
     kept.extend(text.chars().skip(skip));
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(dir: &std::path::Path, script: &str) -> Job {
+        Job {
+            rung: Rung::Test,
+            argv: ["sh", "-c", script].map(String::from).into(),
+            dir: dir.into(),
+            scope: Vec::new(),
+            output_fails: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_check_has_its_own_session_and_leaves_no_strays() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid; setsid sleep 30 & echo $!; wait";
+        let limit = Duration::from_millis(500);
+        let evidence = run(&job(dir.path(), script), limit, &CancellationToken::new()).await;
+        assert_eq!(evidence.status, Status::TimedOut);
+        let words: Vec<_> = evidence.output.split_whitespace().skip(4).collect();
+        let [pid, session, stray] = words[..] else {
+            panic!("{}", evidence.output)
+        };
+        assert_eq!(pid, session);
+        crate::extend::eventually(|| crate::extend::process_gone(stray)).await;
+    }
 }

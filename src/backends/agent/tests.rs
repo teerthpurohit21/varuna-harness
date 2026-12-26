@@ -64,7 +64,7 @@ fn parses_claude() {
     let (parsed, events) = replay("claude", include_str!("fixtures/claude.jsonl"));
     assert_eq!(parsed.summary, "ok");
     assert_eq!(parsed.session.as_deref(), Some("session-1"));
-    assert!(parsed.done && parsed.error.is_none());
+    assert!(parsed.error.is_none());
     assert_eq!(texts(&events), "ok");
     assert_eq!(
         tools(&events),
@@ -84,7 +84,7 @@ fn parses_codex() {
     let (parsed, events) = replay("codex", include_str!("fixtures/codex.jsonl"));
     assert_eq!(parsed.summary, "ok");
     assert_eq!(parsed.session.as_deref(), Some("thread-1"));
-    assert!(parsed.done && parsed.error.is_none());
+    assert!(parsed.error.is_none());
     assert_eq!(texts(&events), "ok");
     assert_eq!(
         tools(&events),
@@ -101,13 +101,60 @@ fn parses_agy() {
     let (parsed, events) = replay("agy", include_str!("fixtures/agy.jsonl"));
     assert_eq!(parsed.session.as_deref(), Some("conversation-1"));
     assert!(parsed.summary.starts_with("I have created"));
-    assert!(parsed.done && parsed.error.is_none());
+    assert!(parsed.error.is_none());
     assert_eq!(texts(&events), "I have created it.\n");
     assert_eq!(
         tools(&events),
         (vec!["write_file".into()], vec![Outcome::Success])
     );
     assert_eq!(parsed.usage.unwrap().cache_read_tokens, 11397);
+}
+
+#[test]
+fn a_refused_agy_command_says_why() {
+    let refused = r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls -la src"}}}}
+{"event":"step_update","step_update":{"step_index":4,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","error":{"type":"TOOL_ERROR","message":"user denied permission to run command"}}}}"#;
+    let (_, events) = replay("agy", refused);
+    let shown = events.iter().find_map(|e| match e {
+        LiveEvent::ToolEnd { result } => Some(result.content.as_str()),
+        _ => None,
+    });
+    assert_eq!(shown, Some("user denied permission to run command"));
+}
+
+#[tokio::test]
+async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
+    let denied = r#"{"event":"step_update","step_update":{"text_delta":"Let me look."}}
+{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
+    for (id, output, why) in [
+        ("claude", r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#, "without a final answer"),
+        ("codex", r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#, "without a final answer"),
+        ("agy", r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#, "without a final answer"),
+        ("agy", denied, "refused: Bash"),
+        ("claude", r#"{"type":"result","is_error":false,"result":"","permission_denials":[{"tool_name":"Write"}]}"#, "refused: Write"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = CliAgent {
+            cli: CLIS.iter().find(|c| c.id == id).unwrap(),
+            ..fake(dir.path(), &format!("cat <<'END'\n{output}\nEND"))
+        };
+        let result = agent
+            .run(task(dir.path(), DelegateAccess::WorkspaceWrite), LiveSink::null(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.status, DelegateStatus::Failed, "{id}: {output}");
+        assert!(result.summary.contains(why), "{id}: {}", result.summary);
+    }
+}
+
+#[test]
+fn agy_is_told_that_commands_are_refused() {
+    let told = |id: &str, access| {
+        let cli = CLIS.iter().find(|c| c.id == id).unwrap();
+        prompt(cli, &task(Path::new("/w"), access)).contains("Shell commands are refused")
+    };
+    assert!(told("agy", DelegateAccess::WorkspaceWrite));
+    assert!(!told("claude", DelegateAccess::WorkspaceWrite));
 }
 
 #[test]
@@ -296,6 +343,43 @@ wait"#;
     .await;
     assert_eq!(result.unwrap().status, DelegateStatus::TimedOut);
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn children_run_in_a_new_session_without_the_terminal() {
+    let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid > session";
+    let (dir, _) = run_fake(script, |_| {}).await;
+    let text = std::fs::read_to_string(dir.path().join("session")).unwrap();
+    let (pid, session) = text.trim().split_once(' ').unwrap();
+    assert_eq!(pid, session, "a prompt could still read the user's terminal");
+}
+
+#[test]
+fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
+    let mut command = Command::new("true");
+    process::detach(&mut command);
+    for (name, value) in [("GIT_EDITOR", "true"), ("GIT_TERMINAL_PROMPT", "0"), ("PAGER", "cat")] {
+        let set = command.as_std().get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+        let expected = std::env::var_os(name).is_none().then_some(value.as_ref());
+        assert_eq!(set, expected, "{name}");
+    }
+}
+
+#[test]
+fn descendants_are_found_from_ps_output() {
+    let macos = "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
+    let table = process::parse_ps(macos);
+    assert_eq!(table.len(), 5, "the header is not a process");
+    assert_eq!(process::below(501, &table), [777, 778]);
+    assert!(process::below(900, &table).is_empty());
+}
+
+#[tokio::test]
+async fn one_enormous_line_does_not_lose_the_result() {
+    let script = "head -c 9000000 /dev/zero | tr '\\0' x\necho\necho '{\"type\":\"result\",\"result\":\"done\",\"is_error\":false}'";
+    let (_dir, result) = run_fake(script, |_| {}).await;
+    assert_eq!(result.unwrap().summary, "done");
 }
 
 #[cfg(target_os = "linux")]
