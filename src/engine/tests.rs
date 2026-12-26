@@ -1224,3 +1224,32 @@ async fn a_regression_fixed_after_two_failures_is_remembered_in_the_next_session
         "{system}"
     );
 }
+
+#[tokio::test]
+async fn a_message_nobody_answered_is_not_read_twice() {
+    let script = vec![say("hello"), fails(BackendErrorKind::Auth)];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let stop = CancellationToken::new();
+    b.engine.turn("first", &stop).await.unwrap();
+    let before = format!("{:?}", b.engine.messages);
+    b.engine.turn("second", &stop).await.unwrap_err();
+    assert_eq!(format!("{:?}", b.engine.messages), before);
+
+    // The same after leaving and coming back.
+    let id = b.engine.session.id().to_string();
+    let Bench { dir, engine, seen } = b;
+    drop(engine);
+    let (config, resume) = (test_config(), Some(id));
+    let again = start(dir.path(), config, vec![], vec![], &seen, resume, 100_000).await;
+    assert_eq!(format!("{:?}", again.messages), before);
+}
+
+#[test]
+fn only_the_unread_part_of_a_message_is_taken_back() {
+    let user = |text: &str| Message::User { text: text.into() };
+    let mut messages = vec![user("one")];
+    push_user(&mut messages, "two");
+    assert!(take_back(&mut messages, "two"));
+    assert_eq!(format!("{messages:?}"), format!("{:?}", [user("one")]));
+    assert!(!take_back(&mut messages, "other"));
+}

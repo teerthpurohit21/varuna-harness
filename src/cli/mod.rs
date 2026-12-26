@@ -214,6 +214,8 @@ enum McpCommand {
     Connect { socket: PathBuf },
 }
 
+const OUTDATED: &str = "This project's hooks, MCP servers or settings changed since you trusted it";
+
 /// Everything a command needs to know about where it runs.
 struct Context {
     global: Global,
@@ -238,10 +240,9 @@ impl Context {
         };
         let workspace = Workspace::detect(start)?;
         let trusted = trust::is_trusted(&workspace);
-        if trust::is_outdated(&workspace) {
-            eprintln!(
-                "This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`."
-            );
+        // The chat asks about it instead.
+        if trust::is_outdated(&workspace) && !screen::is_open() {
+            eprintln!("{OUTDATED}, so they are off. Look at them, then run `varuna trust`.");
         }
         let loaded = read(&workspace, &global.overrides(), trusted)?;
         Ok(Self {
@@ -263,9 +264,7 @@ impl Context {
         let resume = match self.global.resume.as_deref() {
             Some("latest") => Some(
                 store
-                    .list()?
-                    .into_iter()
-                    .next()
+                    .latest()?
                     .map(|s| s.id)
                     .ok_or_else(|| Error::Other("there is no session to resume here".into()))?,
             ),

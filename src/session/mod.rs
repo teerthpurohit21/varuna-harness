@@ -158,6 +158,11 @@ impl SessionStore {
     }
 
     /// Newest first; damaged ones last, so the first entry can be resumed.
+    /// The last session where something was said. Opening a chat and leaving it writes one too.
+    pub fn latest(&self) -> Result<Option<SessionSummary>> {
+        Ok(self.list()?.into_iter().find(|s| !s.title.is_empty()))
+    }
+
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
         let entries = match fs::read_dir(self.root.join("sessions")) {
             Ok(entries) => entries,

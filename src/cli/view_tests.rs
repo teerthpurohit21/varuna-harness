@@ -307,3 +307,61 @@ fn times_read_naturally() {
     assert_eq!(shown, ["48s", "1m 12s", "1h 01m"]);
     assert_eq!(took(Duration::from_millis(420)), "0.4s");
 }
+
+#[test]
+fn output_that_arrives_in_pieces_is_shown_in_whole_lines() {
+    let mut turn = Turn::new();
+    turn.view.details = true;
+    turn.start("bash", json!({"command": "x"}));
+    for chunk in ["one ", "two\nthr", "ee"] {
+        let (call_id, chunk) = ("1".into(), chunk.into());
+        turn.send(&LiveEvent::ToolOutput { call_id, chunk });
+    }
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "one two\nthree", None),
+    });
+    assert_eq!(turn.end(), "    one two\n  $ x  0.0s\n    three\n");
+}
+
+#[test]
+fn details_also_show_what_another_program_printed() {
+    let mut turn = Turn::new();
+    turn.view.details = true;
+    turn.step("Bash", json!({"command": "ls"}), Outcome::Success, "a\nb");
+    assert_eq!(turn.end(), "  $ ls  0.0s\n    a\n    b\n");
+}
+
+#[test]
+fn a_line_cut_at_the_edge_can_be_shown_after_all() {
+    let mut turn = Turn::new();
+    let long = "x".repeat(100);
+    turn.step("bash", json!({"command": "x"}), Outcome::Error, &long);
+    assert!(!turn.end().contains(&long));
+    assert!(turn.view.toggle_details().contains(&long));
+}
+
+#[test]
+fn the_time_a_question_waited_is_not_the_commands_time() {
+    let mut turn = Turn::new();
+    turn.start("bash", json!({"command": "x"}));
+    turn.now += Duration::from_secs(90);
+    turn.view.allowed("1", turn.now);
+    turn.now += Duration::from_secs(2);
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", None),
+    });
+    assert!(turn.end().contains("$ x  2"), "{}", turn.out);
+}
+
+#[test]
+fn a_helper_that_failed_does_not_read_as_done() {
+    let mut turn = Turn::new();
+    let name = "openrouter/some-vendor/a-very-long-model-name";
+    turn.view.join(name, turn.now);
+    let id = "openrouter-some-vendor-a-very-long-m".into();
+    turn.send(&from(name, LiveEvent::TurnEnd));
+    let state = "Failed".into();
+    turn.send(&LiveEvent::Task { id, state });
+    let live = turn.view.live(turn.now).join("\n");
+    assert!(live.contains("failed"), "{live}");
+}

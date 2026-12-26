@@ -131,7 +131,8 @@ impl Input {
                 rows.push(String::new());
                 column = 0;
             }
-            if at == self.at {
+            // A typed character can join its neighbours, and then the cursor is inside one.
+            if at <= self.at {
                 cursor = (rows.len() - 1, column);
             }
             if glyph == "\n" {

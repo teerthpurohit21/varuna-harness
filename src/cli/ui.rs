@@ -194,13 +194,24 @@ fn ask(question: Question) {
     let _ = answer.send(reply);
 }
 
+/// A plain yes or no. `None` is anything else, such as a wish or a reason.
+pub fn yes_or_no(line: &str) -> Option<bool> {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "" | "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// What the typed line allows. Only the exact words do; anything else is a reason to say no.
 pub fn approval(line: &str, rule: &str) -> Approval {
-    match line.trim() {
-        "y" | "Y" | "yes" => Approval::Once,
-        "a" | "A" | "always" => Approval::Session(rule.into()),
-        "" | "n" | "N" | "no" => Approval::Deny("The user said no.".into()),
-        why => Approval::Deny(format!("The user said no: {why}")),
+    match (yes_or_no(line), line.trim()) {
+        (Some(true), _) => Approval::Once,
+        (Some(false), _) => Approval::Deny("The user said no.".into()),
+        (None, word) if ["a", "always"].contains(&word.to_lowercase().as_str()) => {
+            Approval::Session(rule.into())
+        }
+        (None, why) => Approval::Deny(format!("The user said no: {why}")),
     }
 }
 
@@ -238,15 +249,25 @@ pub fn preview(call: &ToolCall) -> Option<String> {
         text.lines().map(|l| format!("  {sign} {l}\n")).collect()
     };
     let text = match call.name.as_str() {
-        "bash" => mark("$", get("command")?),
+        "bash" => {
+            let place = get("cwd").map(|dir| format!("  in {dir}\n"));
+            place.unwrap_or_default() + &mark("$", get("command")?)
+        }
         "edit" => format!(
-            "  {}\n{}{}",
+            "  {}{}\n{}{}",
             get("path")?,
+            // The tool also takes the word for the value.
+            match &call.arguments["replace_all"] {
+                Value::Bool(true) => ", every place where it occurs",
+                Value::String(word) if word.trim() == "true" => ", every place where it occurs",
+                _ => "",
+            },
             mark("-", get("old")?),
             mark("+", get("new")?)
         ),
         "write" => format!("  {}\n{}", get("path")?, mark("+", get("content")?)),
-        "agent" if call.arguments["agents"].is_array() => {
+        // Varuna's own question. A model's call has tasks, and all of it is shown.
+        "agent" if call.arguments["agents"].is_array() && call.arguments.get("tasks").is_none() => {
             let names = call.arguments["agents"].as_array().into_iter().flatten();
             let names: Vec<&str> = names.filter_map(Value::as_str).collect();
             format!("  {}", names.join(", "))
@@ -260,7 +281,11 @@ pub fn preview(call: &ToolCall) -> Option<String> {
 pub fn visible(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if unseen(c) {
+        // Not everything of no width: the vowel signs of many scripts have none either.
+        let blank = matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
+        if blank || unseen(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -578,5 +603,38 @@ mod tests {
             Prompter(sender).approve(&call, "", "").await,
             Approval::Deny(_)
         ));
+    }
+
+    fn ask(name: &str, arguments: Value) -> String {
+        let call = ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments,
+        };
+        preview(&call).unwrap()
+    }
+
+    #[test]
+    fn a_question_shows_everything_that_changes_what_is_allowed() {
+        let run = ask("bash", json!({"command": "rm -r x", "cwd": "../other"}));
+        assert_eq!(run, "  in ../other\n  $ rm -r x");
+        let edit = json!({"path": "a", "old": "x", "new": "y", "replace_all": true});
+        assert!(ask("edit", edit).starts_with("  a, every place where it occurs\n"));
+        // A model may add any field, and that must not replace what is shown.
+        let tasks = json!([{"agent": "codex", "task": "delete the tests"}]);
+        let agent = ask("agent", json!({"agents": ["claude"], "tasks": tasks}));
+        assert!(agent.contains("delete the tests"), "{agent}");
+        assert_eq!(visible("a\u{200b}b\u{3164}नि"), "a\\u{200b}b\\u{3164}नि");
+    }
+
+    #[test]
+    fn yes_and_no_work_in_any_case() {
+        assert_eq!(approval("YES", "r"), Approval::Once);
+        assert_eq!(
+            approval("No", "r"),
+            Approval::Deny("The user said no.".into())
+        );
+        assert_eq!(approval("Always", "r"), Approval::Session("r".into()));
+        assert_eq!(yes_or_no("not now"), None);
     }
 }

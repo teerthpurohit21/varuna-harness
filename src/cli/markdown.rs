@@ -53,7 +53,12 @@ fn inline(line: &str, paint: Paint) -> String {
             let link = from.split_once("](");
             let link = link.and_then(|(name, to)| Some((name, to.split_once(')')?)));
             match link {
-                Some((name, (path, after))) if !name.is_empty() && path.ends_with(name) => {
+                // An address stays on screen whole, whatever its text says.
+                Some((name, (path, after)))
+                    if !name.is_empty()
+                        && path.ends_with(name)
+                        && (path == name || !path.contains("://")) =>
+                {
                     out += name;
                     rest = after;
                 }
@@ -140,5 +145,12 @@ mod tests {
     #[test]
     fn a_reply_cannot_move_the_cursor() {
         assert_eq!(show("a\u{1b}[2Jb", 40), ["ab"]);
+    }
+
+    #[test]
+    fn a_link_never_hides_where_it_goes() {
+        let line = "[good.com](https://evil.com/good.com)";
+        assert!(show(line, 80)[0].contains("https://evil.com"));
+        assert_eq!(show("[a.rs](src/a.rs)", 80).len(), 1);
     }
 }

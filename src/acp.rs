@@ -499,6 +499,12 @@ impl Agent {
         if !view.spoke && !outcome.text.is_empty() {
             self.update(session, chunk("agent_message_chunk", &outcome.text));
         }
+        if !outcome.changed.is_empty() {
+            let names = outcome.changed.iter();
+            let names = names.map(|path| engine.workspace.relative(path).display().to_string());
+            let line = format!("\n\nChanged: {}", names.collect::<Vec<_>>().join(", "));
+            self.update(session, chunk("agent_message_chunk", &plain(&line)));
+        }
         let (reason, note) = match outcome.stop {
             Stop::Done => ("end_turn", None),
             Stop::Cancelled => ("cancelled", None),

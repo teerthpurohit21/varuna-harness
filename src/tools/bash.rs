@@ -51,10 +51,22 @@ impl Capture {
 
 async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Vec<u8>>) {
     let mut buffer = [0u8; 8192];
+    let mut held = Vec::new();
     while let Ok(n @ 1..) = from.read(&mut buffer).await {
-        if to.send(buffer[..n].to_vec()).await.is_err() {
-            break;
+        held.extend_from_slice(&buffer[..n]);
+        // A character that is only half here waits for its other half.
+        let whole = match std::str::from_utf8(&held) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => held.len(),
+        };
+        let rest = held.split_off(whole);
+        let chunk = std::mem::replace(&mut held, rest);
+        if !chunk.is_empty() && to.send(chunk).await.is_err() {
+            return;
         }
+    }
+    if !held.is_empty() {
+        let _ = to.send(held).await;
     }
 }
 
@@ -342,5 +354,22 @@ mod tests {
             }
             chunk.split_whitespace().for_each(assert_dead);
         }
+    }
+
+    #[tokio::test]
+    async fn a_character_split_between_two_reads_stays_whole() {
+        let (mut write, read) = tokio::io::duplex(64);
+        let (to, mut chunks) = mpsc::channel(4);
+        let pump = tokio::spawn(pump(read, to));
+        let text = "é".as_bytes();
+        for part in [&text[..1], &text[1..], b"\xff"] {
+            tokio::io::AsyncWriteExt::write_all(&mut write, part)
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(write);
+        pump.await.unwrap();
+        assert!(chunks.recv().await.unwrap().starts_with(text));
     }
 }

@@ -3,22 +3,20 @@
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use super::chat::{Chat, Did};
-use super::commands::{self, first_words, short};
+use super::chat::{Chat, Did, or_cancelled};
+use super::commands::{self, first_words, short, signed_in};
 use super::menu::{Item, Menu};
-use super::ui::{Format, plain};
-use super::view::clock;
-use super::{Context, choose, logo, text};
+use super::ui::{Format, plain, visible, yes_or_no};
+use super::{Context, OUTDATED, choose, logo, text};
 use crate::config::{self, Mode};
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, TurnOutcome, plan};
+use crate::engine::{Engine, Stop, TurnOutcome, installed, plan};
 use crate::permissions::trust;
 use crate::session::Event;
-use crate::vcs::git;
+use crate::vcs::{forge::untrusted, git};
 use crate::verify::Status;
 use crate::{BackendErrorKind, Error, Result, backends, extend, swarm};
 
@@ -44,8 +42,7 @@ const HELP: &[(&str, &str)] = &[
     ("/help", "this list, and the keys"),
     ("/exit", "leave, like ctrl-d"),
 ];
-const KEYS: &str = "\
-  @claude <task> @codex <task>   several agents at once; also @claude:opus:high
+const KEYS: &str = "  @claude <task> @codex <task>   several agents at once; also @claude:opus:high
   a message without a name goes to the model under the box
 
   shift-tab   asks first, edits freely, or plan only
@@ -78,13 +75,16 @@ fn need_terminal(instead: &str) -> Result<()> {
 pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
     need_terminal("`varuna auth add <provider>`")?;
     let mut chat = Chat::open(&cx.workspace)?;
-    let Some(source) = choose::login(&mut chat, way).await? else {
+    let Some(source) = choose::login(&mut chat, &cx.config, way).await? else {
         return Ok(ExitCode::SUCCESS);
     };
     let now = cx.config.model.clone().unwrap_or_default();
     if let Some(name) = choose::model(&mut chat, &cx, &now, Some(&source)).await? {
         config::remember_model(&name)?;
-        chat.say(&format!("  varuna now uses {name}"));
+        chat.say(&match set_elsewhere(&cx) {
+            Some(line) => chat.paint.yellow(&line),
+            None => format!("  varuna now uses {name}"),
+        });
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -110,7 +110,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     let root = session.cx.workspace.root().to_path_buf();
     let mut files = Some(tokio::task::spawn_blocking(move || files(&root)));
 
-    loop {
+    while !chat.leaving {
         chat.status = status(&session.engine);
         let message = match chat.waiting() {
             Some(message) => message,
@@ -137,14 +137,17 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         }
         // A failed command or turn is shown and the session goes on.
         if let Err(error) = session.step(&mut chat, &message).await {
-            session.trouble(&mut chat, &error);
-        }
-        if chat.leaving {
-            break;
+            session.trouble(&mut chat, &message, &error);
         }
     }
-    let id = session.engine.session.id();
-    chat.say(&chat.paint.dim(&format!("\nvaruna --resume {id}")));
+    let said = |e: &Event| e.kind == "user_message";
+    if session.engine.session.events().iter().any(said) {
+        let id = session.engine.session.id();
+        let there = session.cx.global.dir.as_ref();
+        let there = there.map(|dir| format!("-C '{}' ", dir.display()));
+        let line = format!("\nvaruna {}--resume {id}", there.unwrap_or_default());
+        chat.say(&chat.paint.dim(&plain(&line)));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -158,49 +161,36 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
     let resumed = cx.global.resume.is_some();
     let light = |time| (!resumed).then(|| logo::moving(time, size, &facts))?;
     let mut engine = if cx.trusted {
-        let work = cx.engine(live.clone(), chat.approver());
+        let work = or_cancelled(&cancel, cx.engine(live.clone(), chat.approver()));
         Some(chat.play(&cancel, work, light).await)
     } else {
         chat.play(&cancel, async {}, light).await;
         None
     };
     if cancel.is_cancelled() {
+        chat.say("  stopped before it was ready");
         return Ok(None);
     }
     let agents = agents.await.unwrap_or_default();
-    if let Some(at) = facts.iter().position(|fact| fact.contains("agents")) {
-        facts[at] = agents_fact(chat, &agents);
+    if !agents.is_empty() {
+        facts[1] = agents_fact(chat, &agents);
     }
     let card = logo::opening(logo::Colours::detect(), size, &facts, 1.0);
     chat.say(&card.join("\n"));
-    if engine.is_none() {
-        let root = home(cx.workspace.root());
-        let title = format!(
-            "Trust {root}? Claude, Codex and Antigravity only work in a folder you trust, and the folder's own hooks and MCP servers will run too."
-        );
-        let Some(answer) = chat
-            .ask(
-                &title,
-                "y yes   n no, only API and local models work here",
-                false,
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-        if matches!(answer.as_str(), "y" | "Y" | "yes") {
-            trust::set_trusted(&cx.workspace, true)?;
-            *cx = Context::load(cx.global.clone())?;
-        }
+    if engine.is_none() && !ask_trust(chat, cx).await? {
+        return Ok(None);
     }
     loop {
         let result = match engine.take() {
             Some(result) => result,
             None => {
                 let work = cx.engine(live.clone(), chat.approver());
-                chat.during(&CancellationToken::new(), work).await
+                chat.wait(work).await
             }
         };
+        if chat.leaving {
+            return Ok(None);
+        }
         match result {
             Ok(mut engine) => {
                 if !settle(chat, cx, &mut engine, &agents).await? {
@@ -214,7 +204,7 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
             // Nothing can run yet: no key, no agent, no local model.
             Err(Error::Credential(_)) if cx.config.model.is_none() => {
                 chat.say("\nVaruna needs a model or an agent. Pick a way in, or start Ollama and come back.");
-                match choose::login(chat, None).await {
+                match choose::login(chat, &cx.config, None).await {
                     Ok(Some(_)) => {}
                     Ok(None) => return Ok(None),
                     Err(error) => chat.say(&chat.paint.red(&plain(&error.to_string()))),
@@ -222,6 +212,34 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Ask whether this folder may run its own things. `false` when the user leaves instead.
+async fn ask_trust(chat: &mut Chat, cx: &mut Context) -> Result<bool> {
+    let root = visible(&home(cx.workspace.root()));
+    let again = match trust::is_outdated(&cx.workspace) {
+        true => format!("{OUTDATED}. Look at them first. "),
+        false => String::new(),
+    };
+    let title = format!(
+        "{again}Trust {root}? Claude, Codex and Antigravity only work in a folder you trust. The folder's own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent."
+    );
+    let choices = "y yes   n no, only API and local models work here   esc leaves";
+    loop {
+        let Some(answer) = chat.ask(&title, choices, false).await else {
+            return Ok(false);
+        };
+        let Some(yes) = yes_or_no(&answer) else {
+            continue;
+        };
+        let told = if yes { "trusted" } else { "not trusted" };
+        chat.say(&chat.paint.dim(&format!("  this folder is {told}")));
+        if yes {
+            trust::set_trusted(&cx.workspace, true)?;
+            *cx = Context::load(cx.global.clone())?;
+        }
+        return Ok(true);
     }
 }
 
@@ -237,19 +255,33 @@ async fn settle(
         return Ok(true);
     };
     let id = name.split(':').next().unwrap_or(name).to_owned();
+    let now = name.clone();
+    if !cx.trusted {
+        let line = format!("\n{} only works in a folder you trust.", plain(&id));
+        chat.say(&chat.paint.yellow(&line));
+        if let Some(name) = choose::model(chat, cx, &now, None).await? {
+            engine.router.set_main(Target::parse(&name)?);
+        }
+        return Ok(!chat.leaving);
+    }
     if agents.iter().any(|(other, ready)| *other == id && *ready) {
         return Ok(true);
     }
     let ready = agents.iter().find(|(_, ready)| *ready);
     if let (Some((other, _)), None) = (ready, &cx.config.model) {
-        engine.router.set_main(Target::Agent(other.clone()));
+        let level = backends::effort::split(&now).1;
+        let other = backends::effort::set(other, level);
+        engine.router.set_main(Target::Agent(other));
         return Ok(true);
     }
-    let line = format!("\n{} is not signed in. Pick a way in:", plain(&id));
+    let how = match agents.iter().any(|(known, _)| *known == id) {
+        true => "signed in",
+        false => "installed",
+    };
+    let line = format!("\n{} is not {how}. Pick a way in:", plain(&id));
     chat.say(&chat.paint.yellow(&line));
-    match choose::login(chat, None).await {
+    match choose::login(chat, &cx.config, None).await {
         Ok(Some(source)) if source != id => {
-            let now = engine.router.main().label().to_owned();
             if let Some(name) = choose::model(chat, cx, &now, Some(&source)).await? {
                 engine.router.set_main(Target::parse(&name)?);
                 config::remember_model(&name)?;
@@ -259,17 +291,6 @@ async fn settle(
         Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
     }
     Ok(!chat.leaving)
-}
-
-/// The installed agents, and whether each says it is signed in. A slow answer counts as yes.
-async fn signed_in() -> Vec<(String, bool)> {
-    const LIMIT: Duration = Duration::from_millis(1500);
-    let found = backends::agents().into_iter().filter(|a| a.available());
-    let asked = found.map(|a| async move {
-        let ready = tokio::time::timeout(LIMIT, backends::agent::signed_in(a.id())).await;
-        (a.id().to_owned(), ready.unwrap_or(true))
-    });
-    futures::future::join_all(asked).await
 }
 
 fn agents_fact(chat: &Chat, agents: &[(String, bool)]) -> String {
@@ -297,7 +318,7 @@ async fn facts(chat: &Chat, cx: &Context) -> Vec<String> {
     facts.push(String::new());
     facts.push(dim("@claude fix X @codex test Y"));
     facts.push(dim("  gives work to several at once"));
-    facts.push(dim("/ lists every command"));
+    facts.push(dim("/ lists the commands"));
     facts
 }
 
@@ -329,7 +350,8 @@ fn last_exchange(events: &[Event]) -> (Option<String>, Option<String>) {
 impl Session {
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
         let Some(command) = line.strip_prefix('/') else {
-            return self.talk(chat, line).await;
+            self.talk(chat, line, Order::Typed(line)).await?;
+            return Ok(());
         };
         let (name, rest) = command
             .split_once(char::is_whitespace)
@@ -356,7 +378,7 @@ impl Session {
                 let now = self.engine.router.main().label().to_owned();
                 let picked = match rest {
                     "" => choose::effort(chat, &self.cx, &now).await?,
-                    level => Some(self.effort(&now, level).await?),
+                    level => Some(self.effort(chat, &now, level).await?),
                 };
                 if let Some(name) = picked {
                     self.switch(chat, &name).await?;
@@ -364,7 +386,7 @@ impl Session {
             }
             "login" => {
                 let way = (!rest.is_empty()).then_some(rest);
-                if let Some(source) = choose::login(chat, way).await? {
+                if let Some(source) = choose::login(chat, &self.cx.config, way).await? {
                     let now = self.engine.router.main().label().to_owned();
                     let picked = choose::model(chat, &self.cx, &now, Some(&source)).await?;
                     if let Some(name) = picked {
@@ -428,7 +450,11 @@ impl Session {
                 });
             }
             "todos" => {
-                for todo in self.engine.todos() {
+                let todos = self.engine.todos();
+                if todos.is_empty() {
+                    chat.say("  there is no list now");
+                }
+                for todo in todos {
                     chat.say(&format!("  [{}] {}", todo.status, plain(&todo.text)));
                 }
             }
@@ -448,7 +474,7 @@ impl Session {
             }
             _ => {
                 let prompt = self.expand(name, rest)?;
-                return self.talk(chat, &prompt).await;
+                self.talk(chat, line, Order::Written(&prompt)).await?;
             }
         }
         Ok(())
@@ -472,71 +498,81 @@ impl Session {
         ))
     }
 
-    async fn talk(&mut self, chat: &mut Chat, input: &str) -> Result<()> {
+    /// One turn. When it cannot even begin, `line` is held, so it must be what the user would type to
+    /// get the same again. `false` then.
+    async fn talk(&mut self, chat: &mut Chat, line: &str, order: Order<'_>) -> Result<bool> {
         let cancel = CancellationToken::new();
-        let started = Instant::now();
-        let outcome = chat.during(&cancel, self.engine.turn(input, &cancel)).await;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(Error::Cancelled) => {
-                chat.say(
-                    &chat
-                        .paint
-                        .yellow(&format!("  stopped after {}", clock(started.elapsed()))),
-                );
-                return Ok(());
-            }
-            Err(error) => {
-                chat.give_back(input);
-                // The engine has already shown it as an event.
-                if let Some(hint) = sign_in_hint(&error) {
-                    chat.say(&chat.paint.yellow(hint));
-                }
-                return Ok(());
+        let outcome = match order {
+            Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
+            Order::Written(text) => {
+                chat.during(&cancel, self.engine.follow(text, &cancel))
+                    .await
             }
         };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                chat.give_back(line);
+                // The engine has already shown it as an event.
+                if let Some(hint) = way_out(&error) {
+                    chat.say(&chat.paint.yellow(hint));
+                }
+                return Ok(false);
+            }
+        };
+        if outcome.stop != Stop::Done {
+            chat.hold();
+        }
         if !chat.view.spoke() {
             let shown = chat.view.reply(&outcome.text);
             chat.say(&shown);
         }
-        if self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending {
+        let planning = self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending;
+        let planned = outcome.stop == Stop::Done && !outcome.text.trim().is_empty();
+        if planning && planned {
             self.last_plan = Some(outcome.text.clone());
+            chat.hint("/approve carries out this plan");
         }
         if let Some(line) = ending(chat, &self.cx, &outcome) {
             chat.say(&line);
         }
-        if self.engine.policy.mode == Mode::Plan {
-            chat.hint("/approve carries out this plan");
-        }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Also for the line under the box, which else changes only between messages.
+    fn set_mode(&mut self, chat: &mut Chat, mode: Mode) {
+        self.engine.set_mode(mode);
+        chat.status = status(&self.engine);
     }
 
     async fn plan(&mut self, chat: &mut Chat, task: &str) -> Result<()> {
         let before = self.engine.policy.mode;
-        self.engine.set_mode(Mode::Plan);
+        self.set_mode(chat, Mode::Plan);
         let mut task = task.to_owned();
-        self.last_plan = None;
         let agreed = loop {
-            let talked = self.talk(chat, &task).await;
+            let earlier = self.last_plan.take();
+            let line = format!("/plan {task}");
+            let talked = self.talk(chat, &line, Order::Typed(&task)).await;
             if talked.is_err() || self.last_plan.is_none() || chat.leaving {
-                self.engine.set_mode(before);
-                return talked;
+                self.last_plan = self.last_plan.take().or(earlier);
+                self.set_mode(chat, before);
+                return talked.map(drop);
             }
             let answer = chat.ask(
                 "Carry out this plan?",
                 "y yes   n not now   or type what to change",
                 false,
             );
-            match answer.await.as_deref() {
-                Some("y" | "Y" | "yes") => break true,
-                None | Some("n" | "N" | "no") => break false,
-                Some(change) => {
-                    chat.say(&echo(chat, change));
-                    task = change.into();
-                }
+            let Some(answer) = answer.await else {
+                break false;
+            };
+            if let Some(yes) = yes_or_no(&answer) {
+                break yes;
             }
+            chat.say(&echo(chat, &answer));
+            task = answer;
         };
-        self.engine.set_mode(before);
+        self.set_mode(chat, before);
         if agreed {
             return self.approve(chat).await;
         }
@@ -551,8 +587,14 @@ impl Session {
             .ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
         plan::approve(&self.cx.workspace, &text)?;
         self.engine.policy.plan_pending = false;
+        if self.engine.policy.mode == Mode::Plan {
+            self.set_mode(chat, Mode::Ask);
+        }
         let order = format!("The plan is approved. Carry it out.\n\n{text}");
-        self.talk(chat, &order).await
+        if !self.talk(chat, "/approve", Order::Written(&order)).await? {
+            self.last_plan = Some(text);
+        }
+        Ok(())
     }
 
     async fn swarm(&mut self, chat: &mut Chat, goal: &str) -> Result<()> {
@@ -562,7 +604,10 @@ impl Session {
             ));
         }
         commands::require_trust(&self.cx)?;
-        let planner = commands::swarm_planner()?;
+        let planner = match self.engine.router.main() {
+            Target::Agent(name) => backends::split(name).0.to_owned(),
+            Target::Model(_) => commands::swarm_planner()?,
+        };
         chat.say(
             &chat
                 .paint
@@ -573,8 +618,9 @@ impl Session {
         let work = swarm::plan(goal, &planner, &cx.workspace, live.clone(), cancel.clone());
         let plan = chat.during(&cancel, work).await?;
         chat.say(&commands::plan_text(&plan));
-        let answer = chat.ask("Start these agents?", "y yes   n no", false).await;
-        if !matches!(answer.as_deref(), Some("y" | "Y" | "yes")) {
+        let title = format!("Start these agents?{}", chat.too_tall());
+        let answer = chat.ask(&title, "y yes   n no", false).await;
+        if answer.as_deref().and_then(yes_or_no) != Some(true) {
             return Ok(());
         }
         let cancel = CancellationToken::new();
@@ -586,13 +632,19 @@ impl Session {
 
     async fn review(&mut self, chat: &mut Chat, by: &str) -> Result<()> {
         let by = (!by.is_empty()).then(|| by.to_owned());
-        let used = self.workers();
-        let independent = commands::reviewer(&self.cx, by.clone(), &used).await;
-        let reviewer = match independent {
+        let author = self.engine.router.main().label().to_owned();
+        let in_charge = [author.clone()];
+        let mut used = self.workers();
+        if used.is_empty() {
+            used = in_charge.to_vec();
+        }
+        let independent = chat.wait(commands::reviewer(&self.cx, by.clone(), &used));
+        let reviewer = match independent.await {
             Ok(reviewer) => reviewer,
             // Everyone has worked on it. Still another vendor than the one in charge.
             Err(Error::Config(_)) if by.is_none() => {
-                let reviewer = commands::reviewer(&self.cx, by, &[]).await?;
+                let other = commands::reviewer(&self.cx, by, &in_charge);
+                let reviewer = chat.wait(other).await?;
                 let line = format!(
                     "  every agent worked in this chat, {reviewer} too, so this review is not independent"
                 );
@@ -614,28 +666,32 @@ impl Session {
             chat.say(&shown);
         }
         chat.say(&format!("\n{}", commands::review_notes(&review)));
-        let author = self.engine.router.main().label().to_owned();
         let title = format!("Send this to {author} to fix?");
         let answer = chat
             .ask(&title, "y yes   n no   or say what to fix", false)
             .await;
-        let wish = match answer.as_deref() {
-            None | Some("n" | "N" | "no") => return Ok(()),
-            Some("y" | "Y" | "yes") => String::new(),
-            Some(wish) => format!("\n\nThe user adds: {wish}"),
+        let wish = match answer {
+            None => return Ok(()),
+            Some(answer) => match yes_or_no(&answer) {
+                Some(false) => return Ok(()),
+                Some(true) => String::new(),
+                None => format!("\n\nThe user adds: {answer}"),
+            },
         };
+        // Marked as a report, so it can also be held and sent again without starting whoever it names.
         let order = format!(
-            "Another agent, {reviewer}, reviewed the changes. Confirm each point in the code first; fix the real ones and say which are wrong.\n\n<review>\n{}\n</review>{wish}",
-            review.report
+            "Another agent, {reviewer}, reviewed the changes. Confirm each point in the code first; fix the real ones and say which are wrong.\n\n{}{wish}",
+            untrusted("review", &review.report)
         );
-        self.talk(chat, &order).await
+        self.talk(chat, &order, Order::Written(&order)).await?;
+        Ok(())
     }
 
-    /// Every agent and model that had a turn in this chat.
+    /// Every agent and model that worked in this chat, also for another one.
     fn workers(&self) -> Vec<String> {
         let events = self.engine.session.events().iter();
         let mut names: Vec<String> = events
-            .filter(|e| e.kind == "routing")
+            .filter(|e| matches!(e.kind.as_str(), "routing" | "cost_recorded"))
             .filter_map(|e| e.payload["backend"].as_str())
             .flat_map(|names| names.split(" + ").map(String::from))
             .collect();
@@ -648,7 +704,7 @@ impl Session {
         let id = if id.is_empty() {
             let now = self.engine.session.id().to_owned();
             let mut sessions = self.cx.store().list()?;
-            sessions.retain(|s| s.id != now && !s.unreadable);
+            sessions.retain(|s| s.id != now && !s.unreadable && !s.title.is_empty());
             if sessions.is_empty() {
                 return Err(Error::Other("there is no earlier session here".into()));
             }
@@ -663,6 +719,8 @@ impl Session {
                 Some(at) => sessions.swap_remove(at).id,
                 None => return Ok(()),
             }
+        } else if id == self.engine.session.id() {
+            return Err(Error::Other("that is this chat".into()));
         } else {
             id.to_owned()
         };
@@ -674,19 +732,27 @@ impl Session {
         recall(chat, &self.cx, &self.engine)
     }
 
-    async fn restart(&mut self, chat: &Chat, global: super::Global) -> Result<()> {
+    async fn restart(&mut self, chat: &mut Chat, mut global: super::Global) -> Result<()> {
         let mode = self.engine.policy.mode;
-        let cx = Context::load(global)?;
-        self.engine = cx.engine(chat.live(), chat.approver()).await?;
+        // It was for the start. By now it is part of the model's name, if the user kept it.
+        global.effort = None;
+        let mut cx = Context::load(global)?;
+        // Said no before, or the folder's settings have changed. Leaving the question is no as well.
+        if !cx.trusted {
+            ask_trust(chat, &mut cx).await?;
+        }
+        self.engine = chat.wait(cx.engine(chat.live(), chat.approver())).await?;
         self.engine.set_mode(mode);
+        chat.names.retain(|name| name.note == FILE);
+        chat.names.splice(..0, names(&self.engine, &cx));
         self.cx = cx;
         self.last_plan = None;
         Ok(())
     }
 
-    async fn effort(&self, current: &str, level: &str) -> Result<String> {
+    async fn effort(&self, chat: &mut Chat, current: &str, level: &str) -> Result<String> {
         let (name, _) = backends::effort::split(current);
-        let levels = backends::choices::efforts(name, &self.cx.config).await;
+        let levels = choose::efforts(chat, &self.cx, name).await?;
         if levels.iter().any(|l| l == level) {
             return Ok(backends::effort::set(name, Some(level)));
         }
@@ -699,15 +765,42 @@ impl Session {
     /// Use another model from now on, and next time too.
     async fn switch(&mut self, chat: &mut Chat, name: &str) -> Result<()> {
         let target = Target::parse(name)?;
-        if let Target::Model(spec) = &target {
-            // Fail now, not on the next message.
-            backends::model(spec, &self.cx.config).await?;
+        // Fail now, not on the next message.
+        match &target {
+            Target::Model(spec) => {
+                backends::model(spec, &self.cx.config).await?;
+                self.on_this_computer(spec).await?;
+            }
+            Target::Agent(name) => installed(backends::split(name).0).map(drop)?,
         }
         self.cx.config.model = Some(name.to_owned());
         self.engine.router.set_main(target);
         config::remember_model(name)?;
         chat.hint(&format!("now using {name}"));
+        if let Some(line) = set_elsewhere(&self.cx) {
+            chat.say(&chat.paint.dim(&line));
+        }
         Ok(())
+    }
+
+    /// A name for Ollama can be anything, and is wrong only when it is used.
+    async fn on_this_computer(&self, spec: &str) -> Result<()> {
+        let (name, _) = backends::effort::split(spec);
+        if !name.starts_with("ollama/") {
+            return Ok(());
+        }
+        let known = backends::choices::models("ollama", &self.cx.config).await;
+        if known.iter().any(|choice| choice.name == name) {
+            return Ok(());
+        }
+        let names: Vec<String> = known.into_iter().map(|choice| choice.name).collect();
+        Err(Error::Other(match names.is_empty() {
+            true => "Ollama is not running here, or has no model that can use tools".into(),
+            false => format!(
+                "Ollama has no such model with tools. It has {}",
+                names.join(", ")
+            ),
+        }))
     }
 
     fn next_mode(&mut self) {
@@ -718,16 +811,42 @@ impl Session {
         });
     }
 
-    fn trouble(&self, chat: &mut Chat, error: &Error) {
-        chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string()))));
-        if let Some(hint) = sign_in_hint(error) {
+    fn trouble(&self, chat: &mut Chat, line: &str, error: &Error) {
+        let text = match error {
+            Error::Cancelled => return chat.say(&chat.paint.yellow("  stopped")),
+            // A slip in a command is not a broken settings file.
+            Error::Config(text) | Error::Credential(text) => text.clone(),
+            other => other.to_string(),
+        };
+        chat.say(&chat.paint.red(&format!("  {}", plain(&text))));
+        if let Some(hint) = way_out(error).filter(|_| !line.starts_with("/login")) {
             chat.say(&chat.paint.yellow(hint));
         }
     }
 }
 
-fn sign_in_hint(error: &Error) -> Option<&'static str> {
+/// Text for a turn, and whose words they are.
+enum Order<'a> {
+    /// The user's. A name with `@` starts that agent.
+    Typed(&'a str),
+    /// A skill, a plan or a report. A name in it is only text.
+    Written(&'a str),
+}
+
+/// A setting that decides again at the next start, whatever was picked now.
+fn set_elsewhere(cx: &Context) -> Option<String> {
+    let source = cx.provenance.get("model")?;
+    let picked = ["default", "the model you picked last", "command line"];
+    (!picked.contains(&source.as_str())).then(|| {
+        format!(
+            "  only for now: {source} sets the model for the next start, so change it there too"
+        )
+    })
+}
+
+fn way_out(error: &Error) -> Option<&'static str> {
     let sign_in = match error {
+        Error::Trust(_) => return Some("  /new asks about this folder again"),
         Error::Credential(_) => true,
         Error::Backend { kind, .. } => *kind == BackendErrorKind::Auth,
         _ => false,
@@ -800,7 +919,12 @@ fn status(engine: &Engine) -> Vec<String> {
     let mut facts = vec![mode.to_owned(), main.label().to_owned()];
     let spent = engine.session.total_cost_usd();
     let paid = !spent.trim_matches(['0', '.', '+']).is_empty();
-    let subscription = matches!(main, Target::Agent(_));
+    // Who pays for a model is known from its last reply: one provider can have a plan and a key.
+    let last = engine.session.events().iter().rev();
+    let last = last.filter(|e| e.kind == "cost_recorded" && e.payload["backend"] == main.label());
+    let billing = last.map(|e| e.payload["billing"].as_str().unwrap_or_default());
+    let billing = billing.clone().next().unwrap_or_default();
+    let subscription = matches!(main, Target::Agent(_)) || billing == "subscription";
     let least = if engine.session.unpriced() > 0 && paid {
         "at least "
     } else {
@@ -810,8 +934,9 @@ fn status(engine: &Engine) -> Vec<String> {
         (true, true) => format!("{least}${spent} + subscription"),
         (true, false) => format!("{least}${spent}"),
         (false, true) => "subscription".into(),
-        (false, false) if main.label().starts_with("ollama/") => "free, on this computer".into(),
-        (false, false) => "paid by the token".into(),
+        (false, false) if billing == "local" => "free, on this computer".into(),
+        (false, false) if !billing.is_empty() => "paid by the token".into(),
+        (false, false) => String::new(),
     });
     facts.retain(|fact| !fact.is_empty());
     facts
@@ -848,13 +973,15 @@ fn names(engine: &Engine, cx: &Context) -> Vec<Item> {
     names
 }
 
+const FILE: &str = "file";
+
 fn files(root: &Path) -> Vec<Item> {
     let found = ignore::WalkBuilder::new(root).build().flatten();
     found
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
         .filter_map(|entry| Some(entry.path().strip_prefix(root).ok()?.display().to_string()))
         .take(MAX_FILES)
-        .map(|path| Item::new(format!("@{}", plain(&path)), "file"))
+        .map(|path| Item::new(format!("@{}", plain(&path)), FILE))
         .collect()
 }
 
@@ -895,7 +1022,7 @@ mod tests {
     fn only_a_sign_in_problem_points_at_login() {
         let auth = Error::backend("x", BackendErrorKind::Auth, "no");
         let busy = Error::backend("x", BackendErrorKind::Transport, "no");
-        assert!(sign_in_hint(&auth).is_some());
-        assert!(sign_in_hint(&busy).is_none());
+        assert!(way_out(&auth).is_some());
+        assert!(way_out(&busy).is_none());
     }
 }

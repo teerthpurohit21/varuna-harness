@@ -37,7 +37,7 @@ impl Engine {
         if !self.agent_sessions.contains_key(id) {
             inputs.extend(skill_texts(input));
         }
-        if self.policy.mode == crate::config::Mode::Plan {
+        if self.policy.mode == crate::config::Mode::Plan || self.policy.plan_pending {
             inputs.push(PLAN_ONLY.into());
         }
         self.push_user(input, "user")?;
@@ -129,6 +129,14 @@ impl Engine {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
                 DelegateStatus::Failed | DelegateStatus::TimedOut => {
+                    // What the agent said before is on screen already, so only the reason follows.
+                    let why = match result.status {
+                        DelegateStatus::TimedOut => text.lines().next().unwrap_or_default(),
+                        _ => &text,
+                    };
+                    self.live.send(LiveEvent::Text {
+                        text: format!("\n\n{why}\n"),
+                    });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
                         .await;
@@ -172,7 +180,7 @@ async fn helped(lead: &mut Option<LeadServer>) -> Option<Done> {
     lead.as_mut()?.done.recv().await
 }
 
-pub(super) fn installed(id: &str) -> Result<Arc<dyn AgentBackend>> {
+pub(crate) fn installed(id: &str) -> Result<Arc<dyn AgentBackend>> {
     let agent = backends::agent(id)
         .ok_or_else(|| Error::Config(format!("there is no agent called '{id}'")))?;
     if agent.available() {

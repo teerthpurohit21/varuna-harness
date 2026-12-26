@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -17,13 +18,15 @@ use tokio_util::sync::CancellationToken;
 use super::input::{Input, Typed};
 use super::menu::{Answer, Item, Menu};
 use super::screen::Screen;
-use super::ui::{Asking, Paint, Prompter, Question, approval, chosen, plain, preview, visible};
+use super::ui::{
+    Asking, Paint, Prompter, Question, approval, chosen, plain, preview, visible, yes_or_no,
+};
 use super::view::View;
 use super::{stop_signal, text};
-use crate::Result;
 use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
+use crate::{Error, Result};
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
 /// question on screen, means they have seen it.
@@ -32,6 +35,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 const PICTURE: Duration = Duration::from_millis(20);
 /// Longer than the engine gives its agents to end.
 const LEAVE_LIMIT: Duration = Duration::from_secs(12);
+/// What another program gets to end by itself after the terminal closed.
+const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const LEAVE: &str = "ctrl-c again to leave";
 const STOP_ALL: &str = "esc again stops all the agents";
 const FRAME: Duration = Duration::from_millis(100);
@@ -41,6 +46,8 @@ const LONG: Duration = Duration::from_secs(20);
 const MAX_MENU: usize = 12;
 /// Every built-in command fits.
 const MAX_COMMANDS: usize = 14;
+/// Rows of a permission question itself, below what it is about.
+const QUESTION: usize = 8;
 const MAX_BOX: usize = 8;
 
 type Keys = BoxStream<'static, std::io::Result<Event>>;
@@ -180,16 +187,29 @@ impl Chat {
     /// Put finished lines above the input box.
     pub fn say(&mut self, lines: &str) {
         let columns = self.columns();
-        for line in lines.strip_suffix('\n').unwrap_or(lines).split('\n') {
+        let lines = lines.replace('\t', "    ");
+        for line in lines.strip_suffix('\n').unwrap_or(&lines).split('\n') {
             // Broken between words, except where that would tear an address or a path.
             if text::width(line) > columns && line.split(' ').all(|w| text::width(w) < columns) {
-                let indent = line.len() - line.trim_start().len();
+                let bare = plain(line);
+                let indent = bare.len() - bare.trim_start().len();
                 self.above += &text::wrap(line, columns, indent).join("\n");
             } else {
                 self.above += line;
             }
             self.above.push('\n');
         }
+    }
+
+    /// A warning for a question whose subject, said just before it, does not fit on the screen.
+    pub fn too_tall(&self) -> String {
+        let columns = self.columns().max(1);
+        let rows = |line: &str| text::width(line).div_ceil(columns).max(1);
+        let rows: usize = self.above.lines().map(rows).sum();
+        if rows + QUESTION <= self.rows() {
+            return String::new();
+        }
+        format!(" It is {rows} rows long, scroll up to read all of it.")
     }
 
     /// A question, with its lines broken between words.
@@ -215,6 +235,17 @@ impl Chat {
     pub fn give_back(&mut self, message: &str) {
         self.queue.push_front(message.into());
         self.held = true;
+    }
+
+    /// Whatever is waiting was written for after a finished turn, and this one is not.
+    pub fn hold(&mut self) {
+        self.held = !self.queue.is_empty();
+    }
+
+    /// `during`, for work that may be dropped half way.
+    pub async fn wait<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let cancel = CancellationToken::new();
+        self.during(&cancel, or_cancelled(&cancel, work)).await
     }
 
     /// Show work until it ends. The user can go on typing, answer questions, and stop it.
@@ -297,14 +328,16 @@ impl Chat {
     }
 
     pub async fn picked(&mut self) -> Option<Option<usize>> {
-        match self.next().await {
-            Did::Picked(answer) => Some(answer),
-            Did::Quit | Did::Leave => {
-                self.seat = Seat::Typing;
-                Some(None)
+        // A closed terminal says so only once, and nobody is left to answer.
+        if !self.leaving {
+            match self.next().await {
+                Did::Picked(answer) => return Some(answer),
+                Did::Leave => {}
+                _ => return None,
             }
-            _ => None,
         }
+        self.seat = Seat::Typing;
+        Some(None)
     }
 
     /// Ask the user something. `None` when they went back. `hidden` is for keys and passwords.
@@ -319,16 +352,13 @@ impl Chat {
             ready: hidden,
             to: To::Caller,
         }));
-        loop {
-            match self.next().await {
-                Did::Entered(answer) => return answer,
-                Did::Quit | Did::Leave => {
-                    self.seat = Seat::Typing;
-                    return None;
-                }
-                _ => {}
+        while !self.leaving {
+            if let Did::Entered(answer) = self.next().await {
+                return answer;
             }
         }
+        self.seat = Seat::Typing;
+        None
     }
 
     /// Give the terminal to another program and take it back afterwards.
@@ -340,24 +370,25 @@ impl Chat {
         self.screen.resume()?;
         self.keys = Some(EventStream::new().boxed());
         self.resized();
-        Ok(result)
+        result
     }
 
     /// Wait for a program that has the terminal, and gets its signals too.
-    async fn beside<T>(&mut self, work: impl Future<Output = T>) -> T {
+    async fn beside<T>(&mut self, work: impl Future<Output = T>) -> Result<T> {
         tokio::pin!(work);
-        let mut closed = false;
+        let mut limit = None;
         let result = loop {
             tokio::select! {
-                result = &mut work => break result,
+                result = &mut work => break Ok(result),
+                () = at(limit) => break Err(Error::Cancelled),
                 // Ctrl-C is meant for the other program, a closed terminal for both.
-                interrupt = &mut self.stop, if !closed => {
-                    closed = !interrupt;
+                interrupt = &mut self.stop, if limit.is_none() => {
+                    limit = (!interrupt).then(|| Instant::now() + GUEST_LIMIT);
                     self.stop = Box::pin(stop_signal());
                 }
             }
         };
-        self.stop = if closed {
+        self.stop = if limit.is_some() {
             Box::pin(std::future::ready(false))
         } else {
             Box::pin(stop_signal())
@@ -384,6 +415,11 @@ impl Chat {
                     if let Some(Did::Sent(message)) = self.terminal(event) {
                         self.queue.push_back(message);
                     }
+                    break;
+                }
+                // Kept for `next`, which stops the work and then leaves.
+                leave = &mut self.stop => {
+                    self.stop = Box::pin(std::future::ready(leave));
                     break;
                 }
                 () = tokio::time::sleep(Duration::from_millis(30)) => {}
@@ -420,6 +456,7 @@ impl Chat {
                 }
                 _ = &mut self.stop => {
                     self.stop = Box::pin(stop_signal());
+                    self.leaving = true;
                     Some(Did::Leave)
                 }
                 () = tokio::time::sleep(FRAME), if self.busy || self.hint.is_some() => None,
@@ -465,14 +502,16 @@ impl Chat {
                         _ => paint.dim(line),
                     });
                 }
+                // The rule holds the command alone.
+                let anywhere = match question.call.arguments["cwd"] {
+                    Value::String(_) => ", in any folder",
+                    _ => "",
+                };
                 let choices = format!(
-                    "y once   a from now on in this chat: {}   n no   or type why not",
+                    "y once   a from now on in this chat: {}{anywhere}   n no   or type why not",
                     self.short(&question.rule)
                 );
-                let title = match preview.lines().count() {
-                    0..=10 => "Allow this?".into(),
-                    lines => format!("Allow this? {lines} lines, all shown above"),
-                };
+                let title = format!("Allow this?{}", self.too_tall());
                 (title, choices, To::Approver(question))
             }
             Asking::Open {
@@ -513,10 +552,22 @@ impl Chat {
                 self.key(&key, quiet)
             }
             Event::Paste(text) => {
+                let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed();
                 match &mut self.seat {
-                    Seat::Typing => self.input.paste(&text),
-                    Seat::Asked(asked) => asked.input.paste(&text),
+                    Seat::Asked(asked) => {
+                        let seen = asked.settled(quiet);
+                        let input = if seen {
+                            &mut asked.input
+                        } else {
+                            &mut self.input
+                        };
+                        input.paste(&text);
+                    }
                     Seat::Picking(..) => {}
+                    Seat::Typing => {
+                        self.input.paste(&text);
+                        self.suggest();
+                    }
                 }
                 None
             }
@@ -578,9 +629,7 @@ impl Chat {
     fn answering(&mut self, mut asked: Box<Asked>, key: &KeyEvent, quiet: Duration) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let stop = control && matches!(key.code, KeyCode::Char('c' | 'd'));
-        let seen = asked.since.is_some_and(|since| since.elapsed() >= SETTLE);
-        asked.ready |= seen && quiet >= SETTLE;
-        if !asked.ready && !stop {
+        if !asked.settled(quiet) && !stop {
             // A hasty "y" with no message begun is not the start of one.
             let writing = !self.input.text().is_empty();
             if writing && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
@@ -608,6 +657,8 @@ impl Chat {
             To::Approver(question) => self.reply(question, &line),
             To::Model(options, answer) => {
                 if let Some(reply) = chosen(&line, &options) {
+                    let shown = format!("  {} {}", self.paint.accent("›"), plain(&reply));
+                    self.say(&shown);
                     let _ = answer.send(reply);
                 }
             }
@@ -625,19 +676,21 @@ impl Chat {
             Approval::Session(rule) => {
                 paint.green(&format!("allowed in this chat: {}", self.short(rule)))
             }
-            Approval::Deny(_) if line.len() > 1 => {
+            Approval::Deny(_) if yes_or_no(line).is_none() => {
                 paint.yellow(&format!("not allowed: {}", plain(line)))
             }
             Approval::Deny(_) => paint.yellow("not allowed"),
         };
         self.say(&format!("  {told}"));
+        self.view.allowed(&question.call.id, Instant::now());
         let _ = question.answer.send(approval);
     }
 
-    /// A rule for one long command only repeats what is already on screen.
+    /// A rule for one long command only repeats what is already on screen. Any other rule allows more
+    /// than what is on screen, so it is spelled out.
     fn short(&self, rule: &str) -> String {
         let rule = visible(rule);
-        let exact = !rule.ends_with("*)") || rule.ends_with("\\*)");
+        let exact = rule.starts_with("bash(") && (!rule.ends_with("*)") || rule.ends_with("\\*)"));
         if exact && (rule.contains('\n') || text::width(&rule) > self.columns()) {
             return "exactly this".into();
         }
@@ -670,6 +723,7 @@ impl Chat {
             KeyCode::Char('c') if control => {
                 if !self.input.text().is_empty() {
                     self.input.set("");
+                    self.popup = None;
                 } else if self.told(LEAVE) {
                     return Some(Did::Leave);
                 } else {
@@ -701,7 +755,10 @@ impl Chat {
             _ => {}
         }
         let typed = self.input.key(key);
-        self.suggest();
+        // The arrows go through earlier messages, and a list would take them over.
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.suggest();
+        }
         match typed {
             Typed::Send(message) => Some(Did::Sent(message)),
             _ => None,
@@ -744,14 +801,7 @@ impl Chat {
         self.unwanted.clear();
         let lower = word.to_lowercase();
         let fits = |item: &&Item| item.label.to_lowercase().starts_with(&lower);
-        // The built-in commands come first, and there can be hundreds of skills after them.
-        let most = if word == "/" {
-            MAX_COMMANDS
-        } else {
-            usize::MAX
-        };
-        let names = self.names.iter().filter(fits);
-        let items: Vec<Item> = names.take(most).cloned().collect();
+        let items: Vec<Item> = self.names.iter().filter(fits).cloned().collect();
         self.popup = (!items.is_empty()).then(|| Menu::new(items, 0));
     }
 
@@ -783,7 +833,8 @@ impl Chat {
 
     fn picture(&self) -> (Vec<String>, Option<(usize, usize)>) {
         let paint = self.paint;
-        let columns = self.columns();
+        // The screen keeps the last column free.
+        let columns = self.columns().saturating_sub(1);
         // Nothing goes on while the user is being asked.
         let mut lines = match self.seat {
             Seat::Asked(_) => Vec::new(),
@@ -894,10 +945,29 @@ impl Chat {
     }
 }
 
+impl Asked {
+    /// Whether the user has seen it: a pause this long came after it was on screen.
+    fn settled(&mut self, quiet: Duration) -> bool {
+        let seen = self.since.is_some_and(|since| since.elapsed() >= SETTLE);
+        self.ready |= seen && quiet >= SETTLE;
+        self.ready
+    }
+}
+
 impl Drop for Chat {
     fn drop(&mut self) {
         let above = std::mem::take(&mut self.above);
         self.screen.draw(&above, &[], None);
+    }
+}
+
+pub async fn or_cancelled<T>(
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        result = work => result,
+        () = cancel.cancelled() => Err(Error::Cancelled),
     }
 }
 

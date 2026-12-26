@@ -19,6 +19,8 @@ const MAX_FAILURE: usize = 10;
 const MAX_OPEN: usize = 8;
 /// Lines of one command shown while it runs, with details on. A flood would bury everything else.
 const MAX_OUTPUT: usize = 2_000;
+/// Output without line breaks is shown in pieces of this size.
+const MAX_LINE: usize = 16 << 10;
 const STARTING: &str = "starting";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -63,12 +65,15 @@ struct Track {
     doing: String,
     since: Option<Instant>,
     done: Option<Duration>,
+    failed: bool,
 }
 
 struct Running {
     call: ToolCall,
     since: Instant,
     last: String,
+    /// The line of output that is still being written.
+    open: String,
     /// Lines of output already in the scrollback.
     shown: usize,
 }
@@ -183,6 +188,15 @@ impl View {
         lines.collect()
     }
 
+    /// The user has allowed this call, and only now does it start.
+    pub fn allowed(&mut self, call_id: &str, now: Instant) {
+        let tracks = self.team.iter_mut().map(|(_, track)| track);
+        let calls = tracks.chain([&mut self.lead]).flat_map(|t| &mut t.running);
+        calls
+            .filter(|running| running.call.id == call_id)
+            .for_each(|running| running.since = now);
+    }
+
     /// A finished reply that did not arrive piece by piece.
     pub fn reply(&mut self, text: &str) -> String {
         let mut out = self.close_work();
@@ -194,7 +208,8 @@ impl View {
 
     /// Close whatever is still open. Returns the last lines of the turn.
     pub fn end(&mut self) -> String {
-        let mut out = self.close_words();
+        let mut out = self.close_thought();
+        out += &self.close_words();
         out += &self.close_work();
         self.started = None;
         self.lead = Track::default();
@@ -207,7 +222,8 @@ impl View {
         let paint = self.paint;
         match event {
             LiveEvent::Text { text } => {
-                let mut out = self.close_work();
+                let mut out = self.close_thought();
+                out += &self.close_work();
                 self.spoke = true;
                 self.lead.doing = "writing".into();
                 self.open += text;
@@ -230,7 +246,7 @@ impl View {
                 self.dim_lines(&lines, usize::MAX)
             }
             LiveEvent::ToolStart { call } => {
-                let out = self.close_words();
+                let out = self.close_thought() + &self.close_words();
                 self.start(None, call, now);
                 out
             }
@@ -239,17 +255,26 @@ impl View {
                 let Some(running) = running.find(|r| r.call.id == *call_id) else {
                     return String::new();
                 };
-                if let Some(line) = chunk.lines().rfind(|l| !l.trim().is_empty()) {
+                running.open += chunk;
+                let end = match running.open.rfind('\n') {
+                    _ if running.open.len() > MAX_LINE => running.open.len(),
+                    end => end.map_or(0, |at| at + 1),
+                };
+                // In one piece: a flood of output is hundreds of megabytes.
+                let rest = running.open.split_off(end);
+                let lines = std::mem::replace(&mut running.open, rest);
+                let mut newest = running.open.lines().rev().chain(lines.lines().rev());
+                if let Some(line) = newest.find(|l| !l.trim().is_empty()) {
                     running.last = plain(line);
                 }
                 if !self.details || running.shown > MAX_OUTPUT {
                     return String::new();
                 }
-                running.shown += chunk.lines().count();
+                running.shown += lines.lines().count();
                 if running.shown > MAX_OUTPUT {
                     return self.dim_lines("the rest of this output is not shown here", 1);
                 }
-                self.dim_lines(chunk, usize::MAX)
+                self.dim_lines(&lines, usize::MAX)
             }
             LiveEvent::ToolEnd { result } => {
                 let running = self.lead.end(&result.call_id);
@@ -300,14 +325,23 @@ impl View {
                 out
             }
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
-            // Every agent has its own line, and the end of a swarm lists what became of each task.
-            LiveEvent::Usage { .. } | LiveEvent::Task { .. } | LiveEvent::TurnEnd => String::new(),
+            // The answer or the table at the end gives the reason.
+            LiveEvent::Task { id, state } => {
+                let fine = ["Merged", "NoChange"].contains(&state.as_str());
+                if let Some((_, track)) = self.team.iter_mut().find(|(name, _)| same(name, id)) {
+                    track.failed = !fine && !state.starts_with("started");
+                }
+                String::new()
+            }
+            LiveEvent::Usage { .. } | LiveEvent::TurnEnd => String::new(),
         }
     }
 
     /// The lines that are still moving: the open paragraph, one line per helper, and what is going on.
     pub fn live(&self, now: Instant) -> Vec<String> {
         let paint = self.paint;
+        // The screen keeps the last column free.
+        let width = self.width.saturating_sub(1);
         let mut lines = Vec::new();
         if !self.open.is_empty() {
             if !self.spaced && self.after == After::Work {
@@ -316,11 +350,11 @@ impl View {
             // A copy, because the line will be read again once it is whole.
             let mut markdown = Markdown::default();
             // Only the end is shown, and working through a whole long line for each picture is slow.
-            let mut from = self.open.len().saturating_sub(MAX_OPEN * self.width * 4);
+            let mut from = self.open.len().saturating_sub(MAX_OPEN * width * 4);
             while !self.open.is_char_boundary(from) {
                 from += 1;
             }
-            let open = markdown.line(&self.open[from..], paint, self.width);
+            let open = markdown.line(&self.open[from..], paint, width);
             let skip = open.len().saturating_sub(MAX_OPEN);
             lines.extend(open.into_iter().skip(skip));
         }
@@ -329,18 +363,17 @@ impl View {
         };
         lines.push(String::new());
         let wide = self.team.iter().map(|(name, _)| text::width(name)).max();
-        let wide = wide.unwrap_or(0).min(self.width / 2);
+        let wide = wide.unwrap_or(0).min(width / 2);
         for (name, track) in &self.team {
             let doing = match track.done {
+                Some(_) if track.failed => "failed".into(),
                 Some(_) => "done".into(),
                 None => self.doing(track),
             };
             let time = track.done.or(track.since.map(|s| now - s));
             let time = clock(time.unwrap_or_default());
             let name = text::pad(name, wide);
-            let room = self
-                .width
-                .saturating_sub(text::width(&name) + time.len() + 6);
+            let room = width.saturating_sub(text::width(&name) + time.len() + 6);
             let doing = text::cut(&doing, room);
             let name = if track.done.is_some() {
                 paint.dim(&name)
@@ -367,9 +400,7 @@ impl View {
         };
         let clock = clock(now - started);
         let hint = "esc to stop";
-        let room = self
-            .width
-            .saturating_sub(clock.len() + hint.len() + 8 + text::width(&extra));
+        let room = width.saturating_sub(clock.len() + hint.len() + 8 + text::width(&extra));
         lines.push(format!(
             "{} {}{}  {}",
             paint.accent(mark),
@@ -377,7 +408,7 @@ impl View {
             paint.dim(&extra),
             paint.dim(&format!("{clock}  {hint}"))
         ));
-        lines.iter().map(|l| text::cut(l, self.width)).collect()
+        lines.iter().map(|l| text::cut(l, width)).collect()
     }
 
     fn doing(&self, track: &Track) -> String {
@@ -411,6 +442,7 @@ impl View {
             call: call.clone(),
             since: now,
             last: String::new(),
+            open: String::new(),
             shown: 0,
         });
     }
@@ -435,7 +467,13 @@ impl View {
                     }
                     return out;
                 }
-                Kind::Run => return self.work(&format!("$ {what}  {}", paint.dim(&time))),
+                Kind::Run => {
+                    let out = self.work(&format!("$ {what}  {}", paint.dim(&time)));
+                    return match self.details {
+                        true => out + &self.unshown(running, &result.content),
+                        false => out,
+                    };
+                }
             }
         }
         let how = match result.outcome {
@@ -448,18 +486,29 @@ impl View {
             Kind::Run | Kind::Change => String::new(),
             _ => format!("{} ", plain(&running.call.name)),
         };
-        let line = format!(
-            "{sign}{name}{what}  {}",
-            paint.red(&format!("{how} {time}"))
-        );
-        let out = self.work(&line);
+        let how = match result.outcome {
+            // It never ran, so the time is only how long the user took to say so.
+            Outcome::Denied => how.into(),
+            _ => format!("{how} {time}"),
+        };
+        let out = self.work(&format!("{sign}{name}{what}  {}", paint.red(&how)));
         if self.details {
-            return out;
+            return out + &self.unshown(running, &result.content);
         }
         if kind != Kind::Run {
             return out + &self.dim_lines(&result.content, 2);
         }
         out + &self.last_lines(&result.content)
+    }
+
+    /// The output that has not been in the scrollback yet. Only Varuna's own commands send theirs while they run.
+    fn unshown(&mut self, running: &Running, output: &str) -> String {
+        let rest = match running.shown {
+            0 => output,
+            1..=MAX_OUTPUT => &running.open,
+            _ => "",
+        };
+        self.dim_lines(rest, usize::MAX)
     }
 
     /// The end of what a command or a test run printed, which is where the reason is.
@@ -469,9 +518,8 @@ impl View {
         if self.details || from == 0 {
             return self.dim_lines(output, usize::MAX);
         }
-        let mut out = self.shorten(output, from);
-        out += &self.dim_lines(&lines[from..].join("\n"), MAX_FAILURE);
-        out
+        let end = self.dim_lines(&lines[from..].join("\n"), MAX_FAILURE);
+        self.shorten(output, from) + &end
     }
 
     fn check(&mut self, evidence: &Evidence) -> String {
@@ -493,6 +541,8 @@ impl View {
                 String::new()
             }
             Status::Passed => {
+                // So a later run with nothing to look at does not say that it is not set up.
+                self.told.insert(name);
                 self.checks.push(paint.green(&format!("✓ {name}")));
                 String::new()
             }
@@ -632,6 +682,11 @@ impl View {
         out
     }
 
+    fn close_thought(&mut self) -> String {
+        let thought = std::mem::take(&mut self.thought);
+        self.dim_lines(&thought, usize::MAX)
+    }
+
     fn close_words(&mut self) -> String {
         let open = std::mem::take(&mut self.open);
         if open.trim().is_empty() {
@@ -656,14 +711,17 @@ impl View {
         self.after = After::Work;
         self.spaced = false;
         let room = self.width.saturating_sub(2);
-        // A web address with a line break in it cannot be clicked or copied.
-        let lines = if line.split(' ').any(|word| text::width(word) > room) {
-            vec![line.to_owned()]
-        } else {
-            text::wrap(line, room, 2)
-        };
-        let lines: String = lines.iter().map(|l| format!("  {l}\n")).collect();
-        format!("{gap}{lines}")
+        let mut out = gap.to_owned();
+        for line in line.lines() {
+            // A web address with a line break in it cannot be clicked or copied.
+            let rows = if line.split(' ').any(|word| text::width(word) > room) {
+                vec![line.to_owned()]
+            } else {
+                text::wrap(line, room, 2)
+            };
+            rows.iter().for_each(|row| out += &format!("  {row}\n"));
+        }
+        out
     }
 
     fn words(&mut self, line: &str) -> String {
@@ -683,13 +741,11 @@ impl View {
     }
 
     fn dim_lines(&mut self, lines: &str, most: usize) -> String {
+        let most = if self.details { usize::MAX } else { most };
         let all: Vec<&str> = lines.lines().filter(|l| !l.trim().is_empty()).collect();
         let mut out = String::new();
         for line in all.iter().take(most) {
-            let line = text::cut(
-                &plain(line).replace('\t', "    "),
-                self.width.saturating_sub(4),
-            );
+            let line = self.fitted(line, lines);
             out += &format!("    {}\n", self.paint.dim(&line));
         }
         if all.len() > most {
@@ -700,6 +756,17 @@ impl View {
             self.spaced = false;
         }
         out
+    }
+
+    /// One line of `whole`, cut at the window's edge unless everything is wanted.
+    fn fitted(&mut self, line: &str, whole: &str) -> String {
+        let line = plain(line).replace('\t', "    ");
+        let room = self.width.saturating_sub(4);
+        if self.details || text::width(&line) <= room {
+            return line;
+        }
+        self.hidden = plain(whole).replace('\t', "    ");
+        text::cut(&line, room)
     }
 
     fn shorten(&mut self, whole: &str, left_out: usize) -> String {
@@ -716,8 +783,7 @@ impl View {
             .collect();
         let mut out = String::new();
         for line in lines.iter().take(most) {
-            let shown = plain(line).replace('\t', "    ");
-            let shown = text::cut(&shown, self.width.saturating_sub(4));
+            let shown = self.fitted(line, diff);
             let shown = match line.as_bytes().first() {
                 Some(b'+') => paint.green(&shown),
                 Some(b'-') => paint.red(&shown),
@@ -766,8 +832,9 @@ impl View {
     }
 }
 
-/// Events name an agent by its branch: `claude:opus` works on `claude-opus`.
+/// Events name an agent by its branch: `claude:opus` works on `claude-opus`, and a long name is cut there.
 fn same(a: &str, b: &str) -> bool {
+    const BRANCH: usize = 36;
     let plain = |c: char| {
         if c.is_ascii_alphanumeric() {
             c.to_ascii_lowercase()
@@ -775,7 +842,8 @@ fn same(a: &str, b: &str) -> bool {
             '-'
         }
     };
-    a.chars().map(plain).eq(b.chars().map(plain))
+    let [a, b] = [a, b].map(|name| name.chars().map(plain).take(BRANCH));
+    a.eq(b)
 }
 
 fn totals(paint: Paint, result: &ToolResult) -> String {

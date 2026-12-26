@@ -215,13 +215,14 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         }
         ("item.completed", "agent_message") => {
             parsed.set_summary(text(item, "text"));
+            // Each message and each thought is whole, and the next one starts a new paragraph.
             live.send(LiveEvent::Text {
-                text: text(item, "text").into(),
+                text: format!("{}\n\n", text(item, "text")),
             });
         }
         ("item.completed", "reasoning") => {
             live.send(LiveEvent::Thinking {
-                text: text(item, "text").into(),
+                text: format!("{}\n", text(item, "text")),
             });
         }
         ("turn.completed", _) => {

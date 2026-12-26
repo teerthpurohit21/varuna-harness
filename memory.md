@@ -1506,3 +1506,41 @@ removed once to see a test fail. No real sign-in or model call has been made.
 - `Error::Credential` from the store's `refresh` hook means "gone for good" and
   drops the refresh token. Anything that may pass must be another error.
 - `auth/chatgpt_test_key.der` signs test tokens only; it opens nothing.
+
+## 2026-12-27 - One live chat
+
+**Did:** The chat has one live area at the bottom (`cli/chat.rs`): input,
+question or list. It replaces rustyline, so the user can type while agents work.
+`cli/view.rs` turns the one event stream into lines, `cli/screen.rs` redraws,
+`cli/choose.rs` holds the model, effort and login menus, `cli/repl.rs` the
+commands. `varuna login` opens the four ways in. New events: `task` and
+`checking`. The flow was compared with oh-my-pi, opencode, the DeepSeek harness
+and pi-harness; no code or text was taken.
+
+**Evidence:** 509 tests, clippy clean, a review by several agents (all of its
+confirmed findings fixed), and tried in real terminals through private tmux servers: turns led by a model and by claude, two agents at once,
+plan, review, undo, small windows, resizing, a crash in a tool, a closed window,
+an endless flood of output. Vendor sign-ins were only tried with stand-ins.
+
+**Gotchas:**
+- `vt100` in the tests does not re-wrap on resize and does not lose the last
+  character of a full row as xterm does. Try terminal changes in a real one.
+- The engine runs in the same task as the screen. Anything in `Chat::next` that
+  never waits starves it, and then Esc does nothing.
+- A question takes an answer only after half a second without a key. Without
+  that, a sentence ending in "y" approved a command nobody had read.
+- Only a panic on the main thread may restore the terminal. The engine catches
+  the others and the chat goes on.
+- `exit` runs no destructors: every hard exit must go through `cli::quit`, or
+  agents keep editing.
+- A borrowed terminal (`Chat::lend`) gets the same Ctrl-C as the program in it.
+- Only the user's own typed line may start agents. Text from a file, plan, skill
+  or review goes through `Engine::follow`, never `Engine::turn`.
+- A closed terminal is reported once. After that `Chat::leaving` answers every
+  question, so a new loop that waits for the user must look at it.
+- A turn that fails takes its message out of the history (`message_dropped`),
+  because the chat holds it to be sent again. `rebuild` must do the same.
+- Whatever handles `ToolOutput` sees hundreds of megabytes a second in the worst
+  case. One `collect` over characters there made Esc take 16 seconds.
+- A permission question must show every argument that changes what is allowed
+  (`cwd`, `replace_all`, all tasks), and spell characters that cannot be seen.

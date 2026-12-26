@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/varuna.png" width="288" alt="A blue water god with a ring of light behind him, in pixels"></p>
+
 # Varuna
 
 One harness for every coding agent and model.
@@ -17,15 +19,14 @@ varuna doctor                            # what is installed, signed in and read
 ```
 
 Nothing else is required if `claude`, `codex` or `agy` is installed and signed
-in. For direct model access, add a key (`varuna auth add deepseek`) or start
-Ollama.
+in. Otherwise `varuna login` shows the four ways in: a Claude account, an
+OpenAI account, an Antigravity account, or an API key. Ollama needs none.
 
 ## Use
 
 ```bash
 cd your-project
-varuna trust               # let agents, hooks and MCP servers run in this folder
-varuna                     # interactive; /help lists the commands
+varuna                     # the chat; it asks once whether you trust the folder
 varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna swarm "add CSV export with tests and docs"
@@ -35,7 +36,9 @@ varuna undo                # put the files back
 
 | You want to | Command |
 |---|---|
-| choose who does the work | `--model claude`, `--model codex`, `--model deepseek/deepseek-v4-pro`, `--model ollama/<name>` |
+| choose who does the work | `--model claude`, `--model codex:low`, `--model deepseek/deepseek-v4-pro`, `--model ollama/<name>` |
+| choose how hard it thinks | `--effort high`, or at the end of the name: `claude:opus:high` |
+| trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
 | stop being asked about each edit | `--mode accept-edits` (commands still ask) |
 | continue yesterday's session | `varuna --resume` |
@@ -49,6 +52,38 @@ varuna undo                # put the files back
 Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
 turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
+
+## The chat
+
+Everything finished is ordinary text you can scroll and copy. Only the few
+lines at the bottom move: what is going on, your box, and one line of facts
+(who answers, how much it asks first, what it costs).
+
+| Key | What it does |
+|---|---|
+| `/` | lists the commands; keep typing to find a skill |
+| `@` | names an agent, a model or a file |
+| Enter | sends; while something runs, the message waits its turn |
+| Up | in an empty box: takes back a waiting message, or an earlier one |
+| Esc | stops (twice when several agents work) |
+| Shift-Tab | asks first, edits freely, or plan only |
+| Ctrl-O | shows thinking and whole outputs |
+| Alt-Enter | starts a new line |
+| Ctrl-D | leaves, and prints how to come back |
+
+`/model` lists what you can use, with the effort of each on the left and right
+arrows; the choice is remembered. `/effort` changes only the effort, and
+`/login` opens the four ways in.
+
+What you will see that other harnesses do not show:
+
+- **Checks after every edit**, by name and result. A check that could not run
+  says so, and is never counted as passed.
+- **`↑ stronger model`**, only after the checks kept failing, with the reason.
+- **Questions in place.** `y` allows it once, `a` allows it from now on in this
+  chat, `n` or a typed reason refuses. A question waits until you have stopped
+  typing, so a half-written message cannot approve anything.
+- **`/review`**, by an agent of a different vendor than the one who wrote it.
 
 ## Several agents in one chat
 
@@ -72,8 +107,8 @@ You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
 started this way cannot start more.
 
-This needs a git repository with at least one commit. The chat waits until all
-of them are done; Ctrl-C stops them.
+This needs a git repository with at least one commit. Pressing Esc twice stops
+them all. What had finished by then stays on a branch, not in your files.
 
 `varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
 leaves the result on a branch.
@@ -89,7 +124,8 @@ what building Varuna taught, `yama` is for tests and `shani` for security.
 ## What it does not protect you from
 
 Permissions stop mistakes, not attacks: there is no sandbox yet. A trusted
-project's agents and hooks run as you. Read what you trust.
+project's agents and hooks run as you, and its settings can say what runs
+without asking and where your API keys are sent. Read what you trust.
 
 ## The question
 
@@ -123,13 +159,18 @@ for on its first line.
 
 ## Accounts
 
-A ChatGPT plan can be used directly: `varuna auth login openai` runs the
-sign-in OpenAI offers to open-source and local apps. Claude and Google
-subscriptions, and ChatGPT's if you prefer, are used through their own
-signed-in command-line tools, which Varuna starts. It never takes their login
-or poses as them. Other model providers are reached with an API key;
-OpenRouter also offers a browser login (`varuna auth login openrouter`).
-Ollama needs no account.
+`varuna login` leads to all of these:
+
+| Account | How it is used |
+|---|---|
+| Claude | through `claude`, which does its own sign-in. Anthropic does not allow other programs to offer it |
+| OpenAI | through `codex`, or directly with the ChatGPT sign-in that OpenAI offers to open-source and local apps |
+| Antigravity | through `agy`, which does its own sign-in |
+| API key | Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter and others, billed by the token |
+
+Varuna never takes the login of a vendor's program or poses as it. OpenRouter
+also offers a browser login (`varuna auth login openrouter`). Ollama needs no
+account.
 
 If `OPENAI_API_KEY` is set, it is used before the ChatGPT login and costs money
 per token. To use the plan first, put this in `varuna.toml`:

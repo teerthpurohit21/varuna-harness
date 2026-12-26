@@ -67,6 +67,12 @@ impl Router {
 
     pub fn set_main(&mut self, target: Target) {
         self.main = target;
+        self.forget();
+    }
+
+    /// Build every model anew on its next use. A built one keeps the key it was built with.
+    pub fn forget(&mut self) {
+        self.built.clear();
     }
 
     /// Register a ready backend under its spec. Tests use this for fakes.

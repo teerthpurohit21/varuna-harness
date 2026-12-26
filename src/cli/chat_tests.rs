@@ -203,7 +203,7 @@ async fn a_long_script_leaves_room_for_the_question() {
     );
     let live = seen(&chat);
     assert!(
-        live.contains("Allow this? 42 lines, all shown above"),
+        live.contains("Allow this? It is 44 rows long, scroll up to read all of it."),
         "{live}"
     );
     assert!(
@@ -236,19 +236,71 @@ async fn a_flood_of_output_does_not_hold_up_the_stop() {
 #[tokio::test]
 async fn ctrl_c_in_a_borrowed_terminal_does_not_leave_the_chat() {
     let (mut chat, _keys) = chat();
+    let guest = || tokio::time::sleep(Duration::from_millis(20));
     chat.stop = Box::pin(std::future::ready(true));
-    chat.beside(tokio::time::sleep(Duration::from_millis(20)))
-        .await;
+    chat.beside(guest()).await.unwrap();
     assert_eq!(catch_up(&mut chat).await, None);
 
     chat.stop = Box::pin(std::future::ready(false));
-    chat.beside(tokio::time::sleep(Duration::from_millis(20)))
-        .await;
-    assert_eq!(
-        catch_up(&mut chat).await,
-        Some(Did::Leave),
-        "a closed terminal does"
-    );
+    chat.beside(guest()).await.unwrap();
+    let left = catch_up(&mut chat).await;
+    assert_eq!(left, Some(Did::Leave), "a closed terminal does");
+}
+
+/// A program that waits for input nobody can type would keep Varuna alive for ever.
+#[tokio::test]
+async fn a_borrowed_terminal_that_closed_is_not_waited_for() {
+    let (mut chat, _keys) = chat();
+    chat.stop = Box::pin(std::future::ready(false));
+    let guest = chat.beside(std::future::pending::<()>());
+    let ended = tokio::time::timeout(GUEST_LIMIT * 3, guest).await;
+    assert!(ended.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn nothing_is_asked_after_the_terminal_closed() {
+    let (mut chat, _keys) = chat();
+    chat.stop = Box::pin(std::future::ready(false));
+    let menu = || Menu::new(vec![Item::new("one", "")], 0);
+    assert_eq!(chat.pick("which?", menu()).await, None);
+    assert!(chat.leaving);
+    // It says so once, and the next question would wait for ever.
+    let rest = async {
+        let picked = chat.pick("which?", menu()).await;
+        (picked, chat.ask("sure?", "", false).await)
+    };
+    let rest = tokio::time::timeout(Duration::from_secs(5), rest).await;
+    assert_eq!(rest.unwrap(), (None, None));
+}
+
+#[tokio::test]
+async fn work_that_may_be_dropped_ends_with_escape() {
+    let (mut chat, keys) = chat();
+    press(&keys, Esc);
+    let slow = std::future::pending::<Result<()>>();
+    let ended = tokio::time::timeout(Duration::from_secs(5), chat.wait(slow)).await;
+    assert!(matches!(ended.unwrap(), Err(Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn text_pasted_before_a_question_was_seen_does_not_answer_it() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    keys.send(Event::Paste("y".into())).unwrap();
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished());
+    assert_eq!(chat.input.text(), "y");
+}
+
+#[tokio::test]
+async fn a_wider_rule_is_spelled_out() {
+    let (chat, _keys) = chat();
+    let long = "x".repeat(200);
+    assert_eq!(chat.short(&format!("bash({long})")), "exactly this");
+    let wide = format!("web({long})");
+    assert_eq!(chat.short(&wide), wide);
 }
 
 #[tokio::test]
@@ -309,13 +361,17 @@ async fn names_complete_and_escape_keeps_the_list_away() {
 }
 
 #[tokio::test]
-async fn a_bare_slash_lists_only_the_built_in_commands() {
+async fn a_bare_slash_shows_a_few_names_and_reaches_all_of_them() {
     let (mut chat, keys) = chat();
     let names = (0..200).map(|n| Item::new(format!("/name-{n}"), ""));
     chat.names = names.collect();
     write(&keys, "/");
     catch_up(&mut chat).await;
-    assert_eq!(chat.popup.as_ref().unwrap().items.len(), MAX_COMMANDS);
+    assert_eq!(seen(&chat).matches("/name-").count(), MAX_COMMANDS);
+    assert!(seen(&chat).contains("186 more, type to search"));
+    press(&keys, Up);
+    catch_up(&mut chat).await;
+    assert!(seen(&chat).contains("/name-199"));
     write(&keys, "name-19");
     catch_up(&mut chat).await;
     assert_eq!(chat.popup.as_ref().unwrap().items.len(), 11);

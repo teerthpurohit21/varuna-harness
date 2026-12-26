@@ -74,6 +74,8 @@ fn data(report: &TeamReport) -> Value {
 #[derive(Clone)]
 pub(super) struct Gate {
     mode: Mode,
+    /// The project wants an approved plan first. An agent may still look, or it could never make one.
+    plan_pending: bool,
     /// The rules alone: allow, deny, or nothing said.
     rules: Policy,
     allowed: Arc<Mutex<HashSet<String>>>,
@@ -102,7 +104,7 @@ impl Gate {
                 _ => {}
             }
         }
-        if self.rules.plan_pending {
+        if self.plan_pending {
             self.live
                 .notice("No plan is approved yet, so agents can only read.");
             return Ok((DelegateAccess::ReadOnly, None));
@@ -388,11 +390,8 @@ impl Engine {
     pub(super) fn gate(&self) -> Gate {
         Gate {
             mode: self.policy.mode,
-            rules: Policy::new(
-                Mode::AcceptEdits,
-                self.policy.rules.clone(),
-                self.policy.plan_pending,
-            ),
+            plan_pending: self.policy.plan_pending,
+            rules: Policy::new(Mode::AcceptEdits, self.policy.rules.clone(), false),
             allowed: Arc::clone(&self.agents_allowed),
             approver: Arc::clone(&self.approver),
             live: self.live.clone(),

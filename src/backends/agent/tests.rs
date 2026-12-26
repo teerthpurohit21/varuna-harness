@@ -86,7 +86,7 @@ fn parses_codex() {
     assert_eq!(parsed.summary, "ok");
     assert_eq!(parsed.session.as_deref(), Some("thread-1"));
     assert!(parsed.error.is_none());
-    assert_eq!(texts(&events), "ok");
+    assert_eq!(texts(&events), "ok\n\n");
     assert_eq!(
         tools(&events),
         (

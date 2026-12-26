@@ -3,11 +3,12 @@
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::ui::{Format, Paint, Ui, plain};
+use super::ui::{Format, Paint, Ui, plain, visible};
 use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl};
 use crate::agents::shani;
 use crate::auth::Secret;
@@ -26,7 +27,7 @@ use crate::{Error, Result, acp, auth, backends, config, eval, mcp, tools};
 const STARTER_CONFIG: &str = "\
 # Varuna project settings. Every line is optional.
 
-# model = \"claude\"                      # an agent: claude, codex, agy
+# model = \"claude:opus:high\"            # an agent (claude, codex, agy); model and effort are optional
 # model = \"openrouter/deepseek/deepseek-v3.2\"  # or provider/model
 mode = \"ask\"                            # plan, ask or accept-edits
 # require_plan = true                    # refuse edits until a plan is approved
@@ -121,16 +122,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         Command::Verify => {
             let ui = Ui::start(cx.global.output_format);
             let (cancel, _guard) = cancel_on_ctrl_c();
-            let evidence = Ladder::new(cx.workspace.clone(), cx.config.verify.clone())
-                .full(&cancel)
-                .await;
-            for item in &evidence {
-                ui.live.send(crate::protocol::LiveEvent::Verify {
-                    evidence: item.clone(),
-                });
-            }
+            let result = verify_now(&cx, &ui.live, &cancel).await;
             ui.settle().await;
-            let result = verdict(&evidence);
             if cx.global.output_format == Format::Text {
                 println!(
                     "{}",
@@ -169,9 +162,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             }
             let store = cx.store();
             let latest = store
-                .list()?
-                .into_iter()
-                .next()
+                .latest()?
                 .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
             let undone =
                 undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
@@ -246,7 +237,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 plain(&issue.body)
             );
         }
-        Command::Auth(command) => auth_command(command).await?,
+        Command::Auth(command) => auth_command(command, &cx.config).await?,
         Command::Models => {
             let usable = backends::model::usable(&cx.config).await;
             if usable.is_empty() {
@@ -309,11 +300,11 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             trust::set_trusted(&cx.workspace, !revoke)?;
             println!(
                 "{} is {}.",
-                root.display(),
+                visible(&root.display().to_string()),
                 if revoke {
                     "no longer trusted"
                 } else {
-                    "trusted: its hooks, MCP servers and agents may run"
+                    "trusted: agents may work there, and its own hooks, MCP servers and settings take effect. Settings can say what runs without asking and where your API keys are sent"
                 }
             );
         }
@@ -496,7 +487,7 @@ pub(super) fn require_trust(cx: &Context) -> Result<()> {
     if cx.trusted {
         return Ok(());
     }
-    Err(Error::Trust("agents load this project's own hooks and MCP servers. Run `varuna trust` first if you trust it".into()))
+    Err(Error::Trust("agents load this project's own hooks, MCP servers and settings. Run `varuna trust` first if you trust it".into()))
 }
 
 async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<swarm::Plan> {
@@ -506,7 +497,7 @@ async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<s
         Some(id) => id.to_string(),
         None => swarm_planner()?,
     };
-    println!("{planner} is splitting the goal into tasks...");
+    eprintln!("{planner} is splitting the goal into tasks...");
     let (cancel, guard) = cancel_on_ctrl_c();
     let plan = swarm::plan(goal, &planner, &cx.workspace, LiveSink::null(), cancel).await;
     guard.abort();
@@ -571,7 +562,7 @@ pub(super) fn plan_text(plan: &swarm::Plan) -> String {
         );
         // Shown before the user agrees: Varuna runs this command itself.
         if let Some(verify) = &task.verify {
-            out += &format!("  {:<18} then runs: {}\n", "", plain(&verify.to_string()));
+            out += &format!("  {:<18} then runs: {}\n", "", visible(&verify.to_string()));
         }
     }
     out
@@ -667,7 +658,7 @@ fn swarm_ending(report: &SwarmReport) -> String {
 
 async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
     let reviewer = reviewer(cx, by, &[]).await?;
-    println!("Checking, then {reviewer} reviews...");
+    eprintln!("Checking, then {reviewer} reviews...");
     let ui = Ui::start(cx.global.output_format);
     let (cancel, guard) = cancel_on_ctrl_c();
     let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
@@ -697,8 +688,14 @@ pub(super) async fn reviewer(cx: &Context, by: Option<String>, used: &[String]) 
     for name in used {
         authors.extend(family(cx, name).await);
     }
+    let ready: Vec<String> = signed_in()
+        .await
+        .into_iter()
+        .filter(|(_, ready)| *ready)
+        .map(|(id, _)| id)
+        .collect();
     if !authors.is_empty() {
-        return review::pick_reviewer(&authors);
+        return review::pick_reviewer(&authors, &ready);
     }
     let author = match cx.config.model.as_deref().map(Target::parse) {
         Some(Ok(target)) => family(cx, target.label()).await,
@@ -708,7 +705,18 @@ pub(super) async fn reviewer(cx: &Context, by: Option<String>, used: &[String]) 
             .find(|a| a.available())
             .map(|a| a.family().to_string()),
     };
-    review::pick_reviewer(&[author.unwrap_or_default()])
+    review::pick_reviewer(&[author.unwrap_or_default()], &ready)
+}
+
+/// The installed agents, and whether each says it is signed in. A slow answer counts as yes.
+pub(super) async fn signed_in() -> Vec<(String, bool)> {
+    const LIMIT: Duration = Duration::from_millis(1500);
+    let found = backends::agents().into_iter().filter(|a| a.available());
+    let asked = found.map(|a| async move {
+        let ready = tokio::time::timeout(LIMIT, backends::agent::signed_in(a.id())).await;
+        (a.id().to_owned(), ready.unwrap_or(true))
+    });
+    futures::future::join_all(asked).await
 }
 
 /// Which vendor's models stand behind this name.
@@ -762,10 +770,15 @@ pub(super) fn review_notes(review: &review::Review) -> String {
         ));
     }
     if lines.is_empty() {
-        lines.push(
-            "  every check this change calls for passed, and the security patterns found nothing"
-                .into(),
-        );
+        let line = match review.quality.verdict {
+            Status::Passed => {
+                "  every check this change calls for passed, and the security patterns found nothing"
+            }
+            _ => {
+                "  no check here is meant for these files, so nothing is proved; the security patterns found nothing"
+            }
+        };
+        lines.push(line.into());
     }
     plain(&format!("Varuna's own checks:\n{}", lines.join("\n")))
 }
@@ -790,7 +803,7 @@ fn print_sessions(cx: &Context) -> Result<()> {
     Ok(())
 }
 
-async fn auth_command(command: AuthCommand) -> Result<()> {
+async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<()> {
     match command {
         AuthCommand::List => {
             let all = auth::list()?;
@@ -826,7 +839,7 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
         }
         AuthCommand::Test { provider } => {
             for credential in auth::resolve(&provider, None).await? {
-                match auth::probe(&credential).await {
+                match probe(&credential, config).await {
                     Ok(()) => println!("{}: works", credential.summary.id),
                     Err(error) => println!("{}: {error}", credential.summary.id),
                 }
@@ -841,6 +854,15 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Try a key where it will be used: at the provider, or at the address the config gives for it.
+pub(super) async fn probe(credential: &auth::Credential, config: &config::Config) -> Result<()> {
+    let provider = config.providers.get(&credential.summary.provider);
+    match provider.and_then(|p| p.base_url.as_deref()) {
+        Some(address) => auth::probe_at(credential, address).await,
+        None => auth::probe(credential).await,
+    }
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
@@ -986,7 +1008,7 @@ impl tools::Tool for Guarded {
     }
 }
 
-/// Used by the REPL's `/verify`.
+/// Every check, shown as it ends.
 pub(super) async fn verify_now(
     cx: &Context,
     live: &LiveSink,

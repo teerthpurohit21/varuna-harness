@@ -36,6 +36,7 @@ mod team;
 pub mod undo;
 mod worker;
 
+pub(crate) use delegate::installed;
 use router::{Router, Target};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -249,11 +250,23 @@ impl Engine {
     /// Run one user request to an end state. Always leaves the ledger closed.
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
-        // `@openai/client.py` is a file when the project has it.
-        let file = |name: &str| name.contains('/') && self.workspace.root().join(name).exists();
+        // `@openai/client.py:12` is a file when the project has it.
+        let file = |name: &str| {
+            let line = |c: char| c.is_ascii_digit() || c == '-';
+            let path = name
+                .rsplit_once(':')
+                .filter(|(_, end)| end.chars().all(line));
+            let path = path.map_or(name, |(path, _)| path);
+            name.contains('/') && self.workspace.root().join(path).exists()
+        };
         let known = |name: &str| team::knows(name, &self.config) && !file(name);
         let jobs = mention::jobs(input, &known);
         self.turn_with(input, jobs, cancel).await
+    }
+
+    /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
+    pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.turn_with(text, Ok(Vec::new()), cancel).await
     }
 
     async fn turn_with(
@@ -276,7 +289,8 @@ impl Engine {
             self.session.append("model", json!({"spec": model}))?;
             self.logged_model = model;
         }
-        let input = match self.pending_context.take() {
+        let context = self.pending_context.take();
+        let input = match &context {
             Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
             None => input.to_string(),
         };
@@ -306,6 +320,15 @@ impl Engine {
             Err(error) => {
                 self.session
                     .append("error", json!({"message": error.to_string()}))?;
+                // Nobody has read it, and the user sends it again or drops it.
+                if take_back(&mut self.messages, &input) {
+                    self.session
+                        .append("message_dropped", json!({"text": input}))?;
+                    self.pending_context = context;
+                }
+                if is_sign_in(error) {
+                    self.router.forget();
+                }
                 self.live.send(LiveEvent::Error {
                     message: error.to_string(),
                 });
@@ -612,6 +635,30 @@ fn push_user(messages: &mut Vec<Message>, message: &str) {
     }
 }
 
+/// Undo `push_user`, when no answer has followed.
+fn take_back(messages: &mut Vec<Message>, message: &str) -> bool {
+    let Some(Message::User { text }) = messages.last_mut() else {
+        return false;
+    };
+    if text == message {
+        messages.pop();
+        return true;
+    }
+    let Some(before) = text.strip_suffix(message) else {
+        return false;
+    };
+    *text = before.trim_end().to_owned();
+    true
+}
+
+fn is_sign_in(error: &Error) -> bool {
+    match error {
+        Error::Credential(_) => true,
+        Error::Backend { kind, .. } => *kind == crate::BackendErrorKind::Auth,
+        _ => false,
+    }
+}
+
 /// What the model reads after an edit. Failures in full, passes in one line.
 fn describe(evidence: &[Evidence]) -> String {
     let mut out = String::from("[verification]");
@@ -652,6 +699,9 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
         let payload = &event.payload;
         match event.kind.as_str() {
             "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
+            "message_dropped" => {
+                take_back(&mut messages, &text(payload, "text").unwrap_or_default());
+            }
             "assistant_message" => {
                 let calls = payload
                     .get("calls")

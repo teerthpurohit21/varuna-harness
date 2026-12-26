@@ -212,7 +212,8 @@ impl Live {
         if self.cursor.0 > 0 {
             out += &format!("\x1b[{}A", self.cursor.0);
         }
-        for line in above.lines() {
+        // A tab moves on without erasing, so letters of the old live lines would stay in the gap.
+        for line in above.replace('\t', "    ").lines() {
             out += line;
             let wide = text::width(line);
             // After a full row xterm still stands on its last character, and would clear that.
@@ -368,5 +369,14 @@ mod tests {
             frame.contains("abcd\r\n") && frame.contains("abc\x1b[K\r\n"),
             "{frame:?}"
         );
+    }
+
+    #[test]
+    fn a_tab_leaves_nothing_of_the_old_line() {
+        let mut terminal = terminal(4, 20);
+        let mut live = Live::default();
+        terminal.process(live.frame("", lines(&["> abcdefghij"]), None).as_bytes());
+        terminal.process(live.frame("a\tb", lines(&["> "]), None).as_bytes());
+        assert!(terminal.screen().contents().starts_with("a    b\n"));
     }
 }

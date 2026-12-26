@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{agent, effort, model, split};
+use super::{agent, effort, model};
 use crate::config::Config;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,22 +55,8 @@ pub async fn models(source: &str, config: &Config) -> Vec<Choice> {
     found
 }
 
-/// The effort levels a model or agent takes, weakest first.
-pub async fn efforts(name: &str, config: &Config) -> Vec<String> {
-    let (name, _) = effort::split(name);
-    let source = match name.split_once('/') {
-        Some((provider, _)) => provider,
-        None => split(name).0,
-    };
-    let known = models(source, config).await;
-    known
-        .into_iter()
-        .find(|choice| choice.name == name)
-        .map_or_else(|| usual(name), |choice| choice.efforts)
-}
-
-/// From each vendor's documentation, for a model that says nothing itself.
-fn usual(name: &str) -> Vec<String> {
+/// The effort levels from each vendor's documentation, weakest first, for a model that says nothing itself.
+pub fn usual(name: &str) -> Vec<String> {
     let source = name.split(['/', ':']).next().unwrap_or(name);
     let levels: &[&str] = match source {
         "claude" | "anthropic" | "codex" | "openai" | "openrouter" => {
@@ -177,7 +163,6 @@ mod tests {
         let found = models("deepseek", &Config::default()).await;
         assert_eq!(found[0].name, "deepseek/deepseek-flash");
         assert_eq!(found[0].efforts, ["none", "low", "high", "max"]);
-        let unknown = efforts("lan/my-model:high", &Config::default()).await;
-        assert_eq!(unknown, ["low", "medium", "high"]);
+        assert_eq!(usual("lan/my-model"), ["low", "medium", "high"]);
     }
 }

@@ -33,11 +33,13 @@ pub struct Review {
     pub security: shani::SecurityReport,
 }
 
-/// The first installed agent whose model family is not one of the authors'.
-pub fn pick_reviewer(authors: &[String]) -> Result<String> {
-    backends::agents()
-        .into_iter()
-        .find(|a| a.available() && !authors.iter().any(|f| f == a.family()))
+/// The first installed agent whose model family is not one of the authors', signed in if possible.
+pub fn pick_reviewer(authors: &[String], signed_in: &[String]) -> Result<String> {
+    let mut agents = backends::agents();
+    agents.retain(|a| a.available() && !authors.iter().any(|f| f == a.family()));
+    agents.sort_by_key(|a| !signed_in.iter().any(|id| id == a.id()));
+    agents
+        .first()
         .map(|a| a.id().to_string())
         .ok_or_else(|| {
             Error::Config(format!(
@@ -56,6 +58,8 @@ pub async fn review(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Review> {
+    // Before the checks, which can take minutes.
+    let agent = delegate::installed(reviewer)?;
     let root = workspace.root();
     let (diff, names) = changes(root, base).await?;
     if diff.trim().is_empty() {
@@ -104,10 +108,11 @@ pub async fn review(
             serde_json::to_string_pretty(&security)?
         ),
     ];
-    let task = brief(root, &shown, &left_out, context);
-    let result = delegate::installed(reviewer)?
-        .run(task, live.clone(), cancel)
-        .await?;
+    let task = Delegation {
+        model: backends::split(reviewer).1.map(str::to_owned),
+        ..brief(root, &shown, &left_out, context)
+    };
+    let result = agent.run(task, live.clone(), cancel).await?;
     let report = finished(reviewer, result)?;
     let unconfirmed = unconfirmed(&report, workspace, &files);
     if !unconfirmed.is_empty() {

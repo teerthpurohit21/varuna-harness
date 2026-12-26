@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use tokio::sync::mpsc::unbounded_channel;
-use tokio_util::sync::CancellationToken;
 
 use super::Context;
 use super::chat::Chat;
-use super::commands::blocking;
+use super::commands::{blocking, probe};
 use super::menu::{Item, Menu};
 use crate::auth::{self, Secret};
 use crate::backends::choices::{self, Choice};
 use crate::backends::{self, agent, effort};
+use crate::config::Config;
 use crate::protocol::LiveSink;
 use crate::{Error, Result};
 
@@ -29,15 +29,32 @@ pub(super) async fn model(
     current: &str,
     only: Option<&str>,
 ) -> Result<Option<String>> {
-    let sources = sources(only)?;
+    let mut sources = sources(only, cx)?;
+    let (now, _) = effort::split(current);
+    let now = Choice {
+        name: now.into(),
+        title: now.into(),
+        efforts: Vec::new(),
+    };
+    // A model from the user's own config is in no list, and there must be a way back to it.
+    let home = now.name.split('/').next().unwrap_or_default().to_owned();
+    let listed = only.is_none() && now.name.contains('/');
+    if listed && !sources.iter().any(|(source, _)| *source == home) {
+        sources.push((home.clone(), "in use now".into()));
+    }
     if sources.is_empty() {
         return Ok(None);
     }
     let (sender, mut lists) = unbounded_channel();
     for (at, (source, _)) in sources.iter().enumerate() {
         let (sender, source, config) = (sender.clone(), source.clone(), cx.config.clone());
+        let now = (listed && source == home).then(|| now.clone());
         tokio::spawn(async move {
-            let list = fetch(&source, &config).await;
+            let mut list = fetch(&source, &config).await;
+            if let Some(mut now) = now.filter(|now| !list.iter().any(|c| c.name == now.name)) {
+                now.efforts = choices::usual(&now.name);
+                list.push(now);
+            }
             // The menu may be closed by now.
             let _ = sender.send((at, list));
         });
@@ -58,8 +75,12 @@ pub(super) async fn model(
                 if let Some(menu) = chat.menu() {
                     let untouched = groups.iter().all(Vec::is_empty);
                     menu.insert(start, items.collect());
-                    if untouched || list.iter().any(|c| c.name == effort::split(current).0) {
-                        menu.point_at(effort::split(current).0);
+                    // Until the current one arrives, and it may not be here at all.
+                    if let (true, Some(first)) = (untouched, list.first()) {
+                        menu.point_at(&first.name);
+                    }
+                    if list.iter().any(|c| c.name == now.name) {
+                        menu.point_at(&now.name);
                     }
                 }
                 groups[at] = list;
@@ -73,7 +94,7 @@ pub(super) async fn model(
     };
     let Some(choice) = groups.iter().flatten().nth(at) else {
         // The last row.
-        return match Box::pin(login(chat, None)).await? {
+        return match Box::pin(login(chat, &cx.config, None)).await? {
             Some(source) => Box::pin(model(chat, cx, current, Some(&source))).await,
             None => Ok(None),
         };
@@ -86,10 +107,7 @@ pub(super) async fn model(
 /// Pick how hard the current model thinks.
 pub(super) async fn effort(chat: &mut Chat, cx: &Context, current: &str) -> Result<Option<String>> {
     let (name, now) = effort::split(current);
-    let levels = choices::efforts(name, &cx.config).await;
-    if levels.is_empty() {
-        return Err(Error::Config(format!("{name} has no effort setting")));
-    }
+    let levels = efforts(chat, cx, name).await?;
     let mut items = vec![Item::new(DEFAULT, "")];
     items.extend(levels.iter().map(|level| Item::new(level, "")));
     let start = levels.iter().position(|l| Some(l.as_str()) == now);
@@ -99,42 +117,69 @@ pub(super) async fn effort(chat: &mut Chat, cx: &Context, current: &str) -> Resu
     Ok(picked.map(|at| effort::set(name, at.checked_sub(1).map(|at| levels[at].as_str()))))
 }
 
+/// The levels this model or agent takes, or an error when it has none. Asking its program can take seconds.
+pub(super) async fn efforts(chat: &mut Chat, cx: &Context, name: &str) -> Result<Vec<String>> {
+    let source = name.split(['/', ':']).next().unwrap_or(name);
+    let list = chat
+        .wait(async { Ok(fetch(source, &cx.config).await) })
+        .await?;
+    let known = list.into_iter().find(|choice| choice.name == name);
+    let levels = known.map_or_else(|| choices::usual(name), |choice| choice.efforts);
+    if levels.is_empty() {
+        return Err(Error::Other(format!("{name} has no effort setting")));
+    }
+    Ok(levels)
+}
+
 /// The four ways in. Returns whose models can be used now, or `None` when the user went back.
-pub(super) async fn login(chat: &mut Chat, way: Option<&str>) -> Result<Option<String>> {
-    const WAYS: [&str; 4] = ["claude", "openai", "antigravity", "api"];
-    let picked = match way {
-        Some(way) => WAYS
-            .iter()
-            .position(|w| *w == way)
-            .ok_or_else(|| Error::Config(format!("sign in with one of: {}", WAYS.join(", "))))?,
-        None => {
-            let (claude, codex, agy) = tokio::join!(state("claude"), state("codex"), state("agy"));
-            let saved = saved_keys()?;
-            let keys = if saved.is_empty() {
-                "Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter".into()
-            } else {
-                format!("saved: {}", saved.join(", "))
-            };
-            let menu = Menu::new(
-                vec![
-                    Item::new("Claude account", claude),
-                    Item::new("OpenAI account", codex),
-                    Item::new("Antigravity account", agy),
-                    Item::new("API key", keys),
-                ],
-                0,
-            );
-            let Some(at) = chat.pick("sign in   esc goes back", menu).await else {
-                return Ok(None);
-            };
-            at
+pub(super) async fn login(
+    chat: &mut Chat,
+    config: &Config,
+    way: Option<&str>,
+) -> Result<Option<String>> {
+    match way {
+        Some("claude") => return vendor(chat, "claude").await,
+        Some("openai") => return openai(chat).await,
+        Some("codex") => return vendor(chat, "codex").await,
+        Some("antigravity" | "agy") => return vendor(chat, "agy").await,
+        Some("api") => return key(chat, config).await,
+        Some(_) => {
+            let ways = "sign in with one of: claude, openai, antigravity, api";
+            return Err(Error::Config(ways.into()));
         }
-    };
-    match picked {
-        0 => vendor(chat, "claude").await,
-        1 => openai(chat).await,
-        2 => vendor(chat, "agy").await,
-        _ => key(chat).await,
+        None => {}
+    }
+    loop {
+        let states = async { tokio::join!(state("claude"), state("codex"), state("agy")) };
+        let (claude, codex, agy) = chat.wait(async { Ok(states.await) }).await?;
+        let saved = saved_keys()?;
+        let keys = if saved.is_empty() {
+            "Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter".into()
+        } else {
+            format!("saved: {}", saved.join(", "))
+        };
+        let menu = Menu::new(
+            vec![
+                Item::new("Claude account", claude),
+                Item::new("OpenAI account", codex),
+                Item::new("Antigravity account", agy),
+                Item::new("API key", keys),
+            ],
+            0,
+        );
+        let Some(at) = chat.pick("sign in   esc goes back", menu).await else {
+            return Ok(None);
+        };
+        let done = match at {
+            0 => vendor(chat, "claude").await?,
+            1 => openai(chat).await?,
+            2 => vendor(chat, "agy").await?,
+            _ => key(chat, config).await?,
+        };
+        // Going back from there leads here again.
+        if done.is_some() || chat.leaving {
+            return Ok(done);
+        }
     }
 }
 
@@ -167,7 +212,7 @@ async fn vendor(chat: &mut Chat, id: &str) -> Result<Option<String>> {
             home_page(id)
         )));
     }
-    if agent::signed_in(id).await {
+    if chat.wait(async { Ok(agent::signed_in(id).await) }).await? {
         let menu = Menu::new(
             vec![Item::new("use it", ""), Item::new("sign in again", "")],
             0,
@@ -188,7 +233,16 @@ async fn vendor(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     let ended = chat
         .lend(async {
             let mut command = tokio::process::Command::new(program);
-            command.args(args).kill_on_drop(true).spawn()?.wait().await
+            // Like every question to these programs: without the keys, and outside the project, whose
+            // own settings and hooks they would load.
+            agent::process::scrub_env(&mut command);
+            command
+                .args(args)
+                .current_dir(std::env::temp_dir())
+                .kill_on_drop(true)
+                .spawn()?
+                .wait()
+                .await
         })
         .await?;
     let ended = ended?;
@@ -210,15 +264,7 @@ async fn browser(chat: &mut Chat, provider: &str) -> Result<Option<String>> {
         ));
         show(address);
     };
-    let cancel = CancellationToken::new();
-    let work = async {
-        tokio::select! {
-            saved = auth::login(provider, &announce) => saved,
-            () = cancel.cancelled() => Err(Error::Cancelled),
-        }
-    };
-    let saved = chat.during(&cancel, work).await;
-    let saved = match saved {
+    let saved = match chat.wait(auth::login(provider, &announce)).await {
         Err(Error::Cancelled) => return Ok(None),
         saved => saved?,
     };
@@ -243,8 +289,13 @@ fn show(address: &str) {
         "xdg-open"
     };
     let quiet = std::process::Stdio::null;
-    let child = tokio::process::Command::new(program)
-        .arg(address)
+    let mut command = tokio::process::Command::new("sh");
+    agent::process::scrub_env(&mut command);
+    // Through a shell that ends at once: a browser started here is the user's, and must not end with Varuna.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
+        .args(["-c", r#""$0" "$1" &"#, program, address])
         .stdin(quiet())
         .stdout(quiet())
         .stderr(quiet())
@@ -254,7 +305,7 @@ fn show(address: &str) {
     }
 }
 
-async fn key(chat: &mut Chat) -> Result<Option<String>> {
+async fn key(chat: &mut Chat, config: &Config) -> Result<Option<String>> {
     let saved = saved_keys()?;
     let providers: Vec<&str> = backends::model::providers().collect();
     let mut items: Vec<Item> = providers
@@ -285,27 +336,25 @@ async fn key(chat: &mut Chat) -> Result<Option<String>> {
     };
     let name = (*provider).to_owned();
     // The keyring can wait for the user to unlock it.
-    let id = blocking(move || auth::save(&name, "default", Secret::Key(secret)))
-        .await?
-        .id;
-    let cancel = CancellationToken::new();
+    let save = blocking(move || auth::save(&name, "default", Secret::Key(secret)));
+    let id = chat.wait(save).await?.id;
     let work = async {
         let mut all = auth::resolve(provider, None).await?.into_iter();
-        let Some(saved) = all.find(|c| c.summary.id == id) else {
-            return Ok(());
-        };
-        tokio::select! {
-            works = auth::probe(&saved) => works,
-            () = cancel.cancelled() => Err(Error::Cancelled),
+        match all.find(|c| c.summary.id == id) {
+            Some(saved) => probe(&saved, config).await,
+            None => Ok(()),
         }
     };
-    let works = chat.during(&cancel, work).await;
-    match works {
+    match chat.wait(work).await {
         Ok(()) => {
             chat.say(&format!(
                 "  {}",
                 chat.paint.green(&format!("saved {id}, and it works"))
             ));
+            Ok(Some((*provider).into()))
+        }
+        Err(Error::Cancelled) => {
+            chat.say(&chat.paint.yellow(&format!("  saved {id}, but not tested")));
             Ok(Some((*provider).into()))
         }
         Err(error) => Err(Error::Credential(format!(
@@ -345,10 +394,11 @@ fn home_page(id: &str) -> &'static str {
     }
 }
 
-/// Everything that can answer, and who pays for it.
-fn sources(only: Option<&str>) -> Result<Vec<(String, String)>> {
+/// Everything that can answer here, and who pays for it. Agents work only in a trusted folder.
+fn sources(only: Option<&str>, cx: &Context) -> Result<Vec<(String, String)>> {
     let mut found: Vec<(String, String)> = Vec::new();
-    for agent in backends::agents().iter().filter(|a| a.available()) {
+    let agents = backends::agents();
+    for agent in agents.iter().filter(|a| cx.trusted && a.available()) {
         let account = match agent.id() {
             "claude" => "Claude account",
             "codex" => "OpenAI account",
@@ -376,7 +426,7 @@ fn sources(only: Option<&str>) -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-async fn fetch(source: &str, config: &crate::config::Config) -> Vec<Choice> {
+async fn fetch(source: &str, config: &Config) -> Vec<Choice> {
     let known = |list: &Mutex<BTreeMap<String, Vec<Choice>>>| {
         list.lock()
             .unwrap_or_else(PoisonError::into_inner)
