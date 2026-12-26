@@ -2,7 +2,7 @@
 name = "varuna"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Model-agnostic control plane for coding agents"
 license = "MIT"
 

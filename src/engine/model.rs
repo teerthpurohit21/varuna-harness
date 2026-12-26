@@ -360,7 +360,7 @@ struct Repeats {
 
 impl Repeats {
     /// Adds a nudge to the results once a step repeats; returns true when the turn should end.
-    fn record(&mut self, calls: &[ToolCall], results: &mut Vec<ToolResult>) -> bool {
+    fn record(&mut self, calls: &[ToolCall], results: &mut [ToolResult]) -> bool {
         let mut key: String = calls.iter().map(|c| format!("{}{}", c.name, c.arguments)).collect();
         key.extend(results.iter().map(|r| r.content.as_str()));
         if key == self.last {

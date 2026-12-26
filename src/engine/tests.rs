@@ -276,17 +276,17 @@ fn a_call_lost_in_a_crash_gets_an_answer() {
 async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
-    std::fs::write(dir.path().join("big.txt"), "word ".repeat(20_000)).unwrap();
-    let mut script: Vec<Script> = (0..3).map(|i| call("read", json!({"path": "big.txt", "offset": 1, "limit": i + 1}))).collect();
-    script.push(say("## Goal\nread the big file"));
-    script.push(say("finished"));
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let script = vec![say("## Goal\nfix the pasted log"), call("read", json!({"path": "a.txt"})), say("finished")];
     let seen = Arc::default();
     let mut engine = start(dir.path(), test_config(), script, vec![], &seen, None, 24_000).await;
-    engine.turn("read the big file", &CancellationToken::new()).await.unwrap();
-    assert!(engine.session.events().iter().any(|e| e.kind == "context_reset"));
+    // Old tool output can be dropped, but a request cannot, so this one forces a rebuild.
+    let outcome = engine.turn(&format!("fix this log\n{}", "line of log\n".repeat(7_000)), &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.text, "finished");
+    assert_eq!(engine.session.events().iter().filter(|e| e.kind == "context_reset").count(), 1);
     let last = seen.lock().unwrap().last().unwrap().messages.clone();
     let Message::User { text } = &last[0] else { panic!() };
-    assert!(text.contains("## Goal") && text.contains("read the big file"));
+    assert!(text.contains("## Goal") && text.contains("fix this log"));
     assert_ledger_closed(&engine);
 }
 
