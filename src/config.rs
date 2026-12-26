@@ -206,7 +206,7 @@ fn user_dir(platform: Option<PathBuf>) -> PathBuf {
 }
 
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
-const ENV_FIELDS: [&str; 7] = [
+const ENV_FIELDS: [&str; 8] = [
     "model",
     "mode",
     "require_plan",
