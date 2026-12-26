@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::ui::{Format, Paint, Ui, plain};
-use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all};
+use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl};
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
@@ -109,7 +109,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            print_plan(&plan);
+            print!("{}", plan_text(&plan));
             if !yes && !confirm("Start these agents?")? {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -251,7 +251,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             let usable = backends::model::usable(&cx.config).await;
             if usable.is_empty() {
                 println!(
-                    "No model can run yet. Add a key with `varuna auth add <provider>`, sign in with `varuna auth login openrouter`, or start Ollama."
+                    "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
                 );
             }
             usable.iter().for_each(|spec| println!("{spec}"));
@@ -372,6 +372,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 println!("# {field}: {source}");
             }
         }
+        Command::Login { way } => return repl::login(cx, way.as_deref()).await,
         Command::Doctor => doctor(&cx).await?,
     }
     Ok(ExitCode::SUCCESS)
@@ -399,7 +400,7 @@ pub(super) fn first_words(text: &str, max: usize) -> String {
 }
 
 /// Defaults to no. Without a terminal the answer is no.
-pub(super) fn confirm(question: &str) -> Result<bool> {
+fn confirm(question: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         eprintln!("{question} Cannot ask here; pass --yes to go ahead.");
         return Ok(false);
@@ -425,7 +426,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let ui = Ui::start(cx.global.output_format);
     let can_ask = std::io::stdin().is_terminal() && cx.global.output_format == Format::Text;
     let approver: Arc<dyn Approver> = if can_ask { ui.approver() } else { deny_all() };
-    let mut engine = cx.engine(&ui, approver).await?;
+    let mut engine = cx.engine(ui.live.clone(), approver).await?;
     let (cancel, _guard) = cancel_on_ctrl_c();
     let outcome = engine.turn(&prompt, &cancel).await;
     let spoke = ui.settle().await;
@@ -491,29 +492,19 @@ pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> Str
         .join("  ")
 }
 
-fn require_trust(cx: &Context) -> Result<()> {
+pub(super) fn require_trust(cx: &Context) -> Result<()> {
     if cx.trusted {
         return Ok(());
     }
     Err(Error::Trust("agents load this project's own hooks and MCP servers. Run `varuna trust` first if you trust it".into()))
 }
 
-pub(super) async fn plan_swarm(
-    cx: &Context,
-    goal: &str,
-    planner: Option<&str>,
-) -> Result<swarm::Plan> {
+async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<swarm::Plan> {
     require_trust(cx)?;
     cx.prepare_state()?;
     let planner = match planner {
         Some(id) => id.to_string(),
-        None => backends::agents()
-            .iter()
-            .find(|a| a.available())
-            .map(|a| a.id().to_string())
-            .ok_or_else(|| {
-                Error::Config("no coding agent is installed (claude, codex or agy)".into())
-            })?,
+        None => swarm_planner()?,
     };
     println!("{planner} is splitting the goal into tasks...");
     let (cancel, guard) = cancel_on_ctrl_c();
@@ -522,7 +513,13 @@ pub(super) async fn plan_swarm(
     plan
 }
 
-pub(super) async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
+pub(super) fn swarm_planner() -> Result<String> {
+    let mut agents = backends::agents().into_iter().filter(|a| a.available());
+    let first = agents.next().map(|a| a.id().to_string());
+    first.ok_or_else(|| Error::Config("no coding agent is installed (claude, codex or agy)".into()))
+}
+
+async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
     watch_swarm(cx, |live, cancel| {
         swarm::run(plan, &cx.workspace, &cx.config, live, cancel)
     })
@@ -547,7 +544,7 @@ fn show_swarm(cx: &Context, report: &SwarmReport) -> Result<ExitCode> {
     if cx.global.output_format == Format::Json {
         println!("{}", serde_json::to_string(report)?);
     } else {
-        print_swarm(report);
+        println!("{}", swarm_text(report));
     }
     Ok(swarm_code(report))
 }
@@ -557,15 +554,16 @@ fn swarm_code(report: &SwarmReport) -> ExitCode {
     code(report.tasks.iter().all(|t| t.state == TaskState::Merged))
 }
 
-pub(super) fn print_plan(plan: &swarm::Plan) {
+pub(super) fn plan_text(plan: &swarm::Plan) -> String {
+    let mut out = String::new();
     for task in &plan.tasks {
         let needs = if task.needs.is_empty() {
             String::new()
         } else {
             format!("  after {}", task.needs.join(", "))
         };
-        println!(
-            "  {:<18} {:<7} {}{}",
+        out += &format!(
+            "  {:<18} {:<7} {}{}\n",
             task.id,
             task.agent.as_deref().unwrap_or("any"),
             first_words(&task.objective, 100),
@@ -573,14 +571,15 @@ pub(super) fn print_plan(plan: &swarm::Plan) {
         );
         // Shown before the user agrees: Varuna runs this command itself.
         if let Some(verify) = &task.verify {
-            println!("  {:<18} then runs: {}", "", plain(&verify.to_string()));
+            out += &format!("  {:<18} then runs: {}\n", "", plain(&verify.to_string()));
         }
     }
+    out
 }
 
-pub(super) fn print_swarm(report: &SwarmReport) {
+pub(super) fn swarm_text(report: &SwarmReport) -> String {
     let paint = Paint::detect();
-    println!();
+    let mut out = String::from("\n");
     for task in &report.tasks {
         let state = format!("{:?}", task.state);
         let state = match task.state {
@@ -588,27 +587,27 @@ pub(super) fn print_swarm(report: &SwarmReport) {
             TaskState::NoChange => paint.yellow(&state),
             _ => paint.red(&state),
         };
-        println!(
-            "  {:<18} {:<7} {state}  {}",
+        out += &format!(
+            "  {:<18} {:<7} {state}  {}\n",
             task.id,
             task.agent,
             first_words(&task.note, 140)
         );
         if !task.attempts.is_empty() {
-            println!("  {:<18} {}", "", used(task));
+            out += &format!("  {:<18} {}\n", "", used(task));
         }
         if let Some(branch) = &task.branch {
-            println!("  {:<18} kept on branch {branch}", "");
+            out += &format!("  {:<18} kept on branch {branch}\n", "");
         }
         if !task.outside.is_empty() {
-            println!(
-                "  {:<18} your own checkout changed while it ran: {}",
+            out += &format!(
+                "  {:<18} your own checkout changed while it ran: {}\n",
                 "",
                 first_words(&task.outside.join(", "), 140)
             );
         }
     }
-    println!("{}", swarm_ending(report));
+    out + &swarm_ending(report)
 }
 
 fn used(task: &TaskReport) -> String {
@@ -666,38 +665,12 @@ fn swarm_ending(report: &SwarmReport) -> String {
     text
 }
 
-pub(super) async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
-    require_trust(cx)?;
-    cx.prepare_state()?;
-    let author = match cx.config.model.as_deref().map(Target::parse) {
-        Some(Ok(Target::Agent(id))) => backends::agent(&id).map(|a| a.family().to_string()),
-        Some(Ok(Target::Model(spec))) => backends::model(&spec, &cx.config)
-            .await
-            .ok()
-            .map(|m| m.family().to_string()),
-        // With no model set, the first installed agent is what writes the code.
-        _ => backends::agents()
-            .iter()
-            .find(|a| a.available())
-            .map(|a| a.family().to_string()),
-    };
-    let reviewer = match by {
-        Some(id) => id,
-        None => review::pick_reviewer(&author.unwrap_or_default())?,
-    };
+async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
+    let reviewer = reviewer(cx, by, &[]).await?;
     println!("Checking, then {reviewer} reviews...");
     let ui = Ui::start(cx.global.output_format);
     let (cancel, guard) = cancel_on_ctrl_c();
-    let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
-    let result = review::review(
-        &cx.workspace,
-        &ladder,
-        &reviewer,
-        base,
-        ui.live.clone(),
-        cancel,
-    )
-    .await;
+    let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
     guard.abort();
     let spoke = ui.settle().await;
     let result = result?;
@@ -712,8 +685,59 @@ pub(super) async fn run_review(cx: &Context, by: Option<String>, base: Option<&s
     Ok(())
 }
 
+/// Who reviews: the agent asked for, or one from another vendor than the author.
+/// `used` names whoever worked in this chat.
+pub(super) async fn reviewer(cx: &Context, by: Option<String>, used: &[String]) -> Result<String> {
+    require_trust(cx)?;
+    cx.prepare_state()?;
+    if let Some(id) = by {
+        return Ok(id);
+    }
+    let mut authors = Vec::new();
+    for name in used {
+        authors.extend(family(cx, name).await);
+    }
+    if !authors.is_empty() {
+        return review::pick_reviewer(&authors);
+    }
+    let author = match cx.config.model.as_deref().map(Target::parse) {
+        Some(Ok(target)) => family(cx, target.label()).await,
+        // With no model set, the first installed agent is what writes the code.
+        _ => backends::agents()
+            .iter()
+            .find(|a| a.available())
+            .map(|a| a.family().to_string()),
+    };
+    review::pick_reviewer(&[author.unwrap_or_default()])
+}
+
+/// Which vendor's models stand behind this name.
+async fn family(cx: &Context, name: &str) -> Option<String> {
+    match Target::parse(name).ok()? {
+        Target::Agent(name) => {
+            let id = name.split(':').next().unwrap_or(&name);
+            backends::agent(id).map(|a| a.family().to_string())
+        }
+        Target::Model(spec) => {
+            let model = backends::model(&spec, &cx.config).await.ok()?;
+            Some(model.family().to_string())
+        }
+    }
+}
+
+pub(super) async fn review_now(
+    cx: &Context,
+    reviewer: &str,
+    base: Option<&str>,
+    live: LiveSink,
+    cancel: CancellationToken,
+) -> Result<review::Review> {
+    let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
+    review::review(&cx.workspace, &ladder, reviewer, base, live, cancel).await
+}
+
 /// What Varuna itself found, apart from the reviewer's opinion.
-fn review_notes(review: &review::Review) -> String {
+pub(super) fn review_notes(review: &review::Review) -> String {
     let mut lines = Vec::new();
     for finding in &review.quality.findings {
         lines.push(format!("  failed: {}", finding.command));
@@ -746,7 +770,7 @@ fn review_notes(review: &review::Review) -> String {
     plain(&format!("Varuna's own checks:\n{}", lines.join("\n")))
 }
 
-pub(super) fn print_sessions(cx: &Context) -> Result<()> {
+fn print_sessions(cx: &Context) -> Result<()> {
     let sessions = cx.store().list()?;
     for s in sessions.iter().take(30) {
         println!(
@@ -771,9 +795,7 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
         AuthCommand::List => {
             let all = auth::list()?;
             if all.is_empty() {
-                println!(
-                    "No keys yet. `varuna auth add <provider>` or `varuna auth login openrouter`."
-                );
+                println!("No keys yet. Run `varuna login`, or `varuna auth add <provider>`.");
             }
             for c in all {
                 println!(
@@ -821,7 +843,7 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
     Ok(())
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(work)

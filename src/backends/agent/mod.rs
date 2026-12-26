@@ -237,6 +237,19 @@ pub fn sign_in(id: &str) -> Option<Vec<&'static str>> {
     Some(cli.login.trim_matches('`').split(' ').collect())
 }
 
+/// Whether the vendor's program says that someone is signed in. It is asked; its files are never read.
+pub async fn signed_in(id: &str) -> bool {
+    match id {
+        "claude" => ask(id, &["auth", "status"]).await.is_some_and(|text| {
+            let status: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            status["loggedIn"] == true
+        }),
+        "codex" => ask(id, &["login", "status"]).await.is_some(),
+        "agy" => ask(id, &["login", "--status"]).await.is_some(),
+        _ => false,
+    }
+}
+
 /// Looked up on every call so a CLI installed mid-session is found.
 fn on_path(program: &Path) -> bool {
     let executable = |path: &Path| {

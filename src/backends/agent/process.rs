@@ -126,6 +126,14 @@ impl Drop for Group {
     }
 }
 
+/// For an exit that runs no destructors: nothing Varuna started may go on without it.
+pub(crate) fn kill_all() {
+    let own = i32::try_from(std::process::id()).unwrap_or(0);
+    if own > 1 {
+        kill_each(&below(own, &processes()));
+    }
+}
+
 fn kill_each(pids: &[i32]) {
     for pid in pids {
         // SAFETY: as in `Group::signal`.

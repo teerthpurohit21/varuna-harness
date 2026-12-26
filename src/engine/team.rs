@@ -527,7 +527,9 @@ impl Engine {
         self.bill_runs(&data)?;
         // The chat goes on from here, whoever answers next.
         self.push_answer(&text)?;
-        self.live.send(LiveEvent::Text { text: text.clone() });
+        self.live.send(LiveEvent::Text {
+            text: report.answers(),
+        });
         if cancel.is_cancelled() {
             return Ok(TurnOutcome {
                 stop: Stop::Cancelled,

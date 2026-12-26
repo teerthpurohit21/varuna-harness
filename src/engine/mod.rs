@@ -502,7 +502,12 @@ impl Engine {
     }
 
     /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
+    fn checking(&self, what: &str) {
+        self.live.send(LiveEvent::Checking { what: what.into() });
+    }
+
     async fn check_edit(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+        self.checking("checking the changes");
         if self.trusted {
             self.ladder.after_edit(changed, cancel).await
         } else {
@@ -512,6 +517,7 @@ impl Engine {
 
     async fn check_tests(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
         if self.trusted {
+            self.checking("running the tests");
             return self.ladder.tests(changed, cancel).await;
         }
         vec![Evidence {

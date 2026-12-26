@@ -33,15 +33,16 @@ pub struct Review {
     pub security: shani::SecurityReport,
 }
 
-/// The first installed agent whose model family differs from the author's.
-pub fn pick_reviewer(author_family: &str) -> Result<String> {
+/// The first installed agent whose model family is not one of the authors'.
+pub fn pick_reviewer(authors: &[String]) -> Result<String> {
     backends::agents()
         .into_iter()
-        .find(|a| a.available() && a.family() != author_family)
+        .find(|a| a.available() && !authors.iter().any(|f| f == a.family()))
         .map(|a| a.id().to_string())
         .ok_or_else(|| {
             Error::Config(format!(
-                "no installed agent from a family other than {author_family}. Name one with --by"
+                "no installed agent from a family other than {}. Name one: /review codex, or --by codex",
+                authors.join(", ")
             ))
         })
 }

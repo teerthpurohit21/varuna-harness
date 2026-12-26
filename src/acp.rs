@@ -746,6 +746,7 @@ impl View {
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
+            LiveEvent::Task { id, state } => thought(&format!("Task {id}: {state}")),
             LiveEvent::Agent { agent, event } => match *event {
                 LiveEvent::ToolStart { call } => thought(&format!("[{agent}] {}", title(&call))),
                 LiveEvent::Notice { text }
@@ -755,6 +756,7 @@ impl View {
             },
             // The reply to the prompt carries the error.
             LiveEvent::Error { .. }
+            | LiveEvent::Checking { .. }
             | LiveEvent::Routing { .. }
             | LiveEvent::Usage { .. }
             | LiveEvent::TurnEnd => return None,

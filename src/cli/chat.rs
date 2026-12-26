@@ -1,0 +1,851 @@
+//! The terminal side of a chat. There is one place at the bottom: the input box, a question or a list.
+//! It stays usable while agents work, and everything finished moves up into the scrollback.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use super::input::{Input, Typed};
+use super::menu::{Answer, Item, Menu};
+use super::screen::Screen;
+use super::ui::{Asking, Paint, Prompter, Question, approval, chosen, plain, preview};
+use super::view::View;
+use super::{stop_signal, text};
+use crate::Result;
+use crate::permissions::{Approval, Approver};
+use crate::protocol::{LiveEvent, LiveSink};
+use crate::workspace::Workspace;
+
+/// A key already on its way must not answer a question that has only just appeared.
+const SETTLE: Duration = Duration::from_millis(500);
+const FRAME: Duration = Duration::from_millis(100);
+const HINT: Duration = Duration::from_secs(2);
+/// After this long the user may have gone to another window.
+const LONG: Duration = Duration::from_secs(20);
+const MAX_MENU: usize = 12;
+/// Every built-in command fits.
+const MAX_COMMANDS: usize = 14;
+const MAX_BOX: usize = 8;
+
+type Keys = BoxStream<'static, std::io::Result<Event>>;
+
+pub struct Chat {
+    screen: Screen,
+    keys: Option<Keys>,
+    pub paint: Paint,
+    pub view: View,
+    input: Input,
+    seat: Seat,
+    /// Completions for the word being typed.
+    popup: Option<Menu>,
+    /// The word whose completions were closed with Escape.
+    unwanted: String,
+    pub names: Vec<Item>,
+    /// Messages for after the running turn.
+    queue: VecDeque<String>,
+    /// Facts under the input box, the most important first.
+    pub status: Vec<String>,
+    hint: Option<(String, Instant)>,
+    last_key: Instant,
+    busy: bool,
+    /// The terminal closed, or the user wants out in the middle of a turn.
+    pub leaving: bool,
+    above: String,
+    live: LiveSink,
+    events: UnboundedReceiver<LiveEvent>,
+    asked: UnboundedReceiver<Asking>,
+    approver: Arc<dyn Approver>,
+    stop: Pin<Box<dyn Future<Output = ()>>>,
+}
+
+/// Who has the place at the bottom.
+enum Seat {
+    Typing,
+    Asked(Box<Asked>),
+    Picking(String, Menu),
+}
+
+/// A question, with a box of its own so that the draft in the main one is left alone.
+struct Asked {
+    title: String,
+    choices: String,
+    input: Input,
+    hidden: bool,
+    since: Instant,
+    to: To,
+}
+
+/// Who gets the answer.
+enum To {
+    Approver(Question),
+    Model(Vec<String>, oneshot::Sender<String>),
+    Caller,
+}
+
+/// What the user did that the chat itself cannot handle.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Did {
+    Sent(String),
+    Picked(Option<usize>),
+    Entered(Option<String>),
+    /// Stop the running turn.
+    Stop,
+    /// Stop it, and do not wait for it.
+    Quit,
+    Leave,
+    NextMode,
+}
+
+impl Chat {
+    pub fn open(workspace: &Workspace) -> Result<Self> {
+        let history = crate::config::user_data_dir().join("history.txt");
+        let screen = Screen::open()?;
+        let input = Input::with_history(history);
+        let keys = EventStream::new().boxed();
+        Ok(Self::on(
+            screen,
+            keys,
+            Paint::detect(),
+            input,
+            workspace.root(),
+        ))
+    }
+
+    fn on(screen: Screen, keys: Keys, paint: Paint, input: Input, root: &Path) -> Self {
+        let (live, events) = unbounded_channel();
+        let (asking, asked) = unbounded_channel();
+        Self {
+            view: View::new(paint, screen.size().0, root),
+            screen,
+            keys: Some(keys),
+            paint,
+            input,
+            seat: Seat::Typing,
+            popup: None,
+            unwanted: String::new(),
+            names: Vec::new(),
+            queue: VecDeque::new(),
+            status: Vec::new(),
+            hint: None,
+            last_key: Instant::now(),
+            busy: false,
+            leaving: false,
+            above: String::new(),
+            live: LiveSink::new(live),
+            events,
+            asked,
+            approver: Arc::new(Prompter(asking)),
+            stop: Box::pin(stop_signal()),
+        }
+    }
+
+    pub fn live(&self) -> LiveSink {
+        self.live.clone()
+    }
+
+    pub fn approver(&self) -> Arc<dyn Approver> {
+        self.approver.clone()
+    }
+
+    pub fn columns(&self) -> usize {
+        self.screen.size().0
+    }
+
+    pub fn rows(&self) -> usize {
+        self.screen.size().1
+    }
+
+    /// Put finished lines above the input box.
+    pub fn say(&mut self, lines: &str) {
+        let columns = self.columns();
+        for line in lines.strip_suffix('\n').unwrap_or(lines).split('\n') {
+            // Broken between words, except where that would tear an address or a path.
+            if text::width(line) > columns && line.split(' ').all(|w| text::width(w) < columns) {
+                let indent = line.len() - line.trim_start().len();
+                self.above += &text::wrap(line, columns, indent).join("\n");
+            } else {
+                self.above += line;
+            }
+            self.above.push('\n');
+        }
+    }
+
+    /// A question, with its lines broken between words.
+    fn words(&mut self, text: &str) {
+        for line in plain(text).lines() {
+            self.say(&self.paint.yellow(line));
+        }
+    }
+
+    pub fn hint(&mut self, text: &str) {
+        self.hint = Some((text.into(), Instant::now()));
+    }
+
+    /// The next message: one that was waiting, or what the user sends now. `None` means leave.
+    pub fn waiting(&mut self) -> Option<String> {
+        self.queue.pop_front()
+    }
+
+    /// Give back what the user typed for a turn that did not run.
+    pub fn give_back(&mut self, message: &str) {
+        let mut parts = vec![message.to_string()];
+        parts.extend(self.queue.drain(..));
+        parts.push(self.input.text().into());
+        parts.retain(|part| !part.is_empty());
+        self.input.set(&parts.join("\n"));
+    }
+
+    /// Show work until it ends. The user can go on typing, answer questions, and stop it.
+    pub async fn during<T>(
+        &mut self,
+        cancel: &CancellationToken,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let begun = Instant::now();
+        self.busy = true;
+        self.view.begin(begun);
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                did = self.next() => match did {
+                    Did::Sent(message) if ["/exit", "/quit"].contains(&message.as_str()) => {
+                        self.leaving = true;
+                        cancel.cancel();
+                    }
+                    Did::Sent(message) => self.queue.push_back(message),
+                    Did::Quit if cancel.is_cancelled() => {
+                        self.screen.pause();
+                        super::quit();
+                    }
+                    Did::Leave => {
+                        self.leaving = true;
+                        cancel.cancel();
+                    }
+                    Did::Stop | Did::Quit => {
+                        cancel.cancel();
+                        self.hint("stopping, ctrl-c again to quit now");
+                    }
+                    Did::NextMode => self.hint("change the mode when this is done"),
+                    Did::Picked(_) | Did::Entered(_) => {}
+                },
+            }
+        };
+        self.drain();
+        self.above += &self.view.end();
+        self.busy = false;
+        if begun.elapsed() > LONG {
+            self.screen.bell();
+        }
+        // A question nobody waits for any more.
+        self.seat = Seat::Typing;
+        if cancel.is_cancelled() && !self.queue.is_empty() {
+            self.give_back("");
+        }
+        result
+    }
+
+    /// Let the user pick from a list. `None` when they went back.
+    pub async fn pick(&mut self, title: &str, menu: Menu) -> Option<usize> {
+        self.show_menu(title, menu);
+        loop {
+            if let Some(answer) = self.picked().await {
+                self.close_menu();
+                return answer;
+            }
+        }
+    }
+
+    /// The list stays open until `picked` returns an answer, so that late items can be added to it.
+    pub fn show_menu(&mut self, title: &str, menu: Menu) {
+        self.seat = Seat::Picking(title.into(), menu);
+    }
+
+    pub fn menu(&mut self) -> Option<&mut Menu> {
+        match &mut self.seat {
+            Seat::Picking(_, menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    pub async fn picked(&mut self) -> Option<Option<usize>> {
+        match self.next().await {
+            Did::Picked(answer) => Some(answer),
+            Did::Quit | Did::Leave => {
+                self.seat = Seat::Typing;
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ask the user something. `None` when they went back. `hidden` is for keys and passwords.
+    pub async fn ask(&mut self, title: &str, choices: &str, hidden: bool) -> Option<String> {
+        self.seat = Seat::Asked(Box::new(Asked {
+            title: title.into(),
+            choices: choices.into(),
+            input: Input::default(),
+            hidden,
+            since: Instant::now(),
+            to: To::Caller,
+        }));
+        loop {
+            match self.next().await {
+                Did::Entered(answer) => return answer,
+                Did::Quit | Did::Leave => {
+                    self.seat = Seat::Typing;
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Give the terminal to another program and take it back afterwards.
+    pub async fn lend<T>(&mut self, work: impl Future<Output = T>) -> Result<T> {
+        self.redraw();
+        self.keys = None;
+        self.screen.pause();
+        let result = work.await;
+        self.screen.resume()?;
+        self.keys = Some(EventStream::new().boxed());
+        self.resized();
+        Ok(result)
+    }
+
+    /// Show lines that change by themselves until `work` ends and they say they are finished.
+    /// Any key skips them.
+    pub async fn play<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        frame: impl Fn(Duration) -> Option<Vec<String>>,
+    ) -> T {
+        let begun = Instant::now();
+        let mut skipped = false;
+        let mut done = None;
+        tokio::pin!(work);
+        loop {
+            let lines = if skipped {
+                None
+            } else {
+                frame(begun.elapsed())
+            };
+            match lines {
+                Some(lines) => self.screen.draw("", &lines, None),
+                None => {
+                    if let Some(result) = done {
+                        return result;
+                    }
+                }
+            }
+            tokio::select! {
+                result = &mut work, if done.is_none() => done = Some(result),
+                event = next_key(&mut self.keys) => {
+                    if let Event::Key(key) = event {
+                        skipped = true;
+                        if key.kind != KeyEventKind::Release {
+                            self.input.key(&key);
+                        }
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(30)) => {}
+            }
+        }
+    }
+
+    /// Wait for one thing to happen, and handle it here if possible. Safe to drop at any time.
+    pub async fn next(&mut self) -> Did {
+        loop {
+            self.redraw();
+            let did = tokio::select! {
+                biased;
+                event = next_key(&mut self.keys) => self.terminal(event),
+                Some(event) = self.events.recv() => {
+                    self.take(&event);
+                    self.drain();
+                    None
+                }
+                // Only once everything streamed before it is on screen.
+                Some(asking) = self.asked.recv(), if matches!(self.seat, Seat::Typing) => {
+                    self.asked(asking);
+                    None
+                }
+                () = gone(&mut self.seat) => {
+                    self.seat = Seat::Typing;
+                    None
+                }
+                () = &mut self.stop => {
+                    self.stop = Box::pin(stop_signal());
+                    Some(Did::Leave)
+                }
+                () = tokio::time::sleep(FRAME), if self.busy || self.hint.is_some() => None,
+            };
+            if let Some(did) = did {
+                return did;
+            }
+        }
+    }
+
+    fn take(&mut self, event: &LiveEvent) {
+        self.above += &self.view.event(event, Instant::now());
+    }
+
+    /// Everything that has already arrived goes into the next picture together.
+    fn drain(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            self.take(&event);
+        }
+    }
+
+    fn asked(&mut self, asking: Asking) {
+        let paint = self.paint;
+        self.popup = None;
+        let (title, choices, to) = match asking {
+            Asking::Approval(question) => {
+                // In full and in the scrollback, however long it is: this is what gets approved.
+                self.say("");
+                self.words(&question.reason);
+                let preview = preview(&question.call).unwrap_or_default();
+                let change = matches!(question.call.name.as_str(), "edit" | "write");
+                for line in preview.lines() {
+                    self.say(&match line.get(..4) {
+                        Some("  - ") if change => paint.red(line),
+                        Some("  + ") if change => paint.green(line),
+                        _ => paint.dim(line),
+                    });
+                }
+                let choices = format!(
+                    "y once   a from now on in this chat: {}   n no   or type why not",
+                    plain(&question.rule)
+                );
+                ("Allow this?".into(), choices, To::Approver(question))
+            }
+            Asking::Open {
+                text,
+                options,
+                answer,
+            } => {
+                self.say("");
+                self.words(&text);
+                for (number, option) in options.iter().enumerate() {
+                    self.say(&format!("  {}. {}", number + 1, plain(option)));
+                }
+                let choices = if options.is_empty() {
+                    "type your answer"
+                } else {
+                    "a number, or your own answer"
+                };
+                (String::new(), choices.into(), To::Model(options, answer))
+            }
+        };
+        self.screen.bell();
+        self.seat = Seat::Asked(Box::new(Asked {
+            title,
+            choices,
+            input: Input::default(),
+            hidden: false,
+            since: Instant::now(),
+            to,
+        }));
+    }
+
+    fn terminal(&mut self, event: Event) -> Option<Did> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let quiet = self.last_key.elapsed();
+                self.last_key = Instant::now();
+                self.key(&key, quiet)
+            }
+            Event::Paste(text) => {
+                match &mut self.seat {
+                    Seat::Typing => self.input.paste(&text),
+                    Seat::Asked(asked) => asked.input.paste(&text),
+                    Seat::Picking(..) => {}
+                }
+                None
+            }
+            Event::Resize(..) => {
+                self.resized();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn resized(&mut self) {
+        self.screen.resized();
+        self.view.resize(self.columns());
+    }
+
+    /// `quiet` is how long no key had been pressed before this one.
+    fn key(&mut self, key: &KeyEvent, quiet: Duration) -> Option<Did> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('o') {
+            let shown = self.view.toggle_details();
+            self.above += &shown;
+            self.hint(if self.view.details {
+                "showing everything from now on"
+            } else {
+                "showing the short form from now on"
+            });
+            return None;
+        }
+        #[cfg(unix)]
+        if control && key.code == KeyCode::Char('z') {
+            self.suspend();
+            return None;
+        }
+        match std::mem::replace(&mut self.seat, Seat::Typing) {
+            Seat::Typing => self.typing(key),
+            Seat::Asked(asked) => self.answering(asked, key, quiet),
+            Seat::Picking(title, mut menu) => match menu.key(key) {
+                Answer::Open => {
+                    self.seat = Seat::Picking(title, menu);
+                    None
+                }
+                Answer::Closed => Some(Did::Picked(None)),
+                Answer::Picked(at) => {
+                    let menu_answer = Did::Picked(Some(at));
+                    // The caller still reads the turned dials.
+                    self.seat = Seat::Picking(title, menu);
+                    Some(menu_answer)
+                }
+            },
+        }
+    }
+
+    fn answering(&mut self, mut asked: Box<Asked>, key: &KeyEvent, quiet: Duration) -> Option<Did> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let stop = control && matches!(key.code, KeyCode::Char('c' | 'd'));
+        let shown = asked.since.elapsed();
+        let caller = matches!(asked.to, To::Caller);
+        // The user was still typing a message when this appeared.
+        let early = shown < SETTLE || quiet < SETTLE && shown < 4 * SETTLE;
+        if early && !caller && !stop && asked.input.text().is_empty() {
+            if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.input.key(key);
+            }
+            self.seat = Seat::Asked(asked);
+            return None;
+        }
+        if stop || key.code == KeyCode::Esc {
+            return match asked.to {
+                To::Approver(question) => {
+                    self.reply(question, "n");
+                    stop.then_some(Did::Quit)
+                }
+                // Dropping the sender is "no answer".
+                To::Model(..) => stop.then_some(Did::Quit),
+                To::Caller => Some(Did::Entered(None)),
+            };
+        }
+        let Typed::Send(line) = asked.input.key(key) else {
+            self.seat = Seat::Asked(asked);
+            return None;
+        };
+        match asked.to {
+            To::Approver(question) => self.reply(question, &line),
+            To::Model(options, answer) => {
+                if let Some(reply) = chosen(&line, &options) {
+                    let _ = answer.send(reply);
+                }
+            }
+            To::Caller => return Some(Did::Entered(Some(line))),
+        }
+        None
+    }
+
+    /// Answer a question about permission, and leave a line about it in the scrollback.
+    fn reply(&mut self, question: Question, line: &str) {
+        let paint = self.paint;
+        let approval = approval(line, &question.rule);
+        let told = match &approval {
+            Approval::Once => paint.green("allowed once"),
+            Approval::Session(rule) => {
+                paint.green(&format!("allowed this session: {}", plain(rule)))
+            }
+            Approval::Deny(_) if line.len() > 1 => {
+                paint.yellow(&format!("not allowed: {}", plain(line)))
+            }
+            Approval::Deny(_) => paint.yellow("not allowed"),
+        };
+        self.say(&format!("  {told}"));
+        let _ = question.answer.send(approval);
+    }
+
+    /// Close an open list after its answer was read.
+    pub fn close_menu(&mut self) -> Option<Menu> {
+        match std::mem::replace(&mut self.seat, Seat::Typing) {
+            Seat::Picking(_, menu) => Some(menu),
+            other => {
+                self.seat = other;
+                None
+            }
+        }
+    }
+
+    fn typing(&mut self, key: &KeyEvent) -> Option<Did> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(did) = self.completing(key) {
+            return did;
+        }
+        match key.code {
+            KeyCode::Char('c') if control && self.busy => return Some(Did::Quit),
+            KeyCode::Char('c') if control => {
+                if !self.input.text().is_empty() {
+                    self.input.set("");
+                } else if self.hint.is_some() {
+                    return Some(Did::Leave);
+                } else {
+                    self.hint("ctrl-c again to leave");
+                }
+                return None;
+            }
+            KeyCode::Char('d') if control && self.input.text().is_empty() => {
+                return Some(Did::Leave);
+            }
+            // The work of several agents is a lot to throw away by mistake.
+            KeyCode::Esc if self.busy && self.view.team_size() > 1 && self.hint.is_none() => {
+                self.hint("esc again stops all the agents");
+                return None;
+            }
+            KeyCode::Esc if self.busy => return Some(Did::Stop),
+            KeyCode::BackTab => return Some(Did::NextMode),
+            // Take back what is still waiting.
+            KeyCode::Up if self.input.text().is_empty() && !self.queue.is_empty() => {
+                self.give_back("");
+                return None;
+            }
+            _ => {}
+        }
+        let typed = self.input.key(key);
+        self.suggest();
+        match typed {
+            Typed::Send(message) => Some(Did::Sent(message)),
+            _ => None,
+        }
+    }
+
+    /// Keys for the list of completions. The outer `None` means the key was not for it.
+    fn completing(&mut self, key: &KeyEvent) -> Option<Option<Did>> {
+        let popup = self.popup.as_mut()?;
+        let current = popup.current().map(|at| popup.items[at].label.clone());
+        let exact = current.as_deref() == Some(self.input.word());
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                popup.key(key);
+            }
+            KeyCode::Esc => {
+                self.popup = None;
+                self.unwanted = self.input.word().into();
+            }
+            KeyCode::Tab => {
+                self.input.complete(&format!("{} ", current?));
+                self.popup = None;
+            }
+            KeyCode::Enter if key.modifiers.is_empty() && !exact => {
+                self.input.complete(&format!("{} ", current?));
+                self.popup = None;
+            }
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    fn suggest(&mut self) {
+        let word = self.input.word().to_string();
+        let command = word.starts_with('/') && self.input.at_first_word();
+        if !(command || word.starts_with('@')) || word == self.unwanted {
+            self.popup = None;
+            return;
+        }
+        self.unwanted.clear();
+        let lower = word.to_lowercase();
+        let fits = |item: &&Item| item.label.to_lowercase().starts_with(&lower);
+        // The built-in commands come first, and there can be hundreds of skills after them.
+        let most = if word == "/" {
+            MAX_COMMANDS
+        } else {
+            usize::MAX
+        };
+        let names = self.names.iter().filter(fits);
+        let items: Vec<Item> = names.take(most).cloned().collect();
+        self.popup = (!items.is_empty()).then(|| Menu::new(items, 0));
+    }
+
+    #[cfg(unix)]
+    fn suspend(&mut self) {
+        self.screen.pause();
+        // SAFETY: raising a signal on ourselves; the shell continues us later.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        // Without a terminal there is nothing left to draw on, and the next read says so.
+        let _ = self.screen.resume();
+        self.resized();
+    }
+
+    fn redraw(&mut self) {
+        if self
+            .hint
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > HINT)
+        {
+            self.hint = None;
+        }
+        let (lines, cursor) = self.picture();
+        let above = std::mem::take(&mut self.above);
+        self.screen.draw(&above, &lines, cursor);
+    }
+
+    fn picture(&self) -> (Vec<String>, Option<(usize, usize)>) {
+        let paint = self.paint;
+        let columns = self.columns();
+        // Nothing goes on while the user is being asked.
+        let mut lines = match self.seat {
+            Seat::Asked(_) => Vec::new(),
+            _ => self.view.live(Instant::now()),
+        };
+        for message in &self.queue {
+            let line = message.lines().next().unwrap_or_default();
+            lines.push(paint.dim(&format!("  next: {line}")));
+        }
+        lines.push(String::new());
+        let room = self.rows().saturating_sub(6).max(1);
+        let most = MAX_MENU.min(room);
+        let mut cursor = None;
+        match &self.seat {
+            Seat::Typing => {
+                let empty = match (self.input.text().is_empty(), self.busy) {
+                    (false, _) => "",
+                    (true, true) => "type ahead, it is sent when this is done",
+                    (true, false) => "what should be done?  @ names an agent, / lists commands",
+                };
+                cursor = Some(self.type_box(&mut lines, &self.input, "›", empty));
+                match &self.popup {
+                    Some(popup) => lines.extend(popup.rows(paint, MAX_COMMANDS.min(room))),
+                    None => lines.push(self.status_line()),
+                }
+            }
+            Seat::Asked(asked) => {
+                if !asked.title.is_empty() {
+                    let title = text::wrap(&asked.title, columns, 2);
+                    lines.extend(title.iter().map(|line| paint.yellow(line)));
+                }
+                let choices = text::wrap(&asked.choices, columns, 2);
+                lines.extend(choices.iter().map(|line| paint.dim(line)));
+                if asked.hidden {
+                    // The length would help someone looking over the shoulder.
+                    let empty = asked.input.text().is_empty();
+                    let shown = if empty {
+                        ""
+                    } else {
+                        "••••••••"
+                    };
+                    lines.push(format!("{} {shown}", paint.accent("›")));
+                    cursor = Some((lines.len() - 1, 2 + text::width(shown)));
+                } else {
+                    cursor = Some(self.type_box(&mut lines, &asked.input, "›", ""));
+                }
+            }
+            Seat::Picking(title, menu) => {
+                lines.push(match menu.filter() {
+                    "" => paint.dim(title),
+                    typed => format!("{} {typed}", paint.dim("search:")),
+                });
+                lines.extend(menu.rows(paint, most));
+            }
+        }
+        (lines, cursor)
+    }
+
+    fn type_box(
+        &self,
+        lines: &mut Vec<String>,
+        input: &Input,
+        sign: &str,
+        empty: &str,
+    ) -> (usize, usize) {
+        let paint = self.paint;
+        let indent = text::width(sign) + 1;
+        let (rows, (row, column)) = input.rows(self.columns().saturating_sub(indent + 1).max(4));
+        let from = (row + 1).saturating_sub(MAX_BOX);
+        let top = lines.len();
+        for (n, text) in rows.iter().enumerate().skip(from).take(MAX_BOX) {
+            let start = if n == 0 {
+                format!("{} ", paint.accent(sign))
+            } else {
+                " ".repeat(indent)
+            };
+            lines.push(format!("{start}{text}"));
+        }
+        if !empty.is_empty()
+            && input.text().is_empty()
+            && let Some(line) = lines.last_mut()
+        {
+            *line += &paint.dim(empty);
+        }
+        (top + row - from, indent + column)
+    }
+
+    /// As many facts as fit, whole.
+    fn status_line(&self) -> String {
+        if let Some((hint, _)) = &self.hint {
+            return format!("  {}", self.paint.yellow(hint));
+        }
+        let mut line = String::new();
+        for fact in &self.status {
+            let next = if line.is_empty() {
+                format!("  {fact}")
+            } else {
+                format!("{line}  ·  {fact}")
+            };
+            if text::width(&next) > self.columns() {
+                break;
+            }
+            line = next;
+        }
+        self.paint.dim(&line)
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        let above = std::mem::take(&mut self.above);
+        self.screen.draw(&above, &[], None);
+    }
+}
+
+/// Resolves when nobody waits for the answer to the open question any more.
+async fn gone(seat: &mut Seat) {
+    if let Seat::Asked(asked) = seat {
+        match &mut asked.to {
+            To::Approver(question) => return question.answer.closed().await,
+            To::Model(_, answer) => return answer.closed().await,
+            To::Caller => {}
+        }
+    }
+    std::future::pending().await
+}
+
+async fn next_key(keys: &mut Option<Keys>) -> Event {
+    if let Some(stream) = keys {
+        if let Some(Ok(event)) = stream.next().await {
+            return event;
+        }
+        // The terminal is gone. Its hang-up signal ends the chat.
+        *keys = None;
+    }
+    std::future::pending().await
+}
+
+#[cfg(test)]
+#[path = "chat_tests.rs"]
+mod tests;

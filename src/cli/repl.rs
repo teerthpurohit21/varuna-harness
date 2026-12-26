@@ -1,371 +1,902 @@
-//! The interactive session.
+//! The interactive session: what each message and command does.
 
 use std::io::IsTerminal;
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use rustyline::completion::{Completer, Pair};
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
-use rustyline::validate::Validator;
-use rustyline::{Editor, Helper};
+use tokio_util::sync::CancellationToken;
 
-use super::commands::{
-    self, confirm, first_words, plan_swarm, print_plan, print_sessions, print_swarm, run_review,
-    run_swarm, summary,
-};
-use super::ui::{Paint, Ui, plain};
-use super::{Context, cancel_on_ctrl_c};
-use crate::config::{Mode, user_data_dir};
+use super::chat::{Chat, Did};
+use super::commands::{self, first_words, short};
+use super::menu::{Item, Menu};
+use super::ui::{Format, plain};
+use super::view::clock;
+use super::{Context, choose, logo, text};
+use crate::config::{self, Mode};
 use crate::engine::router::Target;
-use crate::engine::{Engine, plan};
+use crate::engine::{Engine, Stop, TurnOutcome, plan};
 use crate::permissions::trust;
+use crate::session::Event;
+use crate::vcs::git;
 use crate::verify::Status;
-use crate::{Error, Result, backends, extend};
+use crate::{BackendErrorKind, Error, Result, backends, extend, swarm};
 
 const HELP: &[(&str, &str)] = &[
+    ("/model", "pick who answers and how hard it thinks"),
+    ("/effort", "only how hard it thinks"),
     (
-        "@claude <task> @codex <task>",
-        "several agents at once. Also @claude:opus, @provider/model",
+        "/login",
+        "sign in: Claude, OpenAI, Antigravity or an API key",
     ),
-    (
-        "/model [name]",
-        "show or switch: provider/model, claude, claude:opus, codex",
-    ),
-    ("/mode [name]", "plan (read only), ask, accept-edits"),
-    ("/plan <task>", "explore and propose a plan, read only"),
-    ("/approve", "accept the last plan and carry it out"),
-    (
-        "/swarm <goal>",
-        "split a goal across agents working in parallel",
-    ),
-    (
-        "/review [agent]",
-        "a different vendor's agent reviews the changes",
-    ),
-    ("/verify", "run every check"),
+    ("/review", "another vendor's agent reviews the changes"),
     ("/undo", "put the files back to before the last change"),
+    ("/verify", "run every check"),
+    ("/plan", "plan first, change nothing: /plan add dark mode"),
+    ("/approve", "carry out the last plan"),
     (
-        "/skills [word]",
-        "list skills; run one with /<skill> <task>",
+        "/swarm",
+        "split one goal across agents: /swarm port the tests",
     ),
-    ("/todos", "the agent's task list"),
-    ("/cost", "what this session has cost"),
-    (
-        "/sessions",
-        "past sessions; start one with varuna --resume <id>",
-    ),
-    ("/exit", "leave (Ctrl-D)"),
+    ("/new", "start a fresh chat"),
+    ("/resume", "go on with an earlier chat"),
+    ("/cost", "what this chat has cost"),
+    ("/help", "this list, and the keys"),
+    ("/exit", "leave, like ctrl-d"),
 ];
+const KEYS: &str = "\
+  @claude <task> @codex <task>   several agents at once; also @claude:opus:high
+  a message without a name goes to the model under the box
 
-pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
-    if !std::io::stdin().is_terminal() {
-        return Err(Error::Config(
-            "no terminal here. Use `varuna run \"task\"`".into(),
-        ));
-    }
-    let paint = Paint::detect();
-    if !cx.trusted
-        && confirm(&format!(
-            "Trust {}? Its hooks, MCP servers and coding agents can then run.",
-            cx.workspace.root().display()
-        ))?
-    {
-        trust::set_trusted(&cx.workspace, true)?;
-        cx = Context::load(cx.global)?;
-    }
-    let ui = Ui::start(cx.global.output_format);
-    let mut engine = cx.engine(&ui, ui.approver()).await?;
-    println!(
-        "{} {}  {}",
-        paint.bold("varuna"),
-        engine.router.main().label(),
-        paint.dim("/help for commands, Ctrl-C stops a task, Ctrl-D leaves")
-    );
+  shift-tab   asks first, edits freely, or plan only
+  esc         stop
+  ctrl-o      thinking and whole outputs
+  alt-enter   new line
 
-    let mut editor = editor(&engine, &cx)?;
-    let history = user_data_dir().join("history.txt");
-    // A missing history file is normal on first use.
-    let _ = editor.load_history(&history);
-    let mut last_plan: Option<String> = None;
+  claude, codex and agy are agents: they do a whole task alone and Varuna checks the result.
+  openai/... and ollama/... are models: Varuna runs every step and checks every edit.";
+const MAX_FILES: usize = 5000;
 
-    loop {
-        let mode = match engine.policy.mode {
-            Mode::Plan => "plan",
-            Mode::Ask => "ask",
-            Mode::AcceptEdits => "edits",
-        };
-        let prompt = format!("\n{mode}> ");
-        let line = match tokio::task::block_in_place(|| editor.readline(&prompt)) {
-            Ok(line) => line.trim().to_string(),
-            Err(ReadlineError::Interrupted) => continue,
-            Err(ReadlineError::Eof) => break,
-            Err(error) => return Err(Error::Other(error.to_string())),
-        };
-        if line.is_empty() {
-            continue;
-        }
-        let _ = editor.add_history_entry(&line);
-        if let Some(parent) = history.parent() {
-            let _ = std::fs::create_dir_all(parent);
-            let _ = editor.save_history(&history);
-        }
-        if line == "/exit" || line == "/quit" {
-            break;
-        }
-        // A failed command or turn is shown and the session goes on.
-        if let Err(error) = step(&line, &mut engine, &mut cx, &ui, &mut last_plan).await {
-            ui.settle().await;
-            println!("{}", paint.red(&plain(&error.to_string())));
-        }
+/// Everything one chat keeps between messages.
+struct Session {
+    cx: Context,
+    engine: Engine,
+    last_plan: Option<String>,
+}
+
+fn need_terminal(instead: &str) -> Result<()> {
+    let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+    if dumb || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::Config(format!(
+            "this needs a terminal. Use {instead} here"
+        )));
     }
-    println!(
-        "{}",
-        paint.dim(&format!(
-            "Continue later with: varuna --resume {}",
-            engine.session.id()
-        ))
-    );
+    Ok(())
+}
+
+/// `varuna login`: the sign-in menu without a chat, and then whose model to use.
+pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
+    need_terminal("`varuna auth add <provider>`")?;
+    let mut chat = Chat::open(&cx.workspace)?;
+    let Some(source) = choose::login(&mut chat, way).await? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let now = cx.config.model.clone().unwrap_or_default();
+    if let Some(name) = choose::model(&mut chat, &cx, &now, Some(&source)).await? {
+        config::remember_model(&name)?;
+        chat.say(&format!("  varuna now uses {name}"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn step(
-    line: &str,
-    engine: &mut Engine,
-    cx: &mut Context,
-    ui: &Ui,
-    last_plan: &mut Option<String>,
-) -> Result<()> {
-    let Some(command) = line.strip_prefix('/') else {
-        return talk(line, engine, cx, ui, last_plan).await;
+pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
+    need_terminal("`varuna run \"task\"`")?;
+    if cx.global.output_format == Format::Json {
+        return Err(Error::Config(
+            "--output-format json works with `varuna run`, not in the chat".into(),
+        ));
+    }
+    let mut chat = Chat::open(&cx.workspace)?;
+    let engine = open(&mut chat, &mut cx).await?;
+    let Some(engine) = engine else {
+        return Ok(ExitCode::SUCCESS);
     };
-    let (name, rest) = command
-        .split_once(char::is_whitespace)
-        .unwrap_or((command, ""));
-    let rest = rest.trim();
-    match name {
-        "help" => HELP
-            .iter()
-            .for_each(|(command, what)| println!("  {command:<18} {what}")),
-        "model" if rest.is_empty() => {
-            println!("Using {}", engine.router.main().label());
-            for agent in backends::agents().iter().filter(|a| a.available()) {
-                println!("  {}", agent.id());
-            }
-            for spec in backends::model::usable(&cx.config).await {
-                println!("  {spec}");
-            }
-        }
-        "model" => {
-            let target = Target::parse(rest)?;
-            if let Target::Model(spec) = &target {
-                // Fail now, not on the next message.
-                backends::model(spec, &cx.config).await?;
-            }
-            cx.config.model = Some(rest.to_string());
-            engine.router.set_main(target);
-            println!("Now using {rest}");
-        }
-        "mode" => {
-            let mode = match rest {
-                "plan" => Mode::Plan,
-                "ask" => Mode::Ask,
-                "accept-edits" | "edits" => Mode::AcceptEdits,
-                _ => return Err(Error::Config("modes: plan, ask, accept-edits".into())),
-            };
-            engine.set_mode(mode);
-        }
-        "plan" if rest.is_empty() => {
-            return Err(Error::Config(
-                "say what to plan: /plan add dark mode".into(),
-            ));
-        }
-        "plan" => {
-            let before = engine.policy.mode;
-            engine.set_mode(Mode::Plan);
-            let result = talk(rest, engine, cx, ui, last_plan).await;
-            engine.set_mode(before);
-            result?;
-            println!("/approve to carry it out, or say what to change.");
-        }
-        "approve" => {
-            let text = last_plan.take().ok_or_else(|| {
-                Error::Config("there is no plan yet. Start with /plan <task>".into())
-            })?;
-            plan::approve(&cx.workspace, &text)?;
-            engine.policy.plan_pending = false;
-            talk(
-                &format!("The plan is approved. Carry it out.\n\n{text}"),
-                engine,
-                cx,
-                ui,
-                last_plan,
-            )
-            .await?;
-        }
-        "swarm" => {
-            let plan = plan_swarm(cx, rest, None).await?;
-            print_plan(&plan);
-            if confirm("Start these agents?")? {
-                print_swarm(&run_swarm(cx, plan).await?);
-            }
-        }
-        "review" => run_review(cx, (!rest.is_empty()).then(|| rest.to_string()), None).await?,
-        "verify" => {
-            let (cancel, guard) = cancel_on_ctrl_c();
-            let result = commands::verify_now(cx, &ui.live, &cancel).await;
-            guard.abort();
-            ui.settle().await;
-            println!(
-                "{}",
-                if result == Status::Passed {
-                    "All checks passed."
-                } else {
-                    "Not a clean pass."
+    chat.names = names(&engine, &cx);
+    let mut session = Session {
+        cx,
+        engine,
+        last_plan: None,
+    };
+    let root = session.cx.workspace.root().to_path_buf();
+    let mut files = tokio::task::spawn_blocking(move || files(&root));
+
+    loop {
+        chat.status = status(&session.engine);
+        let message = match chat.waiting() {
+            Some(message) => message,
+            None => tokio::select! {
+                did = chat.next() => match did {
+                    Did::Sent(message) => message,
+                    Did::Leave => break,
+                    Did::NextMode => {
+                        session.next_mode();
+                        continue;
+                    }
+                    _ => continue,
+                },
+                Ok(found) = &mut files, if !files.is_finished() || chat.names.iter().all(|n| n.note != "file") => {
+                    chat.names.extend(found);
+                    files = tokio::task::spawn_blocking(Vec::new);
+                    continue;
                 }
-            );
+            },
+        };
+        chat.say(&echo(&chat, &message));
+        if matches!(message.as_str(), "/exit" | "/quit") {
+            break;
         }
-        "undo" => println!(
-            "{}",
-            plain(
-                &engine
-                    .undo((!rest.is_empty()).then_some(rest))
-                    .await?
-                    .to_string()
+        // A failed command or turn is shown and the session goes on.
+        if let Err(error) = session.step(&mut chat, &message).await {
+            session.trouble(&mut chat, &error);
+        }
+        if chat.leaving {
+            break;
+        }
+    }
+    let id = session.engine.session.id();
+    chat.say(&chat.paint.dim(&format!("\nvaruna --resume {id}")));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The opening, the question about trust, and a sign-in when nothing can run yet.
+async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
+    let live = chat.live();
+    let size = (chat.columns(), chat.rows());
+    let agents = tokio::spawn(signed_in());
+    let mut facts = facts(chat, cx).await;
+    let mut engine = if cx.trusted {
+        let work = cx.engine(live.clone(), chat.approver());
+        if cx.global.resume.is_some() {
+            Some(chat.play(work, |_| None).await)
+        } else {
+            Some(
+                chat.play(work, |time| logo::moving(time, size, &facts))
+                    .await,
             )
-        ),
-        "skills" => {
-            let word = rest.to_lowercase();
-            for skill in engine
-                .skills
-                .skills
-                .iter()
-                .filter(|s| s.name.to_lowercase().contains(&word))
-            {
-                println!(
-                    "  {:<44} {}",
-                    skill.name,
-                    first_words(&skill.description, 80)
-                );
-            }
         }
-        "todos" => engine
-            .todos()
-            .iter()
-            .for_each(|t| println!("  [{}] {}", t.status, plain(&t.text))),
-        "cost" => {
-            let unpriced = engine.session.unpriced();
-            println!(
-                "${} metered. Agent subscriptions are not counted.",
-                engine.session.total_cost_usd()
-            );
-            if unpriced > 0 {
-                println!(
-                    "{unpriced} replies came from models with no known price, so the real cost is higher."
-                );
-            }
-        }
-        "sessions" => print_sessions(cx)?,
-        _ => {
-            let prompt = if let Some(text) =
-                extend::commands::expand(&cx.workspace, name, rest, cx.trusted)
-            {
-                text
-            } else if engine.skills.get(name).is_some() {
-                format!(
-                    "Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}",
-                    engine.skills.load(name)?
-                )
-            } else {
-                return Err(Error::Other(format!(
-                    "there is no /{name}. See /help and /skills"
-                )));
-            };
-            return talk(&prompt, engine, cx, ui, last_plan).await;
+    } else {
+        chat.play(async {}, |time| logo::moving(time, size, &facts))
+            .await;
+        None
+    };
+    let agents = agents.await.unwrap_or_default();
+    if let Some(at) = facts.iter().position(|fact| fact.contains("agents")) {
+        facts[at] = agents_fact(chat, &agents);
+    }
+    let card = logo::opening(logo::Colours::detect(), size, &facts, 1.0);
+    chat.say(&card.join("\n"));
+    if engine.is_none() {
+        let root = home(cx.workspace.root());
+        let title = format!(
+            "Trust {root}? Claude, Codex and Antigravity only work in a folder you trust, and the folder's own hooks and MCP servers will run too."
+        );
+        let Some(answer) = chat
+            .ask(
+                &title,
+                "y yes   n no, only API and local models work here",
+                false,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        if matches!(answer.as_str(), "y" | "Y" | "yes") {
+            trust::set_trusted(&cx.workspace, true)?;
+            *cx = Context::load(cx.global.clone())?;
         }
     }
-    Ok(())
+    loop {
+        let result = match engine.take() {
+            Some(result) => result,
+            None => {
+                let work = cx.engine(live.clone(), chat.approver());
+                chat.during(&CancellationToken::new(), work).await
+            }
+        };
+        match result {
+            Ok(mut engine) => {
+                if !settle(chat, cx, &mut engine, &agents).await? {
+                    return Ok(None);
+                }
+                if cx.global.resume.is_some() {
+                    recall(chat, cx, &engine)?;
+                }
+                return Ok(Some(engine));
+            }
+            // Nothing can run yet: no key, no agent, no local model.
+            Err(Error::Credential(_)) if cx.config.model.is_none() => {
+                chat.say("\nVaruna needs a model or an agent. Pick a way in, or start Ollama and come back.");
+                match choose::login(chat, None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(None),
+                    Err(error) => chat.say(&chat.paint.red(&plain(&error.to_string()))),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
-async fn talk(
-    input: &str,
-    engine: &mut Engine,
+/// Do not start with an agent that is signed out: the user would only learn it after the first task.
+/// `false` when they want to leave.
+async fn settle(
+    chat: &mut Chat,
     cx: &Context,
-    ui: &Ui,
-    last_plan: &mut Option<String>,
-) -> Result<()> {
-    let (cancel, guard) = cancel_on_ctrl_c();
-    let result = engine.turn(input, &cancel).await;
-    guard.abort();
-    let spoke = ui.settle().await;
-    // The engine already showed the error as an event.
-    let Ok(outcome) = result else { return Ok(()) };
-    if !spoke && !outcome.text.is_empty() {
-        println!("{}", plain(&outcome.text));
+    engine: &mut Engine,
+    agents: &[(String, bool)],
+) -> Result<bool> {
+    let Target::Agent(name) = engine.router.main() else {
+        return Ok(true);
+    };
+    let id = name.split(':').next().unwrap_or(name).to_owned();
+    if agents.iter().any(|(other, ready)| *other == id && *ready) {
+        return Ok(true);
     }
-    if engine.policy.mode == Mode::Plan || engine.policy.plan_pending {
-        *last_plan = Some(outcome.text.clone());
+    let ready = agents.iter().find(|(_, ready)| *ready);
+    if let (Some((other, _)), None) = (ready, &cx.config.model) {
+        engine.router.set_main(Target::Agent(other.clone()));
+        return Ok(true);
     }
-    println!("{}", summary(&outcome, cx));
+    let line = format!("\n{} is not signed in. Pick a way in:", plain(&id));
+    chat.say(&chat.paint.yellow(&line));
+    match choose::login(chat, None).await {
+        Ok(Some(source)) if source != id => {
+            let now = engine.router.main().label().to_owned();
+            if let Some(name) = choose::model(chat, cx, &now, Some(&source)).await? {
+                engine.router.set_main(Target::parse(&name)?);
+                config::remember_model(&name)?;
+            }
+        }
+        Ok(_) => {}
+        Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
+    }
+    Ok(!chat.leaving)
+}
+
+/// The installed agents, and whether each says it is signed in. A slow answer counts as yes.
+async fn signed_in() -> Vec<(String, bool)> {
+    const LIMIT: Duration = Duration::from_millis(1500);
+    let found = backends::agents().into_iter().filter(|a| a.available());
+    let asked = found.map(|a| async move {
+        let ready = tokio::time::timeout(LIMIT, backends::agent::signed_in(a.id())).await;
+        (a.id().to_owned(), ready.unwrap_or(true))
+    });
+    futures::future::join_all(asked).await
+}
+
+fn agents_fact(chat: &Chat, agents: &[(String, bool)]) -> String {
+    let names = agents.iter().map(|(id, ready)| match ready {
+        true => id.clone(),
+        false => format!("{id} {}", chat.paint.yellow("(signed out)")),
+    });
+    let names: Vec<String> = names.collect();
+    format!("{} {}", chat.paint.dim("agents"), names.join(", "))
+}
+
+async fn facts(chat: &Chat, cx: &Context) -> Vec<String> {
+    let root = cx.workspace.root();
+    let place = match git::current_branch(root).await {
+        Ok(branch) => format!("{} on {branch}", home(root)),
+        Err(_) => home(root),
+    };
+    let agents = backends::agents().into_iter().filter(|a| a.available());
+    let agents: Vec<(String, bool)> = agents.map(|a| (a.id().into(), true)).collect();
+    let dim = |text: &str| chat.paint.dim(text);
+    let mut facts = vec![plain(&place)];
+    if !agents.is_empty() {
+        facts.push(agents_fact(chat, &agents));
+    }
+    facts.push(String::new());
+    facts.push(dim("@claude fix X @codex test Y"));
+    facts.push(dim("  gives work to several at once"));
+    facts.push(dim("/ lists every command"));
+    facts
+}
+
+/// Where an earlier session stopped.
+fn recall(chat: &mut Chat, cx: &Context, engine: &Engine) -> Result<()> {
+    let events = cx.store().read(engine.session.id())?;
+    let (question, answer) = last_exchange(&events);
+    if let Some(question) = question {
+        chat.say(&echo(chat, first_words(&question, 400).as_str()));
+    }
+    if let Some(answer) = answer {
+        let shown = chat.view.reply(&answer);
+        chat.say(&shown);
+    }
     Ok(())
 }
 
-struct Names(Vec<String>);
+fn last_exchange(events: &[Event]) -> (Option<String>, Option<String>) {
+    let last = |kind: &str, wanted: &dyn Fn(&Event) -> bool| {
+        let found = events.iter().rev().find(|e| e.kind == kind && wanted(e))?;
+        found.payload["text"].as_str().map(String::from)
+    };
+    (
+        last("user_message", &|e| e.payload["source"] == "user"),
+        last("assistant_message", &|e| e.payload["text"] != ""),
+    )
+}
 
-impl Completer for Names {
-    type Candidate = Pair;
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        _: &rustyline::Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        let before = &line[..pos];
-        let typed = before.rsplit(char::is_whitespace).next().unwrap_or(before);
-        let start = pos - typed.len();
-        if !(typed.starts_with('@') || typed.starts_with('/') && start == 0) {
-            return Ok((pos, Vec::new()));
+impl Session {
+    async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
+        let Some(command) = line.strip_prefix('/') else {
+            return self.talk(chat, line).await;
+        };
+        let (name, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        let rest = rest.trim();
+        match name {
+            "help" => {
+                for (command, what) in HELP {
+                    chat.say(&format!("  {command:<10} {}", chat.paint.dim(what)));
+                }
+                chat.say(&chat.paint.dim(&format!("\n{KEYS}")));
+            }
+            "model" => {
+                let now = self.engine.router.main().label().to_owned();
+                let picked = match rest {
+                    "" => choose::model(chat, &self.cx, &now, None).await?,
+                    name => Some(name.to_owned()),
+                };
+                if let Some(name) = picked {
+                    self.switch(chat, &name).await?;
+                }
+            }
+            "effort" => {
+                let now = self.engine.router.main().label().to_owned();
+                let picked = match rest {
+                    "" => choose::effort(chat, &self.cx, &now).await?,
+                    level => Some(self.effort(&now, level).await?),
+                };
+                if let Some(name) = picked {
+                    self.switch(chat, &name).await?;
+                }
+            }
+            "login" => {
+                let way = (!rest.is_empty()).then_some(rest);
+                if let Some(source) = choose::login(chat, way).await? {
+                    let now = self.engine.router.main().label().to_owned();
+                    let picked = choose::model(chat, &self.cx, &now, Some(&source)).await?;
+                    if let Some(name) = picked {
+                        self.switch(chat, &name).await?;
+                    }
+                }
+            }
+            "mode" => {
+                let mode = match rest {
+                    "plan" => Mode::Plan,
+                    "ask" => Mode::Ask,
+                    "accept-edits" | "edits" => Mode::AcceptEdits,
+                    _ => return Err(Error::Config("modes: plan, ask, accept-edits".into())),
+                };
+                self.engine.set_mode(mode);
+            }
+            "plan" if rest.is_empty() => {
+                return Err(Error::Config(
+                    "say what to plan: /plan add dark mode".into(),
+                ));
+            }
+            "plan" => self.plan(chat, rest).await?,
+            "approve" => self.approve(chat).await?,
+            "swarm" => self.swarm(chat, rest).await?,
+            "review" => self.review(chat, rest).await?,
+            "verify" => {
+                let cancel = CancellationToken::new();
+                let live = chat.live();
+                let work = commands::verify_now(&self.cx, &live, &cancel);
+                let result = chat.during(&cancel, work).await;
+                chat.say(match result {
+                    Status::Passed => "  all checks passed",
+                    Status::Failed => "  checks failed",
+                    Status::Skipped => "  there is nothing to check here",
+                    _ => "  not a clean pass",
+                });
+            }
+            "undo" => {
+                let undone = self.engine.undo((!rest.is_empty()).then_some(rest)).await?;
+                chat.say(&format!("  {}", plain(&undone.to_string())));
+            }
+            "resume" | "sessions" => self.resume(chat, rest).await?,
+            "new" => {
+                let mut global = self.cx.global.clone();
+                global.resume = None;
+                global.model = Some(self.engine.router.main().label().to_owned());
+                self.restart(chat, global).await?;
+                chat.say(
+                    &chat
+                        .paint
+                        .dim("  a fresh chat. /resume goes back to an earlier one"),
+                );
+            }
+            "details" => {
+                let shown = chat.view.toggle_details();
+                chat.say(&shown);
+                chat.hint(if chat.view.details {
+                    "showing everything"
+                } else {
+                    "showing the short form"
+                });
+            }
+            "todos" => {
+                for todo in self.engine.todos() {
+                    chat.say(&format!("  [{}] {}", todo.status, plain(&todo.text)));
+                }
+            }
+            "cost" => {
+                let session = &self.engine.session;
+                let mut line = format!(
+                    "  ${} paid by the token. Subscriptions are not counted.",
+                    session.total_cost_usd()
+                );
+                if session.unpriced() > 0 {
+                    line += &format!(
+                        " {} replies have no known price, so the real cost is higher.",
+                        session.unpriced()
+                    );
+                }
+                chat.say(&line);
+            }
+            _ => {
+                let prompt = self.expand(name, rest)?;
+                return self.talk(chat, &prompt).await;
+            }
         }
-        let found = self.0.iter().filter(|n| n.starts_with(typed));
-        Ok((
-            start,
-            found
-                .map(|n| Pair {
-                    display: n.clone(),
-                    replacement: format!("{n} "),
-                })
-                .collect(),
+        Ok(())
+    }
+
+    /// The project's own commands and the installed skills.
+    fn expand(&self, name: &str, rest: &str) -> Result<String> {
+        if let Some(text) =
+            extend::commands::expand(&self.cx.workspace, name, rest, self.cx.trusted)
+        {
+            return Ok(text);
+        }
+        if self.engine.skills.get(name).is_none() {
+            return Err(Error::Other(format!(
+                "there is no /{name}. Type / to see what there is"
+            )));
+        }
+        Ok(format!(
+            "Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}",
+            self.engine.skills.load(name)?
         ))
     }
-}
-impl Hinter for Names {
-    type Hint = String;
-}
-impl Highlighter for Names {}
-impl Validator for Names {}
-impl Helper for Names {}
 
-fn editor(
-    engine: &Engine,
-    cx: &Context,
-) -> Result<Editor<Names, rustyline::history::DefaultHistory>> {
-    let mut names: Vec<String> = HELP
+    async fn talk(&mut self, chat: &mut Chat, input: &str) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let outcome = chat.during(&cancel, self.engine.turn(input, &cancel)).await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(Error::Cancelled) => {
+                chat.say(
+                    &chat
+                        .paint
+                        .yellow(&format!("  stopped after {}", clock(started.elapsed()))),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                chat.give_back(input);
+                // The engine has already shown it as an event.
+                if let Some(hint) = sign_in_hint(&error) {
+                    chat.say(&chat.paint.yellow(hint));
+                }
+                return Ok(());
+            }
+        };
+        if !chat.view.spoke() {
+            let shown = chat.view.reply(&outcome.text);
+            chat.say(&shown);
+        }
+        if self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending {
+            self.last_plan = Some(outcome.text.clone());
+        }
+        if let Some(line) = ending(chat, &self.cx, &outcome) {
+            chat.say(&line);
+        }
+        if self.engine.policy.mode == Mode::Plan {
+            chat.hint("/approve carries out this plan");
+        }
+        Ok(())
+    }
+
+    async fn plan(&mut self, chat: &mut Chat, task: &str) -> Result<()> {
+        let before = self.engine.policy.mode;
+        self.engine.set_mode(Mode::Plan);
+        let mut task = task.to_owned();
+        self.last_plan = None;
+        let agreed = loop {
+            let talked = self.talk(chat, &task).await;
+            if talked.is_err() || self.last_plan.is_none() || chat.leaving {
+                self.engine.set_mode(before);
+                return talked;
+            }
+            let answer = chat.ask(
+                "Carry out this plan?",
+                "y yes   n not now   or type what to change",
+                false,
+            );
+            match answer.await.as_deref() {
+                Some("y" | "Y" | "yes") => break true,
+                None | Some("n" | "N" | "no") => break false,
+                Some(change) => {
+                    chat.say(&echo(chat, change));
+                    task = change.into();
+                }
+            }
+        };
+        self.engine.set_mode(before);
+        if agreed {
+            return self.approve(chat).await;
+        }
+        chat.say(&chat.paint.dim("  /approve carries it out later"));
+        Ok(())
+    }
+
+    async fn approve(&mut self, chat: &mut Chat) -> Result<()> {
+        let text = self
+            .last_plan
+            .take()
+            .ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
+        plan::approve(&self.cx.workspace, &text)?;
+        self.engine.policy.plan_pending = false;
+        let order = format!("The plan is approved. Carry it out.\n\n{text}");
+        self.talk(chat, &order).await
+    }
+
+    async fn swarm(&mut self, chat: &mut Chat, goal: &str) -> Result<()> {
+        if goal.is_empty() {
+            return Err(Error::Config(
+                "say what the swarm should do: /swarm port the tests".into(),
+            ));
+        }
+        commands::require_trust(&self.cx)?;
+        let planner = commands::swarm_planner()?;
+        chat.say(
+            &chat
+                .paint
+                .dim(&format!("  {planner} is splitting the goal into tasks")),
+        );
+        let (cancel, live) = (CancellationToken::new(), chat.live());
+        let cx = &self.cx;
+        let work = swarm::plan(goal, &planner, &cx.workspace, live.clone(), cancel.clone());
+        let plan = chat.during(&cancel, work).await?;
+        chat.say(&commands::plan_text(&plan));
+        let answer = chat.ask("Start these agents?", "y yes   n no", false).await;
+        if !matches!(answer.as_deref(), Some("y" | "Y" | "yes")) {
+            return Ok(());
+        }
+        let cancel = CancellationToken::new();
+        let work = swarm::run(plan, &cx.workspace, &cx.config, live, cancel.clone());
+        let report = chat.during(&cancel, work).await?;
+        chat.say(&commands::swarm_text(&report));
+        Ok(())
+    }
+
+    async fn review(&mut self, chat: &mut Chat, by: &str) -> Result<()> {
+        let by = (!by.is_empty()).then(|| by.to_owned());
+        let used = self.workers();
+        let independent = commands::reviewer(&self.cx, by.clone(), &used).await;
+        let reviewer = match independent {
+            Ok(reviewer) => reviewer,
+            // Everyone has worked on it. Still another vendor than the one in charge.
+            Err(Error::Config(_)) if by.is_none() => {
+                let reviewer = commands::reviewer(&self.cx, by, &[]).await?;
+                let line = format!(
+                    "  every agent worked in this chat, {reviewer} too, so this review is not independent"
+                );
+                chat.say(&chat.paint.yellow(&line));
+                reviewer
+            }
+            Err(error) => return Err(error),
+        };
+        chat.say(
+            &chat
+                .paint
+                .dim(&format!("  running the checks, then {reviewer} reviews")),
+        );
+        let (cancel, live) = (CancellationToken::new(), chat.live());
+        let work = commands::review_now(&self.cx, &reviewer, None, live, cancel.clone());
+        let review = chat.during(&cancel, work).await?;
+        if !chat.view.spoke() {
+            let shown = chat.view.reply(&review.report);
+            chat.say(&shown);
+        }
+        chat.say(&format!("\n{}", commands::review_notes(&review)));
+        let author = self.engine.router.main().label().to_owned();
+        let title = format!("Send this to {author} to fix?");
+        let answer = chat
+            .ask(&title, "y yes   n no   or say what to fix", false)
+            .await;
+        let wish = match answer.as_deref() {
+            None | Some("n" | "N" | "no") => return Ok(()),
+            Some("y" | "Y" | "yes") => String::new(),
+            Some(wish) => format!("\n\nThe user adds: {wish}"),
+        };
+        let order = format!(
+            "Another agent, {reviewer}, reviewed the changes. Confirm each point in the code first; fix the real ones and say which are wrong.\n\n<review>\n{}\n</review>{wish}",
+            review.report
+        );
+        self.talk(chat, &order).await
+    }
+
+    /// Every agent and model that had a turn in this chat.
+    fn workers(&self) -> Vec<String> {
+        let events = self.engine.session.events().iter();
+        let mut names: Vec<String> = events
+            .filter(|e| e.kind == "routing")
+            .filter_map(|e| e.payload["backend"].as_str())
+            .flat_map(|names| names.split(" + ").map(String::from))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    async fn resume(&mut self, chat: &mut Chat, id: &str) -> Result<()> {
+        let id = if id.is_empty() {
+            let now = self.engine.session.id().to_owned();
+            let mut sessions = self.cx.store().list()?;
+            sessions.retain(|s| s.id != now && !s.unreadable);
+            if sessions.is_empty() {
+                return Err(Error::Other("there is no earlier session here".into()));
+            }
+            let items = sessions.iter().map(|s| {
+                let when = s.updated_at.with_timezone(&chrono::Local);
+                let note = format!("{}  {}", when.format("%d %b %H:%M"), short(&s.id));
+                Item::new(first_words(&s.title, 60), note)
+            });
+            let menu = Menu::new(items.collect(), 0);
+            let title = "earlier sessions   type to search   esc goes back";
+            match chat.pick(title, menu).await {
+                Some(at) => sessions.swap_remove(at).id,
+                None => return Ok(()),
+            }
+        } else {
+            id.to_owned()
+        };
+        let mut global = self.cx.global.clone();
+        global.resume = Some(id);
+        // The session's own model, not the one this chat was started with.
+        global.model = None;
+        self.restart(chat, global).await?;
+        recall(chat, &self.cx, &self.engine)
+    }
+
+    async fn restart(&mut self, chat: &Chat, global: super::Global) -> Result<()> {
+        let mode = self.engine.policy.mode;
+        let cx = Context::load(global)?;
+        self.engine = cx.engine(chat.live(), chat.approver()).await?;
+        self.engine.set_mode(mode);
+        self.cx = cx;
+        self.last_plan = None;
+        Ok(())
+    }
+
+    async fn effort(&self, current: &str, level: &str) -> Result<String> {
+        let (name, _) = backends::effort::split(current);
+        let levels = backends::choices::efforts(name, &self.cx.config).await;
+        if levels.iter().any(|l| l == level) {
+            return Ok(backends::effort::set(name, Some(level)));
+        }
+        Err(Error::Config(format!(
+            "{name} takes: {}",
+            levels.join(", ")
+        )))
+    }
+
+    /// Use another model from now on, and next time too.
+    async fn switch(&mut self, chat: &mut Chat, name: &str) -> Result<()> {
+        let target = Target::parse(name)?;
+        if let Target::Model(spec) = &target {
+            // Fail now, not on the next message.
+            backends::model(spec, &self.cx.config).await?;
+        }
+        self.cx.config.model = Some(name.to_owned());
+        self.engine.router.set_main(target);
+        config::remember_model(name)?;
+        chat.hint(&format!("now using {name}"));
+        Ok(())
+    }
+
+    fn next_mode(&mut self) {
+        self.engine.set_mode(match self.engine.policy.mode {
+            Mode::Ask => Mode::AcceptEdits,
+            Mode::AcceptEdits => Mode::Plan,
+            Mode::Plan => Mode::Ask,
+        });
+    }
+
+    fn trouble(&self, chat: &mut Chat, error: &Error) {
+        chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string()))));
+        if let Some(hint) = sign_in_hint(error) {
+            chat.say(&chat.paint.yellow(hint));
+        }
+    }
+}
+
+fn sign_in_hint(error: &Error) -> Option<&'static str> {
+    let sign_in = match error {
+        Error::Credential(_) => true,
+        Error::Backend { kind, .. } => *kind == BackendErrorKind::Auth,
+        _ => false,
+    };
+    sign_in.then_some("  /login signs in, then send the message again")
+}
+
+/// One line on what the turn did, or nothing when it only talked.
+fn ending(chat: &Chat, cx: &Context, outcome: &TurnOutcome) -> Option<String> {
+    let paint = chat.paint;
+    let mut parts = Vec::new();
+    let changed = &outcome.changed;
+    if !changed.is_empty() {
+        let names = changed.iter().take(4);
+        let names = names.map(|p| cx.workspace.relative(p).display().to_string());
+        let mut names = names.collect::<Vec<_>>().join(", ");
+        if changed.len() > 4 {
+            names += &format!(" and {} more", changed.len() - 4);
+        }
+        parts.push(plain(&names));
+        parts.push(match outcome.checks {
+            _ if outcome.stop == Stop::VerifyFailed => String::new(),
+            Status::Passed => paint.green("checks passed"),
+            Status::Failed => paint.red("checks failed"),
+            Status::Skipped => paint.yellow("nothing checked it"),
+            _ => paint.yellow("not fully checked"),
+        });
+    }
+    parts.push(match outcome.stop {
+        Stop::Done => String::new(),
+        Stop::VerifyFailed => {
+            paint.red("checks still fail. Say what to try, or pick a stronger one with /model")
+        }
+        Stop::StepLimit => paint.yellow("stopped at the step limit. Say go on to continue"),
+        Stop::Budget => paint.yellow("stopped at the spending limit for one task"),
+        Stop::Refused => {
+            paint.yellow("the model declined. Say it differently, or pick another with /model")
+        }
+        Stop::CutOff => paint.yellow("the reply was cut off. Say go on to continue"),
+        Stop::NoProgress => {
+            paint.yellow("stopped, it was going round in circles. Say what to do differently")
+        }
+        Stop::AgentFailed => paint.red("not finished, see above"),
+        Stop::Cancelled => paint.yellow("stopped"),
+    });
+    if !changed.is_empty() {
+        parts.push(paint.dim("/undo puts them back"));
+    }
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
+}
+
+fn echo(chat: &Chat, message: &str) -> String {
+    let room = chat.columns().saturating_sub(2);
+    let message = plain(message);
+    let rows = message.lines().flat_map(|line| text::wrap(line, room, 0));
+    let rows: Vec<String> = rows.map(|row| chat.paint.bold(&row)).collect();
+    format!("\n{} {}\n", chat.paint.accent("›"), rows.join("\n  "))
+}
+
+/// The most important first: what is dropped in a narrow window is dropped from the end.
+fn status(engine: &Engine) -> Vec<String> {
+    let mode = match engine.policy.mode {
+        Mode::Plan => "plan only",
+        Mode::Ask => "asks first",
+        Mode::AcceptEdits => "edits freely",
+    };
+    let main = engine.router.main();
+    let mut facts = vec![mode.to_owned(), main.label().to_owned()];
+    let spent = engine.session.total_cost_usd();
+    let paid = !spent.trim_matches(['0', '.', '+']).is_empty();
+    let subscription = matches!(main, Target::Agent(_));
+    let least = if engine.session.unpriced() > 0 && paid {
+        "at least "
+    } else {
+        ""
+    };
+    facts.push(match (paid, subscription) {
+        (true, true) => format!("{least}${spent} + subscription"),
+        (true, false) => format!("{least}${spent}"),
+        (false, true) => "subscription".into(),
+        (false, false) if main.label().starts_with("ollama/") => "free, on this computer".into(),
+        (false, false) => "paid by the token".into(),
+    });
+    facts.retain(|fact| !fact.is_empty());
+    facts
+}
+
+fn home(path: &Path) -> String {
+    let short = dirs::home_dir().and_then(|home| {
+        let rest = path.strip_prefix(home).ok()?;
+        Some(format!("~/{}", rest.display()))
+    });
+    short.unwrap_or_else(|| path.display().to_string())
+}
+
+/// What `/` and `@` complete to.
+fn names(engine: &Engine, cx: &Context) -> Vec<Item> {
+    let mut names: Vec<Item> = HELP
         .iter()
-        .filter_map(|(c, _)| c.split(' ').next().map(String::from))
-        .filter(|name| name.starts_with('/'))
+        .map(|(name, what)| Item::new(*name, *what))
         .collect();
-    names.extend(
-        crate::backends::agents()
-            .iter()
-            .map(|a| format!("@{}", a.id())),
-    );
-    names.extend(
-        extend::commands::list(&cx.workspace, cx.trusted)
-            .into_iter()
-            .map(|(name, _)| format!("/{name}")),
-    );
-    names.extend(engine.skills.skills.iter().map(|s| format!("/{}", s.name)));
-    let mut editor = Editor::new().map_err(|e| Error::Other(e.to_string()))?;
-    editor.set_helper(Some(Names(names)));
-    Ok(editor)
+    for (name, what) in extend::commands::list(&cx.workspace, cx.trusted) {
+        names.push(Item::new(format!("/{name}"), first_words(&what, 60)));
+    }
+    for skill in &engine.skills.skills {
+        let what = first_words(&skill.description, 60);
+        names.push(Item::new(format!("/{}", skill.name), what));
+    }
+    for agent in backends::agents().iter().filter(|a| a.available()) {
+        names.push(Item::new(format!("@{}", agent.id()), "agent"));
+        if agent.id() == "claude" {
+            let models = ["opus", "sonnet", "haiku", "fable"];
+            names.extend(models.map(|m| Item::new(format!("@claude:{m}"), "agent")));
+        }
+    }
+    names
+}
+
+fn files(root: &Path) -> Vec<Item> {
+    let found = ignore::WalkBuilder::new(root).build().flatten();
+    found
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .filter_map(|entry| Some(entry.path().strip_prefix(root).ok()?.display().to_string()))
+        .take(MAX_FILES)
+        .map(|path| Item::new(format!("@{}", plain(&path)), "file"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_resumed_chat_shows_where_it_stopped() {
+        let event = |kind: &str, payload| Event {
+            schema_version: 1,
+            event_id: String::new(),
+            session_id: String::new(),
+            sequence: 0,
+            recorded_at: chrono::Utc::now(),
+            kind: kind.into(),
+            payload,
+        };
+        let events = [
+            event("user_message", json!({"text": "first", "source": "user"})),
+            event("assistant_message", json!({"text": "one"})),
+            event("user_message", json!({"text": "second", "source": "user"})),
+            event("assistant_message", json!({"text": "two"})),
+            event(
+                "user_message",
+                json!({"text": "checks failed", "source": "verify"}),
+            ),
+            event("assistant_message", json!({"text": ""})),
+        ];
+        let (question, answer) = last_exchange(&events);
+        assert_eq!(question.as_deref(), Some("second"));
+        assert_eq!(answer.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn only_a_sign_in_problem_points_at_login() {
+        let auth = Error::backend("x", BackendErrorKind::Auth, "no");
+        let busy = Error::backend("x", BackendErrorKind::Transport, "no");
+        assert!(sign_in_hint(&auth).is_some());
+        assert!(sign_in_hint(&busy).is_none());
+    }
 }

@@ -1,6 +1,9 @@
 //! Varuna, god of the waters, with his noose of light. Two pixels to a character.
 
 use std::fmt::Write;
+use std::time::Duration;
+
+use super::text;
 
 const PICTURE: &str = include_str!("logo.txt");
 /// The middle of the noose, in pixels.
@@ -37,6 +40,9 @@ pub enum Colours {
 impl Colours {
     pub fn detect() -> Self {
         let read = |name| std::env::var(name).unwrap_or_default();
+        if std::env::var_os("NO_COLOR").is_some() {
+            return Self::Few;
+        }
         Self::of(&read("COLORTERM"), &read("TERM"))
     }
 
@@ -59,8 +65,51 @@ impl Colours {
     }
 }
 
+/// How long the light takes to run round the noose.
+const INTRO: Duration = Duration::from_millis(700);
+const GAP: usize = 4;
+
+/// One picture of the opening, or `None` when it has finished moving.
+pub fn moving(time: Duration, size: (usize, usize), facts: &[String]) -> Option<Vec<String>> {
+    let still = time >= INTRO || Colours::detect() == Colours::Few || !fits(size);
+    (!still).then(|| {
+        let lit = time.as_secs_f32() / INTRO.as_secs_f32();
+        opening(Colours::detect(), size, facts, lit)
+    })
+}
+
+/// The picture with the name and a few facts beside it, or without it in a small window.
+pub fn opening(colours: Colours, size: (usize, usize), facts: &[String], lit: f32) -> Vec<String> {
+    let mut side = if colours == Colours::Few {
+        vec!["VARUNA".to_owned()]
+    } else {
+        name(colours)
+    };
+    side.push(String::new());
+    side.extend(facts.iter().cloned());
+    if colours == Colours::Few || !fits(size) {
+        return side.iter().map(|line| text::cut(line, size.0)).collect();
+    }
+    let picture = picture(colours, lit);
+    let above = picture.len().saturating_sub(side.len()) / 2;
+    let beside = |row: usize| row.checked_sub(above).and_then(|at| side.get(at));
+    let rows = picture.iter().enumerate();
+    rows.map(|(row, line)| match beside(row) {
+        Some(text) => {
+            let room = size.0.saturating_sub(text::width(line) + GAP);
+            format!("{line}{}{}", " ".repeat(GAP), text::cut(text, room))
+        }
+        None => line.clone(),
+    })
+    .collect()
+}
+
+fn fits((columns, rows): (usize, usize)) -> bool {
+    columns >= 36 + GAP + 35 && rows >= 21
+}
+
 /// `lit` from 0 to 1: how far the light has run round the noose. The eyes open at the end.
-pub fn picture(colours: Colours, lit: f32) -> Vec<String> {
+fn picture(colours: Colours, lit: f32) -> Vec<String> {
     let rows: Vec<Vec<Option<Rgb>>> = PICTURE
         .lines()
         .enumerate()
@@ -74,7 +123,7 @@ pub fn picture(colours: Colours, lit: f32) -> Vec<String> {
     halves(colours, &rows)
 }
 
-pub fn name(colours: Colours) -> Vec<String> {
+fn name(colours: Colours) -> Vec<String> {
     let rows: Vec<Vec<Option<Rgb>>> = NAME
         .iter()
         .zip(WATER)
@@ -151,6 +200,26 @@ mod tests {
         assert!(!picture(Colours::True, 0.99).concat().contains(white));
         assert!(picture(Colours::True, 1.0).concat().contains(white));
         assert!(!picture(Colours::True, 0.0).concat().contains("255;234;190"));
+    }
+
+    #[test]
+    fn the_facts_stand_beside_the_picture_only_where_there_is_room() {
+        let facts = ["~/code/shop on main".to_string()];
+        let wide = opening(Colours::True, (80, 24), &facts, 1.0);
+        assert_eq!(wide.len(), 16);
+        assert!(wide.iter().all(|line| text::width(line) <= 80));
+        assert!(wide.iter().any(|line| line.contains("~/code/shop")));
+        for size in [(60, 24), (80, 15)] {
+            let narrow = opening(Colours::True, size, &facts, 1.0);
+            assert_eq!(narrow.len(), 5);
+            assert_eq!(narrow[4], facts[0]);
+        }
+    }
+
+    #[test]
+    fn without_colours_there_are_no_colour_codes() {
+        let plain = opening(Colours::Few, (80, 24), &[], 1.0);
+        assert!(!plain.concat().contains('\x1b'));
     }
 
     #[test]

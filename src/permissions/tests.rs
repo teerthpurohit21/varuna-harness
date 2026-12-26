@@ -287,7 +287,8 @@ fn suggested_rules_stay_narrow_and_work() {
     let f = fixture();
     let cases = [
         ("cargo test --lib", "bash(cargo test*)"),
-        ("git push origin x", "bash(git push*)"),
+        ("git add src", "bash(git add*)"),
+        ("git push origin x", "bash(git push origin x)"),
         ("npm run build -- -w", "bash(npm run build*)"),
         ("cargo run -- x", "bash(cargo run -- x)"),
         ("rm -rf target", "bash(rm -rf target)"),

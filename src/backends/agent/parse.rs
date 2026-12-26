@@ -46,6 +46,23 @@ fn names(list: &Value, key: &str) -> Vec<String> {
     items.map(|item| text(item, key).to_owned()).collect()
 }
 
+/// Antigravity's own names for the two things everybody wants to see: which file and which command.
+fn renamed(parameters: &Value) -> Value {
+    let Value::Object(fields) = parameters else {
+        return parameters.clone();
+    };
+    let rename = |key: &String| match key.as_str() {
+        "Path" | "AbsolutePath" | "TargetFile" | "DirectoryPath" | "SearchPath" => "path".into(),
+        "CommandLine" => "command".into(),
+        "Query" | "Pattern" => "query".into(),
+        _ => key.clone(),
+    };
+    fields
+        .iter()
+        .map(|(key, value)| (rename(key), value.clone()))
+        .collect()
+}
+
 fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
     let call = ToolCall {
         id: id.into(),
@@ -115,7 +132,21 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             }
         }
         "result" => {
-            parsed.denied = names(&event["permission_denials"], "tool_name");
+            let denials = &event["permission_denials"];
+            parsed.denied = names(denials, "tool_name");
+            for denial in denials.as_array().into_iter().flatten() {
+                let input = &denial["tool_input"];
+                let keys = ["command", "file_path", "url"];
+                let what = keys
+                    .iter()
+                    .map(|key| text(input, key))
+                    .find(|t| !t.is_empty());
+                let what = what.unwrap_or_else(|| text(denial, "tool_name"));
+                live.notice(format!(
+                    "claude was not allowed to do this, so do it yourself if it is needed: {}",
+                    clip(what, 200)
+                ));
+            }
             let message = text(event, "result");
             parsed.set_summary(message);
             if event["is_error"].as_bool() == Some(true)
@@ -175,13 +206,12 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             );
         }
         ("item.completed", "file_change") => {
-            start(
-                live,
-                id,
-                "edit",
-                serde_json::json!({ "changes": item["changes"] }),
-            );
-            end(live, id, text(item, "status") == "failed", "");
+            let changes = item["changes"].as_array().into_iter().flatten();
+            for (n, change) in changes.enumerate() {
+                let id = format!("{id}_{n}");
+                start(live, &id, "edit", change.clone());
+                end(live, &id, text(item, "status") == "failed", "");
+            }
         }
         ("item.completed", "agent_message") => {
             parsed.set_summary(text(item, "text"));
@@ -236,7 +266,7 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                         live,
                         &id,
                         text(step, "tool_name"),
-                        step["tool_info"]["parameters"].clone(),
+                        renamed(&step["tool_info"]["parameters"]),
                     ),
                     "DONE" => end(live, &id, false, ""),
                     _ => {

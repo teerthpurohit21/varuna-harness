@@ -111,6 +111,36 @@ fn parses_agy() {
     assert_eq!(parsed.usage.unwrap().cache_read_tokens, 11397);
 }
 
+/// The `path` or `command` of every tool call, which is what the user gets to see.
+fn shown(events: &[LiveEvent]) -> Vec<String> {
+    let calls = events.iter().filter_map(|event| match event {
+        LiveEvent::ToolStart { call } => Some(&call.arguments),
+        _ => None,
+    });
+    calls
+        .filter_map(|args| args["path"].as_str().or(args["command"].as_str()))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn every_vendors_files_and_commands_have_the_same_names() {
+    let (_, codex) = replay("codex", include_str!("fixtures/codex.jsonl"));
+    assert_eq!(shown(&codex), ["ls", "a"]);
+    let (_, agy) = replay("agy", include_str!("fixtures/agy.jsonl"));
+    assert_eq!(shown(&agy), ["/work/plan.md"]);
+}
+
+#[test]
+fn what_claude_was_not_allowed_to_do_is_said() {
+    let line = r#"{"type":"result","result":"done","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"npm install"}}]}"#;
+    let (_, events) = replay("claude", line);
+    let told = events
+        .iter()
+        .any(|e| matches!(e, LiveEvent::Notice { text } if text.ends_with("needed: npm install")));
+    assert!(told);
+}
+
 #[test]
 fn a_refused_agy_command_says_why() {
     let refused = r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls -la src"}}}}

@@ -16,6 +16,9 @@ use crate::{BackendErrorKind, Error, Result, backends};
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// Without it an agent takes its missing write access for a fault and looks for a way around it.
+const PLAN_ONLY: &str = "The user wants a plan, not a change, and you can only read. Look at the code, then answer with a short numbered plan: what changes in which file, and how it will be checked. Do not try to edit and do not ask other agents to.";
+
 impl Engine {
     pub(super) async fn agent_turn(
         &mut self,
@@ -33,6 +36,9 @@ impl Engine {
         let mut inputs: Vec<String> = self.chat_since(Some(id)).into_iter().collect();
         if !self.agent_sessions.contains_key(id) {
             inputs.extend(skill_texts(input));
+        }
+        if self.policy.mode == crate::config::Mode::Plan {
+            inputs.push(PLAN_ONLY.into());
         }
         self.push_user(input, "user")?;
         self.route(Role::Edit, name, "default")?;

@@ -352,7 +352,7 @@ async fn a_chatgpt_plan_gets_the_effort_too() {
     let server = serve(plan_answer()).await;
     let plan = vec![login("access", 3600)];
     let adapter = openai("openai/gpt-6-sol:high", &server, plan);
-    adapter.stream(hello()).await.unwrap();
+    drop(adapter.stream(hello()).await.unwrap());
     let sent = &server.received_requests().await.unwrap()[0];
     let body: serde_json::Value = sent.body_json().unwrap();
     assert_eq!(body["reasoning"], json!({"effort": "high"}));

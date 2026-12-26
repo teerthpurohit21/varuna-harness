@@ -298,7 +298,7 @@ impl Swarm {
         self.save(work);
         let live = self.live.for_agent(work.record.task.id.clone());
         let started = Instant::now();
-        let mut running = agent.run(task, live, self.cancel.clone());
+        let mut running = agent.run(task, live.clone(), self.cancel.clone());
         let result = loop {
             tokio::select! {
                 result = &mut running => break result,
@@ -309,6 +309,7 @@ impl Swarm {
                 }
             }
         };
+        live.send(LiveEvent::TurnEnd);
         match &result {
             Ok(done) => {
                 run.status = Some(done.status);
@@ -702,8 +703,10 @@ impl Swarm {
             ));
         }
         self.save(&work);
-        self.live
-            .notice(format!("Task {}: {state:?}", work.record.task.id));
+        self.live.send(LiveEvent::Task {
+            id: work.record.task.id.clone(),
+            state: format!("{state:?}"),
+        });
         work.record.report
     }
 }
@@ -735,7 +738,7 @@ pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
 pub(super) async fn check_repo(repo: &Path) -> Result<()> {
     if !git::is_repo(repo).await {
         return Err(Error::Config(format!(
-            "a swarm needs a git repository; run `git init` and commit in {}",
+            "several agents at once need a git repository. Run `git init` and commit in {}, or name one agent",
             repo.display()
         )));
     }
@@ -744,7 +747,7 @@ pub(super) async fn check_repo(repo: &Path) -> Result<()> {
         .is_err()
     {
         return Err(Error::Config(
-            "a swarm needs at least one commit; commit your files first".into(),
+            "several agents at once need one commit to start from. Commit your files first, or name one agent".into(),
         ));
     }
     Ok(())
@@ -971,11 +974,10 @@ pub(super) async fn drive(
             match swarm.start(&mut work).await {
                 Ok(Some(head)) => {
                     work.tries += 1;
-                    live.notice(format!(
-                        "Task {} started on {}",
-                        work.record.task.id,
-                        work.agent.id()
-                    ));
+                    live.send(LiveEvent::Task {
+                        id: work.record.task.id.clone(),
+                        state: format!("started on {}", work.agent.id()),
+                    });
                     let swarm = Arc::clone(&swarm);
                     running.spawn(async move {
                         let outcome = swarm.watched_attempt(&mut work, &head).await;

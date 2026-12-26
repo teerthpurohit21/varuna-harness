@@ -12,20 +12,25 @@ use crate::config::{self, Config};
 use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
 use crate::permissions::{Approver, DenyAll, trust};
+use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval};
 
+mod chat;
+mod choose;
 mod commands;
 mod input;
 mod logo;
+mod markdown;
 mod menu;
 mod repl;
 mod screen;
 mod text;
 pub mod ui;
+mod view;
 
-use ui::{Format, Ui};
+use ui::Format;
 
 #[derive(Parser)]
 #[command(
@@ -78,6 +83,8 @@ impl Global {
 enum Command {
     /// Do one task and exit. Reads stdin when the prompt is "-"
     Run { prompt: Vec<String> },
+    /// Sign in: claude, openai, antigravity or api. Without a name it shows all four
+    Login { way: Option<String> },
     /// Split a goal across several agents, each in its own worktree. `swarm --resume` continues one that stopped
     Swarm {
         goal: Vec<String>,
@@ -250,7 +257,7 @@ impl Context {
         SessionStore::new(self.workspace.state_dir(), auth::known_secrets())
     }
 
-    async fn engine(&self, ui: &Ui, approver: Arc<dyn Approver>) -> Result<Engine> {
+    async fn engine(&self, live: LiveSink, approver: Arc<dyn Approver>) -> Result<Engine> {
         self.prepare_state()?;
         let store = self.store();
         let resume = match self.global.resume.as_deref() {
@@ -277,7 +284,7 @@ impl Context {
             store,
             resume,
             approver,
-            live: ui.live.clone(),
+            live,
         })
         .await?;
         if let Some(level) = &self.global.effort {
@@ -314,6 +321,8 @@ pub async fn main() -> ExitCode {
         {
             std::process::exit(0);
         }
+        // Or the message would be unreadable, and the shell after it unusable.
+        screen::restore();
         report(info);
     }));
     let cli = Cli::parse();
@@ -352,6 +361,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     commands::run(command, context).await
 }
 
+/// Leave now, without waiting for anything.
+fn quit() -> ! {
+    crate::backends::agent::process::kill_all();
+    std::process::exit(130)
+}
+
 /// Cancels on the first Ctrl-C and exits hard on the second.
 fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let token = CancellationToken::new();
@@ -361,7 +376,7 @@ fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
         eprintln!("\nStopping. Press Ctrl-C again to quit now.");
         trigger.cancel();
         stop_signal().await;
-        std::process::exit(130);
+        quit()
     });
     (token, watcher)
 }

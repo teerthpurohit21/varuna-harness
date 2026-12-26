@@ -52,13 +52,6 @@ impl Menu {
         &self.filter
     }
 
-    pub fn set_filter(&mut self, filter: &str) {
-        if self.filter != filter {
-            self.filter = filter.into();
-            self.at = 0;
-        }
-    }
-
     /// Add items that arrived late, leaving the highlight on the same one.
     pub fn insert(&mut self, at: usize, items: Vec<Item>) {
         let current = self.current();
@@ -71,6 +64,14 @@ impl Menu {
                 current
             };
             self.at = self.shown().iter().position(|i| *i == current).unwrap_or(0);
+        }
+    }
+
+    /// Highlight the item with this label, unless the user is searching.
+    pub fn point_at(&mut self, label: &str) {
+        let at = self.items.iter().position(|item| item.label == label);
+        if let (Some(at), true) = (at, self.filter.is_empty()) {
+            self.at = at;
         }
     }
 
@@ -136,9 +137,11 @@ impl Menu {
             return vec![paint.dim("  nothing matches")];
         }
         let from = (self.at + 1).saturating_sub(most);
-        let wide = shown.iter().map(|i| text::width(&self.items[*i].label));
-        let wide = wide.max().unwrap_or(0);
         let visible = shown.iter().enumerate().skip(from).take(most);
+        let wide = visible
+            .clone()
+            .map(|(_, i)| text::width(&self.items[*i].label));
+        let wide = wide.max().unwrap_or(0);
         let mut rows: Vec<String> = visible
             .map(|(place, i)| self.row(&self.items[*i], place == self.at, wide, paint))
             .collect();
@@ -160,7 +163,7 @@ impl Menu {
             Some(value) if current => format!("  {}", paint.accent(&format!("‹ {value} ›"))),
             _ => String::new(),
         };
-        format!("{mark} {label}  {}{dial}", paint.dim(&item.note))
+        format!("{mark} {label}{dial}  {}", paint.dim(&item.note))
     }
 }
 
@@ -212,7 +215,7 @@ mod tests {
         for code in [KeyCode::Right, KeyCode::Right] {
             press(&mut menu, code);
         }
-        assert_eq!(menu.rows(Paint::none(), 5)[0], "› a    ‹ high ›");
+        assert_eq!(menu.rows(Paint::none(), 5)[0], "› a  ‹ high ›  ");
         press(&mut menu, KeyCode::Down);
         press(&mut menu, KeyCode::Right);
         assert_eq!(menu.items[1].turned, 0);

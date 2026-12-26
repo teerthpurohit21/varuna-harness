@@ -19,11 +19,11 @@ pub enum Format {
     Json,
 }
 
-struct Question {
-    call: ToolCall,
-    reason: String,
-    rule: String,
-    answer: oneshot::Sender<Approval>,
+pub struct Question {
+    pub call: ToolCall,
+    pub reason: String,
+    pub rule: String,
+    pub answer: oneshot::Sender<Approval>,
 }
 
 /// Owns stdout for the life of a session, so streamed text, prompts and tool cards never interleave.
@@ -87,10 +87,10 @@ impl Ui {
     }
 }
 
-struct Prompter(mpsc::UnboundedSender<Asking>);
+pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
 
 /// What the painter stops for.
-enum Asking {
+pub enum Asking {
     Approval(Question),
     Open {
         text: String,
@@ -156,7 +156,7 @@ fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
 }
 
 /// What the typed line means. An empty one is no answer.
-fn chosen(line: &str, options: &[String]) -> Option<String> {
+pub fn chosen(line: &str, options: &[String]) -> Option<String> {
     let picked = line
         .parse::<usize>()
         .ok()
@@ -189,14 +189,19 @@ fn ask(question: Question) {
     let mut line = String::new();
     let reply = match std::io::stdin().read_line(&mut line) {
         Ok(0) | Err(_) => Approval::Deny("No answer.".into()),
-        Ok(_) => match line.trim() {
-            "y" | "Y" | "yes" => Approval::Once,
-            "a" | "A" | "always" => Approval::Session(rule),
-            "" | "n" | "N" | "no" => Approval::Deny("The user said no.".into()),
-            why => Approval::Deny(format!("The user said no: {why}")),
-        },
+        Ok(_) => approval(&line, &rule),
     };
     let _ = answer.send(reply);
+}
+
+/// What the typed line allows. Only the exact words do; anything else is a reason to say no.
+pub fn approval(line: &str, rule: &str) -> Approval {
+    match line.trim() {
+        "y" | "Y" | "yes" => Approval::Once,
+        "a" | "A" | "always" => Approval::Session(rule.into()),
+        "" | "n" | "N" | "no" => Approval::Deny("The user said no.".into()),
+        why => Approval::Deny(format!("The user said no: {why}")),
+    }
 }
 
 /// Wait for typed input, or give up when the turn was cancelled. Drops anything typed before the question,
@@ -227,7 +232,7 @@ fn wait_for_line<T>(_: &oneshot::Sender<T>) -> bool {
 }
 
 /// What the user is really approving: the whole command, or the change itself.
-fn preview(call: &ToolCall) -> Option<String> {
+pub fn preview(call: &ToolCall) -> Option<String> {
     let get = |key: &str| call.arguments.get(key).and_then(Value::as_str);
     let mark = |sign: &str, text: &str| -> String {
         text.lines().map(|l| format!("  {sign} {l}\n")).collect()
@@ -241,6 +246,11 @@ fn preview(call: &ToolCall) -> Option<String> {
             mark("+", get("new")?)
         ),
         "write" => format!("  {}\n{}", get("path")?, mark("+", get("content")?)),
+        "agent" if call.arguments["agents"].is_array() => {
+            let names = call.arguments["agents"].as_array().into_iter().flatten();
+            let names: Vec<&str> = names.filter_map(Value::as_str).collect();
+            format!("  {}", names.join(", "))
+        }
         _ => format!("  {}", call.arguments),
     };
     Some(plain(text.trim_end()))
@@ -294,6 +304,10 @@ impl Paint {
     /// Water blue. The one colour that means "this is Varuna, or this is where you are".
     pub fn accent(self, text: &str) -> String {
         self.wrap("38;5;75", text)
+    }
+    /// Paler than the accent, for code inside a sentence.
+    pub fn code(self, text: &str) -> String {
+        self.wrap("38;5;152", text)
     }
     pub fn cyan(self, text: &str) -> String {
         self.wrap("36", text)
@@ -415,6 +429,9 @@ impl Painter {
             LiveEvent::Notice { text } => {
                 self.line(&paint.dim(&format!("{prefix}{}", plain(text))))
             }
+            LiveEvent::Task { id, state } => {
+                self.line(&paint.dim(&format!("{prefix}Task {}: {}", plain(id), plain(state))))
+            }
             LiveEvent::Error { message } => {
                 self.line(&paint.red(&format!("{prefix}{}", plain(message))))
             }
@@ -424,6 +441,7 @@ impl Painter {
             | LiveEvent::Thinking { .. }
             | LiveEvent::ToolOutput { .. }
             | LiveEvent::Usage { .. }
+            | LiveEvent::Checking { .. }
             | LiveEvent::Routing { .. } => {}
         }
     }

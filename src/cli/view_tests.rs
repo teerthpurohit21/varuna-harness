@@ -1,0 +1,309 @@
+use serde_json::json;
+
+use super::*;
+use crate::protocol::Role;
+
+struct Turn {
+    view: View,
+    now: Instant,
+    out: String,
+}
+
+impl Turn {
+    fn new() -> Self {
+        let mut view = View::new(Paint::none(), 60, Path::new("/work"));
+        let now = Instant::now();
+        view.begin(now);
+        Self {
+            view,
+            now,
+            out: String::new(),
+        }
+    }
+
+    fn send(&mut self, event: &LiveEvent) -> &mut Self {
+        self.out += &self.view.event(event, self.now);
+        self
+    }
+
+    fn say(&mut self, text: &str) -> &mut Self {
+        self.send(&LiveEvent::Text { text: text.into() })
+    }
+
+    fn step(&mut self, name: &str, arguments: Value, outcome: Outcome, content: &str) -> &mut Self {
+        self.start(name, arguments);
+        self.send(&LiveEvent::ToolEnd {
+            result: result(outcome, content, None),
+        })
+    }
+
+    fn start(&mut self, name: &str, arguments: Value) -> &mut Self {
+        self.send(&LiveEvent::ToolStart {
+            call: call(name, arguments),
+        })
+    }
+
+    fn end(&mut self) -> &str {
+        self.out += &self.view.end();
+        &self.out
+    }
+}
+
+fn call(name: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: "1".into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+fn result(outcome: Outcome, content: &str, diff: Option<&str>) -> ToolResult {
+    ToolResult {
+        call_id: "1".into(),
+        outcome,
+        content: content.into(),
+        diff: diff.map(Into::into),
+        data: Value::Null,
+    }
+}
+
+fn verified(rung: Rung, status: Status) -> LiveEvent {
+    LiveEvent::Verify {
+        evidence: Evidence {
+            rung,
+            status,
+            command: "cargo test".into(),
+            exit_code: None,
+            signal: None,
+            duration_ms: 400,
+            scope: Vec::new(),
+            output: "error: it broke".into(),
+        },
+    }
+}
+
+fn from(agent: &str, event: LiveEvent) -> LiveEvent {
+    LiveEvent::Agent {
+        agent: agent.into(),
+        event: Box::new(event),
+    }
+}
+
+#[test]
+fn many_quiet_steps_are_one_line_and_changes_have_their_own() {
+    let mut turn = Turn::new();
+    turn.say("Looking.\n");
+    for path in ["/work/a.rs", "/work/b.rs"] {
+        turn.step("Read", json!({"file_path": path}), Outcome::Success, "");
+    }
+    turn.step("grep", json!({"pattern": "x"}), Outcome::Success, "");
+    turn.start("edit", json!({"path": "src/a.rs"}));
+    let diff = "--- a\n+++ b\n@@ -1 +1,2 @@\n-old\n+new\n+more";
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(diff)),
+    });
+    turn.say("Done.");
+    assert_eq!(
+        turn.end(),
+        "Looking.\n\n  read 2 files, 1 search\n  ± src/a.rs  +2 -1\n    @@ -1 +1,2 @@\n    -old\n    +new\n    +more\n\nDone.\n"
+    );
+}
+
+#[test]
+fn a_failed_command_shows_the_end_of_its_output() {
+    let mut turn = Turn::new();
+    let output: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    let run = json!({"command": "cargo test"});
+    turn.step("bash", run, Outcome::Error, &output.join("\n"));
+    let out = turn.end();
+    let start = "  $ cargo test  failed 0.0s\n    20 more lines, ctrl-o shows them\n    line 21\n";
+    assert!(out.starts_with(start), "{out}");
+    assert!(out.ends_with("    line 30\n"), "{out}");
+}
+
+#[test]
+fn a_command_that_worked_is_one_line() {
+    let mut turn = Turn::new();
+    turn.step("Bash", json!({"command": "ls"}), Outcome::Success, "a\nb");
+    assert_eq!(turn.end(), "  $ ls  0.0s\n");
+}
+
+#[test]
+fn what_was_shortened_can_be_shown_after_all() {
+    let mut turn = Turn::new();
+    let output: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    let run = json!({"command": "x"});
+    turn.step("bash", run, Outcome::Error, &output.join("\n"));
+    assert!(turn.view.toggle_details().starts_with("    line 1\n"));
+    assert_eq!(turn.view.toggle_details(), "");
+}
+
+#[test]
+fn a_file_in_an_agents_copy_is_named_as_in_the_project() {
+    let mut turn = Turn::new();
+    let path = "/work/.varuna/worktrees/a03cf109/claude-haiku/src/lib.rs";
+    turn.step("write", json!({"path": path}), Outcome::Success, "");
+    assert_eq!(turn.end(), "  ± src/lib.rs\n");
+}
+
+#[test]
+fn the_end_of_a_reply_stays_above_the_checks() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Text {
+        text: "All done.".into(),
+    });
+    turn.send(&LiveEvent::Checking {
+        what: "running the tests".into(),
+    });
+    turn.send(&verified(Rung::Test, Status::Passed));
+    let out = turn.end();
+    assert!(out.find("All done.") < out.find("✓ tests"), "{out}");
+}
+
+#[test]
+fn a_failed_test_run_shows_its_end() {
+    let mut turn = Turn::new();
+    let mut event = verified(Rung::Test, Status::Failed);
+    if let LiveEvent::Verify { evidence } = &mut event {
+        let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        evidence.output = lines.join("\n");
+    }
+    turn.send(&event);
+    let out = turn.end();
+    assert!(out.contains("20 more lines"), "{out}");
+    assert!(out.ends_with("line 30\n"), "{out}");
+}
+
+#[test]
+fn an_address_is_never_broken_over_lines() {
+    let mut turn = Turn::new();
+    let address = format!("https://example.com/{}", "a".repeat(90));
+    turn.send(&LiveEvent::Notice {
+        text: format!("Open {address}"),
+    });
+    assert_eq!(turn.end(), format!("  Open {address}\n"));
+}
+
+#[test]
+fn checks_share_a_line_and_say_what_was_not_checked() {
+    let mut turn = Turn::new();
+    turn.view.resize(80);
+    turn.send(&verified(Rung::Syntax, Status::Passed))
+        .send(&verified(Rung::Lint, Status::Skipped))
+        .send(&verified(Rung::Diagnostics, Status::Unavailable))
+        .send(&verified(Rung::Test, Status::Failed));
+    assert_eq!(
+        turn.end(),
+        "  ✓ syntax  ? lint not checked, none set up here\n  ? types not checked, tool missing  ✗ tests failed\n    error: it broke\n"
+    );
+    turn.out.clear();
+    turn.send(&verified(Rung::Lint, Status::Skipped));
+    assert_eq!(turn.end(), "", "said once is enough");
+}
+
+#[test]
+fn switching_to_a_stronger_model_is_always_shown() {
+    let mut turn = Turn::new();
+    let route = |trigger: &str| LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "openai/big".into(),
+        trigger: trigger.into(),
+    };
+    turn.send(&route("default")).send(&route("verify_failure"));
+    assert_eq!(
+        turn.end(),
+        "  ↑ stronger model: openai/big, because the checks kept\n    failing\n"
+    );
+    // Another provider is not a stronger model.
+    turn.send(&route("availability"));
+    assert!(
+        !turn
+            .view
+            .event(&route("availability"), turn.now)
+            .contains('↑')
+    );
+}
+
+#[test]
+fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "claude:opus + codex".into(),
+        trigger: "named_by_user".into(),
+    });
+    let read = call("Read", json!({"file_path": "/work/src/a.rs"}));
+    turn.send(&from("claude-opus", LiveEvent::ToolStart { call: read }));
+    turn.send(&from("codex", LiveEvent::TurnEnd));
+    let live = turn.view.live(turn.now + Duration::from_secs(72));
+    let live: Vec<String> = live.iter().map(|l| l.trim_end().into()).collect();
+    assert_eq!(live.len(), 4);
+    assert!(
+        live[1].starts_with("  claude:opus  reading src/a.rs"),
+        "{}",
+        live[1]
+    );
+    assert!(live[1].ends_with("1m 12s"));
+    assert!(live[2].starts_with("  codex        done"), "{}", live[2]);
+}
+
+#[test]
+fn what_helpers_do_stays_out_of_the_scrollback_except_changes_and_trouble() {
+    let mut turn = Turn::new();
+    let say = |text: &str| LiveEvent::Text { text: text.into() };
+    turn.send(&from("codex", say("blah\n")));
+    turn.send(&from(
+        "codex",
+        LiveEvent::Notice {
+            text: "asks".into(),
+        },
+    ));
+    let edit = call("file_change", json!({"path": "/work/a.rs"}));
+    turn.send(&from("codex", LiveEvent::ToolStart { call: edit }));
+    let done = result(Outcome::Success, "", None);
+    turn.send(&from("codex", LiveEvent::ToolEnd { result: done }));
+    assert_eq!(turn.end(), "  codex  asks\n  codex  ± a.rs\n");
+}
+
+#[test]
+fn a_paragraph_is_live_until_its_line_ends() {
+    let mut turn = Turn::new();
+    turn.say("Half a **line");
+    assert_eq!(turn.out, "");
+    assert_eq!(turn.view.live(turn.now)[0], "Half a **line");
+    turn.say("**\n");
+    assert_eq!(turn.out, "Half a line\n");
+}
+
+#[test]
+fn no_live_line_is_wider_than_the_window() {
+    for width in [20, 40, 80] {
+        let mut turn = Turn::new();
+        turn.view.resize(width);
+        let long = "cargo test --workspace --all-features -- --nocapture some_very_long_name";
+        turn.start("bash", json!({"command": long}));
+        turn.send(&from("anthropic/claude-opus-5-6", LiveEvent::TurnEnd));
+        for line in turn.view.live(turn.now) {
+            assert!(text::width(&line) <= width, "{width}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn thinking_is_shown_only_when_asked_for() {
+    let think = LiveEvent::Thinking {
+        text: "hmm\n".into(),
+    };
+    let mut turn = Turn::new();
+    turn.send(&think);
+    turn.view.details = true;
+    turn.send(&think);
+    assert_eq!(turn.end(), "    hmm\n");
+}
+
+#[test]
+fn times_read_naturally() {
+    let shown = [48, 72, 3700].map(|s| clock(Duration::from_secs(s)));
+    assert_eq!(shown, ["48s", "1m 12s", "1h 01m"]);
+    assert_eq!(took(Duration::from_millis(420)), "0.4s");
+}

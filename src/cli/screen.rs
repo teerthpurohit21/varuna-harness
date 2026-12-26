@@ -30,6 +30,16 @@ impl Screen {
         Ok(screen)
     }
 
+    /// A screen nobody sees.
+    #[cfg(test)]
+    pub fn off(columns: usize, rows: usize) -> Self {
+        Self {
+            live: Live::default(),
+            size: (columns, rows),
+            active: false,
+        }
+    }
+
     /// Columns and rows.
     pub fn size(&self) -> (usize, usize) {
         self.size
@@ -37,13 +47,27 @@ impl Screen {
 
     /// Put text into the scrollback and redraw the live lines under it.
     pub fn draw(&mut self, above: &str, lines: &[String], cursor: Option<(usize, usize)>) {
+        // Another program has the terminal.
+        if !self.active {
+            return;
+        }
         let (columns, rows) = self.size;
         // A live area taller than the window could not be moved back over.
         let skip = lines.len().saturating_sub(rows.saturating_sub(1).max(1));
-        let lines = lines[skip..].iter().map(|l| text::cut(l, columns));
+        // One line each, or the count of rows to move back over would be wrong.
+        let lines = lines[skip..]
+            .iter()
+            .map(|l| text::cut(&l.replace(['\n', '\t'], " "), columns));
         let cursor = cursor.map(|(row, column)| (row.saturating_sub(skip), column));
         let frame = self.live.frame(above, lines.collect(), cursor);
         write(&frame);
+    }
+
+    /// The user may be looking at another window.
+    pub fn bell(&self) {
+        if self.active {
+            write("\x07");
+        }
     }
 
     pub fn resized(&mut self) {

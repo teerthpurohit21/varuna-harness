@@ -837,6 +837,10 @@ fn exec_pattern(command: &str) -> String {
         && MULTI.contains(&program.as_str())
         && subword(sub)
     {
+        // Seen by others and hard to take back, so a dry run must not allow the real thing.
+        if ["push", "publish", "deploy", "release"].contains(&sub.as_str()) {
+            return command.trim().replace('*', "\\*");
+        }
         // `npm run` or `docker exec` alone would allow any script.
         if sub != "run" && sub != "exec" {
             return format!("{program} {sub}*");

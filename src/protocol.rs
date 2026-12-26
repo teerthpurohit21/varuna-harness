@@ -282,6 +282,15 @@ pub enum LiveEvent {
         backend: String,
         trigger: String,
     },
+    /// A swarm task has started or ended.
+    Task {
+        id: String,
+        state: String,
+    },
+    /// Checks have started. They can take minutes.
+    Checking {
+        what: String,
+    },
     Verify {
         evidence: Evidence,
     },

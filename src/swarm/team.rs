@@ -45,8 +45,22 @@ impl TeamReport {
         self.kept.is_none() && self.swarm.tasks.iter().all(|t| done(t.state))
     }
 
-    /// What each agent said, and what became of its work. For the user and for a lead agent.
+    /// What each agent said, what became of its work, and which files it changed.
     pub fn text(&self) -> String {
+        let mut out = self.answers();
+        if self.kept.is_none() && !self.landed.is_empty() {
+            let files: Vec<_> = self
+                .landed
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect();
+            out.push_str(&format!("\n\nChanged in your files: {}", files.join(", ")));
+        }
+        out
+    }
+
+    /// The same without the files, which are shown to the user in another place.
+    pub fn answers(&self) -> String {
         let mut out = String::new();
         for task in &self.swarm.tasks {
             let said = task.result.as_ref().map_or("", |r| r.summary.trim());
@@ -68,13 +82,6 @@ impl TeamReport {
         }
         if let Some(why) = &self.kept {
             out.push_str(why);
-        } else if !self.landed.is_empty() {
-            let files: Vec<_> = self
-                .landed
-                .iter()
-                .map(|f| f.display().to_string())
-                .collect();
-            out.push_str(&format!("Changed in your files: {}", files.join(", ")));
         }
         out.trim_end().to_owned()
     }

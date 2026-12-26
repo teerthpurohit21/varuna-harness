@@ -20,7 +20,7 @@ pub async fn models(source: &str, config: &Config) -> Vec<Choice> {
         "claude" => ["fable", "opus", "sonnet", "haiku"]
             .map(|alias| Choice {
                 name: format!("claude:{alias}"),
-                title: format!("{alias}, the latest one"),
+                title: format!("latest {alias}"),
                 efforts: usual("claude"),
             })
             .into(),
@@ -48,7 +48,7 @@ pub async fn models(source: &str, config: &Config) -> Vec<Choice> {
         0,
         Choice {
             name: source.into(),
-            title: "whatever it is set to".into(),
+            title: "its own setting".into(),
             efforts: usual(source),
         },
     );
