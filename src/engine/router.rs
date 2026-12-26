@@ -100,10 +100,8 @@ impl Router {
             if other == provider {
                 continue;
             }
-            let named = self.config.providers.contains_key(other)
-                || self.config.roles.values().any(|role| role.split('/').next() == Some(other));
             if let Ok(backend) = self.get(&spec).await
-                && (named || backend.capabilities().local)
+                && (backend.capabilities().local || names_provider(&self.config, other))
             {
                 return Some((spec, backend));
             }
@@ -121,6 +119,11 @@ impl Router {
     }
 }
 
+/// Whether the user mentioned this provider themselves, in `providers` or in a role.
+fn names_provider(config: &Config, provider: &str) -> bool {
+    config.providers.contains_key(provider) || config.roles.values().any(|spec| spec.split('/').next() == Some(provider))
+}
+
 async fn default_target(config: &Config) -> Result<Target> {
     if let Some(spec) = backends::model::usable(config).await.into_iter().next() {
         return Ok(Target::Model(spec));
@@ -132,4 +135,18 @@ async fn default_target(config: &Config) -> Result<Target> {
         "nothing to run. Add a key with `varuna auth add <provider>`, start Ollama, or install and sign in to claude or codex"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_provider_the_user_named_may_be_paid_as_a_fallback() {
+        let mut config = Config::default();
+        config.roles.insert(Role::Escalate, "anthropic/claude-opus-5-6".into());
+        config.providers.insert("deepseek".into(), Default::default());
+        let named = |provider| names_provider(&config, provider);
+        assert_eq!([named("anthropic"), named("deepseek"), named("openai")], [true, true, false]);
+    }
 }
