@@ -1,0 +1,544 @@
+//! One function per command.
+
+use std::io::{IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use super::ui::{Format, Paint, Ui, plain};
+use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all};
+use crate::agents::shani;
+use crate::auth::Secret;
+use crate::engine::router::Target;
+use crate::engine::{Stop, review};
+use crate::extend::skills::SkillSet;
+use crate::graph::Graph;
+use crate::permissions::{Approver, checkpoint, trust};
+use crate::protocol::LiveSink;
+use crate::swarm::{self, SwarmReport, TaskState};
+use crate::vcs::forge::{self, Forge};
+use crate::vcs::git;
+use crate::verify::{Ladder, Status, verdict};
+use crate::{Error, Result, auth, backends, config, mcp, tools};
+
+const STARTER_CONFIG: &str = "\
+# Varuna project settings. Every line is optional.
+
+# model = \"claude\"                      # an agent: claude, codex, agy
+# model = \"openrouter/deepseek/deepseek-v3.2\"  # or provider/model
+mode = \"ask\"                            # plan, ask or accept-edits
+# require_plan = true                    # refuse edits until a plan is approved
+
+[permissions]
+allow = []                               # e.g. \"bash(cargo test*)\", \"edit(src/**)\"
+deny = []
+
+[verify]                                 # leave empty to detect from the project
+# test = \"cargo test\"
+
+# [roles]
+# escalate = \"anthropic/claude-opus-5-6\" # tried only after repeated failing tests
+
+# [mcp.docs]
+# command = \"npx\"
+# args = [\"-y\", \"some-mcp-server\"]
+";
+
+pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
+    let root = cx.workspace.root();
+    match command {
+        Command::Run { prompt } => return run_task(prompt, cx).await,
+        Command::Swarm { goal, tasks, planner, dry_run, yes } => {
+            let plan = match tasks {
+                Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
+                    .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?,
+                None => {
+                    let goal = goal.join(" ");
+                    if goal.trim().is_empty() {
+                        return Err(Error::Config("say what the swarm should do, or pass --tasks FILE".into()));
+                    }
+                    plan_swarm(&cx, &goal, planner.as_deref()).await?
+                }
+            };
+            swarm::validate(&plan)?;
+            if dry_run {
+                print!("{}", toml::to_string_pretty(&plan).map_err(|e| Error::Other(e.to_string()))?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            print_plan(&plan);
+            if !yes && !confirm("Start these agents?")? {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let report = run_swarm(&cx, plan).await?;
+            if cx.global.output_format == Format::Json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print_swarm(&report);
+            }
+            return Ok(code(report.tasks.iter().all(|t| matches!(t.state, TaskState::Merged | TaskState::NoChange))));
+        }
+        Command::Review { by, base } => {
+            run_review(&cx, by, base.as_deref()).await?;
+        }
+        Command::Verify => {
+            let ui = Ui::start(cx.global.output_format);
+            let (cancel, _guard) = cancel_on_ctrl_c();
+            let evidence = Ladder::new(cx.workspace.clone(), cx.config.verify.clone()).full(&cancel).await;
+            for item in &evidence {
+                ui.live.send(crate::protocol::LiveEvent::Verify { evidence: item.clone() });
+            }
+            ui.settle().await;
+            let result = verdict(&evidence);
+            if cx.global.output_format == Format::Text {
+                println!("{}", match result {
+                    Status::Passed => "All checks passed.",
+                    Status::Failed => "Checks failed.",
+                    Status::Skipped => "There was nothing to check here.",
+                    _ => "Some checks could not run, so this is not a pass.",
+                });
+            }
+            return Ok(code(matches!(result, Status::Passed | Status::Skipped)));
+        }
+        Command::Security => {
+            let changed = git::changed_files(root).await?;
+            println!("{}", serde_json::to_string_pretty(&shani::scan(&cx.workspace, &changed))?);
+        }
+        Command::Undo { checkpoint: id, list } => {
+            let points = checkpoint::list(&cx.workspace).await?;
+            if list {
+                for p in &points {
+                    println!("{}  {}  {:<8} {}", short(&p.id), p.created_at.format("%Y-%m-%d %H:%M"), p.health, plain(&p.label));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let target = match &id {
+                Some(id) => points.iter().find(|p| p.id.starts_with(id.as_str())),
+                // The newest snapshot is the state after the last turn; the one before it is the undo point.
+                None => points.iter().find(|p| p.label != "after turn"),
+            }
+            .ok_or_else(|| Error::Other("no such checkpoint. See `varuna undo --list`".into()))?;
+            let changed = checkpoint::restore(&cx.workspace, &target.id).await?;
+            println!("Went back to \"{}\" ({} files changed).", plain(&target.label), changed.len());
+        }
+        Command::Graph { question } => {
+            cx.prepare_state()?;
+            let graph = Graph::open(&cx.workspace)?;
+            let question = question.join(" ");
+            println!("{}", if question.is_empty() { graph.repo_map(&[], 4_000) } else { graph.query(&question, &[], 4_000) });
+        }
+        Command::Commit { message, paths } => {
+            let paths = paths.iter().map(|p| cx.workspace.resolve(std::path::absolute(p)?)).collect::<Result<Vec<_>>>()?;
+            println!("{}", git::commit_paths(root, &paths, &message).await?);
+        }
+        Command::Pr { number, title, body, base, ready } => {
+            let forge = forge::github(root);
+            match (number, title) {
+                (Some(number), _) => {
+                    let pr = forge.pull_request(number).await?;
+                    println!("#{} {} [{}]\n{}\n", pr.number, plain(&pr.title), pr.state, pr.url);
+                    for check in forge.checks(number).await? {
+                        println!("  {:<8} {}", check.status, plain(&check.name));
+                    }
+                }
+                (None, Some(title)) => {
+                    let body = body.unwrap_or_default();
+                    println!("{}", forge.create_pull_request(&title, &body, &base, !ready).await?);
+                }
+                (None, None) => return Err(Error::Config("pass a pull request number, or --title and --body to open one".into())),
+            }
+        }
+        Command::Issue { number } => {
+            let issue = forge::github(root).issue(number).await?;
+            println!("#{} {} [{}]\n{}\n\n{}", issue.number, plain(&issue.title), issue.state, issue.url, plain(&issue.body));
+        }
+        Command::Auth(command) => auth_command(command).await?,
+        Command::Models => {
+            let usable = backends::model::usable(&cx.config).await;
+            if usable.is_empty() {
+                println!("No model can run yet. Add a key with `varuna auth add <provider>`, sign in with `varuna auth login openrouter`, or start Ollama.");
+            }
+            usable.iter().for_each(|spec| println!("{spec}"));
+        }
+        Command::Agents => {
+            for agent in backends::agents() {
+                println!("{:<8} {:<10} {}", agent.id(), agent.family(), if agent.available() { "installed" } else { "not found" });
+            }
+        }
+        Command::Skills { name } => {
+            let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
+            match name {
+                Some(name) => println!("{}", set.load(&name)?),
+                None => {
+                    for skill in &set.skills {
+                        println!("{:<44} {:<24} {}", skill.name, skill.source, first_words(&skill.description, 80));
+                    }
+                    println!("\n{} skills", set.skills.len());
+                }
+            }
+        }
+        Command::Sessions { id } => match id {
+            Some(id) => {
+                for event in cx.store().read(&id)? {
+                    println!("{}", serde_json::to_string(&event)?);
+                }
+            }
+            None => print_sessions(&cx)?,
+        },
+        Command::Trust { revoke } => {
+            trust::set_trusted(&cx.workspace, !revoke)?;
+            println!("{} is {}.", root.display(), if revoke { "no longer trusted" } else { "trusted: its hooks, MCP servers and agents may run" });
+        }
+        Command::Mcp(McpCommand::List) => {
+            for (name, server) in mcp::client::servers(&cx.workspace, &cx.config, cx.trusted) {
+                println!("{name:<20} {}", server.url.or(server.command).unwrap_or_default());
+            }
+        }
+        Command::Mcp(McpCommand::Serve { write }) => {
+            let registry = tools::builtin();
+            let registry = if write { guarded(registry, &cx) } else { registry.read_only() };
+            mcp::server::serve_stdio(registry, cx.workspace.clone()).await?;
+        }
+        Command::Init => {
+            let path = root.join(config::SHARED_FILE);
+            if path.exists() {
+                return Err(Error::Config(format!("{} already exists", path.display())));
+            }
+            std::fs::write(&path, STARTER_CONFIG)?;
+            println!("Wrote {}", path.display());
+        }
+        Command::Config => {
+            let text = toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
+            println!("{text}");
+            for (field, source) in &cx.provenance {
+                println!("# {field}: {source}");
+            }
+        }
+        Command::Doctor => doctor(&cx).await?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn code(ok: bool) -> ExitCode {
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+pub(super) fn short(id: &str) -> &str {
+    id.get(..10).unwrap_or(id)
+}
+
+pub(super) fn first_words(text: &str, max: usize) -> String {
+    let line = plain(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    if line.chars().count() > max { format!("{}...", line.chars().take(max).collect::<String>()) } else { line }
+}
+
+/// Defaults to no. Without a terminal the answer is no.
+pub(super) fn confirm(question: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("{question} Cannot ask here; pass --yes to go ahead.");
+        return Ok(false);
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
+    let mut prompt = prompt.join(" ");
+    if prompt == "-" || prompt.is_empty() {
+        if std::io::stdin().is_terminal() {
+            return Err(Error::Config("say what to do: varuna run \"fix the failing test\"".into()));
+        }
+        prompt.clear();
+        std::io::stdin().read_to_string(&mut prompt)?;
+    }
+    let ui = Ui::start(cx.global.output_format);
+    let can_ask = std::io::stdin().is_terminal() && cx.global.output_format == Format::Text;
+    let approver: Arc<dyn Approver> = if can_ask { ui.approver() } else { deny_all() };
+    let mut engine = cx.engine(&ui, approver).await?;
+    let (cancel, _guard) = cancel_on_ctrl_c();
+    let outcome = engine.turn(&prompt, &cancel).await;
+    let spoke = ui.settle().await;
+    let outcome = outcome?;
+    if cx.global.output_format == Format::Json {
+        println!("{}", json!({
+            "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
+            "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
+        }));
+    } else {
+        if !spoke {
+            println!("{}", plain(&outcome.text));
+        }
+        eprintln!("{}", summary(&outcome, &cx));
+    }
+    Ok(if outcome.stop == Stop::Cancelled { ExitCode::from(130) } else { code(outcome.stop == Stop::Done) })
+}
+
+pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> String {
+    let paint = Paint::detect();
+    let files = match outcome.changed.len() {
+        0 => "no files changed".to_string(),
+        n if n <= 4 => outcome.changed.iter().map(|p| cx.workspace.relative(p).display().to_string()).collect::<Vec<_>>().join(", "),
+        n => format!("{n} files changed"),
+    };
+    let checks = match outcome.checks {
+        Status::Passed => paint.green("checks passed"),
+        Status::Failed => paint.red("checks FAILED"),
+        Status::Skipped => String::new(),
+        _ => paint.yellow("not fully checked"),
+    };
+    let stop = match outcome.stop {
+        Stop::Done => String::new(),
+        Stop::VerifyFailed => paint.red("stopped: still failing after every attempt"),
+        Stop::StepLimit => paint.yellow("stopped: step limit reached"),
+        Stop::NoProgress => paint.yellow("stopped: going round in circles"),
+        Stop::AgentFailed => paint.red("the agent did not finish"),
+        Stop::Cancelled => paint.yellow("cancelled"),
+    };
+    [paint.dim(&files), checks, stop].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ")
+}
+
+fn require_trust(cx: &Context) -> Result<()> {
+    if cx.trusted {
+        return Ok(());
+    }
+    Err(Error::Trust("agents load this project's own hooks and MCP servers. Run `varuna trust` first if you trust it".into()))
+}
+
+pub(super) async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<swarm::Plan> {
+    require_trust(cx)?;
+    cx.prepare_state()?;
+    let planner = match planner {
+        Some(id) => id.to_string(),
+        None => backends::agents()
+            .iter()
+            .find(|a| a.available())
+            .map(|a| a.id().to_string())
+            .ok_or_else(|| Error::Config("no coding agent is installed (claude, codex or agy)".into()))?,
+    };
+    println!("{planner} is splitting the goal into tasks...");
+    let (cancel, guard) = cancel_on_ctrl_c();
+    let plan = swarm::plan(goal, &planner, &cx.workspace, LiveSink::null(), cancel).await;
+    guard.abort();
+    plan
+}
+
+pub(super) async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
+    require_trust(cx)?;
+    cx.prepare_state()?;
+    let ui = Ui::start(cx.global.output_format);
+    let (cancel, guard) = cancel_on_ctrl_c();
+    let report = swarm::run(plan, &cx.workspace, &cx.config, ui.live.clone(), cancel).await;
+    guard.abort();
+    ui.settle().await;
+    report
+}
+
+pub(super) fn print_plan(plan: &swarm::Plan) {
+    for task in &plan.tasks {
+        let needs = if task.needs.is_empty() { String::new() } else { format!("  after {}", task.needs.join(", ")) };
+        println!("  {:<18} {:<7} {}{}", task.id, task.agent.as_deref().unwrap_or("any"), first_words(&task.objective, 100), needs);
+    }
+}
+
+pub(super) fn print_swarm(report: &SwarmReport) {
+    let paint = Paint::detect();
+    println!();
+    let mut merged = 0;
+    for task in &report.tasks {
+        let state = format!("{:?}", task.state);
+        let state = match task.state {
+            TaskState::Merged => {
+                merged += 1;
+                paint.green(&state)
+            }
+            TaskState::NoChange => paint.dim(&state),
+            _ => paint.red(&state),
+        };
+        println!("  {:<18} {:<7} {state}  {}", task.id, task.agent, first_words(&task.note, 140));
+        if let Some(branch) = &task.branch {
+            println!("  {:<18} kept on branch {branch}", "");
+        }
+    }
+    if merged > 0 {
+        println!("\n{merged} merged into {0}. Your branch is unchanged.\n  Look:  git diff HEAD...{0}\n  Take:  git merge {0}", report.integration_branch);
+    }
+}
+
+pub(super) async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
+    require_trust(cx)?;
+    cx.prepare_state()?;
+    let author = match cx.config.model.as_deref().map(Target::parse) {
+        Some(Ok(Target::Agent(id))) => backends::agent(&id).map(|a| a.family().to_string()),
+        Some(Ok(Target::Model(spec))) => backends::model(&spec, &cx.config).await.ok().map(|m| m.family().to_string()),
+        // With no model set, the first installed agent is what writes the code.
+        _ => backends::agents().iter().find(|a| a.available()).map(|a| a.family().to_string()),
+    };
+    let reviewer = match by {
+        Some(id) => id,
+        None => review::pick_reviewer(&author.unwrap_or_default())?,
+    };
+    println!("Checking, then {reviewer} reviews...");
+    let ui = Ui::start(cx.global.output_format);
+    let (cancel, guard) = cancel_on_ctrl_c();
+    let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
+    let result = review::review(&cx.workspace, &ladder, &reviewer, base, ui.live.clone(), cancel).await;
+    guard.abort();
+    let spoke = ui.settle().await;
+    let result = result?;
+    if cx.global.output_format == Format::Json {
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+    if !spoke {
+        println!("{}", plain(&result.report));
+    }
+    println!("\nQuality\n{}\n\nSecurity\n{}", serde_json::to_string_pretty(&result.quality)?, serde_json::to_string_pretty(&result.security)?);
+    Ok(())
+}
+
+pub(super) fn print_sessions(cx: &Context) -> Result<()> {
+    for s in cx.store().list()?.iter().take(30) {
+        println!("{}  {}  ${:<8} {}", s.id, s.updated_at.format("%Y-%m-%d %H:%M"), s.cost_usd, first_words(&s.title, 70));
+    }
+    Ok(())
+}
+
+async fn auth_command(command: AuthCommand) -> Result<()> {
+    match command {
+        AuthCommand::List => {
+            let all = auth::list()?;
+            if all.is_empty() {
+                println!("No keys yet. `varuna auth add <provider>` or `varuna auth login openrouter`.");
+            }
+            for c in all {
+                println!("{:<26} {:<12} {:<6} {:<14} {}", c.id, c.provider, c.kind, c.label, c.source);
+            }
+        }
+        AuthCommand::Add { provider, label } => {
+            let key = read_secret(&format!("{provider} API key: "))?;
+            if key.is_empty() {
+                return Err(Error::Credential("no key was entered".into()));
+            }
+            let saved = auth::save(&provider, &label, Secret::Key(key))?;
+            println!("Saved {}. Check it with `varuna auth test {provider}`.", saved.id);
+        }
+        AuthCommand::Login { provider } => {
+            let saved = auth::login(&provider, &|url| println!("Open this address to sign in:\n{url}")).await?;
+            println!("Signed in. Saved {}.", saved.id);
+        }
+        AuthCommand::Test { provider } => {
+            for credential in auth::resolve(&provider, None).await? {
+                match auth::probe(&credential).await {
+                    Ok(()) => println!("{}: works", credential.summary.id),
+                    Err(error) => println!("{}: {error}", credential.summary.id),
+                }
+            }
+        }
+        AuthCommand::Remove { id } => {
+            auth::remove(&id)?;
+            println!("Removed {id}.");
+        }
+    }
+    Ok(())
+}
+
+/// Read one line without echo, or from a pipe.
+fn read_secret(prompt: &str) -> Result<String> {
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    if !stdin.is_terminal() {
+        stdin.read_line(&mut line)?;
+        return Ok(line.trim().to_string());
+    }
+    eprint!("{prompt}");
+    #[cfg(unix)]
+    let read = {
+        // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+        let read = stdin.read_line(&mut line);
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+        read
+    };
+    #[cfg(not(unix))]
+    let read = stdin.read_line(&mut line);
+    eprintln!();
+    read?;
+    Ok(line.trim().to_string())
+}
+
+async fn doctor(cx: &Context) -> Result<()> {
+    let paint = Paint::detect();
+    let mark = |ok: bool| if ok { paint.green("ok") } else { paint.yellow("--") };
+    println!("varuna {}", env!("CARGO_PKG_VERSION"));
+    println!("{} workspace {}", mark(true), cx.workspace.root().display());
+    println!("{} trusted {}", mark(cx.trusted), if cx.trusted { "yes" } else { "no (run `varuna trust` to let agents, hooks and MCP servers run)" });
+    for agent in backends::agents() {
+        println!("{} agent {}", mark(agent.available()), agent.id());
+    }
+    let models = backends::model::usable(&cx.config).await;
+    println!("{} models {}", mark(!models.is_empty()), if models.is_empty() { "none (optional: `varuna auth add <provider>`)".into() } else { models.join(", ") });
+    let skills = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted).skills.len();
+    println!("{} skills {skills}", mark(skills > 0));
+    println!("{} git repository", mark(git::is_repo(cx.workspace.root()).await));
+    let gh = std::process::Command::new("gh").arg("--version").output().is_ok();
+    println!("{} gh (for pull requests)", mark(gh));
+    Ok(())
+}
+
+/// The MCP client on the other side cannot be asked, so anything that is not already allowed is refused.
+fn guarded(registry: tools::Registry, cx: &Context) -> tools::Registry {
+    let policy = crate::permissions::Policy::new(cx.config.mode, cx.config.permissions.clone(), false);
+    let policy = Arc::new(policy);
+    let mut out = tools::Registry::default();
+    for spec in registry.specs() {
+        if let Some(tool) = registry.get(&spec.name) {
+            out.register(Arc::new(Guarded { tool, policy: policy.clone() }));
+        }
+    }
+    out
+}
+
+struct Guarded {
+    tool: Arc<dyn tools::Tool>,
+    policy: Arc<crate::permissions::Policy>,
+}
+
+#[async_trait::async_trait]
+impl tools::Tool for Guarded {
+    fn spec(&self) -> crate::protocol::ToolSpec {
+        self.tool.spec()
+    }
+    fn subjects(&self, args: &serde_json::Value, workspace: &crate::workspace::Workspace) -> Result<Vec<tools::Subject>> {
+        self.tool.subjects(args, workspace)
+    }
+    fn read_only(&self) -> bool {
+        self.tool.read_only()
+    }
+    async fn run(&self, args: serde_json::Value, ctx: &tools::ToolCtx) -> Result<tools::ToolOutput> {
+        use crate::permissions::Decision;
+        let subjects = self.tool.subjects(&args, &ctx.workspace)?;
+        match self.policy.decide(&self.tool.spec().name, &subjects, &ctx.workspace) {
+            Decision::Allow => self.tool.run(args, ctx).await,
+            Decision::Deny(reason) | Decision::Ask(reason) => Err(Error::Permission(format!("{reason}. Allow it in varuna.toml first"))),
+        }
+    }
+}
+
+/// Used by the REPL's `/verify`.
+pub(super) async fn verify_now(cx: &Context, live: &LiveSink, cancel: &CancellationToken) -> Status {
+    let evidence = Ladder::new(cx.workspace.clone(), cx.config.verify.clone()).full(cancel).await;
+    for item in &evidence {
+        live.send(crate::protocol::LiveEvent::Verify { evidence: item.clone() });
+    }
+    verdict(&evidence)
+}

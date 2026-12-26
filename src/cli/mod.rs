@@ -1,5 +1,284 @@
-//! Command line and REPL.
+//! Command line. Parsing and dispatch only; the work lives in `commands` and `repl`.
 
-pub async fn main() -> std::process::ExitCode {
-    std::process::ExitCode::SUCCESS
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{self, Config};
+use crate::engine::{Engine, Options};
+use crate::permissions::{Approver, DenyAll, trust};
+use crate::session::SessionStore;
+use crate::workspace::Workspace;
+use crate::{Error, Result, auth};
+
+mod commands;
+mod repl;
+pub mod ui;
+
+use ui::{Format, Ui};
+
+#[derive(Parser)]
+#[command(name = "varuna", version, about = "One harness for every coding agent and model", args_conflicts_with_subcommands = false)]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args, Clone)]
+struct Global {
+    /// Work in this directory
+    #[arg(short = 'C', long, global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// provider/model, or an agent: claude, codex, agy
+    #[arg(short, long, global = true)]
+    model: Option<String>,
+    /// plan, ask or accept-edits
+    #[arg(long, global = true)]
+    mode: Option<String>,
+    /// Set any config value, e.g. -c max_steps=20
+    #[arg(short = 'c', long = "set", global = true, value_name = "KEY=VALUE")]
+    set: Vec<String>,
+    /// Continue a session: an id, or the latest one when no id is given
+    #[arg(short, long, global = true, value_name = "SESSION", num_args = 0..=1, default_missing_value = "latest")]
+    resume: Option<String>,
+    #[arg(long, global = true, value_enum, default_value = "text")]
+    output_format: Format,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Do one task and exit. Reads stdin when the prompt is "-"
+    Run { prompt: Vec<String> },
+    /// Split a goal across several agents, each in its own worktree
+    Swarm {
+        goal: Vec<String>,
+        /// Run this task file instead of planning
+        #[arg(long, value_name = "TOML")]
+        tasks: Option<PathBuf>,
+        /// Which agent splits the goal
+        #[arg(long)]
+        planner: Option<String>,
+        /// Print the plan as TOML and stop
+        #[arg(long)]
+        dry_run: bool,
+        /// Start without asking
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Have a different vendor's agent review the current changes
+    Review {
+        #[arg(long)]
+        by: Option<String>,
+        /// Review everything since this git ref
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Run every check this project has
+    Verify,
+    /// Local static security scan of the current changes
+    Security,
+    /// Go back to how the files were
+    Undo {
+        checkpoint: Option<String>,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Ask the code index
+    Graph { question: Vec<String> },
+    /// Commit exactly these files
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Open a pull request, or show one with its checks
+    Pr {
+        number: Option<u64>,
+        #[arg(long, requires = "body")]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long)]
+        ready: bool,
+    },
+    /// Show an issue
+    Issue { number: u64 },
+    /// Accounts and API keys
+    #[command(subcommand)]
+    Auth(AuthCommand),
+    /// Models that can run right now
+    Models,
+    /// Installed coding agents
+    Agents,
+    /// Skills found on this machine
+    Skills { name: Option<String> },
+    /// Past sessions
+    Sessions { id: Option<String> },
+    /// Allow this project's hooks, MCP servers and agents to run
+    Trust {
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Model Context Protocol
+    #[command(subcommand)]
+    Mcp(McpCommand),
+    /// Write a starter varuna.toml
+    Init,
+    /// Show the effective config and where each value came from
+    Config,
+    /// Check what is installed, signed in and ready
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    List,
+    /// Save an API key in the system keyring. The key is read without showing it
+    Add {
+        provider: String,
+        #[arg(long, default_value = "default")]
+        label: String,
+    },
+    /// Sign in through the browser (openrouter)
+    Login { provider: String },
+    /// Make one small call to prove a key works
+    Test { provider: String },
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// Servers this project can use
+    List,
+    /// Offer Varuna's tools to another client over stdio
+    Serve {
+        /// Also offer edit, write and bash, under your permission rules
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+/// Everything a command needs to know about where it runs.
+struct Context {
+    global: Global,
+    workspace: Workspace,
+    trusted: bool,
+    config: Config,
+    provenance: std::collections::BTreeMap<String, String>,
+}
+
+impl Context {
+    fn load(global: Global) -> Result<Self> {
+        let start = match &global.dir {
+            Some(dir) => dir.clone(),
+            None => std::env::current_dir()?,
+        };
+        let workspace = Workspace::detect(start)?;
+        let trusted = trust::is_trusted(&workspace);
+        let mut overrides = global.set.clone();
+        overrides.extend(global.model.iter().map(|m| format!("model={m}")));
+        overrides.extend(global.mode.iter().map(|m| format!("mode={m}")));
+        let loaded = config::load(&workspace, &overrides, trusted)?;
+        Ok(Self { global, workspace, trusted, config: loaded.config, provenance: loaded.provenance })
+    }
+
+    fn store(&self) -> SessionStore {
+        SessionStore::new(self.workspace.state_dir(), auth::known_secrets())
+    }
+
+    async fn engine(&self, ui: &Ui, approver: Arc<dyn Approver>) -> Result<Engine> {
+        self.prepare_state()?;
+        let store = self.store();
+        let resume = match self.global.resume.as_deref() {
+            Some("latest") => Some(
+                store.list()?.into_iter().next().map(|s| s.id).ok_or_else(|| Error::Other("there is no session to resume here".into()))?,
+            ),
+            other => other.map(String::from),
+        };
+        Engine::new(Options {
+            workspace: self.workspace.clone(),
+            config: self.config.clone(),
+            trusted: self.trusted,
+            store,
+            resume,
+            approver,
+            live: ui.live.clone(),
+        })
+        .await
+    }
+
+    /// The state directory ignores itself, so the user's .gitignore stays untouched.
+    fn prepare_state(&self) -> Result<()> {
+        let dir = self.workspace.state_dir();
+        std::fs::create_dir_all(&dir)?;
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(ignore, "*\n")?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("{}", ui::plain(&error.to_string()));
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
+    let context = Context::load(cli.global)?;
+    let Some(command) = cli.command else { return repl::run(context).await };
+    commands::run(command, context).await
+}
+
+/// Cancels on the first Ctrl-C and exits hard on the second.
+fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let token = CancellationToken::new();
+    let trigger = token.clone();
+    let watcher = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\nStopping. Press Ctrl-C again to quit now.");
+            trigger.cancel();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+    (token, watcher)
+}
+
+fn deny_all() -> Arc<dyn Approver> {
+    Arc::new(DenyAll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn arguments_are_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn resume_flag_takes_an_optional_id() {
+        let latest = Cli::parse_from(["varuna", "--resume"]);
+        assert_eq!(latest.global.resume.as_deref(), Some("latest"));
+        let one = Cli::parse_from(["varuna", "run", "hi", "--resume", "abc"]);
+        assert_eq!(one.global.resume.as_deref(), Some("abc"));
+    }
 }
