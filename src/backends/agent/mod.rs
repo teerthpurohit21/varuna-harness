@@ -152,6 +152,12 @@ fn prompt(cli: &Cli, task: &Delegation) -> String {
     if cli.id == "agy" && task.access == DelegateAccess::ReadOnly {
         prompt.push_str("\n\nPut the complete answer in your reply. Do not write a plan file or ask for approval.");
     }
+    if cli.id == "agy" && task.access == DelegateAccess::WorkspaceWrite {
+        prompt.push_str(
+            "\n\nShell commands are refused here, even `ls`, and a refused one ends your run. \
+            Use only your file tools to look, search and edit. The harness runs the checks after you.",
+        );
+    }
     prompt
 }
 
@@ -332,7 +338,7 @@ impl AgentBackend for CliAgent {
             ))
         })?;
 
-        let answered = parsed.done || !parsed.summary.is_empty();
+        let answered = !parsed.summary.trim().is_empty();
         let status = match finished.end {
             End::Cancelled => DelegateStatus::Cancelled,
             End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
@@ -347,9 +353,18 @@ impl AgentBackend for CliAgent {
             summary = format!("{id} {why} {} minutes and was stopped.\n{summary}", limit.as_secs() / 60);
         }
         if status == DelegateStatus::Failed {
-            let why = parsed
-                .error
-                .unwrap_or_else(|| clip(finished.stderr.trim(), 4 << 10));
+            let stderr = clip(finished.stderr.trim(), 4 << 10);
+            let why = match parsed.error {
+                Some(error) => error,
+                None if finished.status.success() => {
+                    let refused = match parsed.denied.join(", ") {
+                        names if names.is_empty() => names,
+                        names => format!(" after it was refused: {names}"),
+                    };
+                    format!("{id} ended without a final answer{refused}\n{stderr}").trim_end().to_owned()
+                }
+                None => stderr,
+            };
             if parsed.auth_failed || is_auth_failure(&why) {
                 return Err(Error::Credential(format!(
                     "{id} is not signed in. Run {} and retry.",

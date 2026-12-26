@@ -68,13 +68,8 @@ async fn a_straggler_grandchild_is_killed_and_does_not_hang_the_run() {
     let evidence = test_status("sleep 30 & echo $!", 30).await;
     assert_eq!(evidence.status, Status::Passed);
     assert!(evidence.duration_ms < 10_000);
-    let pid = evidence.output.trim();
-    // Gone, or a zombie waiting for init.
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    assert!(
-        stat.is_empty() || stat.contains(") Z") || stat.contains(") X"),
-        "{stat}"
-    );
+    // The kernel finishes a killed process after the signal is sent.
+    crate::extend::eventually(|| crate::extend::process_gone(&evidence.output)).await;
 }
 
 #[tokio::test]

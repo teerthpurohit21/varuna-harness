@@ -8,7 +8,10 @@ pub mod skills;
 use std::io::Read;
 use std::path::Path;
 
-/// A third-party child (hook, MCP server): own process group, and no inherited secrets.
+use crate::backends::agent::process::detach;
+pub(crate) use crate::backends::agent::process::Group as KillGroup;
+
+/// A third-party child (hook, MCP server): own session, and no inherited secrets.
 /// A server that needs a token names it in its `env`, which is applied after this.
 pub(crate) fn child_command(program: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
@@ -21,24 +24,9 @@ pub(crate) fn child_command(program: &str) -> tokio::process::Command {
             command.env_remove(&key);
         }
     }
-    command.process_group(0).kill_on_drop(true);
+    detach(&mut command);
+    command.kill_on_drop(true);
     command
-}
-
-/// Kills the child's whole process group when dropped.
-pub(crate) struct KillGroup(pub Option<u32>);
-
-impl Drop for KillGroup {
-    fn drop(&mut self) {
-        if let Some(pid) = self
-            .0
-            .and_then(|p| i32::try_from(p).ok())
-            .filter(|p| *p > 1)
-        {
-            // SAFETY: killpg only sends a signal; a gone group is a harmless ESRCH.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
-        }
-    }
 }
 
 /// Cut the middle out of text longer than `max` bytes.
@@ -135,4 +123,16 @@ fn loose(yaml: &str) -> Option<serde_yaml_ng::Value> {
         map.insert(key.into(), value.into());
     }
     Some(serde_yaml_ng::Value::Mapping(map))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[tokio::test]
+    async fn a_hook_has_its_own_session() {
+        let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid";
+        let out = super::child_command("/bin/sh").args(["-c", script]).output().await.unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let (pid, session) = text.trim().split_once(' ').unwrap();
+        assert_eq!(pid, session);
+    }
 }

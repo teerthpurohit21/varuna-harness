@@ -1,4 +1,4 @@
-//! Shell commands in their own process group. Nothing they start outlives the call.
+//! Shell commands in their own session. What they leave running is killed when the call ends.
 
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{int_arg, opt_str, spec, str_arg};
+use crate::backends::agent::process::{Group, detach};
 use crate::protocol::{LiveEvent, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -49,29 +50,6 @@ impl Capture {
             String::from_utf8_lossy(&self.head).into_owned(),
             MAX_OUTPUT_BYTES - 200,
         )
-    }
-}
-
-/// Kills the whole group, also when the future is dropped mid-command.
-struct Group(Option<u32>);
-
-impl Group {
-    fn kill(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self
-            .0
-            .and_then(|p| i32::try_from(p).ok())
-            .filter(|p| *p > 1)
-        {
-            // SAFETY: plain syscall on the process group this call created.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
-        }
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 
@@ -130,17 +108,12 @@ impl Tool for Bash {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .envs([
-                ("GIT_PAGER", "cat"),
-                ("PAGER", "cat"),
-                ("GIT_TERMINAL_PROMPT", "0"),
-            ])
+            .env("GIT_PAGER", "cat")
             .kill_on_drop(true);
         for (_, key) in crate::auth::ENV_KEYS {
             process.env_remove(key);
         }
-        #[cfg(unix)]
-        process.process_group(0);
+        detach(&mut process);
         let mut child = process
             .spawn()
             .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
@@ -273,8 +246,8 @@ mod tests {
         .await;
         assert!(big.content.len() <= MAX_OUTPUT_BYTES);
         assert!(big.content.contains("FIRST") && big.content.contains("LAST"));
-        let env = run(&ctx, "env; echo $PAGER-$GIT_TERMINAL_PROMPT").await;
-        assert!(env.content.contains("cat-0"));
+        let env = run(&ctx, "env").await;
+        assert!(env.content.contains("GIT_PAGER=cat") && env.content.contains("GIT_EDITOR="));
         for (_, key) in crate::auth::ENV_KEYS {
             assert!(!env.content.contains(&format!("{key}=")));
         }
@@ -293,6 +266,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_gets_its_own_session_and_no_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let out = run(
+            &ctx,
+            "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid",
+        )
+        .await;
+        let mut ids = out.content.split_whitespace();
+        assert_eq!(ids.next(), ids.next());
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_a_child_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let args = json!({"command": "setsid sleep 30 & echo $!; wait", "timeout_secs": 1});
+        let out = Bash.run(args, &ctx).await.unwrap();
+        assert!(out.data["timed_out"] == true);
+        assert_dead(out.content.lines().next().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_during_spawn_and_a_vanished_directory_are_clean_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let args = json!({"command": "true", "cwd": "sub"});
+        Bash.subjects(&args, &ctx.workspace).unwrap();
+        // Removed while the user was still deciding.
+        std::fs::remove_dir(dir.path().join("sub")).unwrap();
+        let error = Bash.run(args, &ctx).await.unwrap_err().to_string();
+        assert!(error.contains("Could not start bash in") && error.contains("sub"));
+
+        let started = Instant::now();
+        let (result, ()) = tokio::join!(Bash.run(json!({"command": "sleep 30"}), &ctx), async {
+            ctx.cancel.cancel()
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
     async fn cancel_and_drop_kill_the_whole_group() {
         let dir = tempfile::tempdir().unwrap();
         for drop_future in [false, true] {
@@ -302,7 +318,7 @@ mod tests {
             let cancel = ctx.cancel.clone();
             let task = tokio::spawn(async move {
                 Bash.run(
-                    json!({"command": "bash -c 'sleep 30 & echo $!; wait'"}),
+                    json!({"command": "sleep 30 & a=$! setsid sh -c 'echo $a $$; exec sleep 30' & wait"}),
                     &ctx,
                 )
                 .await
@@ -318,7 +334,7 @@ mod tests {
                 cancel.cancel();
                 assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
             }
-            assert_dead(&chunk);
+            chunk.split_whitespace().for_each(assert_dead);
         }
     }
 }

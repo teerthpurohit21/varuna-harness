@@ -15,8 +15,8 @@ pub(super) struct Parsed {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub auth_failed: bool,
-    /// Saw the CLI's own end-of-run event.
-    pub done: bool,
+    /// Actions the vendor refused during the run.
+    pub denied: Vec<String>,
 }
 
 impl Parsed {
@@ -39,6 +39,11 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 fn count(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or_default()
+}
+
+fn names(list: &Value, key: &str) -> Vec<String> {
+    let items = list.as_array().into_iter().flatten();
+    items.map(|item| text(item, key).to_owned()).collect()
 }
 
 fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
@@ -110,7 +115,7 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             }
         }
         "result" => {
-            parsed.done = true;
+            parsed.denied = names(&event["permission_denials"], "tool_name");
             let message = text(event, "result");
             parsed.set_summary(message);
             if event["is_error"].as_bool() == Some(true)
@@ -190,7 +195,6 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             });
         }
         ("turn.completed", _) => {
-            parsed.done = true;
             // A transient "error" event is not fatal when the turn then completes.
             parsed.error = None;
             let usage = &event["usage"];
@@ -235,14 +239,18 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                         step["tool_info"]["parameters"].clone(),
                     ),
                     "DONE" => end(live, &id, false, ""),
-                    _ => end(live, &id, true, text(step, "error")),
+                    _ => {
+                        let error = &step["tool_info"]["error"];
+                        end(live, &id, true, text(error, "message"));
+                    }
                 }
             }
         }
         "result" => {
             let result = &event["result"];
-            parsed.done = true;
-            if !text(result, "response").is_empty() {
+            parsed.denied = names(&result["denied_actions"], "display_name");
+            // Text before a refusal is not an answer.
+            if !text(result, "response").is_empty() || !parsed.denied.is_empty() {
                 parsed.set_summary(text(result, "response"));
             }
             if text(result, "status") != "SUCCESS" {

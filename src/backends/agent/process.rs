@@ -1,4 +1,4 @@
-//! One way to run a child: own process group, bounded pipes, nothing left behind.
+//! One way to run a child: own session, bounded pipes, nothing left behind.
 
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -52,70 +52,126 @@ fn is_session_var(name: &str) -> bool {
             || matches!(name, "GIT_DIR" | "GIT_WORK_TREE" | "GIT_INDEX_FILE"))
 }
 
-/// Kills the whole group if the owning future is dropped.
-struct Group(Option<i32>);
+/// Put the child in its own session: no terminal, so a password prompt fails at once instead of
+/// freezing, and its own process group, so `Group` reaches what it starts. Editors and pagers
+/// return at once too, unless the user chose one.
+pub(crate) fn detach(command: &mut Command) {
+    for (name, value) in [
+        ("GIT_EDITOR", "true"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("PAGER", "cat"),
+        // Without a terminal ssh would open a window instead.
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ] {
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
+    // SAFETY: setsid is async-signal-safe and touches only the new child.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
+/// A child started after `detach`. Dropping it kills everything the child left running.
+// shortcut: a process that left the session and whose own parent has exited cannot be traced;
+// mark children through their environment if that ever happens in practice.
+pub(crate) struct Group(pub Option<u32>);
 
 impl Group {
-    #[cfg(unix)]
+    fn pid(&self) -> Option<i32> {
+        self.0
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|pid| *pid > 1)
+    }
+
     fn signal(&self, signal: i32) {
-        if let Some(pid) = self.0 {
+        if let Some(pid) = self.pid() {
             // SAFETY: kill(2) takes plain integers; a gone group only yields ESRCH.
             unsafe { libc::kill(-pid, signal) };
         }
     }
 
+    /// Collected before a kill: once the parent dies its detached children cannot be traced.
+    fn strays(&self) -> Vec<i32> {
+        self.pid()
+            .map(|pid| below(pid, &processes()))
+            .unwrap_or_default()
+    }
+
+    /// The group, and descendants that left it.
+    pub(crate) fn kill(&self) {
+        let strays = self.strays();
+        self.signal(libc::SIGKILL);
+        kill_each(&strays);
+    }
+
     /// TERM, a grace period so the child can stop its own helpers, then KILL.
     async fn stop(&self, child: &mut Child) {
-        #[cfg(unix)]
-        {
-            // Collected first: once the parent dies its detached children cannot be traced.
-            let strays = self.0.map(descendants).unwrap_or_default();
-            self.signal(libc::SIGTERM);
-            let _ = timeout(GRACE, child.wait()).await;
-            self.signal(libc::SIGKILL);
-            for pid in strays {
-                // SAFETY: as above.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-        }
+        let strays = self.strays();
+        self.signal(libc::SIGTERM);
+        let _ = timeout(GRACE, child.wait()).await;
+        self.signal(libc::SIGKILL);
+        kill_each(&strays);
         let _ = child.kill().await;
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        self.signal(libc::SIGKILL);
+        self.kill();
     }
 }
 
-/// Every process below `root`, including those that started their own group (Linux only).
-#[cfg(unix)]
-fn descendants(root: i32) -> Vec<i32> {
+fn kill_each(pids: &[i32]) {
+    for pid in pids {
+        // SAFETY: as in `Group::signal`.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+}
+
+/// `(pid, parent)` of every process.
+fn processes() -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        // macOS has no /proc.
+        return std::process::Command::new("ps")
+            .args(["-axo", "pid,ppid"])
+            .stdin(Stdio::null())
+            .output()
+            .map(|out| parse_ps(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default();
     };
-    let parents: Vec<(i32, i32)> = entries
+    entries
         .flatten()
         .filter_map(|entry| {
             let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
             let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let parent = stat
-                .rsplit_once(')')?
-                .1
-                .split_whitespace()
-                .nth(1)?
-                .parse()
-                .ok()?;
-            Some((pid, parent))
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            Some((pid, parent.parse().ok()?))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        })
+        .collect()
+}
+
+/// Every process below `root`, including those that started their own group.
+pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
     let mut found = vec![root];
     let mut next = 0;
     while next < found.len() {
         let parent = found[next];
         found.extend(
-            parents
+            table
                 .iter()
                 .filter(|(_, p)| *p == parent)
                 .map(|(pid, _)| *pid),
@@ -143,10 +199,9 @@ pub(crate) async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+    detach(&mut command);
     let mut child = command.spawn()?;
-    let mut group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
+    let mut group = Group(child.id());
 
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         // A child that never reads must not block the output loop.
@@ -224,7 +279,6 @@ pub(crate) async fn run(
         end
     };
     if end == End::Exited {
-        #[cfg(unix)]
         group.signal(libc::SIGKILL);
     } else {
         group.stop(&mut child).await;
