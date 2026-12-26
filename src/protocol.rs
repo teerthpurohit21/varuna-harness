@@ -1,0 +1,277 @@
+//! The provider-neutral contract. The engine, ledger and UI see only these types.
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use crate::Result;
+use crate::verify::Evidence;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Success,
+    Error,
+    Denied,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub outcome: Outcome,
+    /// Text the model sees. Already bounded.
+    pub content: String,
+    /// Unified diff when the call changed a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Structured facts (exit code, signal, match counts).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for the arguments object.
+    pub input_schema: Value,
+}
+
+/// Provider-specific blocks (e.g. signed thinking) replayed only to the provider that made them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Native {
+    pub provider: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Message {
+    User { text: String },
+    Assistant { text: String, calls: Vec<ToolCall>, native: Option<Native> },
+    Tool { results: Vec<ToolResult> },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Request {
+    /// System blocks, most stable first, so the provider's prefix cache survives.
+    pub system: Vec<String>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub max_tokens: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Uncached input tokens.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    /// Output was cut off. Recovery, not escalation.
+    MaxTokens,
+    Refused,
+}
+
+/// What a model adapter yields. Tool calls arrive whole, with parsed arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackendEvent {
+    Text(String),
+    Thinking(String),
+    ToolCall(ToolCall),
+    /// Opaque blocks to store on the assistant message.
+    Native(Native),
+    /// Cumulative for this request; the last one wins.
+    Usage(Usage),
+    /// Always the final event of a successful stream.
+    Stop(StopReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub context_window: u32,
+    pub max_output: u32,
+    pub parallel_calls: bool,
+    pub prompt_cache: bool,
+    pub vision: bool,
+    /// Runs on this machine: needs no credential and costs nothing.
+    pub local: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Plan,
+    Edit,
+    Search,
+    Review,
+    Compact,
+    Commit,
+    Vision,
+    Escalate,
+}
+
+pub type EventStream = BoxStream<'static, Result<BackendEvent>>;
+
+/// A step-level model. Varuna runs the tools.
+#[async_trait]
+pub trait ModelBackend: Send + Sync {
+    /// Provider id from config, e.g. "anthropic".
+    fn provider(&self) -> &str;
+    fn model(&self) -> &str;
+    /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
+    fn family(&self) -> &str;
+    fn capabilities(&self) -> Capabilities;
+    /// Dropping the stream cancels the request.
+    async fn stream(&self, request: Request) -> Result<EventStream>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateAccess {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+/// The typed contract handed to a wrapped vendor agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delegation {
+    pub objective: String,
+    /// Extra context: facts, evidence, constraints.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// Paths the agent should stay inside. Empty means the whole workdir.
+    #[serde(default)]
+    pub scope: Vec<String>,
+    pub workdir: PathBuf,
+    pub access: DelegateAccess,
+    pub timeout: Duration,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Vendor session to continue.
+    #[serde(default)]
+    pub resume: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationResult {
+    pub agent: String,
+    pub status: DelegateStatus,
+    /// The agent's final message, bounded.
+    pub summary: String,
+    pub session_ref: Option<String>,
+    pub usage: Option<Usage>,
+    pub exit_code: Option<i32>,
+    /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
+    pub trace_path: Option<PathBuf>,
+}
+
+/// A task-level vendor agent that owns its own loop. Never used for a single step.
+#[async_trait]
+pub trait AgentBackend: Send + Sync {
+    /// "claude", "codex", "agy".
+    fn id(&self) -> &str;
+    fn family(&self) -> &str;
+    /// Binary found on PATH.
+    fn available(&self) -> bool;
+    /// Cancelling kills and reaps the whole process group before returning.
+    async fn run(
+        &self,
+        task: Delegation,
+        live: LiveSink,
+        cancel: CancellationToken,
+    ) -> Result<DelegationResult>;
+}
+
+/// Ephemeral progress for a renderer. Never a source of truth for resume.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    Text { text: String },
+    Thinking { text: String },
+    ToolStart { call: ToolCall },
+    ToolOutput { call_id: String, chunk: String },
+    ToolEnd { result: ToolResult },
+    Usage { usage: Usage, cost_usd: Option<String> },
+    Routing { role: Role, backend: String, trigger: String },
+    Verify { evidence: Evidence },
+    Recovery { action: String },
+    Notice { text: String },
+    Error { message: String },
+    /// Progress from a delegated or swarm agent.
+    Agent { agent: String, event: Box<LiveEvent> },
+    TurnEnd,
+}
+
+/// Cheap cloneable sender. Sending never fails and never blocks.
+#[derive(Debug, Clone, Default)]
+pub struct LiveSink(Option<UnboundedSender<LiveEvent>>, Option<String>);
+
+impl LiveSink {
+    pub fn new(sender: UnboundedSender<LiveEvent>) -> Self {
+        Self(Some(sender), None)
+    }
+
+    /// Drops everything. For tests and quiet runs.
+    pub fn null() -> Self {
+        Self::default()
+    }
+
+    /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
+    pub fn for_agent(&self, agent: impl Into<String>) -> Self {
+        Self(self.0.clone(), Some(agent.into()))
+    }
+
+    pub fn send(&self, event: LiveEvent) {
+        let Some(sender) = &self.0 else { return };
+        let event = match &self.1 {
+            Some(agent) => LiveEvent::Agent { agent: agent.clone(), event: Box::new(event) },
+            None => event,
+        };
+        // A closed receiver means the UI is gone; the durable record is unaffected.
+        let _ = sender.send(event);
+    }
+
+    pub fn notice(&self, text: impl Into<String>) {
+        self.send(LiveEvent::Notice { text: text.into() });
+    }
+}

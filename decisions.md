@@ -1274,3 +1274,25 @@ upcasters rather than rewriting prior event lines.
 - *Use JSONL only and omit SQLite permanently.* Rejected because optional
   derived indexing materially improves search and cross-session queries while
   remaining safe when it is rebuildable.
+
+## Varuna is rewritten in Rust end to end (2026-12-26)
+
+**Decision:** Teerth directed a full rewrite in Rust, by one owner working with
+agents. This reverses "Stay Python; defer any native extension to a
+measurement" (2026-09-05) and the "do not use Rust" tables in both
+`rust_updates.md` files. The architecture is unchanged: one `ToolCall`
+protocol, two backend classes, three-valued permission, JSONL as the truth,
+and recovery kept separate from escalation.
+
+**Rationale:** The earlier objection was speed: an agent loop waits on the
+network, so Rust does not make it faster. That still holds. What Rust buys is a
+single binary with instant startup, no interpreter or PyInstaller bundle to
+ship, in-process search and parsing, and types that carry the protocol.
+
+**Consequences:** The Python package, its tests and `uv.lock` leave the tree and
+stay in git history. PyInstaller and hatchling are replaced by `cargo install`.
+There is no in-process Python SDK; other programs use `--output-format json`,
+`varuna mcp serve` or the Rust library.
+
+**Alternatives considered:** Keep Python and finish the tickets. Rejected by
+the owner.

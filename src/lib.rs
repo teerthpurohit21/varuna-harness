@@ -1,0 +1,23 @@
+//! Varuna: a model-agnostic control plane for coding agents.
+
+pub mod agents;
+pub mod auth;
+pub mod backends;
+pub mod cli;
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod extend;
+pub mod graph;
+pub mod mcp;
+pub mod permissions;
+pub mod protocol;
+pub mod redaction;
+pub mod session;
+pub mod swarm;
+pub mod tools;
+pub mod vcs;
+pub mod verify;
+pub mod workspace;
+
+pub use error::{BackendErrorKind, Error, Result};
