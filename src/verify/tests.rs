@@ -1,0 +1,223 @@
+use std::path::Path;
+
+use super::detect::{Kind, jobs, projects};
+use super::*;
+
+fn write(root: &Path, name: &str, text: &str) {
+    let path = root.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn ladder(dir: &tempfile::TempDir, config: VerifyConfig) -> Ladder {
+    Ladder::new(Workspace::at(dir.path()).unwrap(), config)
+}
+
+fn cmd(line: &str) -> Option<String> {
+    Some(line.to_string())
+}
+
+async fn test_status(line: &str, timeout: u64) -> Evidence {
+    let dir = tempfile::tempdir().unwrap();
+    let config = VerifyConfig {
+        test: cmd(line),
+        timeout_secs: Some(timeout),
+        ..Default::default()
+    };
+    let mut evidence = ladder(&dir, config)
+        .tests(&[], &CancellationToken::new())
+        .await;
+    assert_eq!(evidence.len(), 1);
+    evidence.remove(0)
+}
+
+#[tokio::test]
+async fn statuses_never_turn_into_a_false_pass() {
+    let passed = test_status("echo ok", 30).await;
+    assert_eq!((passed.status, passed.exit_code), (Status::Passed, Some(0)));
+    let json = serde_json::to_string(&passed).unwrap();
+    assert_eq!(serde_json::from_str::<Evidence>(&json).unwrap(), passed);
+
+    assert_eq!(test_status("exit 3", 30).await.status, Status::Failed);
+    assert_eq!(
+        test_status("definitely-not-a-tool-xyz", 30).await.status,
+        Status::Unavailable
+    );
+    let killed = test_status("kill -TERM $$", 30).await;
+    assert_eq!(
+        (killed.status, killed.signal),
+        (Status::Signalled, Some(15))
+    );
+    let slow = test_status("sleep 30", 1).await;
+    assert_eq!(slow.status, Status::TimedOut);
+    assert!(slow.duration_ms < 10_000);
+    assert_eq!(
+        test_status("echo 'No tests found'; exit 1", 30)
+            .await
+            .status,
+        Status::Skipped
+    );
+    assert_eq!(
+        test_status("true # pytest; exit 5", 30).await.status,
+        Status::Passed
+    );
+}
+
+#[tokio::test]
+async fn a_straggler_grandchild_is_killed_and_does_not_hang_the_run() {
+    let evidence = test_status("sleep 30 & echo $!", 30).await;
+    assert_eq!(evidence.status, Status::Passed);
+    assert!(evidence.duration_ms < 10_000);
+    let pid = evidence.output.trim();
+    // Gone, or a zombie waiting for init.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    assert!(
+        stat.is_empty() || stat.contains(") Z") || stat.contains(") X"),
+        "{stat}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_is_not_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = VerifyConfig {
+        test: cmd("echo > started; sleep 30"),
+        ..Default::default()
+    };
+    let ladder = ladder(&dir, config);
+    let cancel = CancellationToken::new();
+    let started = dir.path().join("started");
+    let canceller = async {
+        while !started.exists() {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (evidence, ()) = tokio::join!(ladder.tests(&[], &cancel), canceller);
+    assert_eq!(evidence[0].status, Status::Inconclusive);
+    assert_ne!(verdict(&ladder.tests(&[], &cancel).await), Status::Passed);
+}
+
+#[tokio::test]
+async fn after_edit_stops_at_failure_but_not_for_format() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.py", "x = 1\n");
+    let config = VerifyConfig {
+        format: cmd("exit 1"),
+        lint: cmd("exit 1"),
+        check: cmd("echo never"),
+        ..Default::default()
+    };
+    let changed = [PathBuf::from("a.py")];
+    let evidence = ladder(&dir, config.clone())
+        .after_edit(&changed, &CancellationToken::new())
+        .await;
+    let seen: Vec<_> = evidence.iter().map(|e| (e.rung, e.status)).collect();
+    assert_eq!(
+        seen,
+        [
+            (Rung::Syntax, Status::Passed),
+            (Rung::Format, Status::Failed),
+            (Rung::Lint, Status::Failed)
+        ]
+    );
+
+    write(dir.path(), "a.py", "def a(:\n");
+    let evidence = ladder(&dir, config)
+        .after_edit(&changed, &CancellationToken::new())
+        .await;
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(
+        (evidence[0].rung, evidence[0].status),
+        (Rung::Syntax, Status::Failed)
+    );
+    assert!(
+        evidence[0].output.starts_with("a.py:1:"),
+        "{}",
+        evidence[0].output
+    );
+}
+
+#[tokio::test]
+async fn no_project_means_skipped_and_long_output_leads_with_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let evidence = ladder(&dir, VerifyConfig::default())
+        .full(&CancellationToken::new())
+        .await;
+    assert!(
+        evidence.iter().all(|e| e.status == Status::Skipped),
+        "{evidence:?}"
+    );
+    assert_eq!(verdict(&evidence), Status::Skipped);
+
+    let long = test_status("echo 'error: boom'; seq 1 100000; exit 1", 30).await;
+    assert!(
+        long.output.starts_with("error: boom"),
+        "{}",
+        &long.output[..40]
+    );
+    assert!(long.output.len() < 9000 && long.output.trim_end().ends_with("100000"));
+}
+
+#[test]
+fn detects_the_nearest_manifest_and_its_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "");
+    write(
+        root,
+        "web/package.json",
+        r#"{"scripts":{"lint":"eslint .","test":"vitest run"},"devDependencies":{"typescript":"5"}}"#,
+    );
+    write(root, "pnpm-lock.yaml", "");
+    write(root, "py/pyproject.toml", "");
+    write(root, "py/tests/test_a.py", "");
+    write(root, "go/go.mod", "");
+    write(root, "go/pkg/a.go", "");
+
+    let line = |file: &str, rung| -> Vec<String> {
+        projects(root, &[PathBuf::from(file)])
+            .iter()
+            .flat_map(|((k, d), f)| jobs(root, *k, d, f, rung))
+            .map(|j| j.command())
+            .collect()
+    };
+    assert_eq!(
+        line("src/lib.rs", Rung::Lint),
+        ["cargo clippy --all-targets"]
+    );
+    assert_eq!(line("web/src/a.ts", Rung::Lint), ["pnpm run lint"]);
+    assert_eq!(line("web/src/a.ts", Rung::Test), ["pnpm run test"]);
+    assert_eq!(line("web/src/a.ts", Rung::Diagnostics), ["tsc --noEmit"]);
+    assert!(line("web/src/a.ts", Rung::Format).is_empty());
+    assert!(line("py/tests/test_a.py", Rung::Test)[0].ends_with("pytest tests/test_a.py"));
+    assert!(line("py/app.py", Rung::Test)[0].ends_with("pytest"));
+    assert_eq!(line("go/pkg/a.go", Rung::Test), ["go test ./pkg"]);
+    assert_eq!(line("go/go.mod", Rung::Test), ["go test ./..."]);
+    assert_eq!(
+        projects(root, &[]).keys().map(|k| k.0).collect::<Vec<_>>(),
+        [Kind::Cargo]
+    );
+}
+
+#[test]
+fn verdict_needs_a_real_pass() {
+    let job = |status| {
+        Job {
+            rung: Rung::Test,
+            argv: vec![],
+            dir: PathBuf::new(),
+            scope: vec![],
+            output_fails: false,
+        }
+        .evidence(status, "")
+    };
+    assert_eq!(
+        verdict(&[job(Status::Passed), job(Status::Unavailable)]),
+        Status::Inconclusive
+    );
+    assert_eq!(
+        verdict(&[job(Status::Passed), job(Status::Skipped)]),
+        Status::Passed
+    );
+}

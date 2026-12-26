@@ -1,12 +1,21 @@
 //! The verification ladder. Missing tooling is reported, never passed.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::VerifyConfig;
+use crate::graph::{MAX_FILE_BYTES, syntax, walk};
 use crate::workspace::Workspace;
+
+mod detect;
+mod run;
+
+use run::Job;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,7 +59,10 @@ pub struct Evidence {
 pub fn verdict(evidence: &[Evidence]) -> Status {
     if evidence.iter().any(|e| e.status == Status::Failed) {
         Status::Failed
-    } else if evidence.iter().any(|e| !matches!(e.status, Status::Passed | Status::Skipped)) {
+    } else if evidence
+        .iter()
+        .any(|e| !matches!(e.status, Status::Passed | Status::Skipped))
+    {
         Status::Inconclusive
     } else if evidence.iter().any(|e| e.status == Status::Passed) {
         Status::Passed
@@ -62,9 +74,7 @@ pub fn verdict(evidence: &[Evidence]) -> Status {
 /// Commands for this project: config first, then auto-detected (Cargo, npm/pnpm, Python, Go).
 #[derive(Debug, Clone)]
 pub struct Ladder {
-    #[allow(dead_code)]
     workspace: Workspace,
-    #[allow(dead_code)]
     config: VerifyConfig,
 }
 
@@ -74,17 +84,169 @@ impl Ladder {
     }
 
     /// Cheap rungs after an edit: syntax, then format check, lint, diagnostics. Stops at the first failure.
-    pub async fn after_edit(&self, _changed: &[PathBuf], _cancel: &CancellationToken) -> Vec<Evidence> {
-        todo!("group E")
+    pub async fn after_edit(
+        &self,
+        changed: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> Vec<Evidence> {
+        self.climb(
+            changed,
+            &[Rung::Format, Rung::Lint, Rung::Diagnostics],
+            true,
+            cancel,
+        )
+        .await
     }
 
     /// The test rung, narrowed to what `changed` affects when the runner supports it.
-    pub async fn tests(&self, _changed: &[PathBuf], _cancel: &CancellationToken) -> Vec<Evidence> {
-        todo!("group E")
+    pub async fn tests(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+        let mut evidence = Vec::new();
+        self.rung(Rung::Test, changed, cancel, &mut evidence).await;
+        evidence
     }
 
     /// Every rung over the whole project, without stopping early.
-    pub async fn full(&self, _cancel: &CancellationToken) -> Vec<Evidence> {
-        todo!("group E")
+    pub async fn full(&self, cancel: &CancellationToken) -> Vec<Evidence> {
+        let rungs = [Rung::Format, Rung::Lint, Rung::Diagnostics, Rung::Test];
+        self.climb(&[], &rungs, false, cancel).await
+    }
+
+    async fn climb(
+        &self,
+        changed: &[PathBuf],
+        rungs: &[Rung],
+        stop: bool,
+        cancel: &CancellationToken,
+    ) -> Vec<Evidence> {
+        let syntax = self.syntax(changed);
+        let broken = syntax.status == Status::Failed;
+        let mut evidence = vec![syntax];
+        if stop && broken {
+            return evidence;
+        }
+        for &rung in rungs {
+            let from = evidence.len();
+            self.rung(rung, changed, cancel, &mut evidence).await;
+            let failed = evidence[from..].iter().any(|e| {
+                matches!(
+                    e.status,
+                    Status::Failed | Status::TimedOut | Status::Signalled
+                )
+            });
+            // Bad formatting says nothing about whether the code works.
+            if cancel.is_cancelled() || (stop && failed && rung != Rung::Format) {
+                break;
+            }
+        }
+        evidence
+    }
+
+    async fn rung(
+        &self,
+        rung: Rung,
+        changed: &[PathBuf],
+        cancel: &CancellationToken,
+        evidence: &mut Vec<Evidence>,
+    ) {
+        let limit = self
+            .config
+            .timeout_secs
+            .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+        let jobs = self.jobs(rung, changed);
+        if jobs.is_empty() {
+            let none = self.job(rung, Vec::new(), changed);
+            evidence.push(if cancel.is_cancelled() {
+                none.evidence(Status::Inconclusive, "cancelled before it ran")
+            } else {
+                none.evidence(Status::Skipped, "no command detected for this rung")
+            });
+        }
+        for job in jobs {
+            evidence.push(run::run(&job, limit, cancel).await);
+            if cancel.is_cancelled() {
+                break;
+            }
+        }
+    }
+
+    fn job(&self, rung: Rung, argv: Vec<String>, changed: &[PathBuf]) -> Job {
+        Job {
+            rung,
+            argv,
+            dir: self.workspace.root().to_path_buf(),
+            scope: changed.to_vec(),
+            output_fails: false,
+        }
+    }
+
+    fn jobs(&self, rung: Rung, changed: &[PathBuf]) -> Vec<Job> {
+        let configured = match rung {
+            Rung::Format => &self.config.format,
+            Rung::Lint => &self.config.lint,
+            Rung::Diagnostics => &self.config.check,
+            Rung::Test => &self.config.test,
+            Rung::Syntax => &None,
+        };
+        if let Some(line) = configured {
+            return vec![self.job(rung, vec!["sh".into(), "-c".into(), line.clone()], changed)];
+        }
+        let root = self.workspace.root();
+        detect::projects(root, changed)
+            .iter()
+            .flat_map(|((kind, dir), files)| detect::jobs(root, *kind, dir, files, rung))
+            .collect()
+    }
+
+    /// Parse the changed files, or every file when nothing is named.
+    fn syntax(&self, changed: &[PathBuf]) -> Evidence {
+        let start = Instant::now();
+        let files: Vec<PathBuf> = if changed.is_empty() {
+            walk(self.workspace.root()).map(|e| e.into_path()).collect()
+        } else {
+            changed
+                .iter()
+                .filter_map(|f| self.workspace.resolve(f).ok())
+                .collect()
+        };
+        let mut checked = 0;
+        let mut errors = Vec::new();
+        for path in files {
+            let small = path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
+            let Some(source) = small.then(|| std::fs::read_to_string(&path).ok()).flatten() else {
+                continue;
+            };
+            let Some(found) = syntax::check(&path, &source) else {
+                continue;
+            };
+            checked += 1;
+            let name = self.workspace.relative(&path).display().to_string();
+            errors.extend(
+                found
+                    .iter()
+                    .map(|e| format!("{name}:{}:{}: {}", e.line, e.column, e.message)),
+            );
+            if errors.len() >= 50 {
+                break;
+            }
+        }
+        let status = match (checked, errors.is_empty()) {
+            (0, _) => Status::Skipped,
+            (_, true) => Status::Passed,
+            _ => Status::Failed,
+        };
+        let job = self.job(
+            Rung::Syntax,
+            vec!["tree-sitter".into(), "parse".into()],
+            changed,
+        );
+        Evidence {
+            duration_ms: start.elapsed().as_millis() as u64,
+            ..job.evidence(status, errors.join("\n"))
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;
