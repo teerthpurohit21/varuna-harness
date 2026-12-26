@@ -57,6 +57,24 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     )
 }
 
+/// Waits for something another process does asynchronously (a signal, a write).
+#[cfg(test)]
+pub(crate) async fn eventually(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("condition not reached");
+}
+
+#[cfg(test)]
+pub(crate) fn process_gone(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
+    stat.is_empty() || stat.contains(") Z") || stat.contains(") X")
+}
+
 /// The largest char boundary not past `at`.
 pub(crate) fn floor(text: &str, at: usize) -> usize {
     (0..=at.min(text.len()))

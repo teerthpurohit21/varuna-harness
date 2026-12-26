@@ -504,11 +504,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(hooks.take_warnings()[0].contains("timed out"));
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
-        let stat =
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
-        assert!(
-            stat.is_empty() || stat.contains(") Z") || stat.contains(") X"),
-            "{stat}"
-        );
+        crate::extend::eventually(|| crate::extend::process_gone(&pid)).await;
     }
 }

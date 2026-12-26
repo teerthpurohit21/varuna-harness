@@ -960,6 +960,7 @@ impl Tool for CallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extend::{eventually, process_gone};
     use crate::protocol::LiveSink;
     use tokio_util::sync::CancellationToken;
 
@@ -1039,12 +1040,6 @@ for line in sys.stdin:
         std::fs::read_to_string(dir.join(file)).unwrap_or_default()
     }
 
-    fn gone(pid: &str) -> bool {
-        let stat =
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
-        stat.is_empty() || stat.contains(") Z") || stat.contains(") X")
-    }
-
     #[tokio::test]
     async fn lazy_shared_search_and_call_over_stdio() {
         let dir = tempfile::tempdir().unwrap();
@@ -1118,21 +1113,11 @@ for line in sys.stdin:
         let hang = json!({"server": "fake", "tool": "hang"});
         let error = call.run(hang, &ctx).await.unwrap_err().to_string();
         assert!(error.contains("timeout"), "{error}");
-        // The next round trip proves the server has read the cancel notification.
-        call.run(json!({"server": "fake", "tool": "echo"}), &ctx)
-            .await
-            .unwrap();
-        assert!(read(dir.path(), "cancelled").contains("requestId"));
+        eventually(|| read(dir.path(), "cancelled").contains("requestId")).await;
         let pid = read(dir.path(), "pid");
-        assert!(!gone(&pid));
+        assert!(!process_gone(&pid));
         drop((call, hub));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !gone(&pid) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("grandchild survived");
+        eventually(|| process_gone(&pid)).await;
     }
 
     #[tokio::test]
