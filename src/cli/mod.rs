@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Config};
-use crate::engine::{Engine, Options};
+use crate::engine::{Engine, last_model, Options};
 use crate::permissions::{Approver, DenyAll, trust};
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
@@ -207,9 +207,15 @@ impl Context {
             ),
             other => other.map(String::from),
         };
+        let mut config = self.config.clone();
+        if let (Some(id), None) = (&resume, &self.global.model)
+            && let Some(model) = last_model(&store.read(id)?)
+        {
+            config.model = Some(model);
+        }
         Engine::new(Options {
             workspace: self.workspace.clone(),
-            config: self.config.clone(),
+            config,
             trusted: self.trusted,
             store,
             resume,
@@ -261,15 +267,32 @@ fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let token = CancellationToken::new();
     let trigger = token.clone();
     let watcher = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("\nStopping. Press Ctrl-C again to quit now.");
-            trigger.cancel();
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
-            }
-        }
+        stop_signal().await;
+        eprintln!("\nStopping. Press Ctrl-C again to quit now.");
+        trigger.cancel();
+        stop_signal().await;
+        std::process::exit(130);
     });
     (token, watcher)
+}
+
+/// Ctrl-C, a closed terminal, or a request to end. All must stop the children too.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut hangup), Ok(mut end)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = hangup.recv() => {}
+                _ = end.recv() => {}
+            }
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn deny_all() -> Arc<dyn Approver> {

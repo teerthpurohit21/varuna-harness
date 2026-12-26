@@ -45,6 +45,12 @@ pub enum Stop {
     /// Still failing its checks after every allowed attempt.
     VerifyFailed,
     StepLimit,
+    /// The turn cost more than `max_turn_usd`.
+    Budget,
+    /// The model declined to answer.
+    Refused,
+    /// The reply kept hitting the output limit.
+    CutOff,
     NoProgress,
     AgentFailed,
     Cancelled,
@@ -97,6 +103,21 @@ pub struct Engine {
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
     unsnapshotted: bool,
+    /// A command or another agent ran this turn, so any file may have changed because of us.
+    ran_commands: bool,
+    /// What the user asked for this turn.
+    goal: String,
+    /// Tokens every request carries besides the messages: instructions and tool schemas.
+    overhead: usize,
+    /// Real size of the last request: how many messages it had, and its tokens.
+    measured: Option<(usize, usize)>,
+    /// The model last written to the log, so a resumed session keeps using it.
+    logged_model: String,
+}
+
+/// The model a session was using when it was last open.
+pub fn last_model(events: &[Event]) -> Option<String> {
+    events.iter().rev().find(|e| e.kind == "model").and_then(|e| text(&e.payload, "spec"))
 }
 
 impl Engine {
@@ -139,8 +160,11 @@ impl Engine {
         let plan_pending = config.require_plan && !plan::approved(&workspace);
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
+        let prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        let schemas: usize = registry.specs().iter().map(|s| s.description.len() + s.input_schema.to_string().len()).sum();
         Ok(Self {
-            prompt: prompt::Prompt::build(&workspace, &skills, &repo_map),
+            overhead: (prompt.len_chars() + schemas) / 4,
+            prompt,
             policy: Policy::new(config.mode, config.permissions.clone(), plan_pending),
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             state: Arc::default(),
@@ -148,6 +172,10 @@ impl Engine {
             checkpoint: None,
             tested: None,
             unsnapshotted: false,
+            ran_commands: false,
+            goal: String::new(),
+            measured: None,
+            logged_model: String::new(),
             workspace,
             config,
             session,
@@ -174,6 +202,13 @@ impl Engine {
         self.checkpoint = None;
         self.tested = None;
         self.unsnapshotted = false;
+        self.ran_commands = false;
+        self.goal = input.to_string();
+        let model = self.router.main().label().to_string();
+        if model != self.logged_model {
+            self.session.append("model", json!({"spec": model}))?;
+            self.logged_model = model;
+        }
         let input = match self.pending_context.take() {
             Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
             None => input.to_string(),
@@ -390,7 +425,7 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
                     _ => messages.push(Message::Tool { results: vec![result] }),
                 }
             }
-            "verification" => {
+            "verification" | "note" => {
                 let (Some(id), Some(note)) = (text(payload, "call_id"), text(payload, "note")) else { continue };
                 if let Some(Message::Tool { results }) = messages.last_mut()
                     && let Some(result) = results.iter_mut().find(|r| r.call_id == id)
@@ -398,6 +433,7 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
                     result.content.push_str(&format!("\n\n{note}"));
                 }
             }
+            "context_evicted" => drop(context::evict(&mut messages)),
             "context_reset" => {
                 messages = vec![Message::User { text: text(payload, "packet").unwrap_or_default() }];
             }

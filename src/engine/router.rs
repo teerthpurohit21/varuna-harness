@@ -91,14 +91,20 @@ impl Router {
         self.get(&spec).await.ok().map(|b| (spec, b))
     }
 
-    /// Another provider that can run now, after the current one stayed unavailable.
+    /// Another provider that can run now, after the current one stayed unavailable. Only a local model or a
+    /// provider the user named in the config: a key lying around is not permission to spend on it.
     pub async fn fallback(&mut self, current: &str) -> Option<(String, Arc<dyn ModelBackend>)> {
         let provider = current.split('/').next().unwrap_or(current);
         for spec in backends::model::usable(&self.config).await {
-            if spec.split('/').next() == Some(provider) {
+            let other = spec.split('/').next().unwrap_or(&spec);
+            if other == provider {
                 continue;
             }
-            if let Ok(backend) = self.get(&spec).await {
+            let named = self.config.providers.contains_key(other)
+                || self.config.roles.values().any(|role| role.split('/').next() == Some(other));
+            if let Ok(backend) = self.get(&spec).await
+                && (named || backend.capabilities().local)
+            {
                 return Some((spec, backend));
             }
         }

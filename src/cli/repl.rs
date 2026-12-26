@@ -163,7 +163,13 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             }
         }
         "todos" => engine.todos().iter().for_each(|t| println!("  [{}] {}", t.status, plain(&t.text))),
-        "cost" => println!("${} metered. Agent subscriptions are not counted.", engine.session.total_cost_usd()),
+        "cost" => {
+            let unpriced = engine.session.events().iter().filter(|e| e.kind == "cost_recorded" && e.payload["billing"] == "unknown").count();
+            println!("${} metered. Agent subscriptions are not counted.", engine.session.total_cost_usd());
+            if unpriced > 0 {
+                println!("{unpriced} replies came from models with no known price, so the real cost is higher.");
+            }
+        }
         "sessions" => print_sessions(cx)?,
         _ => {
             let prompt = if let Some(text) = extend::commands::expand(&cx.workspace, name, rest, cx.trusted) {

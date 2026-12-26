@@ -155,9 +155,13 @@ fn preview(call: &ToolCall) -> Option<String> {
     Some(plain(text.trim_end()))
 }
 
-/// Strip control characters. Model and tool output must not be able to repaint an approval prompt.
+/// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
+/// able to change how an approval prompt reads. Joiners stay: Indic scripts and emoji need them.
 pub fn plain(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    let hidden = |c: char| {
+        matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    text.chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || hidden(*c))).collect()
 }
 
 #[derive(Clone, Copy)]

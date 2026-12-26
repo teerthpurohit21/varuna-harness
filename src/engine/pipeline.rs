@@ -57,7 +57,11 @@ impl Engine {
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id)
                     && let Some(extra) = self.hooks.post_tool(self.session.id(), call, &answer.result).await
                 {
-                    answer.result.content.push_str(&format!("\n\n[hook]\n{extra}"));
+                    self.add_note(&mut answer.result, &format!("[hook]\n{extra}"))?;
+                }
+                if let Ok(usage) = serde_json::from_value(answer.result.data["usage"].clone()) {
+                    let agent = batch.iter().find(|c| c.id == answer.result.call_id).map_or("agent", |c| c.arguments["agent"].as_str().unwrap_or("agent"));
+                    self.bill_agent(agent, usage, Duration::ZERO)?;
                 }
                 self.live.send(LiveEvent::ToolEnd { result: answer.result.clone() });
                 answers.push(answer);
@@ -80,7 +84,14 @@ impl Engine {
             return refuse(Outcome::Error, format!("There is no tool '{}'. Tools: {}", call.name, names.join(", ")));
         };
         if let Some(raw) = call.arguments.get("_malformed") {
-            return refuse(Outcome::Error, format!("The arguments were not valid JSON. Send them again. Received: {raw}"));
+            let raw = raw.as_str().map_or_else(|| raw.to_string(), String::from);
+            return refuse(
+                Outcome::Error,
+                format!(
+                    "The arguments were not valid JSON, so nothing ran. If they were cut off, send smaller parts. They began: {}",
+                    super::prompt::cut(&raw, 300)
+                ),
+            );
         }
         let subjects = match tool.subjects(&call.arguments, &self.workspace) {
             Ok(subjects) => subjects,
@@ -117,6 +128,7 @@ impl Engine {
                 }
             }
         }
+        self.ran_commands |= subjects.iter().any(|s| matches!(s, Subject::Exec(_) | Subject::External(_)));
         let changes = subjects.iter().any(|s| matches!(s, Subject::Write(_) | Subject::Exec(_) | Subject::External(_)));
         if changes && !tool.read_only() {
             self.ensure_checkpoint(goal).await?;
@@ -157,6 +169,13 @@ impl Engine {
         };
         let wrote = if result.outcome == Outcome::Success && result.diff.is_some() { writes } else { Vec::new() };
         Answer { result, wrote }
+    }
+
+    /// Extra text for the model on a finished result. Logged, so a resumed session reads the same.
+    pub(super) fn add_note(&mut self, result: &mut ToolResult, note: &str) -> Result<()> {
+        self.session.append("note", json!({"call_id": result.call_id, "note": note}))?;
+        result.content.push_str(&format!("\n\n{note}"));
+        Ok(())
     }
 
     fn log_decision(&mut self, call: &ToolCall, decision: &str, reason: &str) -> Result<()> {

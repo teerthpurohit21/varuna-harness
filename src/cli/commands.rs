@@ -115,7 +115,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             let store = cx.store();
             let latest = store.list()?.into_iter().next().ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
             let changed = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
-            println!("{} files put back.", changed.len());
+            println!("{}", put_back(changed.len()));
         }
         Command::Graph { question } => {
             cx.prepare_state()?;
@@ -219,6 +219,10 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(super) fn put_back(files: usize) -> String {
+    format!("{files} file{} put back.", if files == 1 { "" } else { "s" })
+}
+
 fn code(ok: bool) -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -297,6 +301,9 @@ pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> Str
         Stop::Done => String::new(),
         Stop::VerifyFailed => paint.red("stopped: still failing after every attempt"),
         Stop::StepLimit => paint.yellow("stopped: step limit reached"),
+        Stop::Budget => paint.yellow("stopped: spending limit reached"),
+        Stop::Refused => paint.yellow("the model declined"),
+        Stop::CutOff => paint.yellow("the reply was cut off"),
         Stop::NoProgress => paint.yellow("stopped: going round in circles"),
         Stop::AgentFailed => paint.red("the agent did not finish"),
         Stop::Cancelled => paint.yellow("cancelled"),

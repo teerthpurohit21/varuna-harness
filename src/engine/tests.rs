@@ -412,3 +412,187 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
     let outcome = b.engine.turn("make b good", &CancellationToken::new()).await.unwrap();
     assert_eq!((outcome.stop, outcome.checks), (Stop::VerifyFailed, Status::Failed));
 }
+
+fn stops(events: Vec<BackendEvent>, stop: StopReason) -> Script {
+    events.into_iter().chain([BackendEvent::Stop(stop)]).map(Ok).collect()
+}
+
+fn text(s: &str) -> BackendEvent {
+    BackendEvent::Text(s.into())
+}
+
+fn count(engine: &Engine, kind: &str) -> usize {
+    engine.session.events().iter().filter(|e| e.kind == kind).count()
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_retried_and_never_counts_as_done() {
+    let mut b = bench(test_config(), vec![say(" "), say("here")], vec![]).await;
+    assert_eq!(b.engine.turn("hello", &CancellationToken::new()).await.unwrap().text, "here");
+
+    let mut b = bench(test_config(), (0..9).map(|_| say("")).collect(), vec![]).await;
+    assert!(b.engine.turn("hello", &CancellationToken::new()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_refusal_is_reported_and_not_replayed() {
+    let script = vec![stops(vec![text("I can't help with that.")], StopReason::Refused), say("sure")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    assert_eq!(b.engine.turn("hello", &CancellationToken::new()).await.unwrap().stop, Stop::Refused);
+    assert_eq!(b.engine.turn("something else", &CancellationToken::new()).await.unwrap().stop, Stop::Done);
+    let seen = b.seen.lock().unwrap();
+    assert!(!format!("{:?}", seen[1].messages).contains("can't help"));
+}
+
+#[tokio::test]
+async fn a_cut_off_tool_call_does_not_run_and_endless_cut_offs_are_not_success() {
+    let half = || {
+        let call = ToolCall { id: "0".into(), name: "write".into(), arguments: json!({"path": "b.txt", "content": "half"}) };
+        stops(vec![BackendEvent::ToolCall(call)], StopReason::MaxTokens)
+    };
+    let mut b = bench(test_config(), (0..9).map(|_| half()).collect(), vec![]).await;
+    let outcome = b.engine.turn("write b", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.stop, Stop::CutOff);
+    assert!(!b.dir.path().join("b.txt").exists());
+    let last = b.seen.lock().unwrap()[1].messages.last().cloned().unwrap();
+    assert!(matches!(last, Message::User { text } if text.contains("smaller parts")));
+}
+
+#[tokio::test]
+async fn huge_malformed_arguments_are_not_echoed_back_whole() {
+    let script = vec![call("write", json!({"_malformed": "x".repeat(50_000)})), say("done")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    b.engine.turn("write b", &CancellationToken::new()).await.unwrap();
+    let seen = b.seen.lock().unwrap();
+    let Some(Message::Tool { results }) = seen[1].messages.last() else { panic!() };
+    assert!(results[0].content.len() < 600, "{}", results[0].content.len());
+}
+
+#[tokio::test]
+async fn a_rebuild_keeps_what_the_user_asked_not_our_own_notes() {
+    let mut b = bench(test_config(), vec![say("## Goal\nx")], vec![]).await;
+    b.engine.goal = "THE REAL REQUEST".into();
+    b.engine.push_user("Your reply was cut off. Continue exactly where you stopped.", "recovery").unwrap();
+    let (spec, backend) = b.engine.router.for_role(Role::Edit).await.unwrap();
+    b.engine.free_context(&model::Tier { spec, backend }, true, &CancellationToken::new()).await.unwrap();
+    let Message::User { text } = &b.engine.messages[0] else { panic!() };
+    assert!(text.contains("THE REAL REQUEST"));
+}
+
+#[tokio::test]
+async fn a_window_too_small_for_the_instructions_fails_once_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".varuna")).unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "a rule\n".repeat(20_000)).unwrap();
+    let seen = Arc::default();
+    let script = (0..9).map(|_| say("## Goal\nx")).collect();
+    let mut engine = start(dir.path(), test_config(), script, vec![], &seen, None, 5_000).await;
+    let error = engine.turn("hello", &CancellationToken::new()).await.unwrap_err().to_string();
+    assert!(error.contains("too small"), "{error}");
+    assert!(seen.lock().unwrap().len() <= 1, "paid for {} summaries", seen.lock().unwrap().len());
+}
+
+#[tokio::test]
+async fn an_interrupted_reply_is_kept_and_marked() {
+    struct Stalls(CancellationToken);
+    #[async_trait]
+    impl ModelBackend for Stalls {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "stalls"
+        }
+        fn family(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { context_window: 100_000, max_output: 1_000, parallel_calls: true, prompt_cache: false, vision: false, local: true }
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            let cancel = self.0.clone();
+            let first = futures::stream::iter([Ok(text("half an answer"))]);
+            Ok(first.chain(futures::stream::once(async move { cancel.cancel() }).filter_map(|()| async { None })).chain(futures::stream::pending()).boxed())
+        }
+    }
+    let cancel = CancellationToken::new();
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    b.engine.router.insert("fake/main", Arc::new(Stalls(cancel.clone())));
+    assert_eq!(b.engine.turn("hello", &cancel).await.unwrap().stop, Stop::Cancelled);
+    let Some(Message::Assistant { text, .. }) = b.engine.messages.last() else { panic!("{:?}", b.engine.messages) };
+    assert!(text.contains("half an answer") && text.contains("stopped"));
+}
+
+#[tokio::test]
+async fn a_quota_that_resets_next_week_is_not_waited_for() {
+    let far = vec![Err(Error::Backend {
+        provider: "fake".into(),
+        kind: BackendErrorKind::RateLimit,
+        message: "weekly limit".into(),
+        retry_after: Some(Duration::from_secs(600_000)),
+    })];
+    let mut b = bench(test_config(), vec![far, say("too late")], vec![]).await;
+    let turn = tokio::time::timeout(Duration::from_secs(5), async { b.engine.turn("hello", &CancellationToken::new()).await.map(|o| o.text) });
+    assert!(turn.await.expect("must not sleep").is_err());
+    assert_eq!(b.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resuming_remembers_the_model_and_the_notes() {
+    let script = (0..3).map(|_| call("read", json!({"path": "a.txt"}))).chain([say("done")]).collect();
+    let mut b = bench(test_config(), script, vec![]).await;
+    b.engine.turn("look", &CancellationToken::new()).await.unwrap();
+    assert_eq!(count(&b.engine, "model"), 1);
+    assert_eq!(last_model(b.engine.session.events()).as_deref(), Some("fake/main"));
+    let before = format!("{:?}", b.engine.messages);
+    assert!(before.contains("exact call 3 times"));
+    let id = b.engine.session.id().to_string();
+    let Bench { dir, engine, seen } = b;
+    drop(engine);
+    let again = start(dir.path(), test_config(), vec![], vec![], &seen, Some(id), 100_000).await;
+    assert_eq!(format!("{:?}", again.messages), before);
+}
+
+#[tokio::test]
+async fn dropped_reads_must_be_read_again_before_an_edit() {
+    let mut b = bench(test_config(), vec![call("read", json!({"path": "a.txt"})), say("read it")], vec![]).await;
+    b.engine.turn("read", &CancellationToken::new()).await.unwrap();
+    let path = b.engine.workspace.resolve("a.txt").unwrap();
+    assert!(b.engine.state.lock().unwrap().seen.contains_key(&path));
+    let id = b.engine.messages.iter().find_map(|m| if let Message::Assistant { calls, .. } = m { calls.first().map(|c| c.id.clone()) } else { None }).unwrap();
+    b.engine.forget_reads(&[id]);
+    assert!(!b.engine.state.lock().unwrap().seen.contains_key(&path));
+}
+
+#[tokio::test]
+async fn a_turn_stops_at_its_spending_limit() {
+    /// Every reply reads a file and costs 0.40 dollars.
+    struct Paid;
+    #[async_trait]
+    impl ModelBackend for Paid {
+        fn provider(&self) -> &str {
+            "anthropic"
+        }
+        fn model(&self) -> &str {
+            "claude-opus-5-6"
+        }
+        fn family(&self) -> &str {
+            "claude"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { context_window: 1_000_000, max_output: 1_000, parallel_calls: true, prompt_cache: false, vision: false, local: false }
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            let mut script = call("read", json!({"path": "a.txt"}));
+            script.insert(0, Ok(BackendEvent::Usage(Usage { input_tokens: 100_000, ..Usage::default() })));
+            Ok(futures::stream::iter(script).boxed())
+        }
+    }
+    let mut b = bench(Config { max_turn_usd: 0.5, ..test_config() }, vec![], vec![]).await;
+    b.engine.router.insert("fake/main", Arc::new(Paid));
+    // The second turn has its own limit: what the first one cost does not count against it.
+    for turns in 1..=2 {
+        let outcome = b.engine.turn("read", &CancellationToken::new()).await.unwrap();
+        assert_eq!((outcome.stop, count(&b.engine, "cost_recorded")), (Stop::Budget, 2 * turns));
+    }
+}

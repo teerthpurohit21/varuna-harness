@@ -80,13 +80,7 @@ impl Engine {
             self.session.append("delegation", json!({
                 "agent": id, "status": result.status, "session_ref": result.session_ref, "trace": result.trace_path,
             }))?;
-            self.session.record_cost(&CostRecord {
-                backend: id.into(),
-                usage: result.usage.unwrap_or_default(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                cost_usd: None,
-                billing: "subscription".into(),
-            })?;
+            self.bill_agent(id, result.usage.unwrap_or_default(), started.elapsed())?;
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
             }
@@ -126,6 +120,17 @@ impl Engine {
             );
             self.push_user(&objective, "verify")?;
         }
+    }
+
+    pub(super) fn bill_agent(&mut self, id: &str, usage: Usage, elapsed: Duration) -> Result<()> {
+        self.session.record_cost(&CostRecord {
+            backend: id.into(),
+            usage,
+            latency_ms: elapsed.as_millis() as u64,
+            cost_usd: None,
+            billing: "subscription".into(),
+        })?;
+        Ok(())
     }
 
     /// A vendor agent cannot stop and ask, so the question comes once, before it starts.
@@ -242,7 +247,7 @@ impl Tool for AgentTool {
         let result = installed(id)?.run(task, ctx.live.for_agent(id), ctx.cancel.clone()).await?;
         Ok(ToolOutput {
             content: result.summary,
-            data: json!({"status": result.status, "trace": result.trace_path}),
+            data: json!({"status": result.status, "trace": result.trace_path, "usage": result.usage}),
             is_error: result.status != DelegateStatus::Completed,
             diff: None,
         })

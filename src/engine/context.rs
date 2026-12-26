@@ -24,15 +24,15 @@ fn size(message: &Message) -> usize {
     }
 }
 
-/// Replace old tool output with a marker. Returns how many results were dropped.
-pub fn evict(messages: &mut [Message]) -> usize {
+/// Replace old tool output with a marker. Returns the calls whose output was dropped.
+pub fn evict(messages: &mut [Message]) -> Vec<String> {
     let end = messages.len().saturating_sub(KEEP_RECENT);
-    let mut dropped = 0;
+    let mut dropped = Vec::new();
     for message in &mut messages[..end] {
         let Message::Tool { results } = message else { continue };
         for result in results.iter_mut().filter(|r| r.content.len() > MIN_DROP_BYTES) {
             result.content = DROPPED.into();
-            dropped += 1;
+            dropped.push(result.call_id.clone());
         }
     }
     dropped
@@ -99,9 +99,9 @@ mod tests {
         let mut messages = vec![tool("x".repeat(5000)), tool("small".into())];
         messages.extend((0..KEEP_RECENT).map(|_| tool("y".repeat(5000))));
         let before = estimate(&messages);
-        assert_eq!(evict(&mut messages), 1);
+        assert_eq!(evict(&mut messages), ["c"]);
         assert!(estimate(&messages) < before);
-        assert_eq!(evict(&mut messages), 0);
+        assert!(evict(&mut messages).is_empty());
     }
 
     #[test]

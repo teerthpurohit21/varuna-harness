@@ -86,6 +86,8 @@ pub struct Config {
     /// Verify failures allowed on one step before a stronger model is tried.
     pub escalate_after: u32,
     pub max_steps: u32,
+    /// Ends a turn once its metered cost passes this. 0 means no limit.
+    pub max_turn_usd: f64,
     /// Agents running at once in a swarm.
     pub swarm_parallel: usize,
 }
@@ -104,6 +106,7 @@ impl Default for Config {
             skill_dirs: Vec::new(),
             escalate_after: 2,
             max_steps: 100,
+            max_turn_usd: 5.0,
             swarm_parallel: 4,
         }
     }
@@ -152,12 +155,13 @@ fn user_dir(platform: Option<PathBuf>) -> PathBuf {
 }
 
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
-const ENV_FIELDS: [&str; 6] = [
+const ENV_FIELDS: [&str; 7] = [
     "model",
     "mode",
     "require_plan",
     "escalate_after",
     "max_steps",
+    "max_turn_usd",
     "swarm_parallel",
 ];
 
