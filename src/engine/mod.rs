@@ -14,6 +14,7 @@ use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
 use crate::permissions::{Approver, Policy, checkpoint};
 use crate::protocol::*;
+use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::tools::{Registry, SharedState, Todo};
 use crate::verify::{Evidence, Ladder, Rung, Status};
@@ -156,6 +157,7 @@ impl Engine {
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
         registry.register(Arc::new(tools::ask::Ask));
+        mcp::client::warnings(&workspace, trusted).into_iter().for_each(|warning| live.notice(warning));
         let servers = mcp::client::servers(&workspace, &config, trusted);
         if !servers.is_empty() {
             for tool in mcp::client::tools(servers) {
@@ -257,13 +259,13 @@ impl Engine {
     }
 
     /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
-    pub async fn undo(&mut self, id: Option<&str>) -> Result<Vec<PathBuf>> {
-        let changed = undo::undo(&self.workspace, &mut self.session, id).await?;
+    pub async fn undo(&mut self, id: Option<&str>) -> Result<undo::Undone> {
+        let undone = undo::undo(&self.workspace, &mut self.session, id).await?;
         if let Ok(mut state) = self.state.lock() {
             state.seen.clear();
         }
         push_user(&mut self.messages, undo::NOTE);
-        Ok(changed)
+        Ok(undone)
     }
 
     /// What undo needs, recorded however the turn ended.
@@ -423,7 +425,8 @@ fn describe(evidence: &[Evidence]) -> String {
             Status::Passed => out.push_str(&format!("\n{rung}: passed")),
             Status::Skipped => {}
             Status::Failed => {
-                out.push_str(&format!("\n{rung}: FAILED ({})\n{}", item.command, prompt::cut(&item.output, 6_000)));
+                let output = redact_text(&item.output, &[]);
+                out.push_str(&format!("\n{rung}: FAILED ({})\n{}", item.command, prompt::cut(&output, 6_000)));
             }
             other => out.push_str(&format!("\n{rung}: not checked ({other:?}: {})", item.command)),
         }

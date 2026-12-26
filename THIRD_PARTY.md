@@ -7,7 +7,7 @@ merely referenced.
 
 | Project | License | What Varuna takes |
 |---|---|---|
-| [opencode](https://github.com/anomalyco/opencode) | MIT | The credential model — a *set* of `{id, provider, value}` where value is a tagged union of OAuth or Key. See `src/auth/` and `decisions.md`. |
+| [opencode](https://github.com/anomalyco/opencode) | MIT | The credential model — a *set* of `{id, provider, value}` where value is a tagged union of OAuth or Key. See `src/auth/` and `decisions.md`. The table of provider error messages in `src/backends/model/phrases.rs` is adapted from `packages/ai/src/provider-error.ts` (Copyright (c) 2025 opencode; notice in `licenses/opencode.txt`). |
 | [oh-my-pi](https://github.com/can1357/oh-my-pi) | MIT | The shape of the OAuth provider registry: one interface, one module per provider, with PKCE / device-code / callback-server flows. |
 | [pi](https://github.com/earendil-works/pi) | MIT | Project trust as an input-loading guard on repository-supplied executable configuration. |
 | [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) | MIT | Documented defect classes adopted as rules — see `.claude/rules/runtime-safety.md` — and the named-seam tool execution pipeline. |
@@ -27,7 +27,7 @@ convergent practice rather than anything one project owns. This file exists
 because some of it is close enough to a port that saying so is both correct
 and cheap.
 
-No code from these projects is vendored at this commit. The frontend and
+Apart from that table, no code from these projects is included. The frontend and
 code-review skills are written in their own words and copy no passage from
 the skills credited above. The frontend skill loads the originals by name
 when they are installed. Two more skills, `deslop` and

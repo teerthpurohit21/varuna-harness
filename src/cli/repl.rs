@@ -155,7 +155,7 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             ui.settle().await;
             println!("{}", if result == Status::Passed { "All checks passed." } else { "Not a clean pass." });
         }
-        "undo" => println!("{} files put back.", engine.undo((!rest.is_empty()).then_some(rest)).await?.len()),
+        "undo" => println!("{}", plain(&engine.undo((!rest.is_empty()).then_some(rest)).await?.to_string())),
         "skills" => {
             let word = rest.to_lowercase();
             for skill in engine.skills.skills.iter().filter(|s| s.name.to_lowercase().contains(&word)) {

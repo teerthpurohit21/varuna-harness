@@ -1403,3 +1403,19 @@ skills into three built-in ones under `assets/skills/`.
 - Nothing has been tried against a live provider API: there are no keys on the
   machine. Agents (claude, codex, agy) were tried live.
 - `graphify` is not installed on this machine, so its graph was not updated.
+
+## 2026-12-26 - Real-use fixes in tools, permissions, sessions, config, MCP and git
+
+**Did:** Fixed 24 reported problems in finished Rust code (branch `swarm/l`),
+each with a test that failed first. The commit messages list them by module.
+
+**Evidence:** `cargo test --lib`: 250 passed, 3 ignored; clippy clean. Session
+lock failures: common on the base commit, none in 65 full runs after the fix.
+
+**Why:** Issues known from similar tools should not exist here.
+
+**Gotchas:** A file lock must be unlocked in `Drop` (`workspace::FileLock`): a
+child forked at that moment shares it until it execs. Checkpoints do not hold
+untracked files over 2 MiB; ask `checkpoint::uncovered` after a restore. Any
+deny rule makes a shell command that uses `$X`, `$(...)` or a glob on a
+mutating program ask.

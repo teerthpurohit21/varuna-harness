@@ -124,8 +124,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             }
             let store = cx.store();
             let latest = store.list()?.into_iter().next().ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
-            let changed = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
-            println!("{}", put_back(changed.len()));
+            let undone = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
+            println!("{}", plain(&undone.to_string()));
         }
         Command::Graph { question } => {
             cx.prepare_state()?;
@@ -238,10 +238,6 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         Command::Doctor => doctor(&cx).await?,
     }
     Ok(ExitCode::SUCCESS)
-}
-
-pub(super) fn put_back(files: usize) -> String {
-    format!("{files} file{} put back.", if files == 1 { "" } else { "s" })
 }
 
 fn code(ok: bool) -> ExitCode {
@@ -393,6 +389,10 @@ pub(super) fn print_plan(plan: &swarm::Plan) {
     for task in &plan.tasks {
         let needs = if task.needs.is_empty() { String::new() } else { format!("  after {}", task.needs.join(", ")) };
         println!("  {:<18} {:<7} {}{}", task.id, task.agent.as_deref().unwrap_or("any"), first_words(&task.objective, 100), needs);
+        // Shown before the user agrees: Varuna runs this command itself.
+        if let Some(verify) = &task.verify {
+            println!("  {:<18} then runs: {}", "", plain(&verify.to_string()));
+        }
     }
 }
 
@@ -515,8 +515,13 @@ fn review_notes(review: &review::Review) -> String {
 }
 
 pub(super) fn print_sessions(cx: &Context) -> Result<()> {
-    for s in cx.store().list()?.iter().take(30) {
+    let sessions = cx.store().list()?;
+    for s in sessions.iter().take(30) {
         println!("{}  {}  ${:<8} {}", s.id, s.updated_at.format("%Y-%m-%d %H:%M"), s.cost_usd, first_words(&s.title, 70));
+    }
+    let damaged = sessions.iter().filter(|s| s.unreadable).count();
+    if damaged > 0 {
+        println!("{damaged} damaged, listed last. `varuna --resume <id>` says what is wrong with one.");
     }
     Ok(())
 }

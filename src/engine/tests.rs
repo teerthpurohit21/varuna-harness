@@ -127,6 +127,32 @@ async fn reads_edits_and_finishes() {
 }
 
 #[tokio::test]
+async fn undo_names_the_files_it_could_not_save() {
+    let mut b = bench(test_config(), vec![call("write", json!({"path": "b.txt", "content": "new"})), say("Done.")], vec![]).await;
+    std::fs::write(b.dir.path().join("big.bin"), vec![1; 3 << 20]).unwrap();
+    b.engine.turn("add b", &CancellationToken::new()).await.unwrap();
+    let undone = b.engine.undo(None).await.unwrap().to_string();
+    assert!(undone.starts_with("1 file put back.") && undone.contains("too large: big.bin"), "{undone}");
+}
+
+#[test]
+fn a_secret_printed_by_a_failing_check_goes_no_further() {
+    let key = format!("sk-ant-{}", "a1B2c3D4".repeat(6));
+    let failed = Evidence {
+        rung: Rung::Test,
+        status: Status::Failed,
+        command: "cargo test".into(),
+        exit_code: Some(1),
+        signal: None,
+        duration_ms: 1,
+        scope: vec![],
+        output: format!("assertion failed, client was {key}"),
+    };
+    let told = describe(&[failed]);
+    assert!(told.contains("assertion failed") && !told.contains(&key), "{told}");
+}
+
+#[tokio::test]
 async fn unknown_tools_malformed_arguments_and_denials_are_answered() {
     let script = vec![
         calls(&[("nope", json!({})), ("read", json!({"_malformed": "{x"})), ("read", json!({"path": "../../etc/passwd"}))]),

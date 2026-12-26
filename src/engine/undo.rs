@@ -12,6 +12,25 @@ use crate::{Error, Result};
 
 pub(super) const NOTE: &str = "[I undid your last changes. Files are back to how they were before them.]";
 
+#[derive(Debug)]
+pub struct Undone {
+    pub changed: Vec<PathBuf>,
+    /// Too large to have been saved, so still as the last turn left them.
+    pub not_restored: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for Undone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.changed.len();
+        write!(f, "{count} file{} put back.", if count == 1 { "" } else { "s" })?;
+        if self.not_restored.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<_> = self.not_restored.iter().map(|p| p.display().to_string()).collect();
+        write!(f, "\nNot covered by undo, because they are too large: {}", names.join(", "))
+    }
+}
+
 struct Change {
     before: String,
     /// Missing when the process died during the turn.
@@ -39,7 +58,7 @@ fn undoable(events: &[Event]) -> Vec<Change> {
 }
 
 /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
-pub async fn undo(workspace: &Workspace, session: &mut Session, id: Option<&str>) -> Result<Vec<PathBuf>> {
+pub async fn undo(workspace: &Workspace, session: &mut Session, id: Option<&str>) -> Result<Undone> {
     let target = match id {
         Some(id) => id.to_string(),
         None => {
@@ -53,9 +72,10 @@ pub async fn undo(workspace: &Workspace, session: &mut Session, id: Option<&str>
         }
     };
     let changed = checkpoint::restore(workspace, &target).await?;
+    let not_restored = checkpoint::uncovered(workspace, &target).await?;
     session.append("undo", json!({"checkpoint": target, "files": changed, "chosen": id.is_some()}))?;
     session.append("user_message", json!({"text": NOTE, "source": "undo"}))?;
-    Ok(changed)
+    Ok(Undone { changed, not_restored })
 }
 
 /// Restoring brings back whole files, so it would also throw away what the user did since.
