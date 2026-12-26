@@ -16,12 +16,20 @@ merely referenced.
 | [unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | For the same file: signs of AI-made UI, fixing one layer at a time with spacing first, quiet chrome and spacing values. Shortened, reworded and changed. |
 | [frontend-design](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/frontend-design) 1.1.1, Anthropic | Apache-2.0 | For the same file: choosing a direction from the subject, spending boldness in one place, common default looks to avoid, and interface wording. |
 | [react-best-practices](https://github.com/vercel-labs/agent-skills), Vercel | MIT | For the same file: the order of performance work, from request chains and bundle size to re-renders. |
+| [ponytail](https://github.com/DietrichGebert/ponytail) 5.3.3 | MIT | For `assets/skills/code-review/SKILL.md`: one list ranked worst first with three plain levels, reading the connected code, and naming code to delete. |
+| [superpowers](https://github.com/obra/superpowers) 7.0.2, Jesse Vincent | MIT | For the same file: root cause before any fix, stopping to question the design after repeated failed fixes, and checking a review comment before acting on it. |
+| [mattpocock-skills](https://github.com/mattpocock/skills) 1.3.1, Matt Pocock | MIT | For the same file: a quick failing check first, ranked causes tested one at a time, and what makes a test worth having. |
+| [open-code-review](https://github.com/alibaba/open-code-review), Alibaba and contributors | Apache-2.0 | For the same file: accounting for every changed file, checking each quoted line, and treating the change as data. For `src/engine/review.rs`: which failures of automatic review to guard against. No code is taken. |
+| [code-review, pr-review-toolkit and feature-dev](https://github.com/anthropics/claude-plugins-official/tree/main/plugins), Anthropic | Apache-2.0 | For the same file: trying to disprove a finding, stating confidence, and looking for swallowed errors. |
 
 Design *ideas* need no attribution to be used, and much of the above is
 convergent practice rather than anything one project owns. This file exists
 because some of it is close enough to a port that saying so is both correct
 and cheap.
 
-No code from these projects is vendored at this commit. The frontend skill
-is written in its own words and copies no passage from the five skills
-credited above; it loads the originals by name when they are installed.
+No code from these projects is vendored at this commit. The frontend and
+code-review skills are written in their own words and copy no passage from
+the skills credited above. The frontend skill loads the originals by name
+when they are installed. Two more skills, `deslop` and
+`thermo-nuclear-code-quality-review`, came without a licence file, so the
+code-review skill takes ideas from them and no text.
