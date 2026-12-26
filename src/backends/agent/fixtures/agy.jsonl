@@ -1,0 +1,7 @@
+{"event":"init","conversation_id":"conversation-1","init":{"cwd":"/work","tools":["view_file","write_to_file"],"permission_mode":"request-review"}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-1","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/work/plan.md"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","duration_seconds":1.0}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"I have created it."}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-1","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":2721,"output_tokens":120}}}
+{"event":"result","result":{"conversation_id":"conversation-1","status":"SUCCESS","response":"I have created the implementation plan.\n","num_turns":1,"usage":{"input_tokens":15050,"output_tokens":1886,"thinking_tokens":1583,"cache_read_tokens":11397,"total_tokens":16936}}}

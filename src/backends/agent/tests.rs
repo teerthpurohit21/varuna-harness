@@ -1,0 +1,307 @@
+use std::time::Duration;
+
+use tokio::sync::mpsc::unbounded_channel;
+
+use super::*;
+use crate::protocol::{LiveEvent, Outcome, Usage};
+
+fn task(dir: &Path, access: DelegateAccess) -> Delegation {
+    Delegation {
+        objective: "do it".into(),
+        inputs: vec!["fact".into()],
+        scope: vec!["src".into()],
+        workdir: dir.into(),
+        access,
+        timeout: Duration::from_secs(20),
+        model: Some("m".into()),
+        resume: None,
+    }
+}
+
+fn replay(id: &str, fixture: &str) -> (Parsed, Vec<LiveEvent>) {
+    let cli = CLIS.iter().find(|c| c.id == id).unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let live = LiveSink::new(tx);
+    let mut parsed = Parsed::default();
+    for line in fixture.lines() {
+        if let Ok(event) = serde_json::from_str(line) {
+            (cli.parse)(&event, &mut parsed, &live);
+        }
+    }
+    drop(live);
+    (parsed, std::iter::from_fn(|| rx.try_recv().ok()).collect())
+}
+
+fn texts(events: &[LiveEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| {
+            if let LiveEvent::Text { text } = e {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn tools(events: &[LiveEvent]) -> (Vec<String>, Vec<Outcome>) {
+    let mut names = Vec::new();
+    let mut outcomes = Vec::new();
+    for event in events {
+        match event {
+            LiveEvent::ToolStart { call } => names.push(call.name.clone()),
+            LiveEvent::ToolEnd { result } => outcomes.push(result.outcome),
+            _ => {}
+        }
+    }
+    (names, outcomes)
+}
+
+#[test]
+fn parses_claude() {
+    let (parsed, events) = replay("claude", include_str!("fixtures/claude.jsonl"));
+    assert_eq!(parsed.summary, "ok");
+    assert_eq!(parsed.session.as_deref(), Some("session-1"));
+    assert!(parsed.done && parsed.error.is_none());
+    assert_eq!(texts(&events), "ok");
+    assert_eq!(
+        tools(&events),
+        (vec!["Read".into()], vec![Outcome::Success])
+    );
+    let usage = Usage {
+        input_tokens: 2,
+        output_tokens: 57,
+        cache_read_tokens: 12391,
+        cache_write_tokens: 61816,
+    };
+    assert_eq!(parsed.usage, Some(usage));
+}
+
+#[test]
+fn parses_codex() {
+    let (parsed, events) = replay("codex", include_str!("fixtures/codex.jsonl"));
+    assert_eq!(parsed.summary, "ok");
+    assert_eq!(parsed.session.as_deref(), Some("thread-1"));
+    assert!(parsed.done && parsed.error.is_none());
+    assert_eq!(texts(&events), "ok");
+    assert_eq!(
+        tools(&events),
+        (
+            vec!["bash".into(), "edit".into()],
+            vec![Outcome::Error, Outcome::Success]
+        )
+    );
+    assert_eq!(parsed.usage.unwrap().input_tokens, 37432 - 18677);
+}
+
+#[test]
+fn parses_agy() {
+    let (parsed, events) = replay("agy", include_str!("fixtures/agy.jsonl"));
+    assert_eq!(parsed.session.as_deref(), Some("conversation-1"));
+    assert!(parsed.summary.starts_with("I have created"));
+    assert!(parsed.done && parsed.error.is_none());
+    assert_eq!(texts(&events), "I have created it.\n");
+    assert_eq!(
+        tools(&events),
+        (vec!["write_file".into()], vec![Outcome::Success])
+    );
+    assert_eq!(parsed.usage.unwrap().cache_read_tokens, 11397);
+}
+
+#[test]
+fn flags_never_bypass_permissions() {
+    let dir = Path::new("/w");
+    for cli in &CLIS {
+        for access in [DelegateAccess::ReadOnly, DelegateAccess::WorkspaceWrite] {
+            for resume in [None, Some("s1".to_owned())] {
+                let args = (cli.args)(&Delegation {
+                    resume,
+                    ..task(dir, access)
+                });
+                let line = args
+                    .iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !line.contains("dangerous") && !line.contains("bypass"),
+                    "{line}"
+                );
+                let expected = match (cli.id, access) {
+                    ("claude", DelegateAccess::ReadOnly) => "--tools Read,Glob,Grep",
+                    ("claude", DelegateAccess::WorkspaceWrite) => "--permission-mode acceptEdits",
+                    ("codex", DelegateAccess::ReadOnly) => "--sandbox read-only",
+                    ("codex", DelegateAccess::WorkspaceWrite) => "--sandbox workspace-write",
+                    (_, DelegateAccess::ReadOnly) => "--mode plan",
+                    (_, DelegateAccess::WorkspaceWrite) => "--mode accept-edits",
+                };
+                assert!(line.contains(expected), "{line}");
+                assert!(line.contains("--model=m"), "{line}");
+            }
+        }
+    }
+    let resumed = Delegation {
+        resume: Some("s1".into()),
+        ..task(dir, DelegateAccess::ReadOnly)
+    };
+    assert!(codex_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
+}
+
+#[test]
+fn session_variables_are_scrubbed_but_sign_in_is_kept() {
+    let mut command = Command::new("true");
+    process::scrub_env(&mut command);
+    let removed: Vec<_> = command
+        .as_std()
+        .get_envs()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k)
+        .collect();
+    assert!(removed.iter().any(|k| *k == "ANTHROPIC_API_KEY"));
+    assert!(
+        removed
+            .iter()
+            .all(|k| *k != "CLAUDE_CONFIG_DIR" && *k != "CODEX_HOME")
+    );
+}
+
+/// A shell script standing in for the claude binary.
+fn fake(dir: &Path, script: &str) -> CliAgent {
+    let program = dir.join("fake-claude");
+    // Written by a child so no writable descriptor can leak into a concurrently spawned process.
+    let status = std::process::Command::new("sh")
+        .args(["-c", r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+        .arg(format!("#!/bin/sh\n{script}"))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    CliAgent {
+        cli: &CLIS[0],
+        program,
+    }
+}
+
+async fn run_fake(
+    script: &str,
+    edit: impl FnOnce(&mut Delegation),
+) -> (tempfile::TempDir, Result<DelegationResult>) {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), script);
+    let mut task = task(dir.path(), DelegateAccess::ReadOnly);
+    edit(&mut task);
+    let result = agent
+        .run(task, LiveSink::null(), CancellationToken::new())
+        .await;
+    (dir, result)
+}
+
+#[tokio::test]
+async fn returns_a_typed_result_and_a_private_trace() {
+    let script = r#"cat >prompt.txt
+echo 'not json'
+echo '{"type":"result","result":"done","is_error":false,"session_id":"s9","usage":{"input_tokens":1}}'"#;
+    let (dir, result) = run_fake(script, |_| {}).await;
+    let result = result.unwrap();
+    assert_eq!(result.status, DelegateStatus::Completed);
+    assert_eq!(
+        (result.summary.as_str(), result.session_ref.as_deref()),
+        ("done", Some("s9"))
+    );
+    let prompt = std::fs::read_to_string(dir.path().join("prompt.txt")).unwrap();
+    assert!(prompt.contains("do it") && prompt.contains("- fact") && prompt.contains("src"));
+    let trace = result.trace_path.unwrap();
+    assert!(trace.starts_with(dir.path().join(".varuna/traces")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            trace.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(std::fs::read_to_string(trace).unwrap().contains("not json"));
+}
+
+#[tokio::test]
+async fn sign_in_failure_is_a_credential_error_and_other_failures_are_not() {
+    let (_dir, result) = run_fake(
+        r#"echo '{"type":"result","result":"Not logged in","is_error":true}'; exit 1"#,
+        |_| {},
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Credential(m)) if m.contains("claude auth login")));
+    let (_dir, result) = run_fake("echo boom >&2; exit 3", |_| {}).await;
+    let result = result.unwrap();
+    assert_eq!(
+        (result.status, result.exit_code),
+        (DelegateStatus::Failed, Some(3))
+    );
+    assert_eq!(result.summary, "boom");
+}
+
+/// Gone, or a zombie waiting for init.
+fn dead(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    })
+}
+
+fn assert_dies(pid: &str) {
+    // SIGKILL delivery is asynchronous for processes we do not parent.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !dead(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process {pid} survived"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancel_and_timeout_kill_grandchildren() {
+    // The second grandchild leaves the process group, as vendor tool shells do.
+    let script = r#"sleep 30 & echo $! > a.pid
+setsid sleep 30 & echo $! > b.pid
+echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"up"}}}'
+wait"#;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), script);
+    let (tx, mut rx) = unbounded_channel();
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        let task = task(dir.path(), DelegateAccess::ReadOnly);
+        async move { agent.run(task, LiveSink::new(tx), cancel).await }
+    });
+    rx.recv().await.unwrap();
+    cancel.cancel();
+    assert_eq!(
+        run.await.unwrap().unwrap().status,
+        DelegateStatus::Cancelled
+    );
+    for file in ["a.pid", "b.pid"] {
+        assert_dies(&std::fs::read_to_string(dir.path().join(file)).unwrap());
+    }
+
+    let (dir, result) = run_fake("sleep 30 & echo $! > a.pid\nwait", |t| {
+        t.timeout = Duration::from_millis(300)
+    })
+    .await;
+    assert_eq!(result.unwrap().status, DelegateStatus::TimedOut);
+    assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lingering_grandchild_does_not_hang_the_run() {
+    let script = r#"sleep 30 & echo $! > a.pid
+echo '{"type":"result","result":"done","is_error":false}'"#;
+    let (dir, result) = run_fake(script, |_| {}).await;
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
+}

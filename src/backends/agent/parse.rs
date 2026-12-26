@@ -1,0 +1,274 @@
+//! Tolerant readers for each CLI's NDJSON. Unknown events and fields are ignored.
+
+use serde_json::Value;
+
+use super::process::clip;
+use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
+
+const MAX_SUMMARY: usize = 32 << 10;
+const MAX_TOOL_OUTPUT: usize = 8 << 10;
+
+#[derive(Debug, Default)]
+pub(super) struct Parsed {
+    pub summary: String,
+    pub session: Option<String>,
+    pub usage: Option<Usage>,
+    pub error: Option<String>,
+    pub auth_failed: bool,
+    /// Saw the CLI's own end-of-run event.
+    pub done: bool,
+}
+
+impl Parsed {
+    fn set_summary(&mut self, text: &str) {
+        self.summary = clip(text, MAX_SUMMARY);
+    }
+
+    fn set_usage(&mut self, usage: Usage, live: &LiveSink) {
+        self.usage = Some(usage);
+        live.send(LiveEvent::Usage {
+            usage,
+            cost_usd: None,
+        });
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+fn count(value: &Value, key: &str) -> u64 {
+    value[key].as_u64().unwrap_or_default()
+}
+
+fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
+    let call = ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    };
+    live.send(LiveEvent::ToolStart { call });
+}
+
+fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
+    let result = ToolResult {
+        call_id: id.into(),
+        outcome: if failed {
+            Outcome::Error
+        } else {
+            Outcome::Success
+        },
+        content: clip(content, MAX_TOOL_OUTPUT),
+        diff: None,
+        data: Value::Null,
+    };
+    live.send(LiveEvent::ToolEnd { result });
+}
+
+pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
+    if let Some(id) = event["session_id"].as_str() {
+        parsed.session = Some(id.into());
+    }
+    match text(event, "type") {
+        "stream_event" => {
+            let delta = &event["event"]["delta"];
+            match text(delta, "type") {
+                "text_delta" => live.send(LiveEvent::Text {
+                    text: text(delta, "text").into(),
+                }),
+                "thinking_delta" if !text(delta, "thinking").is_empty() => {
+                    live.send(LiveEvent::Thinking {
+                        text: text(delta, "thinking").into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Tool input arrives whole here; the stream deltas only carry fragments of it.
+        "assistant" | "user" => {
+            for block in event["message"]["content"].as_array().into_iter().flatten() {
+                match text(block, "type") {
+                    "tool_use" => start(
+                        live,
+                        text(block, "id"),
+                        text(block, "name"),
+                        block["input"].clone(),
+                    ),
+                    "tool_result" => {
+                        let content = match &block["content"] {
+                            Value::String(s) => s.clone(),
+                            Value::Array(parts) => {
+                                parts.iter().filter_map(|p| p["text"].as_str()).collect()
+                            }
+                            _ => String::new(),
+                        };
+                        let failed = block["is_error"].as_bool() == Some(true);
+                        end(live, text(block, "tool_use_id"), failed, &content);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "result" => {
+            parsed.done = true;
+            let message = text(event, "result");
+            parsed.set_summary(message);
+            if event["is_error"].as_bool() == Some(true)
+                || text(event, "subtype").starts_with("error")
+            {
+                let why = if message.is_empty() {
+                    text(event, "subtype")
+                } else {
+                    message
+                };
+                parsed.error = Some(clip(why, MAX_TOOL_OUTPUT));
+                parsed.auth_failed = event["api_error_status"].as_u64() == Some(401);
+            }
+            let usage = &event["usage"];
+            if usage.is_object() {
+                parsed.set_usage(
+                    Usage {
+                        input_tokens: count(usage, "input_tokens"),
+                        output_tokens: count(usage, "output_tokens"),
+                        cache_read_tokens: count(usage, "cache_read_input_tokens"),
+                        cache_write_tokens: count(usage, "cache_creation_input_tokens"),
+                    },
+                    live,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
+    let item = &event["item"];
+    let id = text(item, "id");
+    match (text(event, "type"), text(item, "type")) {
+        ("thread.started", _) => parsed.session = event["thread_id"].as_str().map(Into::into),
+        ("item.started", "command_execution") => {
+            start(
+                live,
+                id,
+                "bash",
+                serde_json::json!({ "command": item["command"] }),
+            );
+        }
+        ("item.started", "mcp_tool_call") => {
+            start(live, id, text(item, "tool"), item["arguments"].clone())
+        }
+        ("item.completed", "command_execution") => {
+            let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
+            end(live, id, failed, text(item, "aggregated_output"));
+        }
+        ("item.completed", "mcp_tool_call") => {
+            end(
+                live,
+                id,
+                text(item, "status") == "failed",
+                &item["result"].to_string(),
+            );
+        }
+        ("item.completed", "file_change") => {
+            start(
+                live,
+                id,
+                "edit",
+                serde_json::json!({ "changes": item["changes"] }),
+            );
+            end(live, id, text(item, "status") == "failed", "");
+        }
+        ("item.completed", "agent_message") => {
+            parsed.set_summary(text(item, "text"));
+            live.send(LiveEvent::Text {
+                text: text(item, "text").into(),
+            });
+        }
+        ("item.completed", "reasoning") => {
+            live.send(LiveEvent::Thinking {
+                text: text(item, "text").into(),
+            });
+        }
+        ("turn.completed", _) => {
+            parsed.done = true;
+            // A transient "error" event is not fatal when the turn then completes.
+            parsed.error = None;
+            let usage = &event["usage"];
+            let cached = count(usage, "cached_input_tokens");
+            parsed.set_usage(
+                Usage {
+                    input_tokens: count(usage, "input_tokens").saturating_sub(cached),
+                    output_tokens: count(usage, "output_tokens"),
+                    cache_read_tokens: cached,
+                    cache_write_tokens: count(usage, "cache_write_input_tokens"),
+                },
+                live,
+            );
+        }
+        ("turn.failed", _) => {
+            parsed.error = Some(clip(text(&event["error"], "message"), MAX_TOOL_OUTPUT))
+        }
+        ("error", _) => parsed.error = Some(clip(text(event, "message"), MAX_TOOL_OUTPUT)),
+        _ => {}
+    }
+}
+
+pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
+    match text(event, "event") {
+        "init" => parsed.session = event["conversation_id"].as_str().map(Into::into),
+        "step_update" => {
+            let step = &event["step_update"];
+            if let Some(delta) = step["text_delta"].as_str() {
+                live.send(LiveEvent::Text { text: delta.into() });
+                // Kept in case the result carries no response text.
+                if parsed.summary.len() < MAX_SUMMARY {
+                    parsed.summary.push_str(delta);
+                }
+            }
+            if text(step, "step_type") == "tool" {
+                let id = format!("step_{}", count(step, "step_index"));
+                match text(step, "state") {
+                    "ACTIVE" => start(
+                        live,
+                        &id,
+                        text(step, "tool_name"),
+                        step["tool_info"]["parameters"].clone(),
+                    ),
+                    "DONE" => end(live, &id, false, ""),
+                    _ => end(live, &id, true, text(step, "error")),
+                }
+            }
+        }
+        "result" => {
+            let result = &event["result"];
+            parsed.done = true;
+            if !text(result, "response").is_empty() {
+                parsed.set_summary(text(result, "response"));
+            }
+            if text(result, "status") != "SUCCESS" {
+                let why = [
+                    text(result, "error"),
+                    text(result, "response"),
+                    text(result, "status"),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("agy reported a failure");
+                parsed.error = Some(clip(why, MAX_TOOL_OUTPUT));
+            }
+            let usage = &result["usage"];
+            if usage.is_object() {
+                parsed.set_usage(
+                    Usage {
+                        input_tokens: count(usage, "input_tokens"),
+                        output_tokens: count(usage, "output_tokens"),
+                        cache_read_tokens: count(usage, "cache_read_tokens"),
+                        cache_write_tokens: 0,
+                    },
+                    live,
+                );
+            }
+        }
+        _ => {}
+    }
+}

@@ -1,8 +1,24 @@
 //! Thin wrappers over the `git` binary. Failures keep git's own message.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::Result;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::backends::agent::process::{self, End};
+use crate::{Error, Result};
+
+const MAX_OUTPUT: usize = 16 << 20;
+const TIMEOUT: Duration = Duration::from_secs(300);
+/// The harness's own commits and checkouts must not execute a hook an agent may have edited, or wait on a signing prompt.
+pub(crate) const UNATTENDED: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "commit.gpgsign=false",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum MergeOutcome {
@@ -13,43 +29,494 @@ pub enum MergeOutcome {
     Conflict(Vec<PathBuf>),
 }
 
-pub async fn is_repo(_dir: &Path) -> bool {
-    todo!("group F")
+struct Output {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+async fn exec(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &OsStr)],
+    input: Option<Vec<u8>>,
+) -> Result<Output> {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.quotePath=false"])
+        .args(args)
+        .current_dir(dir);
+    process::scrub_env(&mut command);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true");
+    command.envs(envs.iter().copied());
+    let mut stdout = Vec::new();
+    let finished = process::run(command, input, TIMEOUT, &CancellationToken::new(), |line| {
+        if stdout.len() <= MAX_OUTPUT {
+            stdout.extend_from_slice(line);
+            stdout.push(b'\n');
+        }
+    })
+    .await
+    .map_err(|e| {
+        Error::Other(format!(
+            "could not run git in {}: {e}. Is git installed?",
+            dir.display()
+        ))
+    })?;
+    if finished.end != End::Exited {
+        return Err(Error::Other(format!("git {} timed out", args.join(" "))));
+    }
+    if stdout.len() > MAX_OUTPUT {
+        return Err(Error::Other(format!(
+            "git {} output is too large; narrow the request",
+            args.join(" ")
+        )));
+    }
+    Ok(Output {
+        ok: finished.status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: finished.stderr,
+    })
+}
+
+async fn checked(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &OsStr)],
+    input: Option<Vec<u8>>,
+) -> Result<String> {
+    let out = exec(dir, args, envs, input).await?;
+    if out.ok {
+        return Ok(out.stdout);
+    }
+    let message = [out.stderr.trim(), out.stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("no message");
+    Err(Error::Other(format!("git {}: {message}", args.join(" "))))
+}
+
+/// `UNATTENDED`, plus a stand-in identity so commits work on a machine where git has none.
+pub(crate) async fn unattended<'a>(dir: &Path, args: &[&'a str]) -> Vec<&'a str> {
+    let mut all = UNATTENDED.to_vec();
+    if run(dir, &["config", "user.email"]).await.is_err() {
+        all.extend([
+            "-c",
+            "user.name=Varuna",
+            "-c",
+            "user.email=varuna@localhost",
+        ]);
+    }
+    all.extend_from_slice(args);
+    all
+}
+
+/// A name or revision must never be readable as an option.
+fn operand(value: &str) -> Result<&str> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(Error::Other(format!(
+            "'{value}' is not a usable git name; it must not start with '-'"
+        )));
+    }
+    Ok(value)
+}
+
+fn path_operand(path: &Path) -> Result<&str> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| Error::Other(format!("{} is not UTF-8", path.display())))?;
+    operand(text)
+}
+
+pub async fn is_repo(dir: &Path) -> bool {
+    run(dir, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_ok_and(|out| out == "true")
 }
 
 /// Run git and return trimmed stdout.
-pub async fn run(_dir: &Path, _args: &[&str]) -> Result<String> {
-    todo!("group F")
+pub async fn run(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(checked(dir, args, &[], None).await?.trim().to_owned())
 }
 
-pub async fn current_branch(_dir: &Path) -> Result<String> {
-    todo!("group F")
+pub async fn current_branch(dir: &Path) -> Result<String> {
+    run(dir, &["symbolic-ref", "--short", "HEAD"])
+        .await
+        .map_err(|_| {
+            Error::Other(format!(
+                "{} has no branch checked out (detached HEAD)",
+                dir.display()
+            ))
+        })
 }
 
 /// Working tree plus index against HEAD, including untracked files.
-pub async fn diff(_dir: &Path) -> Result<String> {
-    todo!("group F")
+pub async fn diff(dir: &Path) -> Result<String> {
+    // A throwaway index lets untracked files appear without touching the real one.
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    let born = run(dir, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .is_ok();
+    if born {
+        checked(dir, &["read-tree", "HEAD"], &env, None).await?;
+    }
+    checked(dir, &["add", "-A", "--", ":/"], &env, None).await?;
+    checked(dir, &["diff", "--cached", "--no-ext-diff"], &env, None).await
 }
 
-pub async fn changed_files(_dir: &Path) -> Result<Vec<PathBuf>> {
-    todo!("group F")
+pub async fn changed_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let out = checked(
+        dir,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        &[],
+        None,
+    )
+    .await?;
+    let mut files = Vec::new();
+    let mut entries = out.trim_end_matches('\n').split('\0');
+    while let Some(entry) = entries.next() {
+        let Some((code, path)) = entry.split_at_checked(3) else {
+            continue;
+        };
+        files.push(PathBuf::from(path));
+        // A rename or copy is followed by its old path.
+        if code.contains(['R', 'C']) {
+            files.extend(entries.next().map(PathBuf::from));
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Commit exactly these paths; anything else staged stays staged. Returns the commit id.
-pub async fn commit_paths(_dir: &Path, _paths: &[PathBuf], _message: &str) -> Result<String> {
-    todo!("group F")
+pub async fn commit_paths(dir: &Path, paths: &[PathBuf], message: &str) -> Result<String> {
+    if paths.is_empty() {
+        return Err(Error::Other(
+            "nothing to commit: name at least one path".into(),
+        ));
+    }
+    let paths = paths
+        .iter()
+        .map(|p| path_operand(p))
+        .collect::<Result<Vec<_>>>()?;
+    let present: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|p| dir.join(p).symlink_metadata().is_ok())
+        .collect();
+    if !present.is_empty() {
+        run(
+            dir,
+            &[&["--literal-pathspecs", "add", "-A", "--"][..], &present].concat(),
+        )
+        .await?;
+    }
+    let message = format!("--message={message}");
+    run(
+        dir,
+        &[
+            &["--literal-pathspecs", "commit", &message, "--"][..],
+            &paths,
+        ]
+        .concat(),
+    )
+    .await?;
+    run(dir, &["rev-parse", "HEAD"]).await
 }
 
-pub async fn worktree_add(_repo: &Path, _path: &Path, _branch: &str, _base: &str) -> Result<()> {
-    todo!("group F")
+/// Commit only the given `(old, new)` text replacements to one file, anchored on content.
+/// Other edits, in that file or elsewhere, stay uncommitted. `path` is relative to the repo root.
+pub async fn commit_hunks(
+    dir: &Path,
+    path: &Path,
+    hunks: &[(&str, &str)],
+    message: &str,
+) -> Result<String> {
+    let name = path_operand(path)?;
+    let root = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
+    let entry = run(&root, &["ls-tree", "HEAD", "--", name]).await?;
+    let mut fields = entry.split_whitespace();
+    let (Some(mode), Some(_), Some(old_blob)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(Error::Other(format!(
+            "{name} is not committed yet; use commit_paths"
+        )));
+    };
+    let staged = run(&root, &["ls-files", "-s", "--", name]).await?;
+    if staged.split_whitespace().nth(1) != Some(old_blob) {
+        return Err(Error::Other(format!(
+            "{name} already has staged changes; commit or unstage them first"
+        )));
+    }
+    let mut content = checked(&root, &["cat-file", "blob", old_blob], &[], None).await?;
+    // Output is read by lines, which adds one newline.
+    content.pop();
+    for (old, new) in hunks {
+        if old.is_empty() || content.matches(old).count() != 1 {
+            return Err(Error::Other(format!(
+                "each hunk's old text must occur exactly once in {name}: {old:?}"
+            )));
+        }
+        content = content.replacen(old, new, 1);
+    }
+    let blob = checked(
+        &root,
+        &["hash-object", "-w", "--stdin"],
+        &[],
+        Some(content.into_bytes()),
+    )
+    .await?;
+    let info = format!("{mode},{},{name}", blob.trim());
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    checked(&root, &["read-tree", "HEAD"], &env, None).await?;
+    checked(&root, &["update-index", "--cacheinfo", &info], &env, None).await?;
+    checked(
+        &root,
+        &["commit", &format!("--message={message}")],
+        &env,
+        None,
+    )
+    .await?;
+    run(&root, &["update-index", "--cacheinfo", &info]).await?;
+    run(&root, &["rev-parse", "HEAD"]).await
+}
+
+/// Create `branch` at HEAD and switch to it.
+pub async fn create_branch(dir: &Path, branch: &str) -> Result<()> {
+    run(dir, &["switch", "-c", operand(branch)?])
+        .await
+        .map(drop)
+}
+
+pub async fn worktree_add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    let args = [
+        "worktree",
+        "add",
+        "-b",
+        operand(branch)?,
+        "--",
+        path_operand(path)?,
+        operand(base)?,
+    ];
+    run(repo, &[&UNATTENDED[..], &args].concat())
+        .await
+        .map(drop)
 }
 
 /// Refuses when the worktree has uncommitted changes, unless `force`.
-pub async fn worktree_remove(_repo: &Path, _path: &Path, _force: bool) -> Result<()> {
-    todo!("group F")
+pub async fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", path_operand(path)?]);
+    run(repo, &args).await.map(drop)
+}
+
+async fn conflicts(dir: &Path) -> Result<Vec<PathBuf>> {
+    let out = checked(
+        dir,
+        &["diff", "--name-only", "--diff-filter=U", "-z"],
+        &[],
+        None,
+    )
+    .await?;
+    Ok(out
+        .trim_end_matches('\n')
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// Run a merge or rebase; on failure report the conflicted files and abort.
+async fn combine(dir: &Path, args: &[&str], abort: &str) -> Result<MergeOutcome> {
+    let before = run(dir, &["rev-parse", "HEAD"]).await?;
+    match run(dir, &unattended(dir, args).await).await {
+        Ok(_) => {
+            let after = run(dir, &["rev-parse", "HEAD"]).await?;
+            Ok(if after == before {
+                MergeOutcome::AlreadyUpToDate
+            } else {
+                MergeOutcome::Merged(after)
+            })
+        }
+        Err(error) => {
+            let files = conflicts(dir).await?;
+            // Fails harmlessly when the operation never started.
+            let _ = run(dir, &[abort, "--abort"]).await;
+            if files.is_empty() {
+                Err(error)
+            } else {
+                Ok(MergeOutcome::Conflict(files))
+            }
+        }
+    }
 }
 
 /// Merge `branch` into the branch checked out at `dir`.
-pub async fn merge(_dir: &Path, _branch: &str, _message: &str) -> Result<MergeOutcome> {
-    todo!("group F")
+pub async fn merge(dir: &Path, branch: &str, message: &str) -> Result<MergeOutcome> {
+    let message = format!("--message={message}");
+    combine(
+        dir,
+        &["merge", "--no-ff", &message, operand(branch)?],
+        "merge",
+    )
+    .await
+}
+
+/// Replay the current branch onto `onto`. A conflict leaves the branch exactly as it was.
+pub async fn rebase(dir: &Path, onto: &str) -> Result<MergeOutcome> {
+    combine(dir, &["rebase", operand(onto)?], "rebase").await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) async fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "T"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", "/dev/null"],
+        ] {
+            run(dir.path(), args).await.unwrap();
+        }
+        commit(
+            dir.path(),
+            "base.txt",
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+        )
+        .await;
+        dir
+    }
+
+    pub(crate) async fn commit(dir: &Path, name: &str, content: &str) -> String {
+        std::fs::write(dir.join(name), content).unwrap();
+        commit_paths(dir, &[name.into()], name).await.unwrap()
+    }
+
+    fn write(dir: &Path, name: &str, content: &str) {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commits_only_the_named_paths() {
+        let dir = repo().await;
+        let dir = dir.path();
+        write(dir, "other.txt", "staged");
+        run(dir, &["add", "other.txt"]).await.unwrap();
+        write(dir, "new file.txt", "x");
+        std::fs::remove_file(dir.join("base.txt")).unwrap();
+        commit_paths(
+            dir,
+            &["new file.txt".into(), "base.txt".into()],
+            "-m tricky",
+        )
+        .await
+        .unwrap();
+        let shown = run(dir, &["show", "--name-status", "--format=%s", "HEAD"])
+            .await
+            .unwrap();
+        assert!(
+            shown.contains("-m tricky")
+                && shown.contains("A\tnew file.txt")
+                && shown.contains("D\tbase.txt")
+        );
+        assert!(!shown.contains("other.txt"));
+        assert_eq!(
+            run(dir, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            "other.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_and_diff_include_untracked_without_touching_the_index() {
+        let dir = repo().await;
+        let dir = dir.path();
+        write(dir, "untracked.txt", "hello\n");
+        run(dir, &["mv", "base.txt", "moved.txt"]).await.unwrap();
+        assert_eq!(current_branch(dir).await.unwrap(), "main");
+        let files = changed_files(dir).await.unwrap();
+        assert_eq!(
+            files,
+            ["base.txt", "moved.txt", "untracked.txt"].map(PathBuf::from)
+        );
+        assert!(diff(dir).await.unwrap().contains("+hello"));
+        assert_eq!(run(dir, &["ls-files"]).await.unwrap(), "moved.txt");
+    }
+
+    #[tokio::test]
+    async fn commits_one_hunk_and_leaves_the_rest() {
+        let dir = repo().await;
+        let dir = dir.path();
+        create_branch(dir, "feature/x").await.unwrap();
+        write(
+            dir,
+            "base.txt",
+            "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\nEIGHT\n",
+        );
+        commit_hunks(dir, Path::new("base.txt"), &[("one\n", "ONE\n")], "hunk")
+            .await
+            .unwrap();
+        let committed = run(dir, &["show", "HEAD:base.txt"]).await.unwrap();
+        assert_eq!(committed, "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
+        assert!(diff(dir).await.unwrap().contains("+EIGHT"));
+        assert_eq!(run(dir, &["diff", "--cached"]).await.unwrap(), "");
+        assert!(
+            commit_hunks(dir, Path::new("base.txt"), &[("nope", "x")], "m")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicts_abort_and_list_the_files() {
+        let dir = repo().await;
+        let dir = dir.path();
+        create_branch(dir, "side").await.unwrap();
+        commit(dir, "base.txt", "side\n").await;
+        run(dir, &["switch", "-q", "main"]).await.unwrap();
+        let main = commit(dir, "base.txt", "main\n").await;
+        let expected = MergeOutcome::Conflict(vec!["base.txt".into()]);
+        assert_eq!(merge(dir, "side", "m").await.unwrap(), expected);
+        assert_eq!(rebase(dir, "side").await.unwrap(), expected);
+        assert_eq!(run(dir, &["rev-parse", "HEAD"]).await.unwrap(), main);
+        assert_eq!(current_branch(dir).await.unwrap(), "main");
+        assert!(changed_files(dir).await.unwrap().is_empty());
+        assert_eq!(
+            merge(dir, "main", "m").await.unwrap(),
+            MergeOutcome::AlreadyUpToDate
+        );
+        assert!(merge(dir, "missing", "m").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn refuses_option_like_names_and_dirty_worktree_removal() {
+        let dir = repo().await;
+        let dir = dir.path();
+        assert!(merge(dir, "--strategy=ours", "m").await.is_err());
+        assert!(commit_paths(dir, &["-a".into()], "m").await.is_err());
+        assert!(create_branch(dir, "-f").await.is_err());
+        let tree = dir.join("wt");
+        assert!(worktree_add(dir, &tree, "b", "--detach").await.is_err());
+        worktree_add(dir, &tree, "b", "HEAD").await.unwrap();
+        write(&tree, "dirty", "x");
+        assert!(worktree_remove(dir, &tree, false).await.is_err());
+        worktree_remove(dir, &tree, true).await.unwrap();
+        assert!(!tree.exists());
+        assert!(!is_repo(Path::new("/")).await);
+    }
 }

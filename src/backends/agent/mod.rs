@@ -1,9 +1,334 @@
 //! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
 
+mod parse;
+pub(crate) mod process;
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::protocol::AgentBackend;
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::protocol::{
+    AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
+};
+use crate::{Error, Result};
+use parse::Parsed;
+use process::{End, clip};
+
+const MAX_TRACE: usize = 20 << 20;
+/// Ordinary build and test commands claude may run while editing; everything else is refused.
+const CLAUDE_COMMANDS: &str = "Bash(cargo build:*),Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),\
+Bash(cargo fmt:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm test:*),Bash(pnpm run:*),Bash(pytest:*),\
+Bash(python -m pytest:*),Bash(go build:*),Bash(go test:*),Bash(go vet:*),Bash(make:*),Bash(git status:*),\
+Bash(git diff:*),Bash(git log:*)";
+
+struct Cli {
+    id: &'static str,
+    family: &'static str,
+    login: &'static str,
+    args: fn(&Delegation) -> Vec<OsString>,
+    /// Otherwise the prompt is the last argument.
+    stdin_prompt: bool,
+    parse: fn(&Value, &mut Parsed, &LiveSink),
+}
+
+static CLIS: [Cli; 3] = [
+    Cli {
+        id: "claude",
+        family: "anthropic",
+        login: "`claude auth login`",
+        args: claude_args,
+        stdin_prompt: true,
+        parse: parse::claude,
+    },
+    Cli {
+        id: "codex",
+        family: "openai",
+        login: "`codex login`",
+        args: codex_args,
+        stdin_prompt: true,
+        parse: parse::codex,
+    },
+    Cli {
+        id: "agy",
+        family: "google",
+        login: "`agy login`",
+        args: agy_args,
+        stdin_prompt: false,
+        parse: parse::agy,
+    },
+];
+
+fn claude_args(task: &Delegation) -> Vec<OsString> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    .map(String::from)
+    .into();
+    match task.access {
+        // Not plan mode: it swaps in a larger model and asks to leave the mode.
+        DelegateAccess::ReadOnly => args.extend(
+            [
+                "--permission-mode",
+                "default",
+                "--tools",
+                "Read,Glob,Grep",
+                "--strict-mcp-config",
+            ]
+            .map(String::from),
+        ),
+        DelegateAccess::WorkspaceWrite => {
+            args.extend(["--permission-mode", "acceptEdits"].map(String::from));
+            args.push(format!("--allowedTools={CLAUDE_COMMANDS}"));
+        }
+    }
+    args.extend(task.model.iter().map(|m| format!("--model={m}")));
+    args.extend(task.resume.iter().map(|r| format!("--resume={r}")));
+    args.into_iter().map(Into::into).collect()
+}
+
+fn codex_args(task: &Delegation) -> Vec<OsString> {
+    let sandbox = match task.access {
+        DelegateAccess::ReadOnly => "read-only",
+        DelegateAccess::WorkspaceWrite => "workspace-write",
+    };
+    let mut args: Vec<OsString> = vec![
+        "exec".into(),
+        "--json".into(),
+        "-C".into(),
+        task.workdir.clone().into(),
+    ];
+    args.extend(["--sandbox", sandbox, "--skip-git-repo-check"].map(OsString::from));
+    args.extend(task.model.iter().map(|m| format!("--model={m}").into()));
+    // `resume` has no --sandbox of its own, so the flags above must come first.
+    match &task.resume {
+        Some(id) => args.extend(["resume", id, "-"].map(OsString::from)),
+        None => args.push("-".into()),
+    }
+    args
+}
+
+fn agy_args(task: &Delegation) -> Vec<OsString> {
+    let mode = match task.access {
+        DelegateAccess::ReadOnly => "plan",
+        DelegateAccess::WorkspaceWrite => "accept-edits",
+    };
+    let mut args: Vec<String> = ["--output-format", "stream-json", "--mode", mode]
+        .map(String::from)
+        .into();
+    args.extend(task.model.iter().map(|m| format!("--model={m}")));
+    args.extend(task.resume.iter().map(|r| format!("--conversation={r}")));
+    args.into_iter().map(Into::into).collect()
+}
+
+fn prompt(cli: &Cli, task: &Delegation) -> String {
+    let mut prompt = task.objective.clone();
+    if !task.inputs.is_empty() {
+        prompt.push_str("\n\nContext:");
+        for input in &task.inputs {
+            prompt.push_str("\n- ");
+            prompt.push_str(input);
+        }
+    }
+    if !task.scope.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nStay inside these paths: {}",
+            task.scope.join(", ")
+        ));
+    }
+    // agy's plan mode otherwise writes a plan file and waits for an approval nobody can give.
+    if cli.id == "agy" && task.access == DelegateAccess::ReadOnly {
+        prompt.push_str("\n\nPut the complete answer in your reply. Do not write a plan file or ask for approval.");
+    }
+    prompt
+}
+
+struct CliAgent {
+    cli: &'static Cli,
+    program: PathBuf,
+}
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
-    todo!("group F")
+    CLIS.iter()
+        .map(|cli| {
+            Arc::new(CliAgent {
+                cli,
+                program: cli.id.into(),
+            }) as Arc<dyn AgentBackend>
+        })
+        .collect()
 }
+
+/// Looked up on every call so a CLI installed mid-session is found.
+fn on_path(program: &Path) -> bool {
+    let executable = |path: &Path| {
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    };
+    if program.components().count() > 1 {
+        return executable(program);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
+}
+
+/// `.varuna/traces/` under the git common dir, so a trace never shows up as a change.
+async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
+    let base = match crate::vcs::git::run(workdir, &["rev-parse", "--git-common-dir"]).await {
+        Ok(dir) => workdir.join(dir),
+        Err(_) => workdir.to_path_buf(),
+    };
+    let dir = base.join(crate::workspace::STATE_DIR).join("traces");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{agent}-{}.ndjson", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).ok()?;
+    Some((path, file))
+}
+
+fn is_auth_failure(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "not logged in",
+        "please run /login",
+        "not signed in",
+        "please sign in",
+        "please log in",
+        "401 unauthorized",
+        "invalid api key",
+        "authentication_error",
+        "authentication failed",
+        "token has expired",
+        "token_expired",
+    ]
+    .iter()
+    .any(|sign| text.contains(sign))
+}
+
+#[async_trait]
+impl AgentBackend for CliAgent {
+    fn id(&self) -> &str {
+        self.cli.id
+    }
+
+    fn family(&self) -> &str {
+        self.cli.family
+    }
+
+    fn available(&self) -> bool {
+        on_path(&self.program)
+    }
+
+    /// The caller must have checked project trust for `task.workdir`: the CLI loads that
+    /// project's hooks and MCP servers without asking.
+    async fn run(
+        &self,
+        task: Delegation,
+        live: LiveSink,
+        cancel: CancellationToken,
+    ) -> Result<DelegationResult> {
+        let id = self.cli.id;
+        if task.resume.as_deref().is_some_and(|r| r.starts_with('-')) {
+            return Err(Error::Other(format!(
+                "{id}: invalid session id; start a new delegation"
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut command = Command::new(&self.program);
+        command
+            .args((self.cli.args)(&task))
+            .current_dir(&task.workdir);
+        process::scrub_env(&mut command);
+        let prompt = prompt(self.cli, &task);
+        let input = if self.cli.stdin_prompt {
+            Some(prompt.into_bytes())
+        } else {
+            // One argument is limited to 128 KiB by the kernel.
+            command.arg(format!("--print={}", clip(&prompt, 100 << 10)));
+            None
+        };
+
+        let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
+        let mut traced = 0;
+        let mut parsed = Parsed::default();
+        let finished = process::run(command, input, task.timeout, &cancel, |line| {
+            if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {
+                traced += line.len() + 1;
+                let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
+            }
+            if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                (self.cli.parse)(&event, &mut parsed, &live);
+            }
+        })
+        .await
+        .map_err(|e| {
+            Error::Other(format!(
+                "could not run {id}: {e}. Install it or put it on PATH."
+            ))
+        })?;
+
+        let answered = parsed.done || !parsed.summary.is_empty();
+        let status = match finished.end {
+            End::Cancelled => DelegateStatus::Cancelled,
+            End::TimedOut => DelegateStatus::TimedOut,
+            End::Exited if finished.status.success() && parsed.error.is_none() && answered => {
+                DelegateStatus::Completed
+            }
+            End::Exited => DelegateStatus::Failed,
+        };
+        let mut summary = parsed.summary;
+        if status == DelegateStatus::Failed {
+            let why = parsed
+                .error
+                .unwrap_or_else(|| clip(finished.stderr.trim(), 4 << 10));
+            if parsed.auth_failed || is_auth_failure(&why) {
+                return Err(Error::Credential(format!(
+                    "{id} is not signed in. Run {} and retry.",
+                    self.cli.login
+                )));
+            }
+            if !why.is_empty() {
+                summary = why;
+            }
+        }
+        Ok(DelegationResult {
+            agent: id.into(),
+            status,
+            summary,
+            session_ref: parsed.session,
+            usage: parsed.usage,
+            exit_code: finished.status.code(),
+            trace_path,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
