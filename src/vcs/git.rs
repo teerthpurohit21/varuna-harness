@@ -20,6 +20,48 @@ pub(crate) const UNATTENDED: [&str; 4] = [
     "commit.gpgsign=false",
 ];
 
+/// For every call. A repository's own config can name programs, and even `git status` runs some.
+/// Clean and smudge filters stay, because LFS files are wrong without them.
+const ALWAYS: [&str; 14] = [
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    // `color.ui` alone loses to a user's `color.diff=always`.
+    "-c",
+    "color.ui=false",
+    "-c",
+    "color.diff=false",
+    "-c",
+    "color.status=false",
+    "-c",
+    "color.branch=false",
+];
+
+/// `args` with what else keeps the repository from running its programs.
+fn hardened<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut all = ALWAYS.to_vec();
+    let mut at = 0;
+    while args.get(at).is_some_and(|arg| arg.starts_with('-')) {
+        at += if args[at] == "-c" { 2 } else { 1 };
+    }
+    let (options, rest) = args.split_at(at.min(args.len()));
+    let command = rest.first().copied().unwrap_or_default();
+    // A commit the user asked for runs their hooks; the harness's own ones pass `UNATTENDED`.
+    if command != "commit" {
+        all.extend(["-c", "core.hooksPath=/dev/null"]);
+    }
+    all.extend_from_slice(options);
+    all.extend(rest.first());
+    if ["diff", "show", "log"].contains(&command) {
+        all.extend(["--no-ext-diff", "--no-textconv"]);
+    }
+    all.extend(rest.iter().skip(1));
+    all
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum MergeOutcome {
     /// New commit id.
@@ -42,22 +84,26 @@ async fn exec(
     input: Option<Vec<u8>>,
 ) -> Result<Output> {
     let mut command = Command::new("git");
-    command
-        .args(["-c", "core.quotePath=false"])
-        .args(args)
-        .current_dir(dir);
+    command.args(hardened(args)).current_dir(dir);
     process::scrub_env(&mut command);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true");
     command.envs(envs.iter().copied());
     let mut stdout = Vec::new();
-    let finished = process::run(command, input, TIMEOUT, None, &CancellationToken::new(), |line| {
-        if stdout.len() <= MAX_OUTPUT {
-            stdout.extend_from_slice(line);
-            stdout.push(b'\n');
-        }
-    })
+    let finished = process::run(
+        command,
+        input,
+        TIMEOUT,
+        None,
+        &CancellationToken::new(),
+        |line| {
+            if stdout.len() <= MAX_OUTPUT {
+                stdout.extend_from_slice(line);
+                stdout.push(b'\n');
+            }
+        },
+    )
     .await
     .map_err(|e| {
         Error::Other(format!(
@@ -165,7 +211,7 @@ pub async fn diff(dir: &Path) -> Result<String> {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
     checked(dir, &["add", "-A", "--", ":/"], &env, None).await?;
-    checked(dir, &["diff", "--cached", "--no-ext-diff"], &env, None).await
+    checked(dir, &["diff", "--cached"], &env, None).await
 }
 
 pub async fn changed_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -518,5 +564,110 @@ pub(crate) mod tests {
         worktree_remove(dir, &tree, true).await.unwrap();
         assert!(!tree.exists());
         assert!(!is_repo(Path::new("/")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn programs_named_in_the_repository_do_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = repo().await;
+        let dir = dir.path();
+        let hooks = tempfile::tempdir().unwrap();
+        let ran = hooks.path().join("ran");
+        // Notes its own name, then behaves like a filter.
+        let script = format!(
+            "#!/bin/sh\necho \"$0\" >> '{}'\ncat \"$1\" 2>/dev/null\nexit 0\n",
+            ran.display()
+        );
+        for name in [
+            "pre-commit",
+            "post-checkout",
+            "post-index-change",
+            "reference-transaction",
+            "monitor",
+            "external",
+            "textconv",
+        ] {
+            let path = hooks.path().join(name);
+            std::fs::write(&path, &script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let program = |name: &str| hooks.path().join(name).display().to_string();
+        commit(dir, ".gitattributes", "*.txt diff=evil\n").await;
+        for (key, value) in [
+            ("core.hooksPath", hooks.path().display().to_string()),
+            ("core.fsmonitor", program("monitor")),
+            ("diff.external", program("external")),
+            ("diff.evil.textconv", program("textconv")),
+        ] {
+            // By file, so that setting them up runs nothing.
+            let file = dir.join(".git/config");
+            run(
+                dir,
+                &["config", "--file", &file.display().to_string(), key, &value],
+            )
+            .await
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(&ran);
+        write(dir, "base.txt", "changed\n");
+
+        assert!(diff(dir).await.unwrap().contains("+changed"));
+        assert_eq!(
+            changed_files(dir).await.unwrap(),
+            [PathBuf::from("base.txt")]
+        );
+        for args in [
+            &["diff", "HEAD", "--"][..],
+            &["log", "-p", "-1"],
+            &["show", "HEAD"],
+            &["add", "-A"],
+        ] {
+            run(dir, args).await.unwrap();
+        }
+        create_branch(dir, "other").await.unwrap();
+        let log = std::fs::read_to_string(&ran).unwrap_or_default();
+        assert_eq!(log, "", "these ran");
+
+        // A commit the user asked for still runs their hooks.
+        commit_paths(dir, &["base.txt".into()], "m").await.unwrap();
+        let log = std::fs::read_to_string(&ran).unwrap();
+        assert!(
+            log.contains("pre-commit") && !log.contains("monitor"),
+            "{log}"
+        );
+        std::fs::remove_file(&ran).unwrap();
+        write(dir, "base.txt", "again\n");
+        run(dir, &["add", "-A"]).await.unwrap();
+        let quiet = unattended(dir, &["commit", "-m", "x"]).await;
+        run(dir, &quiet).await.unwrap();
+        assert!(!ran.exists(), "the harness's own commit runs none");
+    }
+
+    #[tokio::test]
+    async fn a_users_colour_and_pager_settings_do_not_reach_our_readers() {
+        let dir = repo().await;
+        let dir = dir.path();
+        for (key, value) in [
+            ("color.ui", "always"),
+            ("color.diff", "always"),
+            ("color.status", "always"),
+            ("core.pager", "false"),
+        ] {
+            run(dir, &["config", key, value]).await.unwrap();
+        }
+        write(dir, "base.txt", "changed\n");
+        for args in [
+            &["diff"][..],
+            &["log", "-p"],
+            &["show"],
+            &["status", "--short"],
+            &["branch"],
+        ] {
+            let out = run(dir, args).await.unwrap();
+            assert!(!out.contains('\x1b'), "{args:?}: {out}");
+        }
+        assert!(!diff(dir).await.unwrap().contains('\x1b'));
     }
 }
