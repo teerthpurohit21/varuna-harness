@@ -9,17 +9,16 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Mutex;
 
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
-use crate::workspace::Workspace;
+use crate::workspace::{FileLock, Workspace};
 use crate::{Error, Result};
 
-/// Git allows one writer per index.
-static LOCK: Mutex<()> = Mutex::const_new(());
-
+/// Larger files are saved only when the user's own git tracks them: downloads and builds filled disks.
+const MAX_UNTRACKED: u64 = 2 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GIT_OUTPUT: u64 = 20_000_000;
+const SKIPPED: &str = "Varuna-Skipped: ";
 const HEALTH: &str = "Varuna-Health: ";
 const GITLINK: &str = "160000";
 /// Never snapshot credentials or Varuna's own state.
@@ -35,6 +34,9 @@ pub struct Checkpoint {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Verification state when taken: "passed", "failed" or "unknown". Only "passed" is healthy.
     pub health: String,
+    /// Files too large to save, relative to the root. A restore leaves them as they are.
+    #[serde(default)]
+    pub skipped: Vec<String>,
 }
 
 fn shadow(workspace: &Workspace) -> PathBuf {
@@ -77,6 +79,9 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
             "core.quotePath=false",
             "-c",
             "commit.gpgsign=false",
+            // Nothing may outlive the call that started it.
+            "-c",
+            "gc.autoDetach=false",
         ])
         .args(args)
         .stdin(if input.is_some() {
@@ -119,9 +124,13 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
         let status = child.wait().await?;
         Ok::<_, Error>((status, out?, err?))
     };
-    let (status, stdout, stderr) = tokio::time::timeout(GIT_TIMEOUT, work)
-        .await
-        .map_err(|_| Error::tool("git timed out while checkpointing."))??;
+    let finished = tokio::time::timeout(GIT_TIMEOUT, work).await;
+    let Ok(finished) = finished else {
+        // Reaped before our lock is released, so it cannot write under the next one.
+        let _ = child.kill().await;
+        return Err(Error::tool("git timed out while checkpointing."));
+    };
+    let (status, stdout, stderr) = finished?;
     // check-ignore and rev-parse use 1 for "no".
     if !matches!(status.code(), Some(0 | 1)) {
         return Err(Error::tool(format!(
@@ -137,7 +146,11 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
 }
 
 async fn git(workspace: &Workspace, args: &[&str]) -> Result<Vec<u8>> {
-    let output = run(workspace, args, None).await?;
+    feed(workspace, args, None).await
+}
+
+async fn feed(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    let output = run(workspace, args, input).await?;
     if output.code == Some(0) {
         Ok(output.stdout)
     } else {
@@ -154,6 +167,39 @@ async fn line(workspace: &Workspace, args: &[&str]) -> Result<String> {
         .to_string())
 }
 
+/// Git allows one writer per index. Held around everything that writes, across processes.
+async fn lock(workspace: &Workspace) -> Result<FileLock> {
+    let (state, shadow) = (workspace.state_dir(), shadow(workspace));
+    let waiting = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&state)?;
+        let lock = FileLock::wait(&state.join("checkpoints.lock"))?;
+        // Nobody else is writing, so a lock file in here was left by a git that was killed.
+        for dir in [shadow.join("refs/heads"), shadow] {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "lock") {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok::<_, std::io::Error>(lock)
+    });
+    let lock = waiting
+        .await
+        .map_err(|e| Error::tool(format!("Checkpoint lock failed: {e}")))??;
+    Ok(lock)
+}
+
+/// Home, or anything above it, would copy the user's whole life into one project.
+fn refuse_wide(root: &Path, home: Option<&Path>) -> Result<()> {
+    if root.parent().is_none() || home.is_some_and(|home| home.starts_with(root)) {
+        return Err(Error::tool(format!(
+            "{} is too wide to snapshot. Run Varuna in a project folder to be able to undo.",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn init(workspace: &Workspace) -> Result<()> {
     let dir = shadow(workspace);
     if !dir.join("HEAD").exists() {
@@ -166,10 +212,76 @@ async fn init(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// The tree of the workspace as it is now.
-async fn snapshot(workspace: &Workspace) -> Result<String> {
-    git(workspace, &["add", "-A"]).await?;
-    line(workspace, &["write-tree"]).await
+/// New or changed files over the limit that the user's own git does not track.
+async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--modified",
+        "--exclude-standard",
+    ];
+    let out = match git(workspace, &args).await {
+        Ok(out) => out,
+        Err(_) => {
+            // Only a cache, and a git that was killed can leave it damaged.
+            let _ = std::fs::remove_file(shadow(workspace).join("index"));
+            git(workspace, &args).await?
+        }
+    };
+    let root = workspace.root();
+    let mut large: Vec<String> = out
+        .split(|b| *b == 0)
+        .filter_map(|path| String::from_utf8(path.to_vec()).ok())
+        .filter(|path| {
+            let meta = root.join(path).symlink_metadata();
+            meta.is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED)
+        })
+        .collect();
+    large.sort();
+    large.dedup();
+    let mut tracked = HashSet::new();
+    for some in large.chunks(200) {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+        args.extend(some.iter().map(String::as_str));
+        // An error means the user has no repository here, so nothing is tracked.
+        if let Ok(out) = crate::vcs::git::run(root, &args).await {
+            tracked.extend(out.split('\0').map(String::from));
+        }
+    }
+    large.retain(|path| !tracked.contains(path));
+    Ok(large)
+}
+
+async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
+    let args = [
+        "--literal-pathspecs",
+        "rm",
+        "--cached",
+        "-q",
+        "--ignore-unmatch",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    feed(workspace, &args, Some(&nul_list(paths)))
+        .await
+        .map(drop)
+}
+
+/// The tree of the workspace as it is now, and the files that are too large to be in it.
+async fn snapshot(workspace: &Workspace) -> Result<(String, Vec<String>)> {
+    let skipped = too_large(workspace).await?;
+    if skipped.is_empty() {
+        git(workspace, &["add", "-A"]).await?;
+    } else {
+        // An old, smaller version in the index would pass for the current one.
+        untrack(workspace, &skipped).await?;
+        let mut specs = vec![".".to_string()];
+        specs.extend(skipped.iter().map(|p| format!(":(exclude,literal){p}")));
+        let args = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
+        feed(workspace, &args, Some(&nul_list(&specs))).await?;
+    }
+    Ok((line(workspace, &["write-tree"]).await?, skipped))
 }
 
 async fn has_head(workspace: &Workspace) -> Result<bool> {
@@ -192,10 +304,11 @@ async fn log(workspace: &Workspace, range: &[&str]) -> Result<Vec<Checkpoint>> {
         .0
         .iter()
         .map(|f| {
-            let (label, health) = f[2]
+            let (text, health) = f[2]
                 .trim_end()
                 .rsplit_once(HEALTH)
                 .unwrap_or((f[2], "unknown"));
+            let (label, skipped) = text.trim_end().rsplit_once(SKIPPED).unwrap_or((text, "[]"));
             Checkpoint {
                 id: f[0].to_string(),
                 label: label.trim_end().to_string(),
@@ -205,35 +318,55 @@ async fn log(workspace: &Workspace, range: &[&str]) -> Result<Vec<Checkpoint>> {
                     .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
                     .unwrap_or_default(),
                 health: health.to_string(),
+                skipped: serde_json::from_str(skipped).unwrap_or_default(),
             }
         })
         .collect())
 }
 
+async fn one(workspace: &Workspace, id: &str) -> Result<Checkpoint> {
+    log(workspace, &["-1", id])
+        .await?
+        .pop()
+        .ok_or_else(|| Error::tool("The checkpoint could not be read back."))
+}
+
 /// Cheap when nothing changed: returns the latest checkpoint instead of a new one.
+/// Files too large to save are named in the label and listed in `skipped`.
 pub async fn create(workspace: &Workspace, label: &str, health: &str) -> Result<Checkpoint> {
-    let _guard = LOCK.lock().await;
+    let home = dirs::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+    refuse_wide(workspace.root(), home.as_deref())?;
+    let _guard = lock(workspace).await?;
     init(workspace).await?;
-    let tree = snapshot(workspace).await?;
+    let (tree, skipped) = snapshot(workspace).await?;
     let parent = has_head(workspace).await?;
     if parent
         && line(workspace, &["rev-parse", "HEAD^{tree}"]).await? == tree
-        && let Some(latest) = log(workspace, &["-1", "HEAD"]).await?.pop()
+        && let Ok(latest) = one(workspace, "HEAD").await
+        && latest.skipped == skipped
         && (health == latest.health || health == "unknown")
     {
         return Ok(latest);
     }
-    let message = format!("{}\n\n{HEALTH}{health}", label.replace('\0', " "));
-    let mut args = vec!["commit-tree", &tree, "-m", &message];
+    let mut message = label.replace('\0', " ");
+    if !skipped.is_empty() {
+        let more = if skipped.len() > 3 { ", ..." } else { "" };
+        let names = skipped[..skipped.len().min(3)].join(", ");
+        message.push_str(&format!(" (too large to save: {names}{more})"));
+    }
+    let list = serde_json::to_string(&skipped)?;
+    message.push_str(&format!("\n\n{SKIPPED}{list}\n{HEALTH}{health}"));
+    // Through stdin: a long list does not fit in an argument.
+    let mut args = vec!["commit-tree", &tree, "-F", "-"];
     if parent {
         args.extend(["-p", "HEAD"]);
     }
-    let id = line(workspace, &args).await?;
+    let id = feed(workspace, &args, Some(message.as_bytes())).await?;
+    let id = String::from_utf8_lossy(&id).trim().to_string();
     git(workspace, &["update-ref", "HEAD", &id]).await?;
-    log(workspace, &["-1", &id])
-        .await?
-        .pop()
-        .ok_or_else(|| Error::tool("The new checkpoint could not be read back."))
+    // Packs loose objects once there are thousands; until then it only counts them.
+    let _ = git(workspace, &["gc", "--auto", "--quiet"]).await;
+    one(workspace, &id).await
 }
 
 /// Newest first.
@@ -241,7 +374,7 @@ pub async fn list(workspace: &Workspace) -> Result<Vec<Checkpoint>> {
     if !shadow(workspace).join("HEAD").exists() {
         return Ok(Vec::new());
     }
-    let _guard = LOCK.lock().await;
+    let _guard = lock(workspace).await?;
     if !has_head(workspace).await? {
         return Ok(Vec::new());
     }
@@ -328,11 +461,17 @@ async fn check_out(workspace: &Workspace, id: &str, paths: &[&String]) -> Result
 
 /// Restore files to that state (including deleting files made since), then read back and verify.
 /// Takes a checkpoint of the current state first, so undo can be undone. Returns changed paths.
+/// Files too large to save are never touched; `uncovered` names them.
 pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     verify_id(workspace, id).await?;
     let current = create(workspace, "before undo", "unknown").await?;
-    let _guard = LOCK.lock().await;
-    let changes = changes(workspace, &current.id, id).await?;
+    let _guard = lock(workspace).await?;
+    let mut large = one(workspace, id).await?.skipped;
+    large.extend(current.skipped);
+    // Also what lies below: git would delete the file to make room for a directory.
+    let untouched = |path: &str| large.iter().any(|l| Path::new(path).starts_with(l));
+    let mut changes = changes(workspace, &current.id, id).await?;
+    changes.retain(|c| !untouched(&c.path));
     let (ignores, rest): (Vec<&String>, Vec<&String>) = changes
         .iter()
         .filter(|c| !c.deleted)
@@ -394,21 +533,12 @@ pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     changed.extend(rest.iter().map(PathBuf::from));
 
     if !kept.is_empty() {
-        let input = nul_list(&kept);
-        let args = [
-            "--literal-pathspecs",
-            "rm",
-            "--cached",
-            "-q",
-            "--ignore-unmatch",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
-        run(workspace, &args, Some(&input)).await?;
+        untrack(workspace, &kept.iter().cloned().collect::<Vec<_>>()).await?;
     }
-    let now = snapshot(workspace).await?;
-    let wrong = self::changes(workspace, id, &now).await?;
-    if let Some(first) = wrong.iter().find(|c| !kept.contains(&c.path)) {
+    let (now, skipped) = snapshot(workspace).await?;
+    let mut wrong = self::changes(workspace, id, &now).await?;
+    wrong.retain(|c| !kept.contains(&c.path) && !untouched(&c.path) && !skipped.contains(&c.path));
+    if let Some(first) = wrong.first() {
         return Err(Error::tool(format!(
             "Undo did not fully restore the checkpoint ({} paths differ, first {}).",
             wrong.len(),
@@ -416,6 +546,18 @@ pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
         )));
     }
     Ok(changed)
+}
+
+/// Files a `restore` of `id` left as they are, because they were or are too large to save.
+/// Ask right after the restore, and tell the user.
+pub async fn uncovered(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
+    verify_id(workspace, id).await?;
+    // The newest one is what `restore` took before it changed anything.
+    let mut paths = one(workspace, id).await?.skipped;
+    paths.extend(one(workspace, "HEAD").await?.skipped);
+    paths.sort();
+    paths.dedup();
+    Ok(paths.into_iter().map(PathBuf::from).collect())
 }
 
 /// Absolute paths that differ between two checkpoints, including created and deleted files.
@@ -525,6 +667,124 @@ mod tests {
         restore(&ws, &second.id).await.unwrap();
         assert_eq!(get(&root, "a.txt").unwrap(), "two\n");
         assert_eq!(get(&root, "new/deep/file").unwrap(), "n");
+    }
+
+    #[tokio::test]
+    async fn stale_locks_and_a_corrupt_index_are_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "a", "1");
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        // What a git that was killed leaves behind.
+        let branch = line(&ws, &["symbolic-ref", "HEAD"]).await.unwrap();
+        for lock in ["index.lock", "HEAD.lock", &format!("{branch}.lock")] {
+            fs::write(shadow(&ws).join(lock), "").unwrap();
+        }
+        fs::write(shadow(&ws).join("index"), [0; 512]).unwrap();
+        put(&root, "a", "2");
+        let second = create(&ws, "next", "unknown").await.unwrap();
+        assert_eq!(
+            changed(&ws, &first.id, &second.id).await.unwrap(),
+            [root.join("a")]
+        );
+        restore(&ws, &first.id).await.unwrap();
+        assert_eq!(get(&root, "a").unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn another_process_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        put(ws.root(), "a", "1");
+        create(&ws, "start", "unknown").await.unwrap();
+        // A second handle excludes this process just as another process would.
+        let other = fs::File::create(ws.state_dir().join("checkpoints.lock")).unwrap();
+        other.lock().unwrap();
+        put(ws.root(), "a", "2");
+        let waiting = create(&ws, "next", "unknown");
+        tokio::pin!(waiting);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+        assert!(early.is_err(), "it must wait");
+        other.unlock().unwrap();
+        assert_eq!(waiting.await.unwrap().label, "next");
+    }
+
+    #[tokio::test]
+    async fn large_untracked_files_are_named_and_never_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        let big = |path: &str| {
+            let file = fs::File::create(root.join(path)).unwrap();
+            file.set_len(MAX_UNTRACKED + 1).unwrap();
+        };
+        let size = |path: &str| root.join(path).metadata().map(|m| m.len()).ok();
+        let user = |args: &[&str]| {
+            let git = std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(git.success());
+        };
+        user(&["init", "-q"]);
+        big("tracked.bin");
+        user(&["add", "tracked.bin"]);
+        for path in ["gone [1]*.bin", "shrinks"] {
+            big(path);
+        }
+        put(&root, "grows", "small");
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        assert_eq!(first.skipped, ["gone [1]*.bin", "shrinks"]);
+        assert!(first.label.contains("shrinks"), "{}", first.label);
+        assert_eq!(list(&ws).await.unwrap()[0], first);
+
+        fs::remove_file(root.join("gone [1]*.bin")).unwrap();
+        put(&root, "shrinks", "only copy");
+        put(&root, "tracked.bin", "overwritten");
+        put(&root, "b", "new");
+        big("grows");
+        big("new.bin");
+        restore(&ws, &first.id).await.unwrap();
+        assert_eq!(size("tracked.bin"), Some(MAX_UNTRACKED + 1));
+        assert!(!root.join("b").exists());
+        // Their old state was never saved, so nothing may be deleted or overwritten in its name.
+        assert_eq!(get(&root, "shrinks").unwrap(), "only copy");
+        assert_eq!(size("grows"), Some(MAX_UNTRACKED + 1));
+        assert_eq!(size("new.bin"), Some(MAX_UNTRACKED + 1));
+        let left = ["gone [1]*.bin", "grows", "new.bin", "shrinks"].map(PathBuf::from);
+        assert_eq!(uncovered(&ws, &first.id).await.unwrap(), left);
+    }
+
+    #[tokio::test]
+    async fn loose_objects_are_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        create(&ws, "start", "unknown").await.unwrap();
+        // Low enough that these files are certain to trigger it.
+        git(&ws, &["config", "gc.auto", "1"]).await.unwrap();
+        for i in 0..1500 {
+            put(ws.root(), &format!("f{i}"), &i.to_string());
+        }
+        create(&ws, "many", "unknown").await.unwrap();
+        let packs = fs::read_dir(shadow(&ws).join("objects/pack")).unwrap();
+        assert!(packs.count() > 0);
+    }
+
+    #[tokio::test]
+    async fn home_and_root_are_refused() {
+        let home = Path::new("/home/me");
+        for wide in ["/", "/home", "/home/me"] {
+            let error = refuse_wide(Path::new(wide), Some(home)).unwrap_err();
+            assert!(error.to_string().contains("project folder"), "{error}");
+        }
+        for fine in ["/home/me/project", "/home/other", "/srv/x"] {
+            refuse_wide(Path::new(fine), Some(home)).unwrap();
+        }
+        let error = create(&Workspace::at("/").unwrap(), "x", "unknown").await;
+        assert!(error.unwrap_err().to_string().contains("project folder"));
     }
 
     #[tokio::test]

@@ -97,6 +97,8 @@ mod tests {
         let ctx = test_ctx(dir.path());
         let done = |e: &str| json!({"todos": [{"text": "a", "status": "done", "evidence": e}]});
         assert!(TodoTool.run(done("  "), &ctx).await.is_err());
+        let missing = json!({"todos": [{"text": "a", "status": "done"}]});
+        assert!(TodoTool.run(missing, &ctx).await.is_err());
         assert!(
             TodoTool
                 .run(json!({"todos": [{"text": "a", "status": "no"}]}), &ctx)

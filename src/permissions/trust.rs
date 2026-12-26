@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::workspace::Workspace;
+use crate::workspace::{FileLock, Workspace};
 use crate::{Error, Result};
 
 const FILE: &str = "trusted.json";
+const LOCK: &str = "trusted.lock";
 /// Files that can start programs or loosen permissions here, for Varuna or for a vendor agent it runs.
 const EXECUTABLE_CONFIG: [&str; 12] = [
     crate::config::SHARED_FILE,
@@ -88,13 +89,14 @@ fn fingerprint(root: &Path) -> String {
 }
 
 fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let _lock = FileLock::wait(&dir.join(LOCK))?;
     let mut all = load(dir)?;
     if trusted {
         all.insert(workspace.root().to_path_buf(), fingerprint(workspace.root()));
     } else {
         all.remove(workspace.root());
     }
-    std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
     file.persist(dir.join(FILE))
@@ -127,6 +129,25 @@ mod tests {
         std::fs::write(data.join(FILE), "junk").unwrap();
         assert!(!trusted_in(&data, &ws));
         assert!(set_in(&data, &ws, true).is_err());
+    }
+
+    #[test]
+    fn simultaneous_saves_all_survive() {
+        let data = tempfile::tempdir().unwrap();
+        let projects: Vec<_> = (0..16).map(|_| tempfile::tempdir().unwrap()).collect();
+        let start = std::sync::Barrier::new(projects.len());
+        std::thread::scope(|scope| {
+            for project in &projects {
+                scope.spawn(|| {
+                    let ws = Workspace::at(project.path()).unwrap();
+                    start.wait();
+                    set_in(data.path(), &ws, true).unwrap();
+                });
+            }
+        });
+        for project in &projects {
+            assert!(trusted_in(data.path(), &Workspace::at(project.path()).unwrap()));
+        }
     }
 
     #[test]

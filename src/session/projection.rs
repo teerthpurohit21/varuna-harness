@@ -101,6 +101,7 @@ impl Projection {
             title,
             events: events.try_into().ok()?,
             cost_usd,
+            unreadable: false,
         })
     }
 

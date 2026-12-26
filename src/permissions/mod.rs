@@ -1,6 +1,6 @@
 //! Three-valued permission. The model proposes; this decides.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -148,6 +148,17 @@ impl Policy {
             }
         }
         let allow: Vec<&String> = self.rules.allow.iter().chain(&self.session_allow).collect();
+        if let Subject::Exec(command) = subject
+            && let Some(rule) = unchecked(&self.rules.deny, tool, command, base)
+            && !exec_patterns(&allow, tool)
+                .iter()
+                .flatten()
+                .any(|p| names_exactly(p, command))
+        {
+            return Decision::Ask(format!(
+                "{what} cannot be checked against the deny rule `{rule}`"
+            ));
+        }
         let allowed = match subject {
             Subject::Exec(command) => exec_allowed(&allow, tool, command, base, ws),
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
@@ -315,7 +326,7 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
     shell::all_segments(command, 0, &mut segments);
     // Where an earlier `cd` in the same command left us.
     let (mut in_wide, mut in_state) = (false, is_protected(ws.relative(base)));
-    for segment in &segments {
+    for (segment, places) in shell::places(&segments, base) {
         let words = unwrap(&segment.words);
         let program = words.first().map(|w| basename(w)).unwrap_or_default();
         let args = words.get(1..).unwrap_or_default();
@@ -326,7 +337,8 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
         };
         let recursive = short('r') || short('R') || args.iter().any(|a| a == "--recursive");
 
-        if let Some(secret) = secret_word(program, segment, base) {
+        let secret = |place: &PathBuf| secret_word(program, segment, place);
+        if let Some(secret) = places.iter().find_map(secret) {
             return Some(format!("`{secret}` holds secrets"));
         }
         for target in &segment.writes {
@@ -584,17 +596,103 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     regex::Regex::new(&format!("(?s)^{regex}$")).is_ok_and(|r| r.is_match(text))
 }
 
-fn path_matches(pattern: &str, path: &Path, ws: &Workspace, on_error: bool) -> bool {
+/// macOS and Windows find the same file under any case.
+const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
+
+/// `app/[id]` as a path instead of a character class. `*` and `**` keep their meaning.
+pub(crate) fn literal_brackets(pattern: &str) -> String {
+    let mut out = String::new();
+    for c in pattern.chars() {
+        match c {
+            '[' | ']' => out.extend(['[', c, ']']),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fold(text: &str, fold: bool) -> String {
+    if fold {
+        text.to_lowercase()
+    } else {
+        text.into()
+    }
+}
+
+/// A restriction also matches as plain text, and when the pattern is broken. An allow rule does
+/// neither: a pattern read two ways would grant more than one of them says.
+fn glob_matches(pattern: &str, shown: &str, restrict: bool, fold_case: bool) -> bool {
+    let (pattern, shown) = (fold(pattern, fold_case), fold(shown, fold_case));
+    let hit = |pattern: &str| {
+        GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_or(restrict, |glob| glob.compile_matcher().is_match(&shown))
+    };
+    hit(&pattern) || (restrict && (pattern == shown || hit(&literal_brackets(&pattern))))
+}
+
+fn path_matches(pattern: &str, path: &Path, ws: &Workspace, restrict: bool) -> bool {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     let shown = if pattern.starts_with('/') {
         path
     } else {
         ws.relative(path)
     };
-    GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .map_or(on_error, |glob| glob.compile_matcher().is_match(shown))
+    glob_matches(pattern, &shown.to_string_lossy(), restrict, FOLD_CASE)
+}
+
+/// Whether a deny or ask pattern covers this path or, for a directory, what is inside it.
+fn covers(pattern: &str, path: &Path, ws: &Workspace) -> bool {
+    path_matches(pattern, path, ws, true)
+        || (path.is_dir() && path_matches(pattern, &path.join("*"), ws, true))
+}
+
+/// The same for a path from a shell command: as written, and where its symlinks lead.
+fn covers_word(pattern: &str, path: &Path, ws: &Workspace) -> bool {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    covers(pattern, &plain, ws)
+        || ws
+            .resolve(path)
+            .is_ok_and(|real| covers(pattern, &real, ws))
+}
+
+/// Whether the pattern names something below `path`, which goes when `path` does.
+/// shortcut: `**/x` names no place, so `rm -r dir` passes it; walk the directory if that matters.
+fn reaches_below(pattern: &str, path: &Path, ws: &Workspace) -> bool {
+    let pattern = fold(pattern.strip_prefix("./").unwrap_or(pattern), FOLD_CASE);
+    let place: PathBuf = Path::new(&pattern)
+        .components()
+        .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '{']))
+        .collect();
+    ws.resolve(path).is_ok_and(|path| {
+        let path = fold(&ws.relative(&path).to_string_lossy(), FOLD_CASE);
+        !path.is_empty() && place != Path::new(&path) && place.starts_with(path)
+    })
+}
+
+/// Whether a shell command writes what an `edit` rule covers. No pattern covers every file.
+fn writes(pattern: Option<&str>, segments: &[Segment], base: &Path, ws: &Workspace) -> bool {
+    shell::places(segments, base)
+        .iter()
+        .any(|(segment, places)| {
+            let written = shell::written(segment);
+            written.paths.iter().any(|path| {
+                pattern.is_none_or(|pattern| {
+                    places.iter().map(|place| place.join(path)).any(|path| {
+                        covers_word(pattern, &path, ws)
+                            || (written.whole && reaches_below(pattern, &path, ws))
+                    })
+                })
+            })
+        })
 }
 
 /// Whether the rule's tool part covers this call. `read` covers every read, `edit`/`write` every write.
@@ -618,13 +716,19 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
     if let Subject::Exec(command) = subject {
         let mut segments = Vec::new();
         shell::all_segments(command, 0, &mut segments);
-        // A `read(...)` rule also covers naming the file in a command.
-        if let ("read", Some(pattern)) = (name, pattern) {
-            return segments
-                .iter()
-                .flat_map(|s| &s.words)
-                .flat_map(|w| word_paths(w))
-                .any(|p| path_matches(pattern, &base.join(p), ws, true));
+        // A `read(...)` rule also covers naming the file in a command, and `edit(...)` writing it.
+        match (name, pattern) {
+            ("read", Some(pattern)) => {
+                return shell::places(&segments, base).iter().any(|(s, places)| {
+                    let mut words = s.words.iter().flat_map(|w| word_paths(w));
+                    words.any(|word| {
+                        let mut paths = places.iter().map(|place| place.join(word));
+                        paths.any(|path| covers_word(pattern, &path, ws))
+                    })
+                });
+            }
+            ("edit" | "write", pattern) => return writes(pattern, &segments, base, ws),
+            _ => {}
         }
         return names(name, tool, subject)
             && pattern.is_none_or(|p| {
@@ -639,11 +743,7 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
     }
     let Some(pattern) = pattern else { return true };
     match subject {
-        // For a directory, also ask whether the rule covers what is inside it.
-        Subject::Read(path) | Subject::Write(path) => {
-            path_matches(pattern, path, ws, true)
-                || (path.is_dir() && path_matches(pattern, &path.join("*"), ws, true))
-        }
+        Subject::Read(path) | Subject::Write(path) => covers(pattern, path, ws),
         _ => grants(rule, tool, subject, ws),
     }
 }
@@ -663,14 +763,36 @@ fn grants(rule: &str, tool: &str, subject: &Subject, ws: &Workspace) -> bool {
     }
 }
 
-fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &Workspace) -> bool {
-    let patterns: Vec<Option<&str>> = rules
+/// The rule that denies something here, when the command does not show whether it does that.
+fn unchecked<'a>(deny: &'a [String], tool: &str, command: &str, base: &Path) -> Option<&'a String> {
+    let mut segments = Vec::new();
+    let clear = shell::all_segments(command, 0, &mut segments)
+        && !shell::places(&segments, base)
+            .iter()
+            .any(|(segment, _)| shell::written(segment).unseen);
+    deny.iter().find(|rule| {
+        let (name, _) = split_rule(rule);
+        !clear && (["read", "edit", "write"].contains(&name) || wildcard(name, tool))
+    })
+}
+
+fn exec_patterns<'a>(rules: &[&'a String], tool: &str) -> Vec<Option<&'a str>> {
+    rules
         .iter()
         .map(|r| split_rule(r))
         .filter(|(name, _)| wildcard(name, tool))
         .map(|(_, pattern)| pattern)
-        .collect();
-    let exact = |p: &str| !p.replace("\\*", "").contains('*') && wildcard(p, command.trim());
+        .collect()
+}
+
+/// A rule without `*` that is this very command: somebody has seen it.
+fn names_exactly(pattern: &str, command: &str) -> bool {
+    !pattern.replace("\\*", "").contains('*') && wildcard(pattern, command.trim())
+}
+
+fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &Workspace) -> bool {
+    let patterns = exec_patterns(rules, tool);
+    let exact = |p: &str| names_exactly(p, command);
     if patterns.iter().any(|p| p.is_none_or(exact)) {
         return true;
     }

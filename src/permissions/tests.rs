@@ -309,3 +309,168 @@ fn suggested_rules_stay_narrow_and_work() {
     p.allow_for_session(rule);
     assert_eq!(p.decide("write", &subjects, &f.ws), Decision::Allow);
 }
+
+#[test]
+fn a_restriction_matches_brackets_literally_too_but_an_allow_does_not() {
+    let f = fixture();
+    let deny = ["read(app/[id]/**)", "edit(app/[...slug]/x{1}.ts)"];
+    let p = policy(Mode::AcceptEdits, &[], &deny, &["edit(lib/[a].ts)"]);
+    let root = f.ws.root();
+    let read = |path: &str| p.decide("read", &[Subject::Read(root.join(path))], &f.ws);
+    let write = |path: &str| p.decide("edit", &[Subject::Write(root.join(path))], &f.ws);
+    assert!(denied(&read("app/[id]/page.tsx")));
+    assert!(denied(&read("app/i/page.tsx")), "still a class as well");
+    assert!(denied(&write("app/[...slug]/x{1}.ts")));
+    assert!(asks(&write("lib/[a].ts")));
+    assert_eq!(read("app/id/page.tsx"), Decision::Allow);
+
+    let p = policy(Mode::Ask, &["edit(app/[id]/**)"], &[], &[]);
+    let write = [Subject::Write(root.join("app/[id]/page.tsx"))];
+    assert!(asks(&p.decide("edit", &write, &f.ws)));
+}
+
+#[test]
+fn case_is_ignored_where_the_file_system_ignores_it() {
+    for (pattern, path) in [("Secret/**", "secret/KEY"), ("app/[ID]/*", "App/[id]/x")] {
+        assert!(glob_matches(pattern, path, true, true), "{pattern}");
+        assert!(!glob_matches(pattern, path, true, false), "{pattern}");
+    }
+}
+
+#[test]
+fn a_session_approval_never_beats_a_deny_rule() {
+    let f = fixture();
+    let deny = ["bash(curl*)", "edit(src/gen/**)", "fetch(evil.com)"];
+    let mut p = policy(Mode::Ask, &[], &deny, &[]);
+    for rule in [
+        "bash",
+        "bash(curl*)",
+        "bash(curl x)",
+        "edit",
+        "edit(src/gen/x)",
+        "fetch",
+    ] {
+        p.allow_for_session(rule.into());
+    }
+    let write = [Subject::Write(f.ws.root().join("src/gen/x"))];
+    assert!(denied(&exec(&p, &f.ws, "curl x")));
+    assert!(denied(&p.decide("edit", &write, &f.ws)));
+    let url = [Subject::Network("https://evil.com/x".into())];
+    assert!(denied(&p.decide("fetch", &url, &f.ws)));
+}
+
+#[test]
+fn an_edit_rule_also_binds_the_shell() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.root().join("src/gen")).unwrap();
+    std::os::unix::fs::symlink("gen", f.ws.root().join("src/alias")).unwrap();
+    let p = policy(
+        Mode::AcceptEdits,
+        &["bash"],
+        &["edit(src/gen/**)", "edit(*.lock)"],
+        &[],
+    );
+    for bad in [
+        "echo x > src/gen/a",
+        "echo x >> src/gen/a",
+        "echo x &> src/gen/a",
+        "echo x >| ./src/gen/a",
+        "echo x > src/../src/gen/a",
+        "echo x > src/alias/a",
+        "ls | tee -a src/gen/a",
+        "cp a src/gen/a",
+        "cp a.rs src/gen",
+        "cp -t src/gen a.rs",
+        "cp --target-directory=src/gen a.rs",
+        "mv src/gen/a b",
+        "mv a src/gen/a",
+        "rm -f src/gen/a",
+        "rm -- src/gen/a",
+        "rm -rf src",
+        "sudo rm src/gen/a",
+        "sed -i s/a/b/ src/gen/a",
+        "sed -i.bak -e s/a/b/ src/gen/a",
+        "truncate -s 0 src/gen/a",
+        "touch src/gen/a",
+        "dd if=x of=src/gen/a",
+        "find src/gen -name '*.rs' -delete",
+        "rm Cargo.lock",
+        "cp /tmp/Cargo.lock .",
+        "cd src && rm gen/a",
+        "cd src/gen; echo x > a",
+        "(cd docs); cd src && rm gen/a",
+        "bash -c 'rm src/gen/a'",
+        "echo $(rm src/gen/a)",
+        "echo \"$(cd src && rm gen/a)\"",
+        "echo `rm src/gen/a`",
+        "cat <<EOF > src/gen/a\nx\nEOF",
+    ] {
+        assert!(
+            denied(&exec(&p, &f.ws, bad)),
+            "{bad}: {:?}",
+            exec(&p, &f.ws, bad)
+        );
+    }
+    for fine in [
+        "cat src/gen/a",
+        "cp src/gen/a out/a",
+        "cp a.rs src",
+        "echo x > src/a 2>/dev/null",
+        "rm -rf target",
+        "sed s/a/b/ src/gen/a",
+        "cd docs && rm gen/a",
+        "cat <<EOF > out\nx\nEOF",
+    ] {
+        assert_eq!(exec(&p, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+    // Nothing shows what these would touch.
+    for unclear in [
+        "rm $X",
+        "rm \"$X\"",
+        "rm ${X}",
+        "rm $(ls)",
+        "rm src/g*/a",
+        "ls | xargs rm",
+        "{ rm x; }",
+        "rm 'unfinished",
+        "bash -c 'rm $X'",
+    ] {
+        let decision = exec(&p, &f.ws, unclear);
+        assert!(asks(&decision), "{unclear}: {decision:?}");
+    }
+    // Without a deny rule, or with approval of exactly this command, there is nothing to ask.
+    let open = policy(Mode::Ask, &["bash"], &["mcp__x__*"], &[]);
+    assert_eq!(exec(&open, &f.ws, "rm $X"), Decision::Allow);
+    let mut exact = policy(Mode::Ask, &[], &["edit(src/gen/**)"], &[]);
+    exact.allow_for_session("bash(rm $X)".into());
+    assert_eq!(exec(&exact, &f.ws, "rm $X"), Decision::Allow);
+
+    let whole = policy(Mode::Ask, &["bash"], &["edit"], &[]);
+    assert!(denied(&exec(&whole, &f.ws, "touch x")));
+    assert_eq!(exec(&whole, &f.ws, "ls > /dev/null"), Decision::Allow);
+    let soft = policy(Mode::Ask, &["bash"], &[], &["edit(src/gen/**)"]);
+    assert!(asks(&exec(&soft, &f.ws, "touch src/gen/a")));
+}
+
+#[test]
+fn a_read_rule_follows_cd_dots_and_symlinks_in_the_shell() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::os::unix::fs::symlink("private", root.join("public")).unwrap();
+    std::fs::create_dir_all(root.join("home/.aws")).unwrap();
+    std::fs::write(root.join("home/.aws/credentials"), "x").unwrap();
+    let p = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    for bad in [
+        "cat private/x",
+        "cat src/../private/x",
+        "cat public/x",
+        "cd private && cat x",
+        "cd src && cat ../private/x",
+        "echo $(cat private/x)",
+        "cd home/.aws && cat credentials",
+    ] {
+        assert!(denied(&exec(&p, &f.ws, bad)), "{bad}");
+    }
+    assert_eq!(exec(&p, &f.ws, "cd src && cat x"), Decision::Allow);
+}

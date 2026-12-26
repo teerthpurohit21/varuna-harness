@@ -1,5 +1,6 @@
 //! The workspace boundary. Every path a tool touches is resolved here.
 
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, Result};
@@ -76,6 +77,25 @@ impl Workspace {
     /// Path relative to the root, for display.
     pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
         path.strip_prefix(&self.root).unwrap_or(path)
+    }
+}
+
+/// An exclusive lock on a file. Excludes other processes and other handles in this one.
+pub(crate) struct FileLock(pub(crate) File);
+
+impl FileLock {
+    /// Waits until the lock is free.
+    pub(crate) fn wait(path: &Path) -> std::io::Result<Self> {
+        let file = File::create(path)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child forked just now shares the lock until it execs.
+        let _ = self.0.unlock();
     }
 }
 

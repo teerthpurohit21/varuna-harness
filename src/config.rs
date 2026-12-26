@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Role;
-use crate::redaction::{is_secret_field, redact_text};
+use crate::redaction::{MARKER, is_secret_field, redact_text};
 use crate::{Error, Result, workspace::Workspace};
 
 pub const SHARED_FILE: &str = "varuna.toml";
@@ -56,7 +56,7 @@ pub struct VerifyConfig {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     pub command: Option<String>,
@@ -64,6 +64,30 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     /// Streamable HTTP endpoint, instead of `command`.
     pub url: Option<String>,
+    /// Sent with every HTTP request. Values may use `${VAR}`; they are never shown.
+    #[serde(serialize_with = "names_only")]
+    pub headers: BTreeMap<String, String>,
+    /// How long one request may take. Default 60.
+    pub timeout_secs: Option<u64>,
+}
+
+fn names_only<S: serde::Serializer>(
+    headers: &BTreeMap<String, String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(headers.keys().map(|name| (name, MARKER)))
+}
+
+// Hand-written so that `{:?}` cannot print a header or an environment value.
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("command", &self.command)
+            .field("url", &self.url)
+            .field("env", &self.env.keys())
+            .field("headers", &self.headers.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,12 +150,36 @@ pub fn load(workspace: &Workspace, overrides: &[String], trusted: bool) -> Resul
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     load_from(
-        workspace.root(),
+        Some(workspace.root()),
         &user_config_dir(),
         &env,
         overrides,
         trusted,
     )
+}
+
+/// For commands that must work with a broken config, such as `doctor`: what `load` gives, or the
+/// user's own file alone (or the defaults) and what is wrong. A broken project file takes its deny
+/// rules with it, so never run tools with a config that came with an error.
+pub fn load_lenient(
+    workspace: &Workspace,
+    overrides: &[String],
+    trusted: bool,
+) -> (Loaded, Option<Error>) {
+    or_user_config(load(workspace, overrides, trusted), &user_config_dir())
+}
+
+fn or_user_config(loaded: Result<Loaded>, user_dir: &Path) -> (Loaded, Option<Error>) {
+    match loaded {
+        Ok(loaded) => (loaded, None),
+        Err(error) => {
+            let fallback = load_from(None, user_dir, &[], &[], false).unwrap_or_else(|_| Loaded {
+                config: Config::default(),
+                provenance: BTreeMap::new(),
+            });
+            (fallback, Some(error))
+        }
+    }
 }
 
 /// Per-user directories. `VARUNA_HOME` overrides both for tests.
@@ -162,7 +210,7 @@ const ENV_FIELDS: [&str; 6] = [
 ];
 
 fn load_from(
-    root: &Path,
+    project: Option<&Path>,
     user_dir: &Path,
     env: &[(String, String)],
     overrides: &[String],
@@ -175,11 +223,10 @@ fn load_from(
         provenance.insert(path.join("."), "default".to_owned());
     }
 
-    let files = [
-        (user_dir.join("config.toml"), false),
-        (root.join(SHARED_FILE), true),
-        (root.join(LOCAL_FILE), true),
-    ];
+    let mut files = vec![(user_dir.join("config.toml"), false)];
+    if let Some(root) = project {
+        files.extend([SHARED_FILE, LOCAL_FILE].map(|name| (root.join(name), true)));
+    }
     for (file, project) in files {
         let source = file.display().to_string();
         for (path, value) in read_layer(&file)? {
@@ -346,10 +393,31 @@ fn tighten(merged: &mut toml::Table, path: &[String], value: toml::Value) -> boo
     true
 }
 
+/// Fields where zero would mean "do nothing" or "time out at once".
+const NOT_ZERO: [&str; 5] = [
+    "max_steps",
+    "swarm_parallel",
+    "timeout_secs",
+    "context_window",
+    "max_output",
+];
+
 /// Validate one field on its own, so the error can name it without echoing its value.
 fn check(source: &str, path: &[String], value: &toml::Value) -> Result<()> {
-    let Err(error) = toml::Value::Table(nest(path, value.clone())).try_into::<Config>() else {
-        return Ok(());
+    let nested = nest(path, value.clone());
+    let zero = leaves(&nested).into_iter().find(|(path, value)| {
+        value.as_integer() == Some(0)
+            && path
+                .last()
+                .is_some_and(|name| NOT_ZERO.contains(&name.as_str()))
+    });
+    let Err(error) = toml::Value::Table(nested).try_into::<Config>() else {
+        return zero.map_or(Ok(()), |(path, _)| {
+            let dotted = redact_text(&path.join("."), &[]);
+            Err(Error::Config(format!(
+                "{source}: `{dotted}` must be at least 1. Correct or remove it"
+            )))
+        });
     };
     let dotted = redact_text(&path.join("."), &[]);
     let message = error.message();
@@ -419,7 +487,17 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             let cli: Vec<_> = cli.iter().map(|s| s.to_string()).collect();
-            load_from(self.project.path(), self.user.path(), &env, &cli, trusted)
+            load_from(
+                Some(self.project.path()),
+                self.user.path(),
+                &env,
+                &cli,
+                trusted,
+            )
+        }
+
+        fn load_lenient(&self, cli: &[&str]) -> (Loaded, Option<Error>) {
+            or_user_config(self.load(&[], cli, true), self.user.path())
         }
     }
 
@@ -547,10 +625,97 @@ mod tests {
     }
 
     #[test]
+    fn zero_is_refused_where_it_would_break_things() {
+        for (text, key) in [
+            ("max_steps = 0", "max_steps"),
+            ("swarm_parallel = 0", "swarm_parallel"),
+            ("[verify]\ntimeout_secs = 0", "verify.timeout_secs"),
+            (
+                "[providers.x]\ncontext_window = 0",
+                "providers.x.context_window",
+            ),
+            ("[providers.x]\nmax_output = 0", "providers.x.max_output"),
+            ("[mcp.x]\ntimeout_secs = 0", "mcp.x.timeout_secs"),
+        ] {
+            let error = Dirs::new("", text, "").load(&[], &[], true);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")), "{error}");
+            assert!(
+                error.contains(SHARED_FILE) && error.contains("at least 1"),
+                "{error}"
+            );
+        }
+        let dirs = Dirs::new("", "escalate_after = 0", "");
+        assert_eq!(dirs.load(&[], &[], true).unwrap().config.escalate_after, 0);
+        let error = dirs
+            .load(&[("VARUNA_MAX_STEPS", "0")], &[], true)
+            .unwrap_err();
+        assert!(error.to_string().contains("VARUNA_MAX_STEPS"), "{error}");
+        for cli in ["max_steps=0", "verify={timeout_secs=0}"] {
+            let error = dirs.load(&[], &[cli], true).unwrap_err().to_string();
+            assert!(
+                error.contains("command line") && error.contains("at least 1"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_file_still_leaves_the_rest_readable() {
+        let user = "max_steps = 7\n[permissions]\ndeny = ['a']";
+        let broken = Dirs::new(user, "max_steps = 'x'", "");
+        let (loaded, error) = broken.load_lenient(&[]);
+        assert_eq!(
+            (loaded.config.max_steps, loaded.config.permissions.deny),
+            (7, vec!["a".into()])
+        );
+        assert!(error.unwrap().to_string().contains(SHARED_FILE));
+
+        let (loaded, error) = Dirs::new("max_steps = [", "max_steps = 9", "").load_lenient(&[]);
+        assert_eq!(loaded.config, Config::default());
+        assert!(error.unwrap().to_string().contains("config.toml"));
+
+        let (loaded, error) = Dirs::new(user, "", "").load_lenient(&["nonsense"]);
+        assert_eq!(loaded.config.max_steps, 7);
+        assert!(error.is_some());
+
+        let (loaded, error) = Dirs::new(user, "max_steps = 9", "").load_lenient(&[]);
+        assert!(loaded.config.max_steps == 9 && error.is_none());
+    }
+
+    #[test]
+    fn header_values_are_never_shown() {
+        let text = "[mcp.x]\nurl = 'http://x'\n[mcp.x.headers]\nAuthorization = 'sentinel-value'";
+        let config = Dirs::new(text, "", "")
+            .load(&[], &[], false)
+            .unwrap()
+            .config;
+        assert_eq!(config.mcp["x"].headers["Authorization"], "sentinel-value");
+        for shown in [
+            toml::to_string_pretty(&config).unwrap(),
+            format!("{config:?}"),
+        ] {
+            assert!(
+                shown.contains("Authorization") && !shown.contains("sentinel"),
+                "{shown}"
+            );
+        }
+        let wrong = "[mcp.x]\nheaders = 'sentinel-value'";
+        let error = Dirs::new(wrong, "", "")
+            .load(&[], &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("mcp.x.headers") && !error.contains("sentinel"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn loading_creates_nothing() {
         let dirs = Dirs::new("", "", "");
         let absent = dirs.user.path().join("none");
-        let loaded = load_from(dirs.project.path(), &absent, &[], &[], false).unwrap();
+        let loaded = load_from(Some(dirs.project.path()), &absent, &[], &[], false).unwrap();
         assert_eq!(loaded.config, Config::default());
         assert!(!absent.exists());
         assert_eq!(std::fs::read_dir(dirs.project.path()).unwrap().count(), 0);

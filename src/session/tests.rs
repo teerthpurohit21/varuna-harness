@@ -181,7 +181,6 @@ fn damage_fails_loudly_and_leaves_the_file_and_lock_alone() {
         format!("{}\n{}\n", lines[0], lines[0]),
         good.replace(&id, "someone-else"),
         good.replace("\"schema_version\":1", "\"schema_version\":2"),
-        good.trim_end().to_owned(),
         format!("{}\nnot-json\n{{\"half", lines[0]),
         String::new(),
     ] {
@@ -193,6 +192,78 @@ fn damage_fails_loudly_and_leaves_the_file_and_lock_alone() {
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     }
     fs::write(&path, good).unwrap();
+    store.resume(&id).unwrap();
+}
+
+#[test]
+fn a_complete_last_event_only_lacks_its_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let mut session = store.create().unwrap();
+    session.append("step_started", json!({})).unwrap();
+    let (id, path) = (session.id().to_owned(), session.path().to_owned());
+    drop(session);
+    let good = fs::read_to_string(&path).unwrap();
+    for lines in [1, 2] {
+        let text: String = good.split_inclusive('\n').take(lines).collect();
+        fs::write(&path, text.trim_end()).unwrap();
+        let mut session = store.resume(&id).unwrap();
+        assert_eq!(session.events().len(), lines, "nothing was cut or added");
+        session.append("next", json!({})).unwrap();
+        drop(session);
+        assert_eq!(store.read(&id).unwrap().len(), lines + 1);
+        assert!(!dir.path().join("state/recovery").exists());
+    }
+}
+
+#[test]
+fn a_damaged_middle_line_is_named_with_a_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let mut session = store.create().unwrap();
+    for _ in 0..2 {
+        session.append("step_started", json!({})).unwrap();
+    }
+    let (id, path) = (session.id().to_owned(), session.path().to_owned());
+    drop(session);
+    let good = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = good.lines().collect();
+    lines[1] = "private-damage";
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    for error in [store.resume(&id).unwrap_err(), store.read(&id).unwrap_err()] {
+        let text = error.to_string();
+        assert!(text.contains("line 2") && text.contains("delete"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(!text.contains("private-damage"), "{text}");
+    }
+    // The advice works.
+    fs::write(&path, format!("{}\n", lines[0])).unwrap();
+    assert_eq!(store.resume(&id).unwrap().events().len(), 1);
+}
+
+#[test]
+fn unreadable_sessions_are_listed_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let (good, _) = new_session(&store);
+    let (bad, path) = new_session(&store);
+    fs::write(&path, "junk\n").unwrap();
+    for _ in 0..2 {
+        let all = store.list().unwrap();
+        let seen: Vec<_> = all.iter().map(|s| (&s.id, s.unreadable)).collect();
+        assert_eq!(seen, [(&good, false), (&bad, true)]);
+    }
+}
+
+#[test]
+fn a_forked_copy_of_the_lock_does_not_outlive_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let session = store.create().unwrap();
+    let id = session.id().to_owned();
+    // What a child holds between fork and exec.
+    let _copy = session._lock.0.try_clone().unwrap();
+    drop(session);
     store.resume(&id).unwrap();
 }
 
