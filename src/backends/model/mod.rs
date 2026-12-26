@@ -1,7 +1,6 @@
 //! Step-level model adapters.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -12,10 +11,13 @@ use crate::{Error, Result};
 
 mod anthropic;
 mod catalog;
+mod dsml;
 mod http;
 mod normalize;
 mod ollama;
 mod openai_compat;
+mod phrases;
+mod responses;
 mod sse;
 
 use catalog::{OLLAMA, PROVIDERS};
@@ -41,7 +43,6 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
             Vec::new(),
             installed,
             &root,
-            http::STALL,
         )?));
     }
     let credentials = match crate::auth::resolve(provider, settings.credential.as_deref()).await {
@@ -60,7 +61,6 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
         credentials,
         None,
         &root,
-        http::STALL,
     )?))
 }
 
@@ -100,8 +100,10 @@ struct Adapter {
     family: String,
     capabilities: Capabilities,
     endpoint: http::Endpoint,
-    /// Talking to Anthropic itself, not to a gateway that may lag behind it.
+    /// Talking to the vendor itself, not to a gateway that may lag behind it.
     direct: bool,
+    /// Uses OpenAI's Responses API instead of Chat Completions.
+    responses: bool,
 }
 
 fn adapter(
@@ -110,7 +112,6 @@ fn adapter(
     credentials: Vec<Credential>,
     installed: Option<ollama::Installed>,
     ollama_root: &str,
-    stall: Duration,
 ) -> Result<Adapter> {
     let (provider, model) = split(spec)?;
     let url = if provider == "anthropic" {
@@ -126,12 +127,19 @@ fn adapter(
     } else {
         openai_compat::url(provider, settings.base_url.as_deref(), ollama_root)
     };
-    let url = url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
+    let mut url =
+        url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
+    let direct = settings.base_url.is_none();
+    let responses = direct && provider == "openai" && responses::needed(model);
+    if responses {
+        url = url.replace("/chat/completions", "/responses");
+    }
     Ok(Adapter {
         capabilities: capabilities(provider, model, settings, installed.as_ref()),
         family: catalog::family(provider, model),
-        endpoint: http::Endpoint::new(provider, url, credentials, stall)?,
-        direct: settings.base_url.is_none(),
+        endpoint: http::Endpoint::new(provider, url, credentials)?,
+        direct,
+        responses,
         provider: provider.into(),
         model: model.into(),
     })
@@ -195,6 +203,11 @@ impl ModelBackend for Adapter {
                 .endpoint
                 .stream(&body, headers, anthropic::Decoder::default())
                 .await;
+        }
+        if self.responses {
+            let body = responses::body(&self.model, &request, max_tokens);
+            let decoder = responses::Decoder::default();
+            return self.endpoint.stream(&body, &[], decoder).await;
         }
         let body = openai_compat::body(&self.provider, &self.model, &request, max_tokens);
         let decoder = openai_compat::Decoder::new(&self.provider, &self.model, &request);

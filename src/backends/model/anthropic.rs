@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use super::http::Fault;
 use super::normalize;
 use crate::protocol::{
     BackendEvent, Message, Native, Outcome, Request, StopReason, ToolCall, Usage,
@@ -146,13 +147,21 @@ fn messages(history: &[Message]) -> Vec<Value> {
     wire
 }
 
+fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
 /// The stored blocks, if they are ours and still hold exactly these calls: every `tool_use` sent
-/// needs its result.
+/// needs its result. Thinking that led to nothing is not worth a turn of its own.
 fn replay(native: &Native, calls: &[ToolCall]) -> Option<Vec<Value>> {
     let blocks = native
         .value
         .as_array()
-        .filter(|_| native.provider == PROVIDER)?;
+        .filter(|_| native.provider == PROVIDER)
+        .filter(|blocks| !blocks.iter().all(is_thinking))?;
     let ids = blocks
         .iter()
         .filter(|block| block["type"] == "tool_use")
@@ -172,7 +181,6 @@ struct Block {
     value: Value,
     /// `tool_use` input, still arriving as JSON text.
     input: String,
-    closed: bool,
 }
 
 impl Block {
@@ -183,27 +191,27 @@ impl Block {
         }
     }
 
-    fn close(&mut self, cut_off: bool, out: &mut Vec<BackendEvent>) {
-        if self.closed || self.value["type"] != "tool_use" {
-            return;
-        }
-        self.closed = true;
+    fn is_call(&self) -> bool {
+        self.value["type"] == "tool_use"
+    }
+
+    fn call(&mut self, cut_off: bool) -> ToolCall {
         let sent_whole = self.value["input"]
             .as_object()
             .is_some_and(|input| !input.is_empty());
-        if cut_off && self.input.trim().is_empty() {
-            // "No arguments yet" must not pass for "no arguments".
+        if cut_off {
+            // Shows the engine that a call was cut off, in a form that cannot run.
             self.value["input"] = normalize::malformed(&self.input);
         } else if !sent_whole || !self.input.is_empty() {
             self.value["input"] = normalize::arguments(&self.input);
         }
         let id = normalize::call_id(self.value["id"].as_str().unwrap_or_default());
         self.value["id"] = json!(id);
-        out.push(BackendEvent::ToolCall(ToolCall {
+        ToolCall {
             id,
             name: self.value["name"].as_str().unwrap_or_default().into(),
             arguments: self.value["input"].clone(),
-        }));
+        }
     }
 
     fn replayable(&self) -> bool {
@@ -240,20 +248,21 @@ impl Decoder {
     }
 
     fn end(&mut self, out: &mut Vec<BackendEvent>) {
-        for block in self.blocks.values_mut() {
-            block.close(true, out);
+        // Not before the stop reason is known: an answer that was refused calls nothing.
+        let stop = self.stop.unwrap_or(StopReason::EndTurn);
+        if stop == StopReason::Refused {
+            self.blocks.retain(|_, block| !block.is_call());
+        }
+        for block in self.blocks.values_mut().filter(|block| block.is_call()) {
+            out.push(BackendEvent::ToolCall(
+                block.call(stop == StopReason::MaxTokens),
+            ));
         }
         let blocks: Vec<Value> = std::mem::take(&mut self.blocks)
             .into_values()
             .filter(Block::replayable)
             .map(|block| block.value)
             .collect();
-        let is_thinking = |block: &Value| {
-            matches!(
-                block["type"].as_str(),
-                Some("thinking" | "redacted_thinking")
-            )
-        };
         if blocks.iter().any(is_thinking) {
             out.push(BackendEvent::Native(Native {
                 provider: PROVIDER.into(),
@@ -261,12 +270,12 @@ impl Decoder {
             }));
         }
         out.push(BackendEvent::Usage(self.usage));
-        out.push(BackendEvent::Stop(self.stop.unwrap_or(StopReason::EndTurn)));
+        out.push(BackendEvent::Stop(stop));
     }
 }
 
 impl super::http::Decoder for Decoder {
-    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, String> {
+    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, Fault> {
         let index = event["index"].as_u64().unwrap_or_default();
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
@@ -280,7 +289,6 @@ impl super::http::Decoder for Decoder {
                     Block {
                         value,
                         input: String::new(),
-                        closed: false,
                     },
                 );
             }
@@ -302,14 +310,9 @@ impl super::http::Decoder for Decoder {
                             out.push(BackendEvent::Thinking(text("thinking").into()));
                         }
                     }
-                    "signature_delta" => block.value["signature"] = json!(text("signature")),
+                    "signature_delta" => block.append("signature", text("signature")),
                     "input_json_delta" => block.input.push_str(text("partial_json")),
                     _ => {}
-                }
-            }
-            "content_block_stop" => {
-                if let Some(block) = self.blocks.get_mut(&index) {
-                    block.close(false, out);
                 }
             }
             "message_delta" => {
@@ -335,8 +338,8 @@ impl super::http::Decoder for Decoder {
     }
 
     /// Only `message_stop` completes an answer.
-    fn finish(&mut self, _done: bool, _out: &mut Vec<BackendEvent>) -> bool {
-        false
+    fn finish(&mut self, _done: bool, _out: &mut Vec<BackendEvent>) -> Result<bool, Fault> {
+        Ok(false)
     }
 }
 
@@ -543,6 +546,70 @@ mod tests {
                     .any(|event| matches!(event, BackendEvent::Native(_)))
             );
         }
+    }
+
+    #[test]
+    fn no_call_survives_an_answer_that_was_cut_off_or_refused() {
+        for (reason, want) in [
+            ("max_tokens", StopReason::MaxTokens),
+            ("refusal", StopReason::Refused),
+        ] {
+            let mut events = vec![
+                start(
+                    0,
+                    json!({"type": "tool_use", "id": "t", "name": "write", "input": {}}),
+                ),
+                delta(
+                    0,
+                    json!({"type": "input_json_delta", "partial_json": "{\"path\": \"a\"}"}),
+                ),
+                stop(0),
+            ];
+            events.extend(end(reason));
+            let events = decode(Decoder::default(), &events);
+            assert_eq!(events.last(), Some(&BackendEvent::Stop(want)));
+            for event in &events {
+                if let BackendEvent::ToolCall(call) = event {
+                    assert!(
+                        call.arguments["_malformed"].is_string(),
+                        "{reason}: {call:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_signature_may_arrive_in_pieces() {
+        let mut events = vec![
+            start(
+                0,
+                json!({"type": "thinking", "thinking": "hm", "signature": ""}),
+            ),
+            delta(0, json!({"type": "signature_delta", "signature": "c2"})),
+            delta(0, json!({"type": "signature_delta", "signature": "ln"})),
+            stop(0),
+            start(1, json!({"type": "text", "text": "Done."})),
+            stop(1),
+        ];
+        events.extend(end("end_turn"));
+        let message = assistant(decode(Decoder::default(), &events));
+        let wire = messages(std::slice::from_ref(&message));
+        assert_eq!(wire[0]["content"][0]["signature"], "c2ln");
+    }
+
+    #[test]
+    fn thinking_alone_is_not_replayed() {
+        let thought = json!([{"type": "thinking", "thinking": "hm", "signature": "c2ln"}]);
+        let message = Message::Assistant {
+            text: String::new(),
+            calls: Vec::new(),
+            native: Some(Native {
+                provider: "anthropic".into(),
+                value: thought,
+            }),
+        };
+        assert!(messages(&[message]).is_empty());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
@@ -91,6 +92,25 @@ pub(super) fn wire_name(name: &str) -> String {
                 '_'
             }
         })
+        .collect()
+}
+
+/// A call id that fits: exactly 9 letters and digits for Mistral, at most 40 characters elsewhere.
+pub(super) fn wire_id(id: &str, mistral: bool) -> String {
+    let wire = wire_name(id);
+    let (most, fits) = if mistral {
+        let plain = wire.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        (9, plain && wire.len() == 9)
+    } else {
+        (40, wire.len() <= 40)
+    };
+    if fits {
+        return wire;
+    }
+    // A hash, because two long ids may differ only at the end.
+    format!("{:x}", Sha256::digest(id))
+        .chars()
+        .take(most)
         .collect()
 }
 
