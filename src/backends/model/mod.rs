@@ -1,20 +1,206 @@
 //! Step-level model adapters.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::Result;
-use crate::config::Config;
-use crate::protocol::{ModelBackend, Usage};
+use async_trait::async_trait;
 
-pub async fn build(_spec: &str, _config: &Config) -> Result<Arc<dyn ModelBackend>> {
-    todo!("group C")
+use crate::auth::{Credential, CredentialSummary};
+use crate::config::{Config, ProviderConfig};
+use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
+use crate::{Error, Result};
+
+mod anthropic;
+mod catalog;
+mod http;
+mod normalize;
+mod ollama;
+mod openai_compat;
+mod sse;
+
+use catalog::{OLLAMA, PROVIDERS};
+
+pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>> {
+    let (provider, model) = split(spec)?;
+    let settings = config.providers.get(provider).cloned().unwrap_or_default();
+    let built_in = provider == OLLAMA || PROVIDERS.iter().any(|(id, ..)| *id == provider);
+    if !built_in && settings.base_url.is_none() {
+        let known: Vec<&str> = PROVIDERS.iter().map(|(id, ..)| *id).collect();
+        return Err(Error::Config(format!(
+            "unknown provider '{provider}'. Use {} or {OLLAMA}, or set `base_url` under \
+             [providers.{provider}] in varuna.toml",
+            known.join(", ")
+        )));
+    }
+    let root = ollama::root(config);
+    if provider == OLLAMA {
+        let installed = ollama::describe(&root, model).await;
+        return Ok(Arc::new(adapter(
+            spec,
+            &settings,
+            Vec::new(),
+            installed,
+            &root,
+            http::STALL,
+        )?));
+    }
+    let credentials = match crate::auth::resolve(provider, settings.credential.as_deref()).await {
+        Ok(found) => found,
+        // A self-hosted server often needs no key. If this one does, it will say so.
+        Err(Error::Credential(_))
+            if settings.base_url.is_some() && settings.credential.is_none() =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Arc::new(adapter(
+        spec,
+        &settings,
+        credentials,
+        None,
+        &root,
+        http::STALL,
+    )?))
 }
 
 /// `provider/model` specs that can run right now, best default first. Never fails; empty when none.
-pub async fn usable(_config: &Config) -> Vec<String> {
-    todo!("group C")
+pub async fn usable(config: &Config) -> Vec<String> {
+    let saved = crate::auth::list().unwrap_or_default();
+    rank(&saved, ollama::with_tools(&ollama::root(config)).await)
 }
 
-pub fn price_usd(_provider: &str, _model: &str, _usage: &Usage) -> Option<String> {
-    todo!("group C")
+fn rank(saved: &[CredentialSummary], local: Vec<String>) -> Vec<String> {
+    PROVIDERS
+        .iter()
+        .filter(|(id, ..)| saved.iter().any(|credential| credential.provider == *id))
+        .map(|(id, _, model)| format!("{id}/{model}"))
+        .chain(local.into_iter().map(|model| format!("{OLLAMA}/{model}")))
+        .collect()
 }
+
+pub fn price_usd(provider: &str, model: &str, usage: &Usage) -> Option<String> {
+    catalog::price_at(provider, model, usage, chrono::Utc::now())
+}
+
+/// At the first slash only: OpenRouter's model names contain one.
+fn split(spec: &str) -> Result<(&str, &str)> {
+    spec.split_once('/').filter(|(provider, model)| !provider.is_empty() && !model.is_empty()).ok_or_else(
+        || {
+            Error::Config(format!(
+                "model '{spec}' must be written provider/model, for example anthropic/claude-opus-5-6"
+            ))
+        },
+    )
+}
+
+struct Adapter {
+    provider: String,
+    model: String,
+    family: String,
+    capabilities: Capabilities,
+    endpoint: http::Endpoint,
+    /// Talking to Anthropic itself, not to a gateway that may lag behind it.
+    direct: bool,
+}
+
+fn adapter(
+    spec: &str,
+    settings: &ProviderConfig,
+    credentials: Vec<Credential>,
+    installed: Option<ollama::Installed>,
+    ollama_root: &str,
+    stall: Duration,
+) -> Result<Adapter> {
+    let (provider, model) = split(spec)?;
+    let url = if provider == "anthropic" {
+        let base = settings
+            .base_url
+            .as_deref()
+            .unwrap_or(PROVIDERS[0].1)
+            .trim_end_matches('/');
+        Some(format!(
+            "{}/v1/messages",
+            base.strip_suffix("/v1").unwrap_or(base)
+        ))
+    } else {
+        openai_compat::url(provider, settings.base_url.as_deref(), ollama_root)
+    };
+    let url = url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
+    Ok(Adapter {
+        capabilities: capabilities(provider, model, settings, installed.as_ref()),
+        family: catalog::family(provider, model),
+        endpoint: http::Endpoint::new(provider, url, credentials, stall)?,
+        direct: settings.base_url.is_none(),
+        provider: provider.into(),
+        model: model.into(),
+    })
+}
+
+fn capabilities(
+    provider: &str,
+    model: &str,
+    settings: &ProviderConfig,
+    installed: Option<&ollama::Installed>,
+) -> Capabilities {
+    let local = catalog::on_this_machine(provider, model);
+    let remote = PROVIDERS.iter().any(|(id, ..)| *id == provider);
+    let (window, output, vision) = match (catalog::find(provider, model), installed) {
+        (Some(known), _) => (known.context_window, known.max_output, known.vision),
+        (None, Some(found)) => (found.context_window, found.context_window / 4, found.vision),
+        // Low enough for any model still served; `[providers.<id>]` raises it.
+        (None, None) if remote => (128_000, 32_000, false),
+        (None, None) => (32_768, 8192, false),
+    };
+    let context_window = settings.context_window.unwrap_or(window);
+    Capabilities {
+        context_window,
+        max_output: settings.max_output.unwrap_or(output).min(context_window),
+        parallel_calls: true,
+        prompt_cache: remote,
+        vision,
+        local,
+    }
+}
+
+#[async_trait]
+impl ModelBackend for Adapter {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn family(&self) -> &str {
+        &self.family
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    async fn stream(&self, request: Request) -> Result<EventStream> {
+        let most = self.capabilities.max_output;
+        let max_tokens = if request.max_tokens == 0 {
+            most
+        } else {
+            request.max_tokens.min(most)
+        };
+        if self.provider == "anthropic" {
+            let body = anthropic::body(&self.model, &request, max_tokens, self.direct);
+            let headers = anthropic::headers(self.direct);
+            return self
+                .endpoint
+                .stream(&body, headers, anthropic::Decoder::default())
+                .await;
+        }
+        let body = openai_compat::body(&self.provider, &self.model, &request, max_tokens);
+        let decoder = openai_compat::Decoder::new(&self.provider, &self.model, &request);
+        self.endpoint.stream(&body, &[], decoder).await
+    }
+}
+
+#[cfg(test)]
+mod tests;
