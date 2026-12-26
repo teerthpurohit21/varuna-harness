@@ -109,6 +109,7 @@ impl Tool for Bash {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GIT_PAGER", "cat")
+            .env("TERM", "dumb")
             .kill_on_drop(true);
         for (_, key) in crate::auth::ENV_KEYS {
             process.env_remove(key);

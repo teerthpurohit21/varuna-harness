@@ -107,6 +107,8 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
             command.env_remove(&name);
         }
     }
+    // No colour codes: a model and a report read this output.
+    command.env("TERM", "dumb").env("NO_COLOR", "1");
     let start = Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -265,12 +267,12 @@ mod tests {
     #[tokio::test]
     async fn a_check_has_its_own_session_and_leaves_no_strays() {
         let dir = tempfile::tempdir().unwrap();
-        let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid; setsid sleep 30 & echo $!; wait";
+        let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid $TERM; setsid sleep 30 & echo $!; wait";
         let limit = Duration::from_millis(500);
         let evidence = run(&job(dir.path(), script), limit, &CancellationToken::new()).await;
         assert_eq!(evidence.status, Status::TimedOut);
         let words: Vec<_> = evidence.output.split_whitespace().skip(4).collect();
-        let [pid, session, stray] = words[..] else {
+        let [pid, session, "dumb", stray] = words[..] else {
             panic!("{}", evidence.output)
         };
         assert_eq!(pid, session);
