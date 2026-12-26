@@ -21,6 +21,30 @@ the tables and task files. Linear reports no explicit `blockedBy`/`blocks`
 relations, so the cross-owner sequence below is a build-plan integration view,
 not invented Linear dependency metadata.
 
+## Status after the Rust rewrite (2026-12-26)
+
+Local status only. Linear itself was not changed. Each ticket file says what was
+built and what is missing.
+
+| Ticket | Status |
+| --- | --- |
+| VAR-5 | Done |
+| VAR-6 | Done |
+| VAR-7 | Done, live API check open |
+| VAR-8 | Done |
+| VAR-9 | Done |
+| VAR-10 | Done |
+| VAR-11 | Partly done |
+| VAR-12 | Done, without language servers |
+| VAR-13 | Done, scope confirmation open |
+| VAR-14 | Done |
+| VAR-15 | Done |
+| VAR-16 | Done, live check open |
+| VAR-17 | Done |
+| VAR-18 | Done, live forge check open |
+| VAR-19 | Done |
+| VAR-20 | Partly done |
+
 ## Working agreement
 
 Each task is built on its own branch and against fakes, fixtures, or a frozen

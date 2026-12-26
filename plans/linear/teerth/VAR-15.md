@@ -2,9 +2,15 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-15](https://linear.app/varuna/issue/VAR-15/w6-teerth-toolcall-normalizer-routing-recovery-and-context-control)
-- Status: Backlog · Milestone: Normalizer & context economics · Estimate: 8 points
+- Status: Done (local, 2026-12-26) · Milestone: Normalizer & context economics · Estimate: 8 points
 - Branch: `teerth2108/var-15-w6-teerth-toolcall-normalizer-routing-recovery-and-context`
 - HTML source: §§04, 07, 09, 13, 17
+
+## Rust result (2026-12-26)
+
+Rust: `src/backends/model/normalize.rs`, `src/engine/{router,model,context}.rs`.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

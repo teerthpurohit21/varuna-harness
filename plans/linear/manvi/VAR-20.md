@@ -2,9 +2,17 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-20](https://linear.app/varuna/issue/VAR-20/w8-manvi-distribution-sdk-acp-ci-wrapper-and-evaluation-runner)
-- Status: Backlog · Milestone: Distribution · Estimate: 5 points
+- Status: Partly done (local, 2026-12-26) · Milestone: Distribution · Estimate: 5 points
 - Branch: `teerth2108/var-20-w8-manvi-distribution-sdk-acp-ci-wrapper-and-evaluation`
 - HTML source: §§18, 20, 22–23
+
+## Rust result (2026-12-26)
+
+Rust: `src/eval.rs`, `src/acp.rs`, `cargo install --path .`, CI in `.github/workflows/ci.yml`.
+
+Not done or changed: No Python SDK (use `--output-format json`, `varuna mcp serve` or the Rust library), no prebuilt downloads, and no real editor has been tried.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-19](https://linear.app/varuna/issue/VAR-19/w8-teerth-mcp-trust-boundary-subagents-cross-review-and-escalation)
-- Status: Backlog · Milestone: Subagents, cross-review, escalation · Estimate: 8 points
+- Status: Done (local, 2026-12-26) · Milestone: Subagents, cross-review, escalation · Estimate: 8 points
 - Branch: `teerth2108/var-19-w8-teerth-mcp-trust-boundary-subagents-cross-review-and`
 - HTML source: §§08, 14, 16–17, 23
+
+## Rust result (2026-12-26)
+
+Rust: `src/mcp/`, `src/extend/`, `src/swarm/`, `src/engine/review.rs`, `src/agents/shani.rs`.
+
+Not done or changed: Shani is a set of pattern checks on the changed lines, not a full security audit.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-5](https://linear.app/varuna/issue/VAR-5/w1-teerth-durable-session-configuration-and-ledger-foundations)
-- Status: Backlog · Milestone: Foundations · Estimate: 8 points
+- Status: Done (local, 2026-12-26) · Milestone: Foundations · Estimate: 8 points
 - Branch: `teerth2108/var-5-w1-teerth-durable-session-configuration-and-ledger`
 - HTML source: §§09, 12, 22–23
+
+## Rust result (2026-12-26)
+
+Rust: `src/session/`, `src/config.rs`, `src/redaction.rs`.
+
+Not done or changed: The SQLite index was not carried over: JSONL is the only store and is fast enough to search directly. No live OpenAI or Anthropic call has been made (no keys on the machine).
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

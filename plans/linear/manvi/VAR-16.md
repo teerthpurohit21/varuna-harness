@@ -2,9 +2,17 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-16](https://linear.app/varuna/issue/VAR-16/w6-manvi-deepseek-and-local-ollama-model-adapters)
-- Status: Backlog · Milestone: Normalizer & context economics · Estimate: 5 points
+- Status: Done, live check open (local, 2026-12-26) · Milestone: Normalizer & context economics · Estimate: 5 points
 - Branch: `teerth2108/var-16-w6-manvi-deepseek-and-local-ollama-model-adapters`
 - HTML source: §§07, 09, 13
+
+## Rust result (2026-12-26)
+
+Rust: `src/backends/model/{openai_compat,ollama}.rs`.
+
+Not done or changed: Tested against fake servers only: there is no DeepSeek key and Ollama is not installed on the machine.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

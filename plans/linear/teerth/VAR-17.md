@@ -2,9 +2,15 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-17](https://linear.app/varuna/issue/VAR-17/w7-teerth-agent-backend-delegation-and-lifecycle-ownership)
-- Status: Backlog · Milestone: Remaining providers & agent backends · Estimate: 8 points
+- Status: Done (local, 2026-12-26) · Milestone: Remaining providers & agent backends · Estimate: 8 points
 - Branch: `teerth2108/var-17-w7-teerth-agent-backend-delegation-and-lifecycle-ownership`
 - HTML source: §§08–09, 13–14
+
+## Rust result (2026-12-26)
+
+Rust: `src/backends/agent/`. Claude, Codex and Antigravity each ran a real task. `varuna trace` reads a delegate's log by id.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

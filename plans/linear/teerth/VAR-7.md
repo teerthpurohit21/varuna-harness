@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-7](https://linear.app/varuna/issue/VAR-7/w2-teerth-step-centric-agent-loop-and-streaming-backend-contract)
-- Status: Backlog · Milestone: Loop, tools, permissions · Estimate: 8 points
+- Status: Done, live API check open (local, 2026-12-26) · Milestone: Loop, tools, permissions · Estimate: 8 points
 - Branch: `teerth2108/var-7-w2-teerth-step-centric-agent-loop-and-streaming-backend`
 - HTML source: §§03–04, 07, 09, 18
+
+## Rust result (2026-12-26)
+
+Rust: `src/engine/`. The loop is tested with a scripted model; real tasks ran through the claude, codex and agy command-line tools.
+
+Not done or changed: No live call through a provider API key yet. Without any credential or agent, Varuna refuses to start instead of offering read-only planning.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

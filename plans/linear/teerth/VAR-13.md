@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-13](https://linear.app/varuna/issue/VAR-13/w5-teerth-persistent-repository-intelligence-and-scoped-repo-map)
-- Status: Backlog · Milestone: Verification & repo intelligence · Estimate: 8 points
+- Status: Done, scope confirmation open (local, 2026-12-26) · Milestone: Verification & repo intelligence · Estimate: 8 points
 - Branch: `teerth2108/var-13-w5-teerth-persistent-repository-intelligence-and-scoped-repo`
 - HTML source: §§07, 10–11, 23
+
+## Rust result (2026-12-26)
+
+Rust: `src/graph/`, `varuna graph` (also `repo-map`). Index kept per workspace and refreshed by content hash.
+
+Not done or changed: The task's scope is inferred, but the user is not asked to confirm it.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

@@ -2,9 +2,15 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-8](https://linear.app/varuna/issue/VAR-8/w2-manvi-read-only-tool-surface-v1)
-- Status: Backlog · Milestone: Loop, tools, permissions · Estimate: 5 points
+- Status: Done (local, 2026-12-26) · Milestone: Loop, tools, permissions · Estimate: 5 points
 - Branch: `teerth2108/var-8-w2-manvi-read-only-tool-surface-v1`
 - HTML source: §§04–05, 11, 14
+
+## Rust result (2026-12-26)
+
+Rust: `src/tools/{read,search,fetch,todo,ask}.rs`.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

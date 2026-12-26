@@ -1342,3 +1342,64 @@ shapes; the handoff records the explicit UI projection integration action.
 The user will merge the PR and then inform Codex; do not update Linear or
 represent the issue as closed before that confirmation. Active unknown secret
 values must be registered at the durable redaction boundary.
+
+## 2026-10-01 - VAR-5 draft PR published without changing Linear
+
+**Did:** Published draft PR #2, https://github.com/TeerthPurohit/varuna/pull/2,
+from feature/var-5-durable-foundations-pr at commit 9912529. The implementation
+is isolated in .worktrees/var5-pr and based on main 7d11c47, preserving Manvi's
+merged VAR-6 code and unchanged tests. The original workspace's source and
+unrelated research edits were preserved. The PR includes scoped VAR-5 source,
+regressions, owner handoff, approved implementation plan and append-only history.
+
+**Evidence:** Final integrated pytest: 163 passed; Ruff lint/format (86 files),
+syntax compilation and diff checks passed. Independent Yama and Shani reviews
+retested the session and secret-handling fixes; Shani's final 16-case gate
+passed. Updated Graphify in the PR worktree. No live provider calls were run.
+
+**Gotchas:** The user explicitly chose a draft with live OpenAI/Anthropic smoke
+checks pending because keys are unavailable. An OpenRouter key cannot replace
+the direct Anthropic check. Read plans/linear/teerth/VAR-5-handoff.md in the PR
+worktree for remaining live/presentation integration and real-keyring limits.
+The user will merge to main and tell Codex afterward: leave Linear unchanged
+until that confirmation. Future edits must target/rebase the PR worktree rather
+than recommitting the stale, mixed original workspace. GitHub CLI's active
+account is TeerthPurohit, matching the repository owner.
+
+## 2026-10-01 - Confirm VAR-5 merge and update Linear evidence
+
+**Did:** Verified PR #2 merged to main at 124b39718fd08e46d26a3ea7f4032e4e0d29687a
+on 2026-10-01 after the user's confirmation. Linear's GitHub integration had
+already moved VAR-5 to Done. Added an authorized evidence comment with the PR,
+merge commit, 163 passing tests, lint/format/syntax gates, preserved VAR-6
+contracts, owner handoff and explicit pending live/real-keyring limitations.
+
+**Gotchas:** Done is Linear's implementation/merge state; OpenAI and Anthropic
+live API-key smoke checks still have not run. Do not infer or report live
+authentication success from fake-transport tests or merged status. The original
+workspace branch was concurrently committed at f775752; it remains distinct
+from the tested integrated PR head 9912529. Do not merge that stale original
+branch over the accepted integrated implementation. Use current main for future
+source work and obtain the applicable approved plan first.
+
+## 2026-12-26 - Varuna rewritten in Rust; all tickets built or marked partly done
+
+**Did:** Replaced the Python package with one Rust crate (`src/`), built by
+parallel agents in separate worktrees and merged here. The status of each ticket
+is in `plans/linear/README.md`. Went through the bug reports of deepseek-harness,
+pi-harness, opencode and open-code-review and fixed the failure types Varuna
+shared with them. Merged the owner's installed frontend, backend and review
+skills into three built-in ones under `assets/skills/`.
+
+**Gotchas:**
+- pi-harness is AGPL: ideas only, never copy its code or text.
+- A model reply is done only with a normal stop and real content. Refused,
+  empty, filtered and cut-off replies are separate outcomes (`engine::Stop`).
+- Closing a lock file does not release the lock while a child that was being
+  started still holds a copy. Unlock explicitly.
+- The `-m` flag is `--model` on every command, so `commit` has only `--message`.
+- Provider prices are known for some models only; an unknown price is shown as
+  unknown, never as zero, and does not count towards `max_turn_usd`.
+- Nothing has been tried against a live provider API: there are no keys on the
+  machine. Agents (claude, codex, agy) were tried live.
+- `graphify` is not installed on this machine, so its graph was not updated.

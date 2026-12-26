@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-9](https://linear.app/varuna/issue/VAR-9/w4-teerth-permission-gate-phase-gate-checkpoints-and-undo)
-- Status: Backlog · Milestone: Loop, tools, permissions · Estimate: 8 points
+- Status: Done (local, 2026-12-26) · Milestone: Loop, tools, permissions · Estimate: 8 points
 - Branch: `teerth2108/var-9-w4-teerth-permission-gate-phase-gate-checkpoints-and-undo`
 - HTML source: §§12, 14, 18
+
+## Rust result (2026-12-26)
+
+Rust: `src/permissions/`, `src/engine/undo.rs`. Undo is per turn, works after a restart and refuses to overwrite later edits.
+
+Not done or changed: Permissions are a guard against mistakes, not a sandbox.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

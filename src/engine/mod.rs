@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
@@ -35,6 +36,7 @@ use router::{Router, Target};
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;
 const REPO_MAP_TOKENS: usize = 1_200;
+const MAX_LESSONS: usize = 5;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 
@@ -107,12 +109,18 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    /// Failed test runs with no pass since, across turns.
+    failed_tests: Vec<Evidence>,
     /// Tokens every request carries besides the messages: instructions and tool schemas.
     overhead: usize,
     /// Real size of the last request: how many messages it had, and its tokens.
     measured: Option<(usize, usize)>,
     /// The model last written to the log, so a resumed session keeps using it.
     logged_model: String,
+}
+
+fn lesson_store(workspace: &Workspace) -> PathBuf {
+    workspace.state_dir().join("lessons.jsonl")
 }
 
 /// The model a session was using when it was last open.
@@ -161,7 +169,8 @@ impl Engine {
         let plan_pending = config.require_plan && !plan::approved(&workspace);
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
-        let prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
         let schemas: usize = registry.specs().iter().map(|s| s.description.len() + s.input_schema.to_string().len()).sum();
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
@@ -175,6 +184,7 @@ impl Engine {
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            failed_tests: Vec::new(),
             measured: None,
             logged_model: String::new(),
             workspace,
@@ -312,7 +322,35 @@ impl Engine {
                 checkpoint::create(&self.workspace, "checks passed", "passed").await?;
             }
         }
+        if checks == Status::Passed {
+            self.learn(&changed);
+        }
         Ok(TurnOutcome { stop, text, changed, checks })
+    }
+
+    /// Tests that failed at least twice and now pass become a lesson for later sessions.
+    fn learn(&mut self, changed: &[PathBuf]) {
+        let passed: Vec<Evidence> = self.session.events().iter().rev().find(|e| e.kind == "verification").map_or_else(Vec::new, |e| {
+            serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
+        });
+        for pass in passed.into_iter().filter(|e| e.rung == Rung::Test && e.status == Status::Passed) {
+            let (runs, rest) = std::mem::take(&mut self.failed_tests).into_iter().partition(|e| e.command == pass.command);
+            self.failed_tests = rest;
+            let runs: Vec<Evidence> = runs;
+            let Some(last) = runs.last() else { continue };
+            let finding = yama::Finding {
+                command: pass.command.clone(),
+                rung: Rung::Test,
+                summary: prompt::cut(last.output.lines().find(|l| !l.trim().is_empty()).unwrap_or("the tests failed"), 200),
+                scope: changed.iter().map(|p| self.workspace.relative(p).to_path_buf()).collect(),
+                runs,
+                fixed: Some(pass),
+            };
+            // Losing a lesson is not worth failing a finished turn.
+            if let Err(error) = yama::promote(&lesson_store(&self.workspace), &finding) {
+                self.live.notice(format!("Could not save what this turn taught: {error}"));
+            }
+        }
     }
 
     async fn turn_diff(&self) -> String {
@@ -347,6 +385,7 @@ impl Engine {
         for item in evidence {
             self.live.send(LiveEvent::Verify { evidence: item.clone() });
         }
+        self.failed_tests.extend(evidence.iter().filter(|e| e.rung == Rung::Test && e.status == Status::Failed).cloned());
         self.session.append("verification", json!({"call_id": call, "note": note, "evidence": evidence}))?;
         Ok(())
     }

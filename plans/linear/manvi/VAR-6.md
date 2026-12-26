@@ -2,9 +2,17 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-6](https://linear.app/varuna/issue/VAR-6/w1-manvi-cli-application-shell-and-deterministic-output-renderers)
-- Status: Backlog · Milestone: Foundations · Estimate: 5 points
+- Status: Done (local, 2026-12-26) · Milestone: Foundations · Estimate: 5 points
 - Branch: `teerth2108/var-6-w1-manvi-cli-application-shell-and-deterministic-output`
 - HTML source: §§04, 18, 20, 22
+
+## Rust result (2026-12-26)
+
+Rust: `src/cli/`. `varuna --version`, `init`, `config`, `--output-format json`.
+
+Not done or changed: The separate `events render` command for fixture files is gone; `varuna sessions <id>` shows a real session.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

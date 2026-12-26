@@ -2,9 +2,17 @@
 
 - Owner: Teerth Purohit
 - Linear: [VAR-11](https://linear.app/varuna/issue/VAR-11/w3-teerth-multi-credential-oauth-account-connection)
-- Status: Backlog · Milestone: Account connection · Estimate: 8 points
+- Status: Partly done (local, 2026-12-26) · Milestone: Account connection · Estimate: 8 points
 - Branch: `teerth2108/var-11-w3-teerth-multi-credential-oauth-account-connection`
 - HTML source: §09 and credential decisions
+
+## Rust result (2026-12-26)
+
+Rust: `src/auth/`. Several credentials per provider, keyring storage, fallback to another credential, typed reconnect error, OpenRouter browser login.
+
+Not done or changed: No Claude, ChatGPT or Google subscription login: their terms do not allow it for third-party tools. Those subscriptions work through their own command-line tools (VAR-17).
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

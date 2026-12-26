@@ -2,9 +2,15 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-10](https://linear.app/varuna/issue/VAR-10/w3-manvi-mutation-tools-anchored-edit-write-bash-and-diff-evidence)
-- Status: Backlog · Milestone: Loop, tools, permissions · Estimate: 5 points
+- Status: Done (local, 2026-12-26) · Milestone: Loop, tools, permissions · Estimate: 5 points
 - Branch: `teerth2108/var-10-w3-manvi-mutation-tools-anchored-edit-write-bash-and-diff`
 - HTML source: §§05, 13–15, 17
+
+## Rust result (2026-12-26)
+
+Rust: `src/tools/{edit,bash}.rs`.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

@@ -2,9 +2,17 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-12](https://linear.app/varuna/issue/VAR-12/w4-manvi-verification-ladder-and-evidence-reports)
-- Status: Backlog · Milestone: Verification & repo intelligence · Estimate: 5 points
+- Status: Done, without language servers (local, 2026-12-26) · Milestone: Verification & repo intelligence · Estimate: 5 points
 - Branch: `teerth2108/var-12-w4-manvi-verification-ladder-and-evidence-reports`
 - HTML source: §§13, 17, 23
+
+## Rust result (2026-12-26)
+
+Rust: `src/verify/`. Syntax, format, lint, diagnostics and tests, with timeout, signal and exit kept apart.
+
+Not done or changed: Diagnostics come from command-line checkers such as `cargo check` and `tsc`, not from a running language server.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

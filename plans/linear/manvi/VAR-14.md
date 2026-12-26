@@ -2,9 +2,17 @@
 
 - Owner: Manvi Soni
 - Linear: [VAR-14](https://linear.app/varuna/issue/VAR-14/w5-manvi-yama-quality-planning-regression-promotion-and-test-impact)
-- Status: Backlog · Milestone: Verification & repo intelligence · Estimate: 5 points
+- Status: Done (local, 2026-12-26) · Milestone: Verification & repo intelligence · Estimate: 5 points
 - Branch: `teerth2108/var-14-w5-manvi-yama-quality-planning-regression-promotion-and-test`
 - HTML source: §§11, 17, 23 and approved Yama decision/specification
+
+## Rust result (2026-12-26)
+
+Rust: `src/agents/yama.rs`. A test that failed twice and then passed becomes a lesson that later sessions read.
+
+Not done or changed: Its effect has not been measured by ablation.
+
+The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
 ## Outcome
 

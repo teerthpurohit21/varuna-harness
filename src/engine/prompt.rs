@@ -44,6 +44,13 @@ impl Prompt {
         Self { blocks }
     }
 
+    /// Mistakes already made and fixed in this project.
+    pub fn add_lessons(&mut self, lessons: &[String]) {
+        if !lessons.is_empty() {
+            self.blocks.push(format!("# Broke here before\nTests caught these and a later change fixed them. Do not repeat them.\n- {}", lessons.join("\n- ")));
+        }
+    }
+
     pub fn with_note(&self, note: &str) -> Vec<String> {
         let mut blocks = self.blocks.clone();
         if !note.is_empty() {

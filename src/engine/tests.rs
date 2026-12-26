@@ -622,3 +622,21 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
         assert_ledger_closed(&b.engine);
     }
 }
+
+#[tokio::test]
+async fn a_regression_fixed_after_two_failures_is_remembered_in_the_next_session() {
+    let write = |body: &str| call("write", json!({"path": "b.txt", "content": body}));
+    let main = vec![write("bad1"), say("done"), edit2("bad1", "bad2"), say("done"), edit2("bad2", "good"), say("done")];
+    let mut config = test_config();
+    config.verify.test = Some("grep -q good b.txt || { echo b.txt is not good; exit 1; }".into());
+    let mut b = bench(config.clone(), main, vec![]).await;
+    assert_eq!(b.engine.turn("make b good", &CancellationToken::new()).await.unwrap().stop, Stop::VerifyFailed);
+    assert!(!lesson_store(&b.engine.workspace).exists(), "nothing is confirmed until it passes");
+    assert_eq!(b.engine.turn("try again", &CancellationToken::new()).await.unwrap().checks, Status::Passed);
+    let Bench { dir, engine, seen } = b;
+    drop(engine);
+    let mut next = start(dir.path(), config, vec![say("hello")], vec![], &seen, None, 100_000).await;
+    next.turn("hi", &CancellationToken::new()).await.unwrap();
+    let system = seen.lock().unwrap().last().unwrap().system.join("\n");
+    assert!(system.contains("Broke here before") && system.contains("b.txt is not good"), "{system}");
+}
