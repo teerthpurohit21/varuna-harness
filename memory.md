@@ -1342,3 +1342,20 @@ shapes; the handoff records the explicit UI projection integration action.
 The user will merge the PR and then inform Codex; do not update Linear or
 represent the issue as closed before that confirmation. Active unknown secret
 values must be registered at the durable redaction boundary.
+
+## 2026-12-26 — Real-use fixes in tools, permissions, sessions, config, MCP and git
+
+**Did:** Fixed 24 reported problems in finished Rust code (branch `swarm/l`),
+each with a test that failed first. The commit messages list them by module.
+
+**Evidence:** `cargo test --lib`: 250 passed, 3 ignored; clippy clean. Session
+lock failures: common on the base commit, none in 65 full runs after the fix.
+
+**Why:** Issues known from similar tools should not exist here.
+
+**Gotchas:** A file lock must be unlocked in `Drop` (`workspace::FileLock`): a
+child forked at that moment shares it until it execs. Checkpoints do not hold
+untracked files over 2 MiB; ask `checkpoint::uncovered` after a restore. Any
+deny rule makes a shell command that uses `$X`, `$(...)` or a glob on a
+mutating program ask. `verify::tests::a_straggler_grandchild_...` is flaky
+since before this work: it reads /proc once, right after the kill.
