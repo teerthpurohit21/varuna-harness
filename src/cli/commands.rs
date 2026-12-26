@@ -17,7 +17,7 @@ use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, checkpoint, trust};
 use crate::protocol::LiveSink;
-use crate::swarm::{self, SwarmReport, TaskState};
+use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
 use crate::verify::{Ladder, Status, verdict};
@@ -30,6 +30,7 @@ const STARTER_CONFIG: &str = "\
 # model = \"openrouter/deepseek/deepseek-v3.2\"  # or provider/model
 mode = \"ask\"                            # plan, ask or accept-edits
 # require_plan = true                    # refuse edits until a plan is approved
+# swarm_review = true                    # another vendor's agent approves each swarm task
 
 [permissions]
 allow = []                               # e.g. \"bash(cargo test*)\", \"edit(src/**)\"
@@ -50,6 +51,21 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
     let root = cx.workspace.root();
     match command {
         Command::Run { prompt } => return run_task(prompt, cx).await,
+        Command::Swarm { goal, tasks, planner, dry_run, yes } if cx.global.resume.is_some() => {
+            if !goal.is_empty() || tasks.is_some() || planner.is_some() {
+                return Err(Error::Config("--resume continues a saved swarm as it was planned; leave out the goal, --tasks and --planner".into()));
+            }
+            require_trust(&cx)?;
+            let saved = swarm::interrupted(cx.global.resume.as_deref().unwrap_or("latest"), &cx.workspace)?;
+            // Not on stdout, which may have to be JSON.
+            eprintln!("Swarm {}:", saved.id());
+            saved.describe().iter().for_each(|line| eprintln!("  {}", plain(line)));
+            if dry_run || (!yes && !confirm("Continue this swarm?")?) {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let report = watch_swarm(&cx, |live, cancel| swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)).await?;
+            return show_swarm(&cx, &report);
+        }
         Command::Swarm { goal, tasks, planner, dry_run, yes } => {
             let plan = match tasks {
                 Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
@@ -71,13 +87,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             if !yes && !confirm("Start these agents?")? {
                 return Ok(ExitCode::SUCCESS);
             }
-            let report = run_swarm(&cx, plan).await?;
-            if cx.global.output_format == Format::Json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_swarm(&report);
-            }
-            return Ok(code(report.tasks.iter().all(|t| matches!(t.state, TaskState::Merged | TaskState::NoChange))));
+            return show_swarm(&cx, &run_swarm(&cx, plan).await?);
         }
         Command::Review { by, base } => {
             run_review(&cx, by, base.as_deref()).await?;
@@ -348,14 +358,35 @@ pub(super) async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) 
 }
 
 pub(super) async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
+    watch_swarm(cx, |live, cancel| swarm::run(plan, &cx.workspace, &cx.config, live, cancel)).await
+}
+
+async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
+    cx: &Context,
+    start: impl FnOnce(LiveSink, CancellationToken) -> F,
+) -> Result<SwarmReport> {
     require_trust(cx)?;
     cx.prepare_state()?;
     let ui = Ui::start(cx.global.output_format);
     let (cancel, guard) = cancel_on_ctrl_c();
-    let report = swarm::run(plan, &cx.workspace, &cx.config, ui.live.clone(), cancel).await;
+    let report = start(ui.live.clone(), cancel).await;
     guard.abort();
     ui.settle().await;
     report
+}
+
+fn show_swarm(cx: &Context, report: &SwarmReport) -> Result<ExitCode> {
+    if cx.global.output_format == Format::Json {
+        println!("{}", serde_json::to_string(report)?);
+    } else {
+        print_swarm(report);
+    }
+    Ok(swarm_code(report))
+}
+
+/// A task that changed nothing did not do what was asked, so only merged tasks are a success.
+fn swarm_code(report: &SwarmReport) -> ExitCode {
+    code(report.tasks.iter().all(|t| t.state == TaskState::Merged))
 }
 
 pub(super) fn print_plan(plan: &swarm::Plan) {
@@ -368,25 +399,69 @@ pub(super) fn print_plan(plan: &swarm::Plan) {
 pub(super) fn print_swarm(report: &SwarmReport) {
     let paint = Paint::detect();
     println!();
-    let mut merged = 0;
     for task in &report.tasks {
         let state = format!("{:?}", task.state);
         let state = match task.state {
-            TaskState::Merged => {
-                merged += 1;
-                paint.green(&state)
-            }
-            TaskState::NoChange => paint.dim(&state),
+            TaskState::Merged => paint.green(&state),
+            TaskState::NoChange => paint.yellow(&state),
             _ => paint.red(&state),
         };
         println!("  {:<18} {:<7} {state}  {}", task.id, task.agent, first_words(&task.note, 140));
+        if !task.attempts.is_empty() {
+            println!("  {:<18} {}", "", used(task));
+        }
         if let Some(branch) = &task.branch {
             println!("  {:<18} kept on branch {branch}", "");
         }
+        if !task.outside.is_empty() {
+            println!("  {:<18} your own checkout changed while it ran: {}", "", first_words(&task.outside.join(", "), 140));
+        }
     }
+    println!("{}", swarm_ending(report));
+}
+
+fn used(task: &TaskReport) -> String {
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let tokens = match task.tokens() {
+        (0, false) => "tokens not reported".into(),
+        (sum, false) => format!("at least {sum} tokens"),
+        (sum, true) => format!("{sum} tokens"),
+    };
+    let mut line = format!("{tokens} in {}", count(task.attempts.len(), "attempt"));
+    if !task.reviews.is_empty() {
+        line.push_str(&format!(" and {}", count(task.reviews.len(), "review")));
+    }
+    line
+}
+
+/// What the user has to know or do now.
+fn swarm_ending(report: &SwarmReport) -> String {
+    let count = |state| report.tasks.iter().filter(|t| t.state == state).count();
+    let (merged, idle) = (count(TaskState::Merged), count(TaskState::NoChange));
+    let mut text = String::new();
     if merged > 0 {
-        println!("\n{merged} merged into {0}. Your branch is unchanged.\n  Look:  git diff HEAD...{0}\n  Take:  git merge {0}", report.integration_branch);
+        text.push_str(&format!(
+            "\n{merged} merged into {0}.\n  Look:  git diff HEAD...{0}\n  Take:  git merge {0}\n",
+            report.integration_branch
+        ));
     }
+    if idle > 0 {
+        text.push_str(&format!("\nNothing was done for {idle} of {} tasks: the agent changed no file.\n", report.tasks.len()));
+    }
+    if merged + idle < report.tasks.len() {
+        text.push_str(&format!("\nThe rest did not merge. Continue with: varuna swarm --resume {}\n", report.id));
+    }
+    let outside: std::collections::BTreeSet<&str> = report.tasks.iter().flat_map(|t| &t.outside).map(String::as_str).collect();
+    if outside.is_empty() {
+        text.push_str("\nYour own checkout is unchanged.");
+    } else {
+        let files = outside.into_iter().collect::<Vec<_>>().join(", ");
+        text.push_str(&format!(
+            "\nWARNING: these changed in your own checkout while agents ran: {}\nAn agent, you or another program did it. Nothing was put back; look at them with `git status` and `git diff`.",
+            plain(&files)
+        ));
+    }
+    text
 }
 
 pub(super) async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
@@ -587,4 +662,60 @@ pub(super) async fn verify_now(cx: &Context, live: &LiveSink, cancel: &Cancellat
         live.send(crate::protocol::LiveEvent::Verify { evidence: item.clone() });
     }
     verdict(&evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{DelegateStatus, Usage};
+    use crate::swarm::AgentRun;
+
+    fn task(state: TaskState, outside: &[&str]) -> TaskReport {
+        let run = |tokens| AgentRun {
+            agent: "agy".into(),
+            status: Some(DelegateStatus::Completed),
+            usage: Some(Usage { input_tokens: tokens, ..Usage::default() }),
+            session_ref: None,
+            summary: String::new(),
+        };
+        TaskReport {
+            id: "a".into(),
+            agent: "agy".into(),
+            state,
+            branch: None,
+            worktree: None,
+            result: None,
+            attempts: vec![run(100), run(20)],
+            reviews: vec![run(3)],
+            evidence: Vec::new(),
+            outside: outside.iter().map(|s| s.to_string()).collect(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_swarm_that_merged_everything_succeeds() {
+        let result = |tasks| swarm_code(&SwarmReport { id: "x".into(), integration_branch: "b".into(), tasks });
+        let merged = || task(TaskState::Merged, &[]);
+        assert_eq!(result(vec![merged(), merged()]), ExitCode::SUCCESS);
+        for state in [TaskState::NoChange, TaskState::NotReviewed, TaskState::Cancelled] {
+            assert_ne!(result(vec![merged(), task(state, &[])]), ExitCode::SUCCESS, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_swarm_summary_hides_nothing() {
+        let ending = |tasks| swarm_ending(&SwarmReport { id: "ab12".into(), integration_branch: "varuna/swarm-ab12".into(), tasks });
+        let good = ending(vec![task(TaskState::Merged, &[])]);
+        assert!(good.contains("1 merged") && good.contains("unchanged") && !good.contains("--resume"));
+        let idle = ending(vec![task(TaskState::NoChange, &[])]);
+        assert!(idle.contains("Nothing was done for 1 of 1") && !idle.contains("merged into"));
+        let stray = ending(vec![task(TaskState::NotReviewed, &["src/x.rs"])]);
+        assert!(stray.contains("src/x.rs") && stray.contains("Nothing was put back") && !stray.contains("unchanged"));
+        assert!(stray.contains("varuna swarm --resume ab12"));
+        let mut run = task(TaskState::Merged, &[]);
+        assert_eq!(used(&run), "123 tokens in 2 attempts and 1 review");
+        run.attempts[0].usage = None;
+        assert_eq!(used(&run), "at least 23 tokens in 2 attempts and 1 review");
+    }
 }

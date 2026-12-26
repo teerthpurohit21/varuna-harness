@@ -1,0 +1,251 @@
+//! The swarm on disk: `.varuna/swarms/<id>.json`, replaced whole on every transition.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{AgentRun, Plan, Task, TaskReport, TaskState, validate};
+use crate::backends::agent::process::at_work_in;
+use crate::protocol::DelegateStatus;
+use crate::redaction::redact_value;
+use crate::session::{CostRecord, Session, SessionStore};
+use crate::workspace::Workspace;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub task: Task,
+    /// Why the last attempt was turned down. The next one starts from it.
+    pub feedback: Option<String>,
+    pub report: TaskReport,
+}
+
+impl Record {
+    pub fn finished(&self) -> bool {
+        matches!(self.report.state, TaskState::Merged | TaskState::NoChange)
+    }
+
+    /// The agent's part is complete; only checks, review or the merge are missing.
+    pub fn agent_done(&self) -> bool {
+        let last = self.report.attempts.last();
+        self.feedback.is_none()
+            && last.is_some_and(|run| run.status == Some(DelegateStatus::Completed))
+    }
+
+    /// The vendor session to continue. One that already failed to continue is given up.
+    pub fn session(&self) -> Option<String> {
+        let (last, earlier) = self.report.attempts.split_last()?;
+        let gone = last.status == Some(DelegateStatus::Failed)
+            && earlier.last().map(|run| &run.session_ref) == Some(&last.session_ref);
+        last.session_ref.clone().filter(|_| !gone)
+    }
+
+    pub fn next(&self) -> String {
+        let report = &self.report;
+        let mut what = if report.state == TaskState::Merged {
+            "already merged, not run again".to_owned()
+        } else if self.finished() {
+            "changed nothing last time, not run again".to_owned()
+        } else if self.agent_done() {
+            "its agent had finished: check and merge what it left".to_owned()
+        } else if report.attempts.is_empty() {
+            "starts".to_owned()
+        } else if self.session().is_some() {
+            "continues in its worktree and its agent's session".to_owned()
+        } else {
+            "continues in its worktree with a new agent session".to_owned()
+        };
+        if let Some(command) = self.task.verify.as_ref().filter(|_| !self.finished()) {
+            what.push_str(&format!("; check: {command}"));
+        }
+        format!("{:<18} {:<7} {what}", report.id, report.agent)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct State {
+    pub id: String,
+    pub integration_branch: String,
+    /// While a merge is being checked: the commit the branch returns to if that never ends.
+    pub merging_from: Option<String>,
+    pub tasks: Vec<Record>,
+}
+
+#[derive(Debug)]
+pub(super) struct Journal {
+    path: PathBuf,
+    state: Mutex<State>,
+    /// What this process spent. Apart from the user's own sessions, because `undo` and
+    /// `--resume` act on the newest of those.
+    costs: Mutex<Option<Session>>,
+    _lock: File,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn branch(id: &str) -> String {
+    format!("varuna/swarm-{id}")
+}
+
+impl Journal {
+    pub fn create(workspace: &Workspace, tasks: Vec<Record>) -> Result<Self> {
+        let dir = workspace.state_dir().join("swarms");
+        std::fs::create_dir_all(&dir)?;
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
+        let lock = lock(&dir, &id)?;
+        let state = State {
+            integration_branch: branch(&id),
+            id,
+            merging_from: None,
+            tasks,
+        };
+        let journal = Self::new(&dir, state, lock);
+        journal.update(|_| ())?;
+        Ok(journal)
+    }
+
+    pub fn open(workspace: &Workspace, id: &str) -> Result<Self> {
+        let dir = workspace.state_dir().join("swarms");
+        let id = if id == "latest" {
+            latest(&dir)?
+        } else {
+            id.to_owned()
+        };
+        let known = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric());
+        if !known || !dir.join(format!("{id}.json")).is_file() {
+            return Err(Error::Config(format!(
+                "there is no swarm '{id}' here; `varuna swarm --resume` takes the newest unfinished one"
+            )));
+        }
+        let lock = lock(&dir, &id)?;
+        let worktrees = workspace.state_dir().join("worktrees").join(&id);
+        if let Some(pid) = at_work_in(&worktrees) {
+            return Err(Error::Other(format!(
+                "process {pid} is still working in {}, left over from the interrupted run; wait for it or stop it with `kill {pid}`",
+                worktrees.display()
+            )));
+        }
+        // Read only now: its last owner may have written until it let go of the lock.
+        let state = read(&dir, &id)?;
+        if state.tasks.iter().all(Record::finished) {
+            return Err(Error::Other(format!(
+                "swarm {id} has nothing left to do; its work is on {}",
+                state.integration_branch
+            )));
+        }
+        Ok(Self::new(&dir, state, lock))
+    }
+
+    fn new(dir: &Path, state: State, lock: File) -> Self {
+        Self {
+            path: dir.join(format!("{}.json", state.id)),
+            state: Mutex::new(state),
+            costs: Mutex::default(),
+            _lock: lock,
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    pub fn state(&self) -> State {
+        locked(&self.state).clone()
+    }
+
+    /// Change the state and write it, atomically and before returning.
+    pub fn update(&self, change: impl FnOnce(&mut State)) -> Result<()> {
+        let mut state = locked(&self.state);
+        change(&mut state);
+        let value = redact_value(&serde_json::to_value(&*state)?, &[]);
+        // Created readable by the user only.
+        let mut file = tempfile::NamedTempFile::new_in(self.dir())?;
+        file.write_all(&serde_json::to_vec_pretty(&value)?)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub fn record_cost(&self, run: &AgentRun, took: Duration) -> Result<()> {
+        let mut costs = locked(&self.costs);
+        let session = match &mut *costs {
+            Some(session) => session,
+            empty => {
+                let mut session = SessionStore::new(self.dir(), Vec::new()).create()?;
+                let goal = format!("swarm {}", locked(&self.state).id);
+                session.append("swarm", json!({"goal": goal}))?;
+                empty.insert(session)
+            }
+        };
+        session.record_cost(&CostRecord {
+            backend: run.agent.clone(),
+            usage: run.usage.unwrap_or_default(),
+            latency_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            cost_usd: None,
+            billing: "subscription".into(),
+        })
+    }
+}
+
+fn lock(dir: &Path, id: &str) -> Result<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join(format!("{id}.lock")))?;
+    // A child that is just being started holds a copy until it runs its program.
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    Err(Error::SessionBusy(format!("swarm {id}")))
+}
+
+fn read(dir: &Path, id: &str) -> Result<State> {
+    let path = dir.join(format!("{id}.json"));
+    let damaged = |why: String| {
+        Error::SessionCorrupt(format!(
+            "{}: {why}. The work is still on the branches named {}*",
+            path.display(),
+            branch(id)
+        ))
+    };
+    let state: State = serde_json::from_slice(&std::fs::read(&path)?)
+        .map_err(|e| damaged(format!("not a swarm state ({e})")))?;
+    let tasks = state.tasks.iter().map(|r| r.task.clone()).collect();
+    validate(&Plan { tasks }).map_err(|e| damaged(e.to_string()))?;
+    if state.id != id || state.integration_branch != branch(id) {
+        return Err(damaged("it belongs to another swarm".into()));
+    }
+    Ok(state)
+}
+
+/// The most recently written swarm that still has work to do.
+fn latest(dir: &Path) -> Result<String> {
+    let none = || Error::Config("there is no unfinished swarm here".into());
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|_| none())?
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".json")?
+                .to_owned();
+            Some((entry.metadata().ok()?.modified().ok()?, id))
+        })
+        .collect();
+    found.sort();
+    let open = |id: &String| read(dir, id).is_ok_and(|s| !s.tasks.iter().all(Record::finished));
+    let mut newest_first = found.into_iter().rev().map(|(_, id)| id);
+    newest_first.find(open).ok_or_else(none)
+}

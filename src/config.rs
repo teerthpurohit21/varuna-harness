@@ -114,6 +114,8 @@ pub struct Config {
     pub max_turn_usd: f64,
     /// Agents running at once in a swarm.
     pub swarm_parallel: usize,
+    /// An agent from another vendor must approve each swarm task before it merges.
+    pub swarm_review: bool,
 }
 
 impl Default for Config {
@@ -132,6 +134,7 @@ impl Default for Config {
             max_steps: 100,
             max_turn_usd: 5.0,
             swarm_parallel: 4,
+            swarm_review: false,
         }
     }
 }
@@ -211,6 +214,7 @@ const ENV_FIELDS: [&str; 7] = [
     "max_steps",
     "max_turn_usd",
     "swarm_parallel",
+    "swarm_review",
 ];
 
 fn load_from(
