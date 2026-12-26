@@ -1,11 +1,13 @@
 //! Credentials are a set of `{id, provider, value}`. Secrets live in the OS keyring or the environment.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
+mod chatgpt;
 mod login;
 mod probe;
 mod store;
@@ -20,7 +22,18 @@ pub enum Secret {
         access: String,
         refresh: Option<String>,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        registration: Option<Registration>,
     },
+}
+
+/// What a login needs besides its tokens to be renewed, ended or repeated.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Registration {
+    /// Issued by the provider to this user's copy of Varuna.
+    pub client_id: String,
+    /// The provider's own id for the account.
+    pub subject: String,
+    pub email: Option<String>,
 }
 
 impl std::fmt::Debug for Secret {
@@ -36,6 +49,12 @@ impl Secret {
             Self::Key(key) => key,
             Self::OAuth { access, .. } => access,
         }
+    }
+
+    /// With a minute of margin, so a value does not expire on its way to the provider.
+    pub fn expired(&self) -> bool {
+        matches!(self, Self::OAuth { expires_at: Some(at), .. }
+            if *at <= chrono::Utc::now() + chrono::Duration::seconds(60))
     }
 }
 
@@ -79,6 +98,10 @@ fn env_key(provider: &str) -> Option<&'static str> {
 /// The end of a credential error: the exact next step.
 fn fix(provider: &str) -> String {
     match env_key(provider) {
+        Some(name) if provider == chatgpt::PROVIDER => format!(
+            "run `varuna auth login {provider}` for a ChatGPT plan, or `varuna auth add {provider}` \
+             for an API key, or set {name}"
+        ),
         Some(name) => format!("run `varuna auth add {provider}` or set {name}"),
         None => format!("run `varuna auth add {provider}`"),
     }
@@ -107,8 +130,32 @@ pub fn save(provider: &str, label: &str, secret: Secret) -> Result<CredentialSum
     Store::system().save(provider, label, secret)
 }
 
-pub fn remove(id: &str) -> Result<()> {
-    Store::system().remove(id)
+/// The current value of a login whose access ran out while it was in use.
+pub async fn renew(summary: CredentialSummary) -> Result<Secret> {
+    let renewed = Store::system().load(&summary).await;
+    renewed.map_err(|error| match error {
+        Error::Credential(reason) => Error::Credential(format!(
+            "{}: {reason}; {}",
+            summary.id,
+            fix(&summary.provider)
+        )),
+        other => other,
+    })
+}
+
+/// Forgets a credential, after signing a ChatGPT login out at OpenAI. Returns what is left for the
+/// user to do when OpenAI did not confirm that.
+pub async fn remove(id: &str) -> Result<Option<&'static str>> {
+    remove_from(Store::system(), chatgpt::SITE, id).await
+}
+
+async fn remove_from(store: &Arc<Store>, site: &str, id: &str) -> Result<Option<&'static str>> {
+    let signed_out = id != chatgpt::ID || chatgpt::sign_out(store, site).await;
+    let (store, id) = (store.clone(), id.to_owned());
+    store::blocking(move || store.remove(&id)).await?;
+    Ok((!signed_out).then_some(
+        "OpenAI did not confirm the sign-out. To be sure, disconnect Varuna in ChatGPT's settings.",
+    ))
 }
 
 /// Cheapest authenticated call that proves the key works.
@@ -121,7 +168,8 @@ pub async fn probe_at(credential: &Credential, base_url: &str) -> Result<()> {
     probe::probe(credential, Some(base_url)).await
 }
 
-/// Browser login where the provider offers a public flow for third-party apps (OpenRouter PKCE).
+/// Browser login where the provider offers a public flow for third-party apps: OpenRouter, and
+/// OpenAI for using a ChatGPT plan.
 /// `announce` receives the URL to open.
 pub async fn login(provider: &str, announce: &(dyn Fn(&str) + Sync)) -> Result<CredentialSummary> {
     let provider = provider.trim().to_lowercase();
@@ -129,8 +177,10 @@ pub async fn login(provider: &str, announce: &(dyn Fn(&str) + Sync)) -> Result<C
         "openrouter" => {
             return login::openrouter(Store::system(), login::SITE, LOGIN_TIMEOUT, announce).await;
         }
+        chatgpt::PROVIDER => {
+            return chatgpt::login(Store::system(), chatgpt::SITE, LOGIN_TIMEOUT, announce).await;
+        }
         "anthropic" => ", or use the signed-in `claude` agent",
-        "openai" => ", or use the signed-in `codex` agent",
         _ => "",
     };
     Err(Error::Credential(format!(
@@ -149,22 +199,21 @@ mod tests {
             access: "sentinel-access".into(),
             refresh: Some("sentinel-refresh".into()),
             expires_at: None,
+            registration: None,
         };
         assert!(!format!("{secret:?}").contains("sentinel"));
     }
 
     #[tokio::test]
-    async fn subscription_providers_are_sent_to_a_key_or_their_own_agent() {
+    async fn a_provider_without_a_login_is_sent_to_a_key_or_its_own_agent() {
         let nothing = |_: &str| panic!("no URL may be opened");
-        for (provider, agent) in [("anthropic", "`claude`"), ("OpenAI", "`codex`")] {
-            let error = login(provider, &nothing).await.unwrap_err();
-            assert!(matches!(error, Error::Credential(_)));
-            let text = error.to_string();
-            assert!(
-                text.contains(agent) && text.contains("varuna auth add"),
-                "{text}"
-            );
-        }
+        let error = login("Anthropic", &nothing).await.unwrap_err();
+        assert!(matches!(error, Error::Credential(_)));
+        let text = error.to_string();
+        assert!(
+            text.contains("`claude`") && text.contains("varuna auth add"),
+            "{text}"
+        );
         let error = login("groq", &nothing).await.unwrap_err();
         assert!(error.to_string().contains("run `varuna auth add groq`"));
     }

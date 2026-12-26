@@ -123,11 +123,21 @@ for on its first line.
 
 ## Accounts
 
-Claude, ChatGPT and Google subscriptions are used only through their own
+A ChatGPT plan can be used directly: `varuna auth login openai` runs the
+sign-in OpenAI offers to open-source and local apps. Claude and Google
+subscriptions, and ChatGPT's if you prefer, are used through their own
 signed-in command-line tools, which Varuna starts. It never takes their login
-or poses as them. Model providers are reached with an API key; OpenRouter also
-offers a browser login (`varuna auth login openrouter`). Ollama needs no
-account.
+or poses as them. Other model providers are reached with an API key;
+OpenRouter also offers a browser login (`varuna auth login openrouter`).
+Ollama needs no account.
+
+If `OPENAI_API_KEY` is set, it is used before the ChatGPT login and costs money
+per token. To use the plan first, put this in `varuna.toml`:
+
+```toml
+[providers.openai]
+credential = "chatgpt"
+```
 
 This is for personal use with your own accounts: not resale, not serving other
 people. Each provider's terms still apply to what you run through it.

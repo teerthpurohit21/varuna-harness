@@ -2939,6 +2939,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rust_decimal",
  "rustyline",

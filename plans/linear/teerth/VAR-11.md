@@ -8,9 +8,9 @@
 
 ## Rust result (2026-12-26)
 
-Rust: `src/auth/`. Several credentials per provider, keyring storage, fallback to another credential, typed reconnect error, OpenRouter browser login.
+Rust: `src/auth/`. Several credentials per provider, keyring storage, fallback to another credential, typed reconnect error, OpenRouter browser login, and (2026-12-27) OpenAI's sign-in for using a ChatGPT plan (`src/auth/chatgpt.rs`), tested only against a local fake of OpenAI.
 
-Not done or changed: No Claude, ChatGPT or Google subscription login. Anthropic does not allow it for third-party apps and Google only for named partners. OpenAI does offer it to open-source and local apps (https://developers.openai.com/siwc/token-sharing-open-source); that is not built yet. Those subscriptions work through their own command-line tools (VAR-17).
+Not done or changed: No Claude or Google subscription login. Anthropic does not allow it for third-party apps and Google only for named partners. Those subscriptions work through their own command-line tools (VAR-17). One ChatGPT account at a time.
 
 The commands under the evidence gate below are the old Python ones; use `cargo test`.
 

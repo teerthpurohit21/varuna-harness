@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::effort;
-use crate::auth::{Credential, CredentialSummary};
+use crate::auth::{Credential, CredentialSummary, Secret};
 use crate::config::{Config, ProviderConfig};
 use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
 use crate::{Error, Result};
@@ -127,6 +127,8 @@ struct Adapter {
     /// Uses OpenAI's Responses API instead of Chat Completions.
     responses: bool,
     effort: Option<String>,
+    /// A ChatGPT login is among the credentials. It takes only the Responses API, for any model.
+    plan: bool,
 }
 
 fn adapter(
@@ -154,6 +156,13 @@ fn adapter(
     let mut url =
         url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
     let direct = settings.base_url.is_none();
+    let login = |credential: &Credential| matches!(credential.secret, Secret::OAuth { .. });
+    // A login is for its own provider only, never for a proxy.
+    let credentials: Vec<_> = credentials
+        .into_iter()
+        .filter(|credential| direct || !login(credential))
+        .collect();
+    let plan = provider == "openai" && credentials.iter().any(login);
     // Several models take an effort together with tools only through Responses.
     let responses =
         direct && provider == "openai" && (responses::needed(model) || effort.is_some());
@@ -167,6 +176,7 @@ fn adapter(
         direct,
         responses,
         effort: effort.map(Into::into),
+        plan,
         provider: provider.into(),
         model: model.into(),
     })
@@ -232,6 +242,10 @@ impl ModelBackend for Adapter {
         self.capabilities
     }
 
+    fn on_plan(&self) -> bool {
+        self.plan && self.endpoint.on_login()
+    }
+
     async fn stream(&self, request: Request) -> Result<EventStream> {
         let most = self.capabilities.max_output;
         let max_tokens = if request.max_tokens == 0 {
@@ -245,19 +259,24 @@ impl ModelBackend for Adapter {
             let headers = anthropic::headers(self.direct);
             return self
                 .endpoint
-                .stream(&body, headers, anthropic::Decoder::default())
+                .stream(&body, headers, anthropic::Decoder::default(), None)
                 .await;
         }
+        let plan = self.plan.then(|| {
+            let mut body = responses::body(&self.model, &request, max_tokens);
+            self.set_effort(&mut body);
+            responses::for_plan(body)
+        });
         if self.responses {
             let mut body = responses::body(&self.model, &request, max_tokens);
             self.set_effort(&mut body);
             let decoder = responses::Decoder::default();
-            return self.endpoint.stream(&body, &[], decoder).await;
+            return self.endpoint.stream(&body, &[], decoder, plan).await;
         }
         let mut body = openai_compat::body(&self.provider, &self.model, &request, max_tokens);
         self.set_effort(&mut body);
         let decoder = openai_compat::Decoder::new(&self.provider, &self.model, &request);
-        self.endpoint.stream(&body, &[], decoder).await
+        self.endpoint.stream(&body, &[], decoder, plan).await
     }
 }
 

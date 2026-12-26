@@ -56,10 +56,9 @@ pub(super) async fn probe(credential: &Credential, base_url: Option<&str>) -> Re
                 .json()
                 .await
                 .map_err(|error| failed(provider, error))?;
-            if body
-                .get("data")
-                .is_some_and(|data| data.is_array() || data.is_object())
-            {
+            // OpenAI answers a ChatGPT login with `models`.
+            let mut lists = ["data", "models"].iter().filter_map(|key| body.get(key));
+            if lists.any(|list| list.is_array() || list.is_object()) {
                 return Ok(());
             }
             BackendErrorKind::Malformed

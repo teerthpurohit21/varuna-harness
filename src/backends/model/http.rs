@@ -2,21 +2,22 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Response, Url, redirect};
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::phrases;
 use super::sse::Sse;
-use crate::auth::{Credential, Secret};
+use super::{phrases, responses};
+use crate::auth::{Credential, CredentialSummary, Secret};
 use crate::protocol::{BackendEvent, EventStream, StopReason};
 use crate::redaction::MARKER;
 use crate::{BackendErrorKind, Error, Result};
@@ -25,6 +26,9 @@ const CONNECT: Duration = Duration::from_secs(10);
 const MINUTE: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 500;
+/// In the codes OpenAI uses for a ChatGPT plan, such as `subscription_sharing_usage_limit_exceeded`.
+const PLAN: &str = "subscription_sharing";
+const LIMIT: &str = "limit_exceeded";
 
 /// How long to wait, so that a dead provider is noticed and a slow one is not cut off.
 #[derive(Clone, Copy)]
@@ -85,7 +89,7 @@ fn self_hosted(url: &str) -> bool {
 /// Turns every way a provider can fail into a typed error that never contains a credential.
 pub(super) struct Failures {
     provider: String,
-    secrets: Vec<String>,
+    secrets: Mutex<Vec<String>>,
     local: bool,
 }
 
@@ -163,6 +167,11 @@ impl Detail {
         if let Some(raw) = error["metadata"]["raw"].as_str() {
             message = format!("{message}: {raw}");
         }
+        // The code, and which part of the request a plan does not allow.
+        if let Some(code) = error["code"].as_str().filter(|code| code.starts_with(PLAN)) {
+            let part = error["param"].as_str().unwrap_or_default();
+            message = format!("{message} ({code} {part}").trim_end().to_owned() + ")";
+        }
         Some(Self {
             message,
             tags,
@@ -220,13 +229,18 @@ impl Detail {
                 .any(|tag| tag.contains("spend_limit") || tag == "credit_balance_exhausted")
             // One that says when it resets is a limit to wait for, however far away.
             || (status == 429 && self.retry_after.is_none() && phrases::quota(&self.message));
+        // A ChatGPT plan that is used up, or not offered to this account.
+        let plan_closed = self.tags.iter().any(|tag| {
+            tag.starts_with(PLAN) && (tag.contains(LIMIT) || tag.contains("not_eligible"))
+        });
         let bad_key = self.has(&["invalid_api_key"])
             || self
                 .message
                 .to_lowercase()
                 .contains("incorrect api key provided");
         match status {
-            _ if unpaid => Unavailable,
+            _ if unpaid || plan_closed => Unavailable,
+            _ if self.has(&["subscription_sharing_route_not_supported"]) => InvalidRequest,
             401 | 403 => Auth,
             400 if bad_key => Auth,
             _ if self.has(&["context_length_exceeded", "model_context_window_exceeded"]) => {
@@ -253,7 +267,7 @@ impl Failures {
     /// Without credentials, and short.
     fn clean(&self, message: &str) -> String {
         let mut message = message.to_owned();
-        for secret in &self.secrets {
+        for secret in lock(&self.secrets).iter() {
             message = message.replace(secret.as_str(), MARKER);
         }
         if message.chars().count() > MAX_MESSAGE {
@@ -278,6 +292,9 @@ impl Failures {
                 "Retry. If it keeps happening, check the model and the provider's base_url."
             }
             InvalidRequest => "Check the model name and the provider's settings.",
+            _ if message.contains(PLAN) && message.contains(LIMIT) => {
+                "See https://chatgpt.com/settings/usage, or use another provider."
+            }
             Unavailable if self.local => "Start the local server (for Ollama: `ollama serve`).",
             Unavailable => "Check this account's credit and limits, or use another provider.",
         };
@@ -410,11 +427,19 @@ fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
     })
 }
 
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Renew = fn(CredentialSummary) -> BoxFuture<'static, Result<Secret>>;
+
 pub(super) struct Endpoint {
     client: Client,
     pub(super) url: String,
     pub(super) limits: Limits,
-    credentials: Vec<Credential>,
+    credentials: Vec<Mutex<Credential>>,
+    /// Gets a login's new access token. One lasts an hour, less than a session can.
+    pub(super) renew: Renew,
     /// The credential that worked last, so a dead one costs one extra round trip, not one per step.
     preferred: AtomicUsize,
     failures: Arc<Failures>,
@@ -433,49 +458,92 @@ impl Endpoint {
             client: client(limits.whole, local)?,
             url,
             limits,
-            credentials,
+            credentials: credentials.into_iter().map(Mutex::new).collect(),
+            renew: |summary| Box::pin(crate::auth::renew(summary)),
             preferred: AtomicUsize::new(0),
             failures: Arc::new(Failures {
                 provider: provider.into(),
-                secrets,
+                secrets: Mutex::new(secrets),
                 local,
             }),
         })
     }
 
-    /// Sends the request, moving to the next credential when one is rejected.
+    /// The credential in use is a login, not a key.
+    pub(super) fn on_login(&self) -> bool {
+        let at = self.preferred.load(Ordering::Relaxed);
+        self.credentials
+            .get(at)
+            .is_some_and(|held| matches!(lock(held).secret, Secret::OAuth { .. }))
+    }
+
+    async fn credential(&self, at: usize) -> Result<Option<Credential>> {
+        let Some(held) = self.credentials.get(at) else {
+            return Ok(None);
+        };
+        let mut credential = lock(held).clone();
+        if credential.secret.expired() {
+            credential.secret = (self.renew)(credential.summary.clone()).await?;
+            lock(&self.failures.secrets).push(credential.secret.bearer().into());
+            *lock(held) = credential.clone();
+        }
+        Ok(Some(credential))
+    }
+
+    /// Sends the request, moving to the next credential when one is rejected. A login sends `plan`
+    /// instead of `body`, to the Responses API.
     pub(super) async fn stream(
         &self,
         body: &Value,
         headers: &[(&'static str, &'static str)],
         decoder: impl Decoder,
+        plan: Option<Value>,
     ) -> Result<EventStream> {
-        let payload = serde_json::to_vec(body)?;
+        let plan_url = self.url.replace("/chat/completions", "/responses");
         let deadline = Instant::now() + self.limits.whole;
         let count = self.credentials.len().max(1);
         let mut at = self.preferred.load(Ordering::Relaxed) % count;
         let mut tried = 1;
         loop {
-            let attempt = self.attempt(payload.clone(), headers, self.credentials.get(at));
+            let attempt = async {
+                let credential = self.credential(at).await?;
+                let login = |held: &Credential| matches!(held.secret, Secret::OAuth { .. });
+                let plan = plan
+                    .as_ref()
+                    .filter(|_| credential.as_ref().is_some_and(login));
+                let (url, body) = plan.map_or((&self.url, body), |plan| (&plan_url, plan));
+                let answer = self
+                    .attempt(url, body, headers, credential.as_ref())
+                    .await?;
+                Ok((answer, plan.is_some()))
+            };
             let result = timeout(self.limits.first, attempt).await;
             match result
                 .unwrap_or_else(|_| Err(self.failures.late("did not answer in", self.limits.first)))
             {
-                Err(Error::Backend {
-                    kind: BackendErrorKind::Auth,
-                    ..
-                }) if tried < count => {
+                Err(
+                    Error::Credential(_)
+                    | Error::Backend {
+                        kind: BackendErrorKind::Auth,
+                        ..
+                    },
+                ) if tried < count => {
                     at = (at + 1) % count;
                     tried += 1;
                 }
                 Err(error) => return Err(error),
-                Ok(answer) => {
+                Ok((answer, planned)) => {
                     self.preferred.store(at, Ordering::Relaxed);
                     return Ok(match answer {
                         Answer::Refused(why) => stream::iter(refusal(why).map(Ok)).boxed(),
                         Answer::Stream(response) => {
                             let failures = self.failures.clone();
-                            events(response, failures, decoder, self.limits, deadline)
+                            if planned {
+                                let decoder = responses::Decoder::default();
+                                events(response, failures, decoder, self.limits, deadline)
+                            } else {
+                                events(response, failures, decoder, self.limits, deadline)
+                            }
                         }
                     });
                 }
@@ -485,16 +553,17 @@ impl Endpoint {
 
     async fn attempt(
         &self,
-        payload: Vec<u8>,
+        url: &str,
+        body: &Value,
         headers: &[(&'static str, &'static str)],
         credential: Option<&Credential>,
     ) -> Result<Answer> {
         let mut request = self
             .client
-            .post(&self.url)
+            .post(url)
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
-            .body(payload);
+            .body(serde_json::to_vec(body)?);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -939,7 +1008,7 @@ mod tests {
     fn messages_are_bounded_and_carry_no_key() {
         let failures = Failures {
             provider: "openai".into(),
-            secrets: vec!["sk-secret".into()],
+            secrets: Mutex::new(vec!["sk-secret".into()]),
             local: false,
         };
         // The key straddles the cut, so it must go before the text is shortened.

@@ -162,6 +162,11 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
+    /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
+    /// another credential takes over.
+    fn on_plan(&self) -> bool {
+        false
+    }
     /// Dropping the stream cancels the request.
     async fn stream(&self, request: Request) -> Result<EventStream>;
 }

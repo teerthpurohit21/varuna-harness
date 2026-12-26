@@ -811,9 +811,11 @@ async fn auth_command(command: AuthCommand) -> Result<()> {
             }
         }
         AuthCommand::Remove { id } => {
-            let target = id.clone();
-            blocking(move || auth::remove(&target)).await?;
+            let left = auth::remove(&id).await?;
             println!("Removed {id}.");
+            if let Some(left) = left {
+                println!("{left}");
+            }
         }
     }
     Ok(())
