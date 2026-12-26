@@ -506,4 +506,17 @@ mod tests {
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         crate::extend::eventually(|| crate::extend::process_gone(&pid)).await;
     }
+
+    #[test]
+    fn a_settings_file_with_a_bom_still_has_its_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        let text = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}}"#;
+        let file = dir.path().join(".claude/settings.json");
+        std::fs::write(file, format!("\u{feff}{text}")).unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let hooks = Hooks::load(&ws, &Config::default(), true);
+        assert_eq!(hooks.entries.len(), 1);
+        assert_eq!(hooks.take_warnings(), Vec::<String>::new());
+    }
 }
