@@ -52,9 +52,10 @@ turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
 ## Skills
 
 Your installed Claude, Codex and agent skills are found automatically, and
-three are built in: `frontend`, `backend` and `code-review`. Each merges the
-separate skills and lessons this project grew out of. `varuna skills` lists
-them all; `/<skill> <task>` runs one.
+six are built in. `frontend`, `backend` and `code-review` each merge the
+separate skills and lessons this project grew out of. `harness-lessons` holds
+what building Varuna taught, `yama` is for tests and `shani` for security.
+`varuna skills` lists them all; `/<skill> <task>` runs one.
 
 ## What it does not protect you from
 
