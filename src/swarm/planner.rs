@@ -1,0 +1,148 @@
+//! Turning a goal into a validated plan.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use super::{Plan, Task, validate};
+use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation, LiveSink};
+use crate::workspace::Workspace;
+use crate::{Error, Result};
+
+const TIMEOUT: Duration = Duration::from_secs(600);
+const INSTRUCTIONS: &str = "Split the goal below into tasks for separate coding agents working in parallel, \
+each in its own git worktree of this repository. Look at the code, do not change anything.
+
+Rules:
+- At most 6 tasks. Fewer is better; one task is fine.
+- Tasks must be independent, with non-overlapping `scope`, so their changes merge without conflicts.
+- Add `needs` only when a task truly cannot start before another is merged.
+- `id`: 1-40 characters of a-z, 0-9 and '-', unique.
+- `objective`: complete on its own; the agent sees nothing else.
+- `verify`: optional shell command that exits 0 only when the task is done. Omit it if unsure.
+
+Reply with only this JSON:
+{\"tasks\": [{\"id\": \"short-id\", \"objective\": \"...\", \"scope\": [\"path\"], \"needs\": [], \"verify\": \"command\"}]}
+
+Goal: ";
+
+pub(super) async fn plan(
+    goal: &str,
+    backend: &dyn AgentBackend,
+    workspace: &Workspace,
+    live: LiveSink,
+    cancel: CancellationToken,
+) -> Result<Plan> {
+    if !backend.available() {
+        return Err(Error::Config(format!(
+            "'{}' is not installed or not on PATH",
+            backend.id()
+        )));
+    }
+    let mut task = Delegation {
+        objective: format!("{INSTRUCTIONS}{goal}"),
+        inputs: Vec::new(),
+        scope: Vec::new(),
+        workdir: workspace.root().to_path_buf(),
+        access: DelegateAccess::ReadOnly,
+        timeout: TIMEOUT,
+        model: None,
+        resume: None,
+    };
+    let mut retried = false;
+    loop {
+        let result = backend
+            .run(task.clone(), live.clone(), cancel.clone())
+            .await?;
+        match result.status {
+            DelegateStatus::Completed => {}
+            DelegateStatus::Cancelled => return Err(Error::Cancelled),
+            status => {
+                let why = result.summary;
+                return Err(Error::Other(format!(
+                    "{} could not plan ({status:?}): {why}",
+                    backend.id()
+                )));
+            }
+        }
+        match parse(&result.summary) {
+            Ok(plan) => return Ok(plan),
+            Err(why) if !retried => {
+                retried = true;
+                live.notice(format!("The plan was not usable, asking again: {why}"));
+                task.inputs = vec![format!(
+                    "Your previous reply was rejected: {why}. Reply with only the JSON."
+                )];
+                task.resume = result.session_ref;
+            }
+            Err(why) => {
+                return Err(Error::Other(format!(
+                    "{} produced no usable plan: {why}. Write the plan as [[task]] tables instead.",
+                    backend.id()
+                )));
+            }
+        }
+    }
+}
+
+/// The first JSON object or array in `text` that reads as a list of tasks.
+fn parse(text: &str) -> std::result::Result<Plan, String> {
+    let mut why = "the reply contained no JSON".to_owned();
+    for (start, _) in text.char_indices().filter(|(_, c)| matches!(c, '{' | '[')) {
+        let Some(Ok(value)) = serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<Value>()
+            .next()
+        else {
+            continue;
+        };
+        let Some(items) = value.get("tasks").unwrap_or(&value).as_array() else {
+            continue;
+        };
+        match tasks(items) {
+            Ok(plan) => return Ok(plan),
+            Err(error) => why = error,
+        }
+    }
+    Err(why)
+}
+
+fn tasks(items: &[Value]) -> std::result::Result<Plan, String> {
+    let tasks = items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            // Models add fields such as "title"; `agent` stays the user's choice.
+            if let Some(map) = item.as_object_mut() {
+                map.retain(|key, _| {
+                    ["id", "objective", "scope", "needs", "verify"].contains(&key.as_str())
+                });
+            }
+            serde_json::from_value::<Task>(item).map_err(|e| format!("bad task: {e}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let plan = Plan { tasks };
+    validate(&plan).map_err(|e| e.to_string())?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_plan_inside_prose() {
+        let reply = "See [1] and {x}.\n```json\n{\"tasks\":[{\"id\":\"a\",\"objective\":\"o\",\"title\":\"t\",\"agent\":\"x\"}]}\n```";
+        let plan = parse(reply).unwrap();
+        assert_eq!(
+            (plan.tasks[0].id.as_str(), &plan.tasks[0].agent),
+            ("a", &None)
+        );
+        assert!(parse("no json here").is_err());
+        assert!(
+            parse("{\"tasks\":[]}")
+                .unwrap_err()
+                .contains("at least one")
+        );
+    }
+}
