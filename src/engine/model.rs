@@ -90,8 +90,9 @@ impl Engine {
             }
 
             // The model says it is done. Its word is not evidence.
-            let changed = if self.checkpoint.is_some() { self.changed_this_turn().await } else { Vec::new() };
-            if changed.is_empty() || self.policy.mode == Mode::Plan {
+            let mut changed = self.changed_this_turn().await;
+            changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
+            if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
                 return self.finish(Stop::Done, text, Status::Skipped).await;
             }
             let mut evidence = Vec::new();
@@ -123,7 +124,7 @@ impl Engine {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
             let packet = escalation_packet(input, &attempts);
-            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len()}))?;
+            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.total_cost_usd()}))?;
             self.reset_context(&packet)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
             tier = Tier { spec, backend };
@@ -146,7 +147,7 @@ impl Engine {
 
     /// The recovery ladder. Nothing here ever picks a stronger model.
     async fn call_model(&mut self, tier: &mut Tier, role: Role, cancel: &CancellationToken) -> Result<Reply> {
-        self.free_context(&tier.backend, false).await?;
+        self.free_context(tier, false, cancel).await?;
         let mut retries = 0;
         let mut compactions = 0;
         loop {
@@ -168,7 +169,7 @@ impl Engine {
                 BackendErrorKind::ContextOverflow if compactions < 2 => {
                     compactions += 1;
                     self.recovery("the conversation is too long for the model; making room")?;
-                    self.free_context(&tier.backend, true).await?;
+                    self.free_context(tier, true, cancel).await?;
                 }
                 BackendErrorKind::RateLimit | BackendErrorKind::Transport | BackendErrorKind::Timeout | BackendErrorKind::Malformed
                     if retries < MAX_RETRIES =>
@@ -237,8 +238,8 @@ impl Engine {
     }
 
     /// Evict old tool output first; only then pay for a rebuild.
-    async fn free_context(&mut self, backend: &Arc<dyn ModelBackend>, force: bool) -> Result<()> {
-        let caps = backend.capabilities();
+    async fn free_context(&mut self, tier: &Tier, force: bool, cancel: &CancellationToken) -> Result<()> {
+        let caps = tier.backend.capabilities();
         let window = (caps.context_window as usize).saturating_sub(caps.max_output as usize).max(4_000);
         let limit = window * FULL_PERCENT / 100;
         let used = |engine: &Self| context::estimate(&engine.messages) + engine.prompt.len_chars() / 4;
@@ -252,12 +253,21 @@ impl Engine {
         if used(self) < limit && (dropped > 0 || !force) {
             return Ok(());
         }
-        let summary = self.summarise(backend, window * 2).await?;
+        let summary = match self.summarise(tier, window * 2, cancel).await {
+            Ok(summary) => summary,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // Losing the conversation to a bad summary is worse than carrying part of it as it is.
+            Err(error) => {
+                self.recovery(&format!("could not summarise ({error}); keeping the latest part of the conversation"))?;
+                context::transcript(&self.messages, window)
+            }
+        };
+        // A quarter of the window, so a pasted log survives as far as it can.
         let last_request = self
             .messages
             .iter()
             .rev()
-            .find_map(|m| if let Message::User { text } = m { Some(prompt::cut(text, 8_000)) } else { None })
+            .find_map(|m| if let Message::User { text } = m { Some(prompt::cut(text, window)) } else { None })
             .unwrap_or_default();
         let todos: String = self.todos().iter().map(|t| format!("\n- [{}] {}", t.status, t.text)).collect();
         let packet = format!(
@@ -268,18 +278,27 @@ impl Engine {
         self.reset_context(&packet)
     }
 
-    async fn summarise(&mut self, current: &Arc<dyn ModelBackend>, max_bytes: usize) -> Result<String> {
-        let backend = match self.config.roles.contains_key(&Role::Compact) {
-            true => self.router.for_role(Role::Compact).await?.1,
-            false => current.clone(),
+    async fn summarise(&mut self, current: &Tier, max_bytes: usize, cancel: &CancellationToken) -> Result<String> {
+        let tier = match self.config.roles.contains_key(&Role::Compact) {
+            true => {
+                let (spec, backend) = self.router.for_role(Role::Compact).await?;
+                Tier { spec, backend }
+            }
+            false => Tier { spec: current.spec.clone(), backend: current.backend.clone() },
         };
         let request = Request {
             system: vec![context::COMPACT_PROMPT.into()],
             messages: vec![Message::User { text: context::transcript(&self.messages, max_bytes) }],
             tools: Vec::new(),
-            max_tokens: backend.capabilities().max_output.min(4_000),
+            // Room for models that reason before they write.
+            max_tokens: tier.backend.capabilities().max_output.min(8_000),
         };
-        let reply = stream_reply(&backend, request, &LiveSink::null(), &CancellationToken::new()).await?;
+        let started = Instant::now();
+        let reply = stream_reply(&tier.backend, request, &LiveSink::null(), cancel).await?;
+        self.bill(&tier, reply.usage, started.elapsed())?;
+        if reply.stop != StopReason::EndTurn || reply.text.trim().is_empty() {
+            return Err(Error::backend(tier.backend.provider(), BackendErrorKind::Malformed, "the summary was empty or cut off"));
+        }
         Ok(reply.text)
     }
 

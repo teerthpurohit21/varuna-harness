@@ -103,7 +103,7 @@ impl Engine {
                 }
             }
             let changed = self.changed_this_turn().await;
-            if changed.is_empty() {
+            if changed.is_empty() && !self.unsnapshotted {
                 return Ok(TurnOutcome { stop: Stop::Done, text, changed, checks: Status::Skipped });
             }
             let mut evidence = self.check_edit(&changed, cancel).await;
