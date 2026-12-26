@@ -8,8 +8,8 @@ pub mod skills;
 use std::io::Read;
 use std::path::Path;
 
-use crate::backends::agent::process::detach;
 pub(crate) use crate::backends::agent::process::Group as KillGroup;
+use crate::backends::agent::process::detach;
 
 /// A third-party child (hook, MCP server): own session, and no inherited secrets.
 /// A server that needs a token names it in its `env`, which is applied after this.
@@ -133,7 +133,11 @@ mod tests {
     #[tokio::test]
     async fn a_hook_has_its_own_session() {
         let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid";
-        let out = super::child_command("/bin/sh").args(["-c", script]).output().await.unwrap();
+        let out = super::child_command("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .await
+            .unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         let (pid, session) = text.trim().split_once(' ').unwrap();
         assert_eq!(pid, session);

@@ -65,7 +65,12 @@ impl Ui {
                 }
             }
         });
-        Self { live: LiveSink::new(live), questions, spoke, flush }
+        Self {
+            live: LiveSink::new(live),
+            questions,
+            spoke,
+            flush,
+        }
     }
 
     pub fn approver(&self) -> Arc<dyn Approver> {
@@ -87,24 +92,40 @@ struct Prompter(mpsc::UnboundedSender<Asking>);
 /// What the painter stops for.
 enum Asking {
     Approval(Question),
-    Open { text: String, options: Vec<String>, answer: oneshot::Sender<String> },
+    Open {
+        text: String,
+        options: Vec<String>,
+        answer: oneshot::Sender<String>,
+    },
 }
 
 #[async_trait]
 impl Approver for Prompter {
     async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question { call: call.clone(), reason: reason.into(), rule: rule.into(), answer };
+        let question = Question {
+            call: call.clone(),
+            reason: reason.into(),
+            rule: rule.into(),
+            answer,
+        };
         if self.0.send(Asking::Approval(question)).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
         // A dropped sender means nobody answered: fail closed.
-        wait.await.unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
+        wait.await
+            .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
 
     async fn question(&self, text: &str, options: &[String]) -> Option<String> {
         let (answer, wait) = oneshot::channel();
-        self.0.send(Asking::Open { text: text.into(), options: options.to_vec(), answer }).ok()?;
+        self.0
+            .send(Asking::Open {
+                text: text.into(),
+                options: options.to_vec(),
+                answer,
+            })
+            .ok()?;
         wait.await.ok()
     }
 }
@@ -115,7 +136,14 @@ fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
     for (number, option) in options.iter().enumerate() {
         println!("  {}. {}", number + 1, plain(option));
     }
-    print!("  {}", if options.is_empty() { "> " } else { "a number, or your own answer: " });
+    print!(
+        "  {}",
+        if options.is_empty() {
+            "> "
+        } else {
+            "a number, or your own answer: "
+        }
+    );
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     if !wait_for_line(&answer) || std::io::stdin().read_line(&mut line).is_err() {
@@ -129,18 +157,30 @@ fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
 
 /// What the typed line means. An empty one is no answer.
 fn chosen(line: &str, options: &[String]) -> Option<String> {
-    let picked = line.parse::<usize>().ok().and_then(|n| options.get(n.checked_sub(1)?)).cloned();
+    let picked = line
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| options.get(n.checked_sub(1)?))
+        .cloned();
     picked.or_else(|| (!line.is_empty()).then(|| line.into()))
 }
 
 fn ask(question: Question) {
-    let Question { call, reason, rule, answer } = question;
+    let Question {
+        call,
+        reason,
+        rule,
+        answer,
+    } = question;
     let paint = Paint::detect();
     println!("\n{} {}", paint.yellow("Allow?"), plain(&reason));
     if let Some(preview) = preview(&call) {
         println!("{}", paint.dim(&preview));
     }
-    print!("  [y] once   [a] always this session: {}   [n] no, or type why: ", plain(&rule));
+    print!(
+        "  [y] once   [a] always this session: {}   [n] no, or type why: ",
+        plain(&rule)
+    );
     let _ = std::io::stdout().flush();
     if !wait_for_line(&answer) {
         println!();
@@ -170,7 +210,11 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
         if answer.is_closed() {
             return false;
         }
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         if unsafe { libc::poll(&mut fd, 1, POLL_MS) } > 0 {
             return true;
         }
@@ -185,10 +229,17 @@ fn wait_for_line<T>(_: &oneshot::Sender<T>) -> bool {
 /// What the user is really approving: the whole command, or the change itself.
 fn preview(call: &ToolCall) -> Option<String> {
     let get = |key: &str| call.arguments.get(key).and_then(Value::as_str);
-    let mark = |sign: &str, text: &str| -> String { text.lines().map(|l| format!("  {sign} {l}\n")).collect() };
+    let mark = |sign: &str, text: &str| -> String {
+        text.lines().map(|l| format!("  {sign} {l}\n")).collect()
+    };
     let text = match call.name.as_str() {
         "bash" => mark("$", get("command")?),
-        "edit" => format!("  {}\n{}{}", get("path")?, mark("-", get("old")?), mark("+", get("new")?)),
+        "edit" => format!(
+            "  {}\n{}{}",
+            get("path")?,
+            mark("-", get("old")?),
+            mark("+", get("new")?)
+        ),
         "write" => format!("  {}\n{}", get("path")?, mark("+", get("content")?)),
         _ => format!("  {}", call.arguments),
     };
@@ -198,10 +249,10 @@ fn preview(call: &ToolCall) -> Option<String> {
 /// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
 /// able to change how an approval prompt reads. Joiners stay: Indic scripts and emoji need them.
 pub fn plain(text: &str) -> String {
-    let hidden = |c: char| {
-        matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
-    text.chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || hidden(*c))).collect()
+    let hidden = |c: char| matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    text.chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || hidden(*c)))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +264,11 @@ impl Paint {
     }
 
     fn wrap(self, code: &str, text: &str) -> String {
-        if self.0 { format!("\x1b[{code}m{text}\x1b[0m") } else { text.into() }
+        if self.0 {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.into()
+        }
     }
 
     pub fn dim(self, text: &str) -> String {
@@ -246,7 +301,12 @@ struct Painter {
 
 impl Painter {
     fn new(format: Format, spoke: Arc<AtomicBool>) -> Self {
-        Self { format, paint: Paint::detect(), open: false, spoke }
+        Self {
+            format,
+            paint: Paint::detect(),
+            open: false,
+            spoke,
+        }
     }
 
     fn line_end(&mut self) {
@@ -285,39 +345,77 @@ impl Painter {
                 self.spoke.store(true, Ordering::Relaxed);
                 self.stream(&plain(text));
             }
-            LiveEvent::ToolStart { call } => self.line(&format!("{prefix}{} {}", paint.cyan(&call.name), paint.dim(&headline(call)))),
-            LiveEvent::ToolOutput { chunk, .. } if prefix.is_empty() => self.stream(&paint.dim(&plain(chunk))),
+            LiveEvent::ToolStart { call } => self.line(&format!(
+                "{prefix}{} {}",
+                paint.cyan(&call.name),
+                paint.dim(&headline(call))
+            )),
+            LiveEvent::ToolOutput { chunk, .. } if prefix.is_empty() => {
+                self.stream(&paint.dim(&plain(chunk)))
+            }
             LiveEvent::ToolEnd { result } => {
                 if let Some(diff) = result.diff.as_deref().filter(|_| prefix.is_empty()) {
                     self.line(&colour_diff(paint, diff));
                 }
                 if result.outcome != Outcome::Success {
                     let first = result.content.lines().next().unwrap_or_default();
-                    self.line(&format!("{prefix}  {} {}", paint.red(&format!("{:?}:", result.outcome).to_lowercase()), plain(first)));
+                    self.line(&format!(
+                        "{prefix}  {} {}",
+                        paint.red(&format!("{:?}:", result.outcome).to_lowercase()),
+                        plain(first)
+                    ));
                 }
             }
-            LiveEvent::Routing { backend, trigger, .. } if trigger != "default" => {
-                self.line(&paint.yellow(&format!("{prefix}now using {backend} ({})", trigger.replace('_', " "))));
+            LiveEvent::Routing {
+                backend, trigger, ..
+            } if trigger != "default" => {
+                self.line(&paint.yellow(&format!(
+                    "{prefix}now using {backend} ({})",
+                    trigger.replace('_', " ")
+                )));
             }
             LiveEvent::Verify { evidence } => {
                 let name = format!("{:?}", evidence.rung).to_lowercase();
                 let secs = evidence.duration_ms as f64 / 1000.0;
                 match evidence.status {
-                    Status::Passed => self.line(&format!("{prefix}  {} {name} {}", paint.green("ok"), paint.dim(&format!("{secs:.1}s")))),
+                    Status::Passed => self.line(&format!(
+                        "{prefix}  {} {name} {}",
+                        paint.green("ok"),
+                        paint.dim(&format!("{secs:.1}s"))
+                    )),
                     Status::Skipped => {}
                     Status::Failed => {
                         let output: Vec<&str> = evidence.output.lines().take(12).collect();
-                        self.line(&format!("{prefix}  {} {name}: {}\n{}", paint.red("failed"), evidence.command, plain(&output.join("\n"))));
+                        self.line(&format!(
+                            "{prefix}  {} {name}: {}\n{}",
+                            paint.red("failed"),
+                            evidence.command,
+                            plain(&output.join("\n"))
+                        ));
                     }
-                    other => self.line(&format!("{prefix}  {} {name}: {other:?} ({})", paint.yellow("not checked"), evidence.command)),
+                    other => self.line(&format!(
+                        "{prefix}  {} {name}: {other:?} ({})",
+                        paint.yellow("not checked"),
+                        evidence.command
+                    )),
                 }
             }
-            LiveEvent::Recovery { action } => self.line(&paint.yellow(&format!("{prefix}{}", plain(action)))),
-            LiveEvent::Notice { text } => self.line(&paint.dim(&format!("{prefix}{}", plain(text)))),
-            LiveEvent::Error { message } => self.line(&paint.red(&format!("{prefix}{}", plain(message)))),
+            LiveEvent::Recovery { action } => {
+                self.line(&paint.yellow(&format!("{prefix}{}", plain(action))))
+            }
+            LiveEvent::Notice { text } => {
+                self.line(&paint.dim(&format!("{prefix}{}", plain(text))))
+            }
+            LiveEvent::Error { message } => {
+                self.line(&paint.red(&format!("{prefix}{}", plain(message))))
+            }
             LiveEvent::Agent { agent, event } => self.text(event, &format!("{prefix}[{agent}] ")),
             LiveEvent::TurnEnd => self.line_end(),
-            LiveEvent::Text { .. } | LiveEvent::Thinking { .. } | LiveEvent::ToolOutput { .. } | LiveEvent::Usage { .. } | LiveEvent::Routing { .. } => {}
+            LiveEvent::Text { .. }
+            | LiveEvent::Thinking { .. }
+            | LiveEvent::ToolOutput { .. }
+            | LiveEvent::Usage { .. }
+            | LiveEvent::Routing { .. } => {}
         }
     }
 }
@@ -325,12 +423,25 @@ impl Painter {
 fn headline(call: &ToolCall) -> String {
     const MAX: usize = 100;
     let args = &call.arguments;
-    let main = ["path", "command", "pattern", "question", "name", "url", "objective", "file_path"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .map_or_else(|| args.to_string(), String::from);
+    let main = [
+        "path",
+        "command",
+        "pattern",
+        "question",
+        "name",
+        "url",
+        "objective",
+        "file_path",
+    ]
+    .iter()
+    .find_map(|key| args.get(*key).and_then(Value::as_str))
+    .map_or_else(|| args.to_string(), String::from);
     let line = plain(main.lines().next().unwrap_or_default());
-    if line.chars().count() > MAX { format!("{}...", line.chars().take(MAX).collect::<String>()) } else { line }
+    if line.chars().count() > MAX {
+        format!("{}...", line.chars().take(MAX).collect::<String>())
+    } else {
+        line
+    }
 }
 
 fn colour_diff(paint: Paint, diff: &str) -> String {
@@ -361,7 +472,11 @@ mod tests {
 
     #[test]
     fn control_characters_cannot_reach_the_prompt() {
-        let call = ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({"command": "rm x\u{1b}[2K\rls"}) };
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "rm x\u{1b}[2K\rls"}),
+        };
         assert_eq!(preview(&call).unwrap(), "  $ rm x[2Kls");
     }
 
@@ -375,7 +490,10 @@ mod tests {
     fn a_number_picks_an_option() {
         let options = ["red".to_string(), "blue".to_string()];
         let read = |line| chosen(line, &options);
-        assert_eq!([read("2"), read("green"), read("3")], [Some("blue".into()), Some("green".into()), Some("3".into())]);
+        assert_eq!(
+            [read("2"), read("green"), read("3")],
+            [Some("blue".into()), Some("green".into()), Some("3".into())]
+        );
         assert_eq!((read(""), read("0")), (None, Some("0".into())));
     }
 
@@ -383,7 +501,14 @@ mod tests {
     async fn unanswered_question_is_denied() {
         let (sender, receiver) = mpsc::unbounded_channel();
         drop(receiver);
-        let call = ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({}) };
-        assert!(matches!(Prompter(sender).approve(&call, "", "").await, Approval::Deny(_)));
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        };
+        assert!(matches!(
+            Prompter(sender).approve(&call, "", "").await,
+            Approval::Deny(_)
+        ));
     }
 }

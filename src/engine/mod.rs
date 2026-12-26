@@ -126,7 +126,11 @@ fn lesson_store(workspace: &Workspace) -> PathBuf {
 
 /// The model a session was using when it was last open.
 pub fn last_model(events: &[Event]) -> Option<String> {
-    events.iter().rev().find(|e| e.kind == "model").and_then(|e| text(&e.payload, "spec"))
+    events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "model")
+        .and_then(|e| text(&e.payload, "spec"))
 }
 
 impl Engine {
@@ -137,13 +141,26 @@ impl Engine {
 
     /// For tests and embedding: bring your own backends.
     pub async fn with_router(options: Options, router: Router) -> Result<Self> {
-        let Options { workspace, config, trusted, store, resume, approver, live } = options;
+        let Options {
+            workspace,
+            config,
+            trusted,
+            store,
+            resume,
+            approver,
+            live,
+        } = options;
         let session = match &resume {
             Some(id) => store.resume(id)?,
             None => store.create()?,
         };
         let messages = rebuild(session.events());
-        let call_ids = session.events().iter().filter(|e| e.kind == "tool_call_emitted").filter_map(call_id).collect();
+        let call_ids = session
+            .events()
+            .iter()
+            .filter(|e| e.kind == "tool_call_emitted")
+            .filter_map(call_id)
+            .collect();
         let agent_sessions = session
             .events()
             .iter()
@@ -157,7 +174,9 @@ impl Engine {
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
         registry.register(Arc::new(tools::ask::Ask));
-        mcp::client::warnings(&workspace, trusted).into_iter().for_each(|warning| live.notice(warning));
+        mcp::client::warnings(&workspace, trusted)
+            .into_iter()
+            .for_each(|warning| live.notice(warning));
         let servers = mcp::client::servers(&workspace, &config, trusted);
         if !servers.is_empty() {
             for tool in mcp::client::tools(servers) {
@@ -173,7 +192,11 @@ impl Engine {
         let pending_context = hooks.session_start(session.id()).await;
         let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
         prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
-        let schemas: usize = registry.specs().iter().map(|s| s.description.len() + s.input_schema.to_string().len()).sum();
+        let schemas: usize = registry
+            .specs()
+            .iter()
+            .map(|s| s.description.len() + s.input_schema.to_string().len())
+            .sum();
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
@@ -207,7 +230,10 @@ impl Engine {
     }
 
     pub fn todos(&self) -> Vec<Todo> {
-        self.state.lock().map(|s| s.todos.clone()).unwrap_or_default()
+        self.state
+            .lock()
+            .map(|s| s.todos.clone())
+            .unwrap_or_default()
     }
 
     /// Run one user request to an end state. Always leaves the ledger closed.
@@ -217,7 +243,10 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
-        self.hooks.take_warnings().into_iter().for_each(|warning| self.live.notice(warning));
+        self.hooks
+            .take_warnings()
+            .into_iter()
+            .for_each(|warning| self.live.notice(warning));
         let model = self.router.main().label().to_string();
         if model != self.logged_model {
             self.session.append("model", json!({"spec": model}))?;
@@ -243,11 +272,17 @@ impl Engine {
         self.note_changes().await?;
         match &outcome {
             Ok(done) => {
-                self.session.append("turn_ended", json!({"stop": done.stop, "checks": done.checks}))?;
+                self.session.append(
+                    "turn_ended",
+                    json!({"stop": done.stop, "checks": done.checks}),
+                )?;
             }
             Err(error) => {
-                self.session.append("error", json!({"message": error.to_string()}))?;
-                self.live.send(LiveEvent::Error { message: error.to_string() });
+                self.session
+                    .append("error", json!({"message": error.to_string()}))?;
+                self.live.send(LiveEvent::Error {
+                    message: error.to_string(),
+                });
             }
         }
         self.live.send(LiveEvent::TurnEnd);
@@ -270,16 +305,25 @@ impl Engine {
 
     /// What undo needs, recorded however the turn ended.
     async fn note_changes(&mut self) -> Result<()> {
-        let Some(before) = self.checkpoint.clone() else { return Ok(()) };
-        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else { return Ok(()) };
-        if checkpoint::changed(&self.workspace, &before, &after.id).await.is_ok_and(|files| !files.is_empty()) {
-            self.session.append("turn_changed", json!({"before": before, "after": after.id}))?;
+        let Some(before) = self.checkpoint.clone() else {
+            return Ok(());
+        };
+        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
+            return Ok(());
+        };
+        if checkpoint::changed(&self.workspace, &before, &after.id)
+            .await
+            .is_ok_and(|files| !files.is_empty())
+        {
+            self.session
+                .append("turn_changed", json!({"before": before, "after": after.id}))?;
         }
         Ok(())
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
-        self.session.append("user_message", json!({"text": message, "source": source}))?;
+        self.session
+            .append("user_message", json!({"text": message, "source": source}))?;
         push_user(&mut self.messages, message);
         Ok(())
     }
@@ -295,7 +339,8 @@ impl Engine {
             }
             Err(error) => {
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
-                    self.live.notice(format!("No undo point for this change: {error}"));
+                    self.live
+                        .notice(format!("No undo point for this change: {error}"));
                 }
             }
         }
@@ -304,18 +349,31 @@ impl Engine {
 
     /// Every file changed since this turn's checkpoint, including by shell commands and agents.
     async fn changed_this_turn(&mut self) -> Vec<PathBuf> {
-        let Some(before) = &self.checkpoint else { return Vec::new() };
-        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else { return Vec::new() };
-        let changed = checkpoint::changed(&self.workspace, before, &after.id).await.unwrap_or_default();
+        let Some(before) = &self.checkpoint else {
+            return Vec::new();
+        };
+        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
+            return Vec::new();
+        };
+        let changed = checkpoint::changed(&self.workspace, before, &after.id)
+            .await
+            .unwrap_or_default();
         self.tested = Some(after.id);
         changed
     }
 
     /// A pass only counts for the files that were tested, so anything edited meanwhile takes it back.
-    async fn finish(&mut self, stop: Stop, text: String, mut checks: Status) -> Result<TurnOutcome> {
+    async fn finish(
+        &mut self,
+        stop: Stop,
+        text: String,
+        mut checks: Status,
+    ) -> Result<TurnOutcome> {
         let tested = self.tested.take();
         let changed = self.changed_this_turn().await;
-        if checks == Status::Passed && let (Some(tested), Some(now)) = (tested, &self.tested) {
+        if checks == Status::Passed
+            && let (Some(tested), Some(now)) = (tested, &self.tested)
+        {
             let moved = checkpoint::changed(&self.workspace, &tested, now).await?;
             if moved.iter().any(|file| changed.contains(file)) {
                 self.live.notice("Files changed while the checks ran, so their result does not count. Run /verify again.");
@@ -327,43 +385,79 @@ impl Engine {
         if checks == Status::Passed {
             self.learn(&changed);
         }
-        Ok(TurnOutcome { stop, text, changed, checks })
+        Ok(TurnOutcome {
+            stop,
+            text,
+            changed,
+            checks,
+        })
     }
 
     /// Tests that failed at least twice and now pass become a lesson for later sessions.
     fn learn(&mut self, changed: &[PathBuf]) {
-        let passed: Vec<Evidence> = self.session.events().iter().rev().find(|e| e.kind == "verification").map_or_else(Vec::new, |e| {
-            serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
-        });
-        for pass in passed.into_iter().filter(|e| e.rung == Rung::Test && e.status == Status::Passed) {
-            let (runs, rest) = std::mem::take(&mut self.failed_tests).into_iter().partition(|e| e.command == pass.command);
+        let passed: Vec<Evidence> = self
+            .session
+            .events()
+            .iter()
+            .rev()
+            .find(|e| e.kind == "verification")
+            .map_or_else(Vec::new, |e| {
+                serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
+            });
+        for pass in passed
+            .into_iter()
+            .filter(|e| e.rung == Rung::Test && e.status == Status::Passed)
+        {
+            let (runs, rest) = std::mem::take(&mut self.failed_tests)
+                .into_iter()
+                .partition(|e| e.command == pass.command);
             self.failed_tests = rest;
             let runs: Vec<Evidence> = runs;
             let Some(last) = runs.last() else { continue };
             let finding = yama::Finding {
                 command: pass.command.clone(),
                 rung: Rung::Test,
-                summary: prompt::cut(last.output.lines().find(|l| !l.trim().is_empty()).unwrap_or("the tests failed"), 200),
-                scope: changed.iter().map(|p| self.workspace.relative(p).to_path_buf()).collect(),
+                summary: prompt::cut(
+                    last.output
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("the tests failed"),
+                    200,
+                ),
+                scope: changed
+                    .iter()
+                    .map(|p| self.workspace.relative(p).to_path_buf())
+                    .collect(),
                 runs,
                 fixed: Some(pass),
             };
             // Losing a lesson is not worth failing a finished turn.
             if let Err(error) = yama::promote(&lesson_store(&self.workspace), &finding) {
-                self.live.notice(format!("Could not save what this turn taught: {error}"));
+                self.live
+                    .notice(format!("Could not save what this turn taught: {error}"));
             }
         }
     }
 
     async fn turn_diff(&self) -> String {
-        let Some(before) = &self.checkpoint else { return String::new() };
-        let Ok(after) = checkpoint::create(&self.workspace, "attempt", "failed").await else { return String::new() };
-        checkpoint::diff(&self.workspace, before, &after.id).await.unwrap_or_default()
+        let Some(before) = &self.checkpoint else {
+            return String::new();
+        };
+        let Ok(after) = checkpoint::create(&self.workspace, "attempt", "failed").await else {
+            return String::new();
+        };
+        checkpoint::diff(&self.workspace, before, &after.id)
+            .await
+            .unwrap_or_default()
     }
 
     /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
     async fn check_edit(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
-        if self.trusted { self.ladder.after_edit(changed, cancel).await } else { parse_only(changed) }
+        if self.trusted {
+            self.ladder.after_edit(changed, cancel).await
+        } else {
+            parse_only(changed)
+        }
     }
 
     async fn check_tests(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
@@ -383,24 +477,48 @@ impl Engine {
     }
 
     /// Record evidence durably and show it.
-    fn record_checks(&mut self, call: Option<&str>, note: &str, evidence: &[Evidence]) -> Result<()> {
+    fn record_checks(
+        &mut self,
+        call: Option<&str>,
+        note: &str,
+        evidence: &[Evidence],
+    ) -> Result<()> {
         for item in evidence {
-            self.live.send(LiveEvent::Verify { evidence: item.clone() });
+            self.live.send(LiveEvent::Verify {
+                evidence: item.clone(),
+            });
         }
-        self.failed_tests.extend(evidence.iter().filter(|e| e.rung == Rung::Test && e.status == Status::Failed).cloned());
-        self.session.append("verification", json!({"call_id": call, "note": note, "evidence": evidence}))?;
+        self.failed_tests.extend(
+            evidence
+                .iter()
+                .filter(|e| e.rung == Rung::Test && e.status == Status::Failed)
+                .cloned(),
+        );
+        self.session.append(
+            "verification",
+            json!({"call_id": call, "note": note, "evidence": evidence}),
+        )?;
         Ok(())
     }
 
     fn route(&mut self, role: Role, backend: &str, trigger: &str) -> Result<()> {
-        self.session.append("routing", json!({"role": role, "backend": backend, "trigger": trigger}))?;
-        self.live.send(LiveEvent::Routing { role, backend: backend.into(), trigger: trigger.into() });
+        self.session.append(
+            "routing",
+            json!({"role": role, "backend": backend, "trigger": trigger}),
+        )?;
+        self.live.send(LiveEvent::Routing {
+            role,
+            backend: backend.into(),
+            trigger: trigger.into(),
+        });
         Ok(())
     }
 
     fn recovery(&mut self, action: &str) -> Result<()> {
         self.session.append("recovery", json!({"action": action}))?;
-        self.live.send(LiveEvent::Recovery { action: action.into() });
+        self.live.send(LiveEvent::Recovery {
+            action: action.into(),
+        });
         Ok(())
     }
 }
@@ -412,7 +530,9 @@ fn push_user(messages: &mut Vec<Message>, message: &str) {
             text.push_str("\n\n");
             text.push_str(message);
         }
-        _ => messages.push(Message::User { text: message.into() }),
+        _ => messages.push(Message::User {
+            text: message.into(),
+        }),
     }
 }
 
@@ -426,9 +546,16 @@ fn describe(evidence: &[Evidence]) -> String {
             Status::Skipped => {}
             Status::Failed => {
                 let output = redact_text(&item.output, &[]);
-                out.push_str(&format!("\n{rung}: FAILED ({})\n{}", item.command, prompt::cut(&output, 6_000)));
+                out.push_str(&format!(
+                    "\n{rung}: FAILED ({})\n{}",
+                    item.command,
+                    prompt::cut(&output, 6_000)
+                ));
             }
-            other => out.push_str(&format!("\n{rung}: not checked ({other:?}: {})", item.command)),
+            other => out.push_str(&format!(
+                "\n{rung}: not checked ({other:?}: {})",
+                item.command
+            )),
         }
     }
     out
@@ -450,8 +577,14 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
         match event.kind.as_str() {
             "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
             "assistant_message" => {
-                let calls = payload.get("calls").cloned().and_then(|v| serde_json::from_value(v).ok());
-                let native = payload.get("native").cloned().and_then(|v| serde_json::from_value(v).ok());
+                let calls = payload
+                    .get("calls")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                let native = payload
+                    .get("native")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
                 messages.push(Message::Assistant {
                     text: text(payload, "text").unwrap_or_default(),
                     calls: calls.unwrap_or_default(),
@@ -459,18 +592,25 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
                 });
             }
             "tool_result_recorded" => {
-                let Ok(result) = serde_json::from_value::<ToolResult>(payload.clone()) else { continue };
+                let Ok(result) = serde_json::from_value::<ToolResult>(payload.clone()) else {
+                    continue;
+                };
                 // Delegations are ledger entries too, but no model asked for them.
                 if !asked_for(&messages, &result.call_id) {
                     continue;
                 }
                 match messages.last_mut() {
                     Some(Message::Tool { results }) => results.push(result),
-                    _ => messages.push(Message::Tool { results: vec![result] }),
+                    _ => messages.push(Message::Tool {
+                        results: vec![result],
+                    }),
                 }
             }
             "verification" | "note" => {
-                let (Some(id), Some(note)) = (text(payload, "call_id"), text(payload, "note")) else { continue };
+                let (Some(id), Some(note)) = (text(payload, "call_id"), text(payload, "note"))
+                else {
+                    continue;
+                };
                 if let Some(Message::Tool { results }) = messages.last_mut()
                     && let Some(result) = results.iter_mut().find(|r| r.call_id == id)
                 {
@@ -479,7 +619,9 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
             }
             "context_evicted" => drop(context::evict(&mut messages)),
             "context_reset" => {
-                messages = vec![Message::User { text: text(payload, "packet").unwrap_or_default() }];
+                messages = vec![Message::User {
+                    text: text(payload, "packet").unwrap_or_default(),
+                }];
             }
             _ => {}
         }
@@ -508,12 +650,21 @@ fn close_dangling(messages: &mut Vec<Message>) {
         {
             let wanted: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
             if !matches!(messages.get(index + 1), Some(Message::Tool { .. })) {
-                messages.insert(index + 1, Message::Tool { results: Vec::new() });
+                messages.insert(
+                    index + 1,
+                    Message::Tool {
+                        results: Vec::new(),
+                    },
+                );
             }
             if let Some(Message::Tool { results }) = messages.get_mut(index + 1) {
                 for id in wanted {
                     if !results.iter().any(|r| r.call_id == id) {
-                        results.push(synthetic(&id, Outcome::Interrupted, "The process stopped before this ran."));
+                        results.push(synthetic(
+                            &id,
+                            Outcome::Interrupted,
+                            "The process stopped before this ran.",
+                        ));
                     }
                 }
             }
@@ -523,18 +674,34 @@ fn close_dangling(messages: &mut Vec<Message>) {
 }
 
 fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResult {
-    ToolResult { call_id: id.into(), outcome, content: content.into(), diff: None, data: Value::Null }
+    ToolResult {
+        call_id: id.into(),
+        outcome,
+        content: content.into(),
+        diff: None,
+        data: Value::Null,
+    }
 }
 
 fn parse_only(changed: &[PathBuf]) -> Vec<Evidence> {
     let mut checked = false;
     let mut output = String::new();
     for path in changed {
-        let Ok(source) = std::fs::read_to_string(path) else { continue };
-        let Some(errors) = crate::graph::syntax::check(path, &source) else { continue };
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(errors) = crate::graph::syntax::check(path, &source) else {
+            continue;
+        };
         checked = true;
         for error in errors {
-            output.push_str(&format!("{}:{}:{}: {}\n", path.display(), error.line, error.column, error.message));
+            output.push_str(&format!(
+                "{}:{}:{}: {}\n",
+                path.display(),
+                error.line,
+                error.column,
+                error.message
+            ));
         }
     }
     let status = match (checked, output.is_empty()) {
@@ -556,11 +723,17 @@ fn parse_only(changed: &[PathBuf]) -> Vec<Evidence> {
 
 /// Only a failing test is a reason to try a stronger model. Earlier rungs retry at the same tier.
 fn escalates(evidence: &[Evidence]) -> bool {
-    evidence.iter().any(|e| e.rung == Rung::Test && e.status == Status::Failed)
+    evidence
+        .iter()
+        .any(|e| e.rung == Rung::Test && e.status == Status::Failed)
 }
 
 fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    paths.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+    paths
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

@@ -500,7 +500,10 @@ impl Agent {
             Stop::Done => ("end_turn", None),
             Stop::Cancelled => ("cancelled", None),
             Stop::StepLimit => ("max_turn_requests", None),
-            Stop::Budget => ("max_turn_requests", Some("Stopped: this turn reached its spending limit.")),
+            Stop::Budget => (
+                "max_turn_requests",
+                Some("Stopped: this turn reached its spending limit."),
+            ),
             Stop::Refused => ("refusal", None),
             Stop::CutOff => ("max_tokens", None),
             Stop::VerifyFailed => (

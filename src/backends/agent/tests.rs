@@ -127,11 +127,27 @@ async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
     let denied = r#"{"event":"step_update","step_update":{"text_delta":"Let me look."}}
 {"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
     for (id, output, why) in [
-        ("claude", r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#, "without a final answer"),
-        ("codex", r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#, "without a final answer"),
-        ("agy", r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#, "without a final answer"),
+        (
+            "claude",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#,
+            "without a final answer",
+        ),
+        (
+            "codex",
+            r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#,
+            "without a final answer",
+        ),
+        (
+            "agy",
+            r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#,
+            "without a final answer",
+        ),
         ("agy", denied, "refused: Bash"),
-        ("claude", r#"{"type":"result","is_error":false,"result":"","permission_denials":[{"tool_name":"Write"}]}"#, "refused: Write"),
+        (
+            "claude",
+            r#"{"type":"result","is_error":false,"result":"","permission_denials":[{"tool_name":"Write"}]}"#,
+            "refused: Write",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let agent = CliAgent {
@@ -139,7 +155,11 @@ async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
             ..fake(dir.path(), &format!("cat <<'END'\n{output}\nEND"))
         };
         let result = agent
-            .run(task(dir.path(), DelegateAccess::WorkspaceWrite), LiveSink::null(), CancellationToken::new())
+            .run(
+                task(dir.path(), DelegateAccess::WorkspaceWrite),
+                LiveSink::null(),
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(result.status, DelegateStatus::Failed, "{id}: {output}");
@@ -356,15 +376,26 @@ async fn children_run_in_a_new_session_without_the_terminal() {
     let (dir, _) = run_fake(script, |_| {}).await;
     let text = std::fs::read_to_string(dir.path().join("session")).unwrap();
     let (pid, session) = text.trim().split_once(' ').unwrap();
-    assert_eq!(pid, session, "a prompt could still read the user's terminal");
+    assert_eq!(
+        pid, session,
+        "a prompt could still read the user's terminal"
+    );
 }
 
 #[test]
 fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
     let mut command = Command::new("true");
     process::detach(&mut command);
-    for (name, value) in [("GIT_EDITOR", "true"), ("GIT_TERMINAL_PROMPT", "0"), ("PAGER", "cat")] {
-        let set = command.as_std().get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+    for (name, value) in [
+        ("GIT_EDITOR", "true"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("PAGER", "cat"),
+    ] {
+        let set = command
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, v)| v);
         let expected = std::env::var_os(name).is_none().then_some(value.as_ref());
         assert_eq!(set, expected, "{name}");
     }
@@ -403,7 +434,14 @@ async fn silence_ends_a_run_but_steady_output_does_not() {
     let mut agent = fake(dir.path(), "echo '{}'\nsleep 30 & echo $! > a.pid\nwait");
     agent.idle = Duration::from_millis(400);
     let run = |agent: CliAgent| async move {
-        agent.run(task(dir_of(&agent), DelegateAccess::ReadOnly), LiveSink::null(), CancellationToken::new()).await.unwrap()
+        agent
+            .run(
+                task(dir_of(&agent), DelegateAccess::ReadOnly),
+                LiveSink::null(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
     };
     let result = run(agent).await;
     assert_eq!(result.status, DelegateStatus::TimedOut);
@@ -429,8 +467,15 @@ echo '{"type":"result","result":"done","is_error":false,"session_id":"s1"}'"#;
     let agent = fake(dir.path(), script);
     let mut task = task(dir.path(), DelegateAccess::ReadOnly);
     task.started = Some(tx);
-    let run = tokio::spawn(async move { agent.run(task, LiveSink::null(), CancellationToken::new()).await });
+    let run = tokio::spawn(async move {
+        agent
+            .run(task, LiveSink::null(), CancellationToken::new())
+            .await
+    });
     assert_eq!(ids.recv().await.as_deref(), Some("s1"));
     std::fs::write(dir.path().join("go"), "").unwrap();
-    assert_eq!(run.await.unwrap().unwrap().status, DelegateStatus::Completed);
+    assert_eq!(
+        run.await.unwrap().unwrap().status,
+        DelegateStatus::Completed
+    );
 }

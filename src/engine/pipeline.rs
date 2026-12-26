@@ -13,7 +13,7 @@ use super::{Engine, synthetic};
 use crate::extend::hooks::HookVerdict;
 use crate::permissions::{Approval, Decision};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
-use crate::tools::{Subject, Tool, ask, ToolCtx, ToolOutput};
+use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
 
 /// How long a cancelled tool gets to clean up its children before it is dropped.
@@ -33,12 +33,22 @@ pub(super) struct Answer {
 
 impl Engine {
     /// Answers every call, in order. Neighbouring read-only calls run together.
-    pub(super) async fn run_calls(&mut self, calls: &[ToolCall], goal: &str, cancel: &CancellationToken) -> Result<Vec<Answer>> {
+    pub(super) async fn run_calls(
+        &mut self,
+        calls: &[ToolCall],
+        goal: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Answer>> {
         let mut answers = Vec::with_capacity(calls.len());
         let mut index = 0;
         while index < calls.len() {
-            let is_read = |call: &ToolCall| self.registry.get(&call.name).is_some_and(|t| t.read_only());
-            let run = calls[index..].iter().take_while(|c| is_read(c)).count().max(1);
+            let is_read =
+                |call: &ToolCall| self.registry.get(&call.name).is_some_and(|t| t.read_only());
+            let run = calls[index..]
+                .iter()
+                .take_while(|c| is_read(c))
+                .count()
+                .max(1);
             let batch = &calls[index..index + run];
             index += run;
 
@@ -49,30 +59,51 @@ impl Engine {
             let work = slots.into_iter().map(|slot| async {
                 match slot {
                     Ok(ready) => self.execute(ready, cancel).await,
-                    Err(result) => Answer { result, wrote: Vec::new() },
+                    Err(result) => Answer {
+                        result,
+                        wrote: Vec::new(),
+                    },
                 }
             });
             for mut answer in join_all(work).await {
                 self.session.record_result(&answer.result)?;
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id)
-                    && let Some(extra) = self.hooks.post_tool(self.session.id(), call, &answer.result).await
+                    && let Some(extra) = self
+                        .hooks
+                        .post_tool(self.session.id(), call, &answer.result)
+                        .await
                 {
                     self.add_note(&mut answer.result, &format!("[hook]\n{extra}"))?;
                 }
                 if let Ok(usage) = serde_json::from_value(answer.result.data["usage"].clone()) {
-                    let agent = batch.iter().find(|c| c.id == answer.result.call_id).map_or("agent", |c| c.arguments["agent"].as_str().unwrap_or("agent"));
+                    let agent = batch
+                        .iter()
+                        .find(|c| c.id == answer.result.call_id)
+                        .map_or("agent", |c| {
+                            c.arguments["agent"].as_str().unwrap_or("agent")
+                        });
                     self.bill_agent(agent, usage, Duration::ZERO)?;
                 }
-                self.live.send(LiveEvent::ToolEnd { result: answer.result.clone() });
+                self.live.send(LiveEvent::ToolEnd {
+                    result: answer.result.clone(),
+                });
                 answers.push(answer);
             }
-            self.hooks.take_warnings().into_iter().for_each(|warning| self.live.notice(warning));
+            self.hooks
+                .take_warnings()
+                .into_iter()
+                .for_each(|warning| self.live.notice(warning));
         }
         Ok(answers)
     }
 
     /// Everything before execution. The outer `Err` is a broken store; the inner one is a finished answer.
-    async fn prepare(&mut self, call: &ToolCall, goal: &str, cancel: &CancellationToken) -> Result<Result<Ready, ToolResult>> {
+    async fn prepare(
+        &mut self,
+        call: &ToolCall,
+        goal: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Result<Ready, ToolResult>> {
         self.session.emit_call(call)?;
         self.live.send(LiveEvent::ToolStart { call: call.clone() });
         // An answer without running a tool; mostly refusals.
@@ -83,7 +114,14 @@ impl Engine {
         }
         let Some(tool) = self.registry.get(&call.name) else {
             let names: Vec<String> = self.registry.specs().into_iter().map(|s| s.name).collect();
-            return refuse(Outcome::Error, format!("There is no tool '{}'. Tools: {}", call.name, names.join(", ")));
+            return refuse(
+                Outcome::Error,
+                format!(
+                    "There is no tool '{}'. Tools: {}",
+                    call.name,
+                    names.join(", ")
+                ),
+            );
         };
         if let Some(raw) = call.arguments.get("_malformed") {
             let raw = raw.as_str().map_or_else(|| raw.to_string(), String::from);
@@ -117,7 +155,10 @@ impl Engine {
         // Hooks run first and may only deny; policy and the user still decide after an abstain.
         if let HookVerdict::Deny(reason) = self.hooks.pre_tool(self.session.id(), call).await {
             self.log_decision(call, "denied_by_hook", &reason)?;
-            return refuse(Outcome::Denied, format!("A project hook refused this: {reason}"));
+            return refuse(
+                Outcome::Denied,
+                format!("A project hook refused this: {reason}"),
+            );
         }
         match self.policy.decide(&call.name, &subjects, &self.workspace) {
             Decision::Allow => {}
@@ -126,7 +167,9 @@ impl Engine {
                 return refuse(Outcome::Denied, reason);
             }
             Decision::Ask(reason) => {
-                let rule = self.policy.suggest_rule(&call.name, &subjects, &self.workspace);
+                let rule = self
+                    .policy
+                    .suggest_rule(&call.name, &subjects, &self.workspace);
                 let approval = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for approval.".into()),
@@ -145,20 +188,43 @@ impl Engine {
                 }
             }
         }
-        self.ran_commands |= subjects.iter().any(|s| matches!(s, Subject::Exec(_) | Subject::External(_)));
-        let changes = subjects.iter().any(|s| matches!(s, Subject::Write(_) | Subject::Exec(_) | Subject::External(_)));
+        self.ran_commands |= subjects
+            .iter()
+            .any(|s| matches!(s, Subject::Exec(_) | Subject::External(_)));
+        let changes = subjects.iter().any(|s| {
+            matches!(
+                s,
+                Subject::Write(_) | Subject::Exec(_) | Subject::External(_)
+            )
+        });
         if changes && !tool.read_only() {
             self.ensure_checkpoint(goal).await?;
         }
-        let writes = subjects.into_iter().filter_map(|s| if let Subject::Write(p) = s { Some(p) } else { None }).collect();
-        Ok(Ok(Ready { call: call.clone(), tool, writes }))
+        let writes = subjects
+            .into_iter()
+            .filter_map(|s| {
+                if let Subject::Write(p) = s {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(Ok(Ready {
+            call: call.clone(),
+            tool,
+            writes,
+        }))
     }
 
     async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {
         let Ready { call, tool, writes } = ready;
         // The user can cancel while the approval or the snapshot is still settling.
         if cancel.is_cancelled() {
-            return Answer { result: synthetic(&call.id, Outcome::Cancelled, "Cancelled before it ran."), wrote: Vec::new() };
+            return Answer {
+                result: synthetic(&call.id, Outcome::Cancelled, "Cancelled before it ran."),
+                wrote: Vec::new(),
+            };
         }
         let ctx = ToolCtx {
             workspace: self.workspace.clone(),
@@ -180,30 +246,63 @@ impl Engine {
         };
         let result = match joined {
             Some(Ok(Ok(output))) => finished(&call.id, output),
-            Some(Ok(Err(Error::Cancelled))) | None => synthetic(&call.id, Outcome::Cancelled, "Cancelled."),
+            Some(Ok(Err(Error::Cancelled))) | None => {
+                synthetic(&call.id, Outcome::Cancelled, "Cancelled.")
+            }
             Some(Ok(Err(error))) => synthetic(&call.id, Outcome::Error, error.to_string()),
-            Some(Err(_)) => synthetic(&call.id, Outcome::Error, "The tool crashed. This is a Varuna bug; try another way."),
+            Some(Err(_)) => synthetic(
+                &call.id,
+                Outcome::Error,
+                "The tool crashed. This is a Varuna bug; try another way.",
+            ),
         };
-        let wrote = if result.outcome == Outcome::Success && result.diff.is_some() { writes } else { Vec::new() };
+        let wrote = if result.outcome == Outcome::Success && result.diff.is_some() {
+            writes
+        } else {
+            Vec::new()
+        };
         Answer { result, wrote }
     }
 
     /// Extra text for the model on a finished result. Logged, so a resumed session reads the same.
     pub(super) fn add_note(&mut self, result: &mut ToolResult, note: &str) -> Result<()> {
-        self.session.append("note", json!({"call_id": result.call_id, "note": note}))?;
+        self.session
+            .append("note", json!({"call_id": result.call_id, "note": note}))?;
         result.content.push_str(&format!("\n\n{note}"));
         Ok(())
     }
 
     fn log_decision(&mut self, call: &ToolCall, decision: &str, reason: &str) -> Result<()> {
-        self.session.append("permission", json!({"call_id": call.id, "decision": decision, "reason": reason}))?;
+        self.session.append(
+            "permission",
+            json!({"call_id": call.id, "decision": decision, "reason": reason}),
+        )?;
         Ok(())
     }
 }
 
 fn finished(id: &str, output: ToolOutput) -> ToolResult {
-    let ToolOutput { content, diff, data, is_error } = output;
-    let outcome = if is_error { Outcome::Error } else { Outcome::Success };
-    let content = if content.is_empty() { "(no output)".into() } else { content };
-    ToolResult { call_id: id.into(), outcome, content, diff, data: if data.is_null() { Value::Null } else { data } }
+    let ToolOutput {
+        content,
+        diff,
+        data,
+        is_error,
+    } = output;
+    let outcome = if is_error {
+        Outcome::Error
+    } else {
+        Outcome::Success
+    };
+    let content = if content.is_empty() {
+        "(no output)".into()
+    } else {
+        content
+    };
+    ToolResult {
+        call_id: id.into(),
+        outcome,
+        content,
+        diff,
+        data: if data.is_null() { Value::Null } else { data },
+    }
 }

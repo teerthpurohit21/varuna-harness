@@ -61,9 +61,17 @@ pub struct Native {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
-    User { text: String },
-    Assistant { text: String, calls: Vec<ToolCall>, native: Option<Native> },
-    Tool { results: Vec<ToolResult> },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+        calls: Vec<ToolCall>,
+        native: Option<Native>,
+    },
+    Tool {
+        results: Vec<ToolResult>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,19 +237,48 @@ pub trait AgentBackend: Send + Sync {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
-    Text { text: String },
-    Thinking { text: String },
-    ToolStart { call: ToolCall },
-    ToolOutput { call_id: String, chunk: String },
-    ToolEnd { result: ToolResult },
-    Usage { usage: Usage, cost_usd: Option<String> },
-    Routing { role: Role, backend: String, trigger: String },
-    Verify { evidence: Evidence },
-    Recovery { action: String },
-    Notice { text: String },
-    Error { message: String },
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    ToolStart {
+        call: ToolCall,
+    },
+    ToolOutput {
+        call_id: String,
+        chunk: String,
+    },
+    ToolEnd {
+        result: ToolResult,
+    },
+    Usage {
+        usage: Usage,
+        cost_usd: Option<String>,
+    },
+    Routing {
+        role: Role,
+        backend: String,
+        trigger: String,
+    },
+    Verify {
+        evidence: Evidence,
+    },
+    Recovery {
+        action: String,
+    },
+    Notice {
+        text: String,
+    },
+    Error {
+        message: String,
+    },
     /// Progress from a delegated or swarm agent.
-    Agent { agent: String, event: Box<LiveEvent> },
+    Agent {
+        agent: String,
+        event: Box<LiveEvent>,
+    },
     TurnEnd,
 }
 
@@ -267,7 +304,10 @@ impl LiveSink {
     pub fn send(&self, event: LiveEvent) {
         let Some(sender) = &self.0 else { return };
         let event = match &self.1 {
-            Some(agent) => LiveEvent::Agent { agent: agent.clone(), event: Box::new(event) },
+            Some(agent) => LiveEvent::Agent {
+                agent: agent.clone(),
+                event: Box::new(event),
+            },
             None => event,
         };
         // A closed receiver means the UI is gone; the durable record is unaffected.

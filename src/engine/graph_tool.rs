@@ -21,10 +21,16 @@ struct GraphTool {
 }
 
 /// The tool, plus a repo map if the index was ready in time.
-pub(super) async fn open(workspace: &Workspace, map_tokens: usize, wait: Duration) -> (Arc<dyn Tool>, String) {
+pub(super) async fn open(
+    workspace: &Workspace,
+    map_tokens: usize,
+    wait: Duration,
+) -> (Arc<dyn Tool>, String) {
     let graph: Shared = Arc::default();
     let (shared, ws) = (graph.clone(), workspace.clone());
-    let job = tokio::task::spawn_blocking(move || with_graph(&shared, &ws, |g| g.repo_map(&[], map_tokens)));
+    let job = tokio::task::spawn_blocking(move || {
+        with_graph(&shared, &ws, |g| g.repo_map(&[], map_tokens))
+    });
     let map = match tokio::time::timeout(wait, job).await {
         Ok(Ok(Ok(map))) => map,
         // Too slow, or not indexable: the tool still answers later, with its own error if needed.
@@ -33,15 +39,23 @@ pub(super) async fn open(workspace: &Workspace, map_tokens: usize, wait: Duratio
     (Arc::new(GraphTool { graph }), map)
 }
 
-fn with_graph<T>(shared: &Shared, workspace: &Workspace, use_it: impl FnOnce(&Graph) -> T) -> Result<T> {
-    let mut slot = shared.lock().map_err(|_| Error::tool("The code index failed. Use grep instead."))?;
+fn with_graph<T>(
+    shared: &Shared,
+    workspace: &Workspace,
+    use_it: impl FnOnce(&Graph) -> T,
+) -> Result<T> {
+    let mut slot = shared
+        .lock()
+        .map_err(|_| Error::tool("The code index failed. Use grep instead."))?;
     match slot.as_mut() {
         Some(graph) => {
             graph.refresh()?;
         }
         None => *slot = Some(Graph::open(workspace)?),
     }
-    let graph = slot.as_ref().ok_or_else(|| Error::tool("The code index is empty. Use grep instead."))?;
+    let graph = slot
+        .as_ref()
+        .ok_or_else(|| Error::tool("The code index is empty. Use grep instead."))?;
     Ok(use_it(graph))
 }
 
@@ -65,7 +79,11 @@ impl Tool for GraphTool {
     }
 
     fn subjects(&self, args: &Value, workspace: &Workspace) -> Result<Vec<Subject>> {
-        if args.get("question").and_then(Value::as_str).is_none_or(|q| q.trim().is_empty()) {
+        if args
+            .get("question")
+            .and_then(Value::as_str)
+            .is_none_or(|q| q.trim().is_empty())
+        {
             return Err(Error::tool("graph needs a `question`."));
         }
         Ok(vec![Subject::Read(workspace.root().to_path_buf())])
@@ -80,14 +98,24 @@ impl Tool for GraphTool {
         let scope: Vec<String> = args
             .get("scope")
             .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let (shared, workspace) = (self.graph.clone(), ctx.workspace.clone());
         let found = tokio::task::spawn_blocking(move || {
-            with_graph(&shared, &workspace, |g| g.query(&question, &scope, MAX_TOKENS))
+            with_graph(&shared, &workspace, |g| {
+                g.query(&question, &scope, MAX_TOKENS)
+            })
         })
         .await
         .map_err(|_| Error::tool("The code index failed. Use grep instead."))??;
-        Ok(ToolOutput::text(if found.is_empty() { "Nothing in the index matches. Try grep.".into() } else { found }))
+        Ok(ToolOutput::text(if found.is_empty() {
+            "Nothing in the index matches. Try grep.".into()
+        } else {
+            found
+        }))
     }
 }

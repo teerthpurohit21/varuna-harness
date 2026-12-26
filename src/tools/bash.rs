@@ -249,7 +249,11 @@ mod tests {
         let saved = crate::tools::tests::saved(&middle.content, &ctx.workspace);
         assert!(saved.contains("\n50000\n") && saved.ends_with("DONE"));
         let env = run(&ctx, "env; echo $PAGER-$GIT_TERMINAL_PROMPT").await;
-        assert!(env.content.contains("cat-0") && env.content.contains("GIT_EDITOR=") && env.content.contains("TERM=dumb"));
+        assert!(
+            env.content.contains("cat-0")
+                && env.content.contains("GIT_EDITOR=")
+                && env.content.contains("TERM=dumb")
+        );
         for (_, key) in crate::auth::ENV_KEYS {
             assert!(!env.content.contains(&format!("{key}=")));
         }

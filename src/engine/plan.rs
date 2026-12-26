@@ -14,7 +14,10 @@ pub fn approve(workspace: &Workspace, text: &str) -> Result<()> {
     let dir = workspace.state_dir();
     std::fs::create_dir_all(&dir)?;
     let stamp = chrono::Utc::now().to_rfc3339();
-    std::fs::write(dir.join(FILE), format!("<!-- approved {stamp} -->\n{text}\n"))?;
+    std::fs::write(
+        dir.join(FILE),
+        format!("<!-- approved {stamp} -->\n{text}\n"),
+    )?;
     Ok(())
 }
 

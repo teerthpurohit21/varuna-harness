@@ -5,10 +5,19 @@ pub const CODE_REVIEW: &str = include_str!("../../assets/skills/code-review/SKIL
 
 /// `(name, full SKILL.md text)`.
 pub const SKILLS: &[(&str, &str)] = &[
-    ("frontend", include_str!("../../assets/skills/frontend/SKILL.md")),
-    ("backend", include_str!("../../assets/skills/backend/SKILL.md")),
+    (
+        "frontend",
+        include_str!("../../assets/skills/frontend/SKILL.md"),
+    ),
+    (
+        "backend",
+        include_str!("../../assets/skills/backend/SKILL.md"),
+    ),
     ("code-review", CODE_REVIEW),
-    ("harness-lessons", include_str!("../../assets/skills/harness-lessons/SKILL.md")),
+    (
+        "harness-lessons",
+        include_str!("../../assets/skills/harness-lessons/SKILL.md"),
+    ),
     ("yama", include_str!("../../assets/skills/yama/SKILL.md")),
     ("shani", include_str!("../../assets/skills/shani/SKILL.md")),
 ];
@@ -29,12 +38,20 @@ mod tests {
             std::fs::write(path, text).unwrap();
         };
         let load = |name: &str| {
-            let dirs =
-                Dirs { home: Some(home.path().into()), claude_config: Some(home.path().join("cfg")), codex_home: None };
+            let dirs = Dirs {
+                home: Some(home.path().into()),
+                claude_config: Some(home.path().join("cfg")),
+                codex_home: None,
+            };
             let workspace = Workspace::at(project.path()).unwrap();
-            SkillSet::discover_in(&dirs, &workspace, &Config::default(), false).load(name).unwrap()
+            SkillSet::discover_in(&dirs, &workspace, &Config::default(), false)
+                .load(name)
+                .unwrap()
         };
-        put("cfg/plugins/synced/b/id/.claude-plugin/plugin.json", r#"{"name":"tool"}"#);
+        put(
+            "cfg/plugins/synced/b/id/.claude-plugin/plugin.json",
+            r#"{"name":"tool"}"#,
+        );
         put(
             "cfg/plugins/synced/b/id/skills/code-review/SKILL.md",
             "---\nname: code-review\ndescription: d\n---\nfrom a plugin",
@@ -42,7 +59,10 @@ mod tests {
         assert!(load("code-review").starts_with("# Code review and debugging"));
         assert!(load("tool:code-review").starts_with("from a plugin"));
 
-        put(".claude/skills/code-review/SKILL.md", "---\nname: code-review\ndescription: d\n---\nthe user's own");
+        put(
+            ".claude/skills/code-review/SKILL.md",
+            "---\nname: code-review\ndescription: d\n---\nthe user's own",
+        );
         assert!(load("code-review").starts_with("the user's own"));
     }
 }

@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Config};
-use crate::engine::{Engine, last_model, Options};
+use crate::engine::{Engine, Options, last_model};
 use crate::permissions::{Approver, DenyAll, trust};
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
@@ -21,7 +21,12 @@ pub mod ui;
 use ui::{Format, Ui};
 
 #[derive(Parser)]
-#[command(name = "varuna", version, about = "One harness for every coding agent and model", args_conflicts_with_subcommands = false)]
+#[command(
+    name = "varuna",
+    version,
+    about = "One harness for every coding agent and model",
+    args_conflicts_with_subcommands = false
+)]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -165,10 +170,16 @@ enum AuthCommand {
         label: String,
     },
     /// Sign in through the browser (openrouter)
-    Login { provider: String },
+    Login {
+        provider: String,
+    },
     /// Make one small call to prove a key works
-    Test { provider: String },
-    Remove { id: String },
+    Test {
+        provider: String,
+    },
+    Remove {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -197,7 +208,10 @@ impl Context {
         Self::load_with(global, config::load)
     }
 
-    fn load_with(global: Global, read: impl Fn(&Workspace, &[String], bool) -> Result<config::Loaded>) -> Result<Self> {
+    fn load_with(
+        global: Global,
+        read: impl Fn(&Workspace, &[String], bool) -> Result<config::Loaded>,
+    ) -> Result<Self> {
         let start = match &global.dir {
             Some(dir) => dir.clone(),
             None => std::env::current_dir()?,
@@ -205,10 +219,18 @@ impl Context {
         let workspace = Workspace::detect(start)?;
         let trusted = trust::is_trusted(&workspace);
         if trust::is_outdated(&workspace) {
-            eprintln!("This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`.");
+            eprintln!(
+                "This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`."
+            );
         }
         let loaded = read(&workspace, &global.overrides(), trusted)?;
-        Ok(Self { global, workspace, trusted, config: loaded.config, provenance: loaded.provenance })
+        Ok(Self {
+            global,
+            workspace,
+            trusted,
+            config: loaded.config,
+            provenance: loaded.provenance,
+        })
     }
 
     fn store(&self) -> SessionStore {
@@ -220,7 +242,12 @@ impl Context {
         let store = self.store();
         let resume = match self.global.resume.as_deref() {
             Some("latest") => Some(
-                store.list()?.into_iter().next().map(|s| s.id).ok_or_else(|| Error::Other("there is no session to resume here".into()))?,
+                store
+                    .list()?
+                    .into_iter()
+                    .next()
+                    .map(|s| s.id)
+                    .ok_or_else(|| Error::Other("there is no session to resume here".into()))?,
             ),
             other => other.map(String::from),
         };
@@ -262,7 +289,11 @@ pub async fn main() -> ExitCode {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // `varuna skills | head` closes the pipe early, which is not a crash.
-        if info.payload().downcast_ref::<String>().is_some_and(|m| m.starts_with("failed printing to stdout")) {
+        if info
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|m| m.starts_with("failed printing to stdout"))
+        {
             std::process::exit(0);
         }
         report(info);
@@ -280,14 +311,20 @@ pub async fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let context = match cli.command {
         // Must work when the config is what is broken.
-        Some(Command::Doctor) => Context::load_with(cli.global, |workspace, overrides, trusted| {
-            let (loaded, error) = config::load_lenient(workspace, overrides, trusted);
-            error.into_iter().for_each(|e| println!("{e}\nVaruna will not run tasks here until this is fixed.\n"));
-            Ok(loaded)
-        })?,
+        Some(Command::Doctor) => {
+            Context::load_with(cli.global, |workspace, overrides, trusted| {
+                let (loaded, error) = config::load_lenient(workspace, overrides, trusted);
+                error.into_iter().for_each(|e| {
+                    println!("{e}\nVaruna will not run tasks here until this is fixed.\n")
+                });
+                Ok(loaded)
+            })?
+        }
         _ => Context::load(cli.global)?,
     };
-    let Some(command) = cli.command else { return repl::run(context).await };
+    let Some(command) = cli.command else {
+        return repl::run(context).await;
+    };
     commands::run(command, context).await
 }
 
@@ -310,7 +347,10 @@ async fn stop_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut hangup), Ok(mut end)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+        if let (Ok(mut hangup), Ok(mut end)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        ) {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = hangup.recv() => {}

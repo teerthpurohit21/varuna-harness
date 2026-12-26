@@ -14,10 +14,23 @@ pub struct Ask;
 
 /// The question and its suggested answers.
 pub fn parse(args: &Value) -> Result<(String, Vec<String>)> {
-    let question = args["question"].as_str().map(str::trim).filter(|q| !q.is_empty());
+    let question = args["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
     let question = question.ok_or_else(|| Error::tool("ask needs a `question`."))?;
-    let options = args["options"].as_array().map(Vec::as_slice).unwrap_or_default();
-    Ok((question.into(), options.iter().filter_map(Value::as_str).map(String::from).collect()))
+    let options = args["options"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok((
+        question.into(),
+        options
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect(),
+    ))
 }
 
 #[async_trait]

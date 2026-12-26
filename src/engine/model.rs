@@ -47,8 +47,16 @@ struct Attempt {
 }
 
 impl Engine {
-    pub(super) async fn model_turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
-        let role = if self.policy.mode == Mode::Plan { Role::Plan } else { Role::Edit };
+    pub(super) async fn model_turn(
+        &mut self,
+        input: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        let role = if self.policy.mode == Mode::Plan {
+            Role::Plan
+        } else {
+            Role::Edit
+        };
         let (spec, backend) = self.router.for_role(role).await?;
         self.push_user(input, "user")?;
         self.route(role, &spec, "default")?;
@@ -60,19 +68,41 @@ impl Engine {
         let mut continues = 0;
         let mut repeats = Repeats::default();
 
-        let spent = |engine: &Self| engine.session.total_cost_usd().parse::<f64>().unwrap_or_default();
+        let spent = |engine: &Self| {
+            engine
+                .session
+                .total_cost_usd()
+                .parse::<f64>()
+                .unwrap_or_default()
+        };
         let budget = spent(self) + self.config.max_turn_usd;
 
         for _ in 0..self.config.max_steps {
             if self.config.max_turn_usd > 0.0 && spent(self) > budget {
-                self.live.notice(format!("This turn passed ${}. Raise max_turn_usd to allow more.", self.config.max_turn_usd));
-                return self.finish(Stop::Budget, String::new(), Status::Inconclusive).await;
+                self.live.notice(format!(
+                    "This turn passed ${}. Raise max_turn_usd to allow more.",
+                    self.config.max_turn_usd
+                ));
+                return self
+                    .finish(Stop::Budget, String::new(), Status::Inconclusive)
+                    .await;
             }
-            let Reply { text, mut calls, mut native, stop, .. } = self.call_model(&mut tier, role, cancel).await?;
+            let Reply {
+                text,
+                mut calls,
+                mut native,
+                stop,
+                ..
+            } = self.call_model(&mut tier, role, cancel).await?;
             if stop == StopReason::Refused {
                 // Not added to the conversation: a refused reply tends to be refused again on replay.
-                self.session.append("refused", json!({"backend": tier.spec, "text": text}))?;
-                let text = if text.trim().is_empty() { "The model declined to answer this.".into() } else { text };
+                self.session
+                    .append("refused", json!({"backend": tier.spec, "text": text}))?;
+                let text = if text.trim().is_empty() {
+                    "The model declined to answer this.".into()
+                } else {
+                    text
+                };
                 return self.finish(Stop::Refused, text, Status::Inconclusive).await;
             }
             let half_a_call = stop == StopReason::MaxTokens && !calls.is_empty();
@@ -80,8 +110,15 @@ impl Engine {
                 calls.clear();
                 native = None;
             }
-            self.session.append("assistant_message", json!({"text": text, "calls": calls, "native": native}))?;
-            self.messages.push(Message::Assistant { text: text.clone(), calls: calls.clone(), native });
+            self.session.append(
+                "assistant_message",
+                json!({"text": text, "calls": calls, "native": native}),
+            )?;
+            self.messages.push(Message::Assistant {
+                text: text.clone(),
+                calls: calls.clone(),
+                native,
+            });
 
             if !calls.is_empty() {
                 let answers = self.run_calls(&calls, input, cancel).await?;
@@ -103,7 +140,9 @@ impl Engine {
                     return Err(Error::Cancelled);
                 }
                 if count >= 2 * MAX_REPEATS {
-                    return self.finish(Stop::NoProgress, text, Status::Inconclusive).await;
+                    return self
+                        .finish(Stop::NoProgress, text, Status::Inconclusive)
+                        .await;
                 }
                 continue;
             }
@@ -120,7 +159,11 @@ impl Engine {
                 continue;
             }
 
-            let done = if stop == StopReason::MaxTokens { Stop::CutOff } else { Stop::Done };
+            let done = if stop == StopReason::MaxTokens {
+                Stop::CutOff
+            } else {
+                Stop::Done
+            };
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
             changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
@@ -131,7 +174,11 @@ impl Engine {
             // Files changed by shell commands or delegated agents have not been checked yet.
             let unseen = dedupe(changed.iter().filter(|p| !wrote.contains(*p)).cloned());
             if !unseen.is_empty() && !self.ran_commands {
-                let names: Vec<String> = unseen.iter().take(5).map(|p| self.workspace.relative(p).display().to_string()).collect();
+                let names: Vec<String> = unseen
+                    .iter()
+                    .take(5)
+                    .map(|p| self.workspace.relative(p).display().to_string())
+                    .collect();
                 self.live.notice(format!("Also changed during this turn, but not by this session: {}. Undo would put them back too.", names.join(", ")));
             }
             if !unseen.is_empty() {
@@ -148,14 +195,25 @@ impl Engine {
                 return self.finish(done, text, checks).await;
             }
 
-            attempts.push(Attempt { diff: self.turn_diff().await, failure: note.clone() });
-            let diff = self.session.put_blob(attempts.last().map_or("", |a| a.diff.as_str()).as_bytes())?;
+            attempts.push(Attempt {
+                diff: self.turn_diff().await,
+                failure: note.clone(),
+            });
+            let diff = self
+                .session
+                .put_blob(attempts.last().map_or("", |a| a.diff.as_str()).as_bytes())?;
             self.session.append("attempt_failed", json!({"goal": input, "backend": tier.spec, "diff_blob": diff, "evidence": evidence}))?;
-            if attempts.len() < self.config.escalate_after.max(1) as usize || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize) {
+            if attempts.len() < self.config.escalate_after.max(1) as usize
+                || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize)
+            {
                 self.push_user(&format!("The checks failed after your change. Fix the cause. If a failure existed before your change, say so and stop.\n\n{note}"), "verify")?;
                 continue;
             }
-            let stronger = if escalated || !escalates(&evidence) { None } else { self.router.escalation(&tier.spec).await };
+            let stronger = if escalated || !escalates(&evidence) {
+                None
+            } else {
+                self.router.escalation(&tier.spec).await
+            };
             let Some((spec, backend)) = stronger else {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
@@ -166,7 +224,8 @@ impl Engine {
             tier = Tier { spec, backend };
             escalated = true;
         }
-        self.finish(Stop::StepLimit, String::new(), Status::Inconclusive).await
+        self.finish(Stop::StepLimit, String::new(), Status::Inconclusive)
+            .await
     }
 
     /// Put the evidence on the last result, where the model reads it next.
@@ -175,14 +234,21 @@ impl Engine {
             return Ok(());
         }
         let note = describe(evidence);
-        let Some(last) = results.iter_mut().rev().find(|r| r.diff.is_some()) else { return Ok(()) };
+        let Some(last) = results.iter_mut().rev().find(|r| r.diff.is_some()) else {
+            return Ok(());
+        };
         last.content.push_str(&format!("\n\n{note}"));
         let id = last.call_id.clone();
         self.record_checks(Some(&id), &note, evidence)
     }
 
     /// The recovery ladder. Nothing here ever picks a stronger model.
-    async fn call_model(&mut self, tier: &mut Tier, role: Role, cancel: &CancellationToken) -> Result<Reply> {
+    async fn call_model(
+        &mut self,
+        tier: &mut Tier,
+        role: Role,
+        cancel: &CancellationToken,
+    ) -> Result<Reply> {
         self.free_context(tier, false, cancel).await?;
         let mut retries = 0;
         let mut compactions = 0;
@@ -190,28 +256,47 @@ impl Engine {
             let started = Instant::now();
             let request = self.request(&tier.backend, role);
             let mut shown = String::new();
-            let error = match stream_reply(&tier.backend, request, &self.live, cancel, &mut shown).await {
-                Ok(mut reply) => {
-                    self.unique_ids(&mut reply.calls);
-                    self.bill(tier, reply.usage, started.elapsed())?;
-                    let Usage { input_tokens, cache_read_tokens, cache_write_tokens, .. } = reply.usage;
-                    let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
-                    self.measured = (size > 0).then_some((self.messages.len(), size));
-                    return Ok(reply);
-                }
-                Err(error) => error,
-            };
+            let error =
+                match stream_reply(&tier.backend, request, &self.live, cancel, &mut shown).await {
+                    Ok(mut reply) => {
+                        self.unique_ids(&mut reply.calls);
+                        self.bill(tier, reply.usage, started.elapsed())?;
+                        let Usage {
+                            input_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            ..
+                        } = reply.usage;
+                        let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
+                        self.measured = (size > 0).then_some((self.messages.len(), size));
+                        return Ok(reply);
+                    }
+                    Err(error) => error,
+                };
             if !shown.trim().is_empty() {
                 if matches!(error, Error::Cancelled) {
                     // The user read this much, so the next turn may refer to it.
                     let text = format!("{shown}\n\n[The user stopped this reply here.]");
-                    self.session.append("assistant_message", json!({"text": text, "calls": [], "native": null}))?;
-                    self.messages.push(Message::Assistant { text, calls: Vec::new(), native: None });
+                    self.session.append(
+                        "assistant_message",
+                        json!({"text": text, "calls": [], "native": null}),
+                    )?;
+                    self.messages.push(Message::Assistant {
+                        text,
+                        calls: Vec::new(),
+                        native: None,
+                    });
                 } else {
-                    self.session.append("partial_reply", json!({"text": shown}))?;
+                    self.session
+                        .append("partial_reply", json!({"text": shown}))?;
                 }
             }
-            let Error::Backend { kind, retry_after, .. } = &error else { return Err(error) };
+            let Error::Backend {
+                kind, retry_after, ..
+            } = &error
+            else {
+                return Err(error);
+            };
             let (kind, retry_after) = (*kind, *retry_after);
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
@@ -246,11 +331,19 @@ impl Engine {
 
     fn request(&self, backend: &Arc<dyn ModelBackend>, role: Role) -> Request {
         let note = match (role, self.policy.plan_pending) {
-            (Role::Plan, _) => "You are in plan mode: read only. Explore, then reply with a short numbered plan: what changes, in which files, how it will be checked, and any decision the user must make.",
-            (_, true) => "No plan is approved yet, so edits are refused. Propose a short plan and stop.",
+            (Role::Plan, _) => {
+                "You are in plan mode: read only. Explore, then reply with a short numbered plan: what changes, in which files, how it will be checked, and any decision the user must make."
+            }
+            (_, true) => {
+                "No plan is approved yet, so edits are refused. Propose a short plan and stop."
+            }
             _ => "",
         };
-        let registry = if role == Role::Plan { self.registry.read_only() } else { self.registry.clone() };
+        let registry = if role == Role::Plan {
+            self.registry.read_only()
+        } else {
+            self.registry.clone()
+        };
         Request {
             system: self.prompt.with_note(note),
             messages: self.messages.clone(),
@@ -262,7 +355,9 @@ impl Engine {
     /// Tokens the next request will carry: measured where the provider told us, estimated for the rest.
     fn context_size(&self) -> usize {
         match self.measured {
-            Some((count, size)) if count <= self.messages.len() => size + context::estimate(&self.messages[count..]),
+            Some((count, size)) if count <= self.messages.len() => {
+                size + context::estimate(&self.messages[count..])
+            }
             _ => self.overhead + context::estimate(&self.messages),
         }
     }
@@ -297,9 +392,17 @@ impl Engine {
     }
 
     /// Evict old tool output first; only then pay for a rebuild.
-    pub(super) async fn free_context(&mut self, tier: &Tier, force: bool, cancel: &CancellationToken) -> Result<()> {
+    pub(super) async fn free_context(
+        &mut self,
+        tier: &Tier,
+        force: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let caps = tier.backend.capabilities();
-        let window = caps.context_window.saturating_sub(caps.max_output.min(REPLY_ROOM)).max(4_000) as usize;
+        let window = caps
+            .context_window
+            .saturating_sub(caps.max_output.min(REPLY_ROOM))
+            .max(4_000) as usize;
         let limit = window * FULL_PERCENT / 100;
         if !force && self.context_size() < limit {
             return Ok(());
@@ -307,7 +410,8 @@ impl Engine {
         let dropped = context::evict(&mut self.messages);
         if !dropped.is_empty() {
             self.measured = None;
-            self.session.append("context_evicted", json!({"calls": dropped}))?;
+            self.session
+                .append("context_evicted", json!({"calls": dropped}))?;
             self.forget_reads(&dropped);
             self.recovery(&format!("dropped {} old tool outputs", dropped.len()))?;
         }
@@ -319,14 +423,20 @@ impl Engine {
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             // Losing the conversation to a bad summary is worse than carrying part of it as it is.
             Err(error) => {
-                self.recovery(&format!("could not summarise ({error}); keeping the latest part of the conversation"))?;
+                self.recovery(&format!(
+                    "could not summarise ({error}); keeping the latest part of the conversation"
+                ))?;
                 context::transcript(&self.messages, window)
             }
         };
         // A quarter of the window, so a pasted log survives as far as it can. This turn's own request, not the
         // newest "user" message: that can be one of our notes about failed checks.
         let request = prompt::cut(&self.goal, window);
-        let todos: String = self.todos().iter().map(|t| format!("\n- [{}] {}", t.status, t.text)).collect();
+        let todos: String = self
+            .todos()
+            .iter()
+            .map(|t| format!("\n- [{}] {}", t.status, t.text))
+            .collect();
         let packet = format!(
             "Your earlier conversation was replaced by this handoff. Files on disk are the truth: read before you edit.\n\n\
              {summary}\n\n## Task list{todos}\n\n## Current request\n{request}"
@@ -345,42 +455,73 @@ impl Engine {
 
     /// An edit must not rely on text the model can no longer see.
     pub(super) fn forget_reads(&mut self, dropped: &[String]) {
-        let calls = self.messages.iter().filter_map(|m| if let Message::Assistant { calls, .. } = m { Some(calls) } else { None });
-        let paths = calls.flatten().filter(|c| c.name == "read" && dropped.contains(&c.id)).filter_map(|c| {
-            self.workspace.resolve(c.arguments["path"].as_str()?).ok()
+        let calls = self.messages.iter().filter_map(|m| {
+            if let Message::Assistant { calls, .. } = m {
+                Some(calls)
+            } else {
+                None
+            }
         });
+        let paths = calls
+            .flatten()
+            .filter(|c| c.name == "read" && dropped.contains(&c.id))
+            .filter_map(|c| self.workspace.resolve(c.arguments["path"].as_str()?).ok());
         if let Ok(mut state) = self.state.lock() {
             paths.for_each(|path| drop(state.seen.remove(&path)));
         }
     }
 
-    async fn summarise(&mut self, current: &Tier, max_bytes: usize, cancel: &CancellationToken) -> Result<String> {
+    async fn summarise(
+        &mut self,
+        current: &Tier,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
         let tier = match self.config.roles.contains_key(&Role::Compact) {
             true => {
                 let (spec, backend) = self.router.for_role(Role::Compact).await?;
                 Tier { spec, backend }
             }
-            false => Tier { spec: current.spec.clone(), backend: current.backend.clone() },
+            false => Tier {
+                spec: current.spec.clone(),
+                backend: current.backend.clone(),
+            },
         };
         let request = Request {
             system: vec![context::COMPACT_PROMPT.into()],
-            messages: vec![Message::User { text: context::transcript(&self.messages, max_bytes) }],
+            messages: vec![Message::User {
+                text: context::transcript(&self.messages, max_bytes),
+            }],
             tools: Vec::new(),
             // Room for models that reason before they write.
             max_tokens: tier.backend.capabilities().max_output.min(8_000),
         };
         let started = Instant::now();
-        let reply = stream_reply(&tier.backend, request, &LiveSink::null(), cancel, &mut String::new()).await?;
+        let reply = stream_reply(
+            &tier.backend,
+            request,
+            &LiveSink::null(),
+            cancel,
+            &mut String::new(),
+        )
+        .await?;
         self.bill(&tier, reply.usage, started.elapsed())?;
         if reply.stop != StopReason::EndTurn || reply.text.trim().is_empty() {
-            return Err(Error::backend(tier.backend.provider(), BackendErrorKind::Malformed, "the summary was empty or cut off"));
+            return Err(Error::backend(
+                tier.backend.provider(),
+                BackendErrorKind::Malformed,
+                "the summary was empty or cut off",
+            ));
         }
         Ok(reply.text)
     }
 
     fn reset_context(&mut self, packet: &str) -> Result<()> {
-        self.session.append("context_reset", json!({"packet": packet}))?;
-        self.messages = vec![Message::User { text: packet.into() }];
+        self.session
+            .append("context_reset", json!({"packet": packet}))?;
+        self.messages = vec![Message::User {
+            text: packet.into(),
+        }];
         self.measured = None;
         if let Ok(mut state) = self.state.lock() {
             state.seen.clear();
@@ -396,7 +537,11 @@ fn escalation_packet(goal: &str, attempts: &[Attempt]) -> String {
          Judge it fresh: keep, change or replace it.\n"
     );
     // The latest attempts matter most and each diff contains the ones before it.
-    for (index, attempt) in attempts.iter().enumerate().skip(attempts.len().saturating_sub(2)) {
+    for (index, attempt) in attempts
+        .iter()
+        .enumerate()
+        .skip(attempts.len().saturating_sub(2))
+    {
         packet.push_str(&format!(
             "\n## Attempt {}\n```diff\n{}\n```\n{}\n",
             index + 1,
@@ -415,8 +560,13 @@ async fn stream_reply(
     shown: &mut String,
 ) -> Result<Reply> {
     let provider = backend.provider().to_string();
-    let mut reply =
-        Reply { text: String::new(), calls: Vec::new(), native: None, usage: Usage::default(), stop: StopReason::EndTurn };
+    let mut reply = Reply {
+        text: String::new(),
+        calls: Vec::new(),
+        native: None,
+        usage: Usage::default(),
+        stop: StopReason::EndTurn,
+    };
     let mut stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
@@ -429,7 +579,13 @@ async fn stream_reply(
             event = stream.next() => event,
         };
         match event {
-            None => return Err(Error::backend(&provider, BackendErrorKind::Transport, "the reply stopped early")),
+            None => {
+                return Err(Error::backend(
+                    &provider,
+                    BackendErrorKind::Transport,
+                    "the reply stopped early",
+                ));
+            }
             Some(event) => match event? {
                 BackendEvent::Text(text) => {
                     shown.push_str(&text);
@@ -440,10 +596,21 @@ async fn stream_reply(
                 BackendEvent::Native(native) => reply.native = Some(native),
                 BackendEvent::Usage(usage) => reply.usage = usage,
                 BackendEvent::Stop(stop) => {
-                    if shown.trim().is_empty() && reply.calls.is_empty() && matches!(stop, StopReason::EndTurn | StopReason::ToolUse) {
-                        return Err(Error::backend(&provider, BackendErrorKind::Malformed, "the reply was empty"));
+                    if shown.trim().is_empty()
+                        && reply.calls.is_empty()
+                        && matches!(stop, StopReason::EndTurn | StopReason::ToolUse)
+                    {
+                        return Err(Error::backend(
+                            &provider,
+                            BackendErrorKind::Malformed,
+                            "the reply was empty",
+                        ));
                     }
-                    return Ok(Reply { text: std::mem::take(shown), stop, ..reply });
+                    return Ok(Reply {
+                        text: std::mem::take(shown),
+                        stop,
+                        ..reply
+                    });
                 }
             },
         }
@@ -460,7 +627,10 @@ struct Repeats {
 impl Repeats {
     /// How many times in a row this exact step gave this exact result.
     fn record(&mut self, calls: &[ToolCall], results: &[ToolResult]) -> usize {
-        let mut key: String = calls.iter().map(|c| format!("{}{}", c.name, c.arguments)).collect();
+        let mut key: String = calls
+            .iter()
+            .map(|c| format!("{}{}", c.name, c.arguments))
+            .collect();
         key.extend(results.iter().map(|r| r.content.as_str()));
         if key != self.last {
             self.last = key;
@@ -474,7 +644,13 @@ impl Repeats {
 fn room_for_reply(caps: &Capabilities, used: usize) -> u32 {
     const MARGIN: u32 = 1_024;
     let used = u32::try_from(used).unwrap_or(u32::MAX);
-    caps.max_output.min(caps.context_window.saturating_sub(used).saturating_sub(MARGIN)).max(MARGIN)
+    caps.max_output
+        .min(
+            caps.context_window
+                .saturating_sub(used)
+                .saturating_sub(MARGIN),
+        )
+        .max(MARGIN)
 }
 
 #[cfg(test)]
@@ -484,15 +660,36 @@ mod tests {
 
     #[test]
     fn repeats_count_only_identical_steps() {
-        let calls = [ToolCall { id: "1".into(), name: "ls".into(), arguments: json!({}) }];
+        let calls = [ToolCall {
+            id: "1".into(),
+            name: "ls".into(),
+            arguments: json!({}),
+        }];
         let mut repeats = Repeats::default();
-        let mut run = |text: &str| repeats.record(&calls, &[synthetic("1", Outcome::Success, text)]);
-        assert_eq!([run("same"), run("same"), run("same"), run("new"), run("same")], [1, 2, 3, 1, 1]);
+        let mut run =
+            |text: &str| repeats.record(&calls, &[synthetic("1", Outcome::Success, text)]);
+        assert_eq!(
+            [
+                run("same"),
+                run("same"),
+                run("same"),
+                run("new"),
+                run("same")
+            ],
+            [1, 2, 3, 1, 1]
+        );
     }
 
     #[test]
     fn a_reply_never_asks_for_more_than_fits() {
-        let caps = Capabilities { context_window: 100_000, max_output: 64_000, parallel_calls: true, prompt_cache: false, vision: false, local: false };
+        let caps = Capabilities {
+            context_window: 100_000,
+            max_output: 64_000,
+            parallel_calls: true,
+            prompt_cache: false,
+            vision: false,
+            local: false,
+        };
         assert_eq!(room_for_reply(&caps, 10_000), 64_000);
         assert_eq!(room_for_reply(&caps, 80_000), 18_976);
         assert_eq!(room_for_reply(&caps, 200_000), 1_024);

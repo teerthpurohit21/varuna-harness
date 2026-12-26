@@ -314,7 +314,10 @@ impl Graph {
         if !self.stats.partial {
             return answer;
         }
-        format!("{answer}\n[The index covers only {} files of this project. Use grep for the rest.]", self.stats.files)
+        format!(
+            "{answer}\n[The index covers only {} files of this project. Use grep for the rest.]",
+            self.stats.files
+        )
     }
 
     fn search(&self, question: &str, scope: &[String], max_tokens: usize) -> String {
@@ -580,7 +583,11 @@ mod tests {
         let mut graph = Graph::open(&ws).unwrap();
         assert!(!graph.query("parse", &[], 500).contains("covers only"));
         assert_eq!(graph.refresh_up_to(3).unwrap().files, 3);
-        assert!(graph.query("parse", &[], 500).contains("covers only 3 files"));
+        assert!(
+            graph
+                .query("parse", &[], 500)
+                .contains("covers only 3 files")
+        );
         assert!(Graph::open(&Workspace::at("/").unwrap()).is_err());
     }
 

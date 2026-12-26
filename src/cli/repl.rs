@@ -10,7 +10,10 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 
-use super::commands::{self, confirm, first_words, plan_swarm, print_plan, print_sessions, print_swarm, run_review, run_swarm, summary};
+use super::commands::{
+    self, confirm, first_words, plan_swarm, print_plan, print_sessions, print_swarm, run_review,
+    run_swarm, summary,
+};
 use super::ui::{Paint, Ui, plain};
 use super::{Context, cancel_on_ctrl_c};
 use crate::config::{Mode, user_data_dir};
@@ -21,33 +24,60 @@ use crate::verify::Status;
 use crate::{Error, Result, backends, extend};
 
 const HELP: &[(&str, &str)] = &[
-    ("/model [name]", "show or switch: provider/model, claude, codex, agy"),
+    (
+        "/model [name]",
+        "show or switch: provider/model, claude, codex, agy",
+    ),
     ("/mode [name]", "plan (read only), ask, accept-edits"),
     ("/plan <task>", "explore and propose a plan, read only"),
     ("/approve", "accept the last plan and carry it out"),
-    ("/swarm <goal>", "split a goal across agents working in parallel"),
-    ("/review [agent]", "a different vendor's agent reviews the changes"),
+    (
+        "/swarm <goal>",
+        "split a goal across agents working in parallel",
+    ),
+    (
+        "/review [agent]",
+        "a different vendor's agent reviews the changes",
+    ),
     ("/verify", "run every check"),
     ("/undo", "put the files back to before the last change"),
-    ("/skills [word]", "list skills; run one with /<skill> <task>"),
+    (
+        "/skills [word]",
+        "list skills; run one with /<skill> <task>",
+    ),
     ("/todos", "the agent's task list"),
     ("/cost", "what this session has cost"),
-    ("/sessions", "past sessions; start one with varuna --resume <id>"),
+    (
+        "/sessions",
+        "past sessions; start one with varuna --resume <id>",
+    ),
     ("/exit", "leave (Ctrl-D)"),
 ];
 
 pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     if !std::io::stdin().is_terminal() {
-        return Err(Error::Config("no terminal here. Use `varuna run \"task\"`".into()));
+        return Err(Error::Config(
+            "no terminal here. Use `varuna run \"task\"`".into(),
+        ));
     }
     let paint = Paint::detect();
-    if !cx.trusted && confirm(&format!("Trust {}? Its hooks, MCP servers and coding agents can then run.", cx.workspace.root().display()))? {
+    if !cx.trusted
+        && confirm(&format!(
+            "Trust {}? Its hooks, MCP servers and coding agents can then run.",
+            cx.workspace.root().display()
+        ))?
+    {
         trust::set_trusted(&cx.workspace, true)?;
         cx = Context::load(cx.global)?;
     }
     let ui = Ui::start(cx.global.output_format);
     let mut engine = cx.engine(&ui, ui.approver()).await?;
-    println!("{} {}  {}", paint.bold("varuna"), engine.router.main().label(), paint.dim("/help for commands, Ctrl-C stops a task, Ctrl-D leaves"));
+    println!(
+        "{} {}  {}",
+        paint.bold("varuna"),
+        engine.router.main().label(),
+        paint.dim("/help for commands, Ctrl-C stops a task, Ctrl-D leaves")
+    );
 
     let mut editor = editor(&engine, &cx)?;
     let history = user_data_dir().join("history.txt");
@@ -85,18 +115,34 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
             println!("{}", paint.red(&plain(&error.to_string())));
         }
     }
-    println!("{}", paint.dim(&format!("Continue later with: varuna --resume {}", engine.session.id())));
+    println!(
+        "{}",
+        paint.dim(&format!(
+            "Continue later with: varuna --resume {}",
+            engine.session.id()
+        ))
+    );
     Ok(ExitCode::SUCCESS)
 }
 
-async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_plan: &mut Option<String>) -> Result<()> {
+async fn step(
+    line: &str,
+    engine: &mut Engine,
+    cx: &mut Context,
+    ui: &Ui,
+    last_plan: &mut Option<String>,
+) -> Result<()> {
     let Some(command) = line.strip_prefix('/') else {
         return talk(line, engine, cx, ui, last_plan).await;
     };
-    let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+    let (name, rest) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
     let rest = rest.trim();
     match name {
-        "help" => HELP.iter().for_each(|(command, what)| println!("  {command:<18} {what}")),
+        "help" => HELP
+            .iter()
+            .for_each(|(command, what)| println!("  {command:<18} {what}")),
         "model" if rest.is_empty() => {
             println!("Using {}", engine.router.main().label());
             for agent in backends::agents().iter().filter(|a| a.available()) {
@@ -125,7 +171,11 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             };
             engine.set_mode(mode);
         }
-        "plan" if rest.is_empty() => return Err(Error::Config("say what to plan: /plan add dark mode".into())),
+        "plan" if rest.is_empty() => {
+            return Err(Error::Config(
+                "say what to plan: /plan add dark mode".into(),
+            ));
+        }
         "plan" => {
             let before = engine.policy.mode;
             engine.set_mode(Mode::Plan);
@@ -135,10 +185,19 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             println!("/approve to carry it out, or say what to change.");
         }
         "approve" => {
-            let text = last_plan.take().ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
+            let text = last_plan.take().ok_or_else(|| {
+                Error::Config("there is no plan yet. Start with /plan <task>".into())
+            })?;
             plan::approve(&cx.workspace, &text)?;
             engine.policy.plan_pending = false;
-            talk(&format!("The plan is approved. Carry it out.\n\n{text}"), engine, cx, ui, last_plan).await?;
+            talk(
+                &format!("The plan is approved. Carry it out.\n\n{text}"),
+                engine,
+                cx,
+                ui,
+                last_plan,
+            )
+            .await?;
         }
         "swarm" => {
             let plan = plan_swarm(cx, rest, None).await?;
@@ -153,31 +212,75 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
             let result = commands::verify_now(cx, &ui.live, &cancel).await;
             guard.abort();
             ui.settle().await;
-            println!("{}", if result == Status::Passed { "All checks passed." } else { "Not a clean pass." });
+            println!(
+                "{}",
+                if result == Status::Passed {
+                    "All checks passed."
+                } else {
+                    "Not a clean pass."
+                }
+            );
         }
-        "undo" => println!("{}", plain(&engine.undo((!rest.is_empty()).then_some(rest)).await?.to_string())),
+        "undo" => println!(
+            "{}",
+            plain(
+                &engine
+                    .undo((!rest.is_empty()).then_some(rest))
+                    .await?
+                    .to_string()
+            )
+        ),
         "skills" => {
             let word = rest.to_lowercase();
-            for skill in engine.skills.skills.iter().filter(|s| s.name.to_lowercase().contains(&word)) {
-                println!("  {:<44} {}", skill.name, first_words(&skill.description, 80));
+            for skill in engine
+                .skills
+                .skills
+                .iter()
+                .filter(|s| s.name.to_lowercase().contains(&word))
+            {
+                println!(
+                    "  {:<44} {}",
+                    skill.name,
+                    first_words(&skill.description, 80)
+                );
             }
         }
-        "todos" => engine.todos().iter().for_each(|t| println!("  [{}] {}", t.status, plain(&t.text))),
+        "todos" => engine
+            .todos()
+            .iter()
+            .for_each(|t| println!("  [{}] {}", t.status, plain(&t.text))),
         "cost" => {
-            let unpriced = engine.session.events().iter().filter(|e| e.kind == "cost_recorded" && e.payload["billing"] == "unknown").count();
-            println!("${} metered. Agent subscriptions are not counted.", engine.session.total_cost_usd());
+            let unpriced = engine
+                .session
+                .events()
+                .iter()
+                .filter(|e| e.kind == "cost_recorded" && e.payload["billing"] == "unknown")
+                .count();
+            println!(
+                "${} metered. Agent subscriptions are not counted.",
+                engine.session.total_cost_usd()
+            );
             if unpriced > 0 {
-                println!("{unpriced} replies came from models with no known price, so the real cost is higher.");
+                println!(
+                    "{unpriced} replies came from models with no known price, so the real cost is higher."
+                );
             }
         }
         "sessions" => print_sessions(cx)?,
         _ => {
-            let prompt = if let Some(text) = extend::commands::expand(&cx.workspace, name, rest, cx.trusted) {
+            let prompt = if let Some(text) =
+                extend::commands::expand(&cx.workspace, name, rest, cx.trusted)
+            {
                 text
             } else if engine.skills.get(name).is_some() {
-                format!("Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}", engine.skills.load(name)?)
+                format!(
+                    "Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}",
+                    engine.skills.load(name)?
+                )
             } else {
-                return Err(Error::Other(format!("there is no /{name}. See /help and /skills")));
+                return Err(Error::Other(format!(
+                    "there is no /{name}. See /help and /skills"
+                )));
             };
             return talk(&prompt, engine, cx, ui, last_plan).await;
         }
@@ -185,7 +288,13 @@ async fn step(line: &str, engine: &mut Engine, cx: &mut Context, ui: &Ui, last_p
     Ok(())
 }
 
-async fn talk(input: &str, engine: &mut Engine, cx: &Context, ui: &Ui, last_plan: &mut Option<String>) -> Result<()> {
+async fn talk(
+    input: &str,
+    engine: &mut Engine,
+    cx: &Context,
+    ui: &Ui,
+    last_plan: &mut Option<String>,
+) -> Result<()> {
     let (cancel, guard) = cancel_on_ctrl_c();
     let result = engine.turn(input, &cancel).await;
     guard.abort();
@@ -206,13 +315,26 @@ struct Names(Vec<String>);
 
 impl Completer for Names {
     type Candidate = Pair;
-    fn complete(&self, line: &str, pos: usize, _: &rustyline::Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let typed = &line[..pos];
         if !typed.starts_with('/') || typed.contains(' ') {
             return Ok((pos, Vec::new()));
         }
         let found = self.0.iter().filter(|n| n.starts_with(typed));
-        Ok((0, found.map(|n| Pair { display: n.clone(), replacement: format!("{n} ") }).collect()))
+        Ok((
+            0,
+            found
+                .map(|n| Pair {
+                    display: n.clone(),
+                    replacement: format!("{n} "),
+                })
+                .collect(),
+        ))
     }
 }
 impl Hinter for Names {
@@ -222,9 +344,19 @@ impl Highlighter for Names {}
 impl Validator for Names {}
 impl Helper for Names {}
 
-fn editor(engine: &Engine, cx: &Context) -> Result<Editor<Names, rustyline::history::DefaultHistory>> {
-    let mut names: Vec<String> = HELP.iter().filter_map(|(c, _)| c.split(' ').next().map(String::from)).collect();
-    names.extend(extend::commands::list(&cx.workspace, cx.trusted).into_iter().map(|(name, _)| format!("/{name}")));
+fn editor(
+    engine: &Engine,
+    cx: &Context,
+) -> Result<Editor<Names, rustyline::history::DefaultHistory>> {
+    let mut names: Vec<String> = HELP
+        .iter()
+        .filter_map(|(c, _)| c.split(' ').next().map(String::from))
+        .collect();
+    names.extend(
+        extend::commands::list(&cx.workspace, cx.trusted)
+            .into_iter()
+            .map(|(name, _)| format!("/{name}")),
+    );
     names.extend(engine.skills.skills.iter().map(|s| format!("/{}", s.name)));
     let mut editor = Editor::new().map_err(|e| Error::Other(e.to_string()))?;
     editor.set_helper(Some(Names(names)));

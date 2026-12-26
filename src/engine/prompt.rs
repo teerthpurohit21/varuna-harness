@@ -35,7 +35,9 @@ impl Prompt {
         let mut blocks = vec![CORE.to_string()];
         let index = skills.index(SKILL_INDEX_TOKENS);
         if !index.is_empty() {
-            blocks.push(format!("# Skills\nLoad one with the `skill` tool.\n{index}"));
+            blocks.push(format!(
+                "# Skills\nLoad one with the `skill` tool.\n{index}"
+            ));
         }
         if let Some(text) = instructions(workspace) {
             blocks.push(text);
@@ -83,11 +85,17 @@ fn instructions(workspace: &Workspace) -> Option<String> {
     );
     let mut out = String::new();
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         if text.trim().is_empty() {
             continue;
         }
-        out.push_str(&format!("\n## {}\n{}\n", display(&path, workspace), text.trim()));
+        out.push_str(&format!(
+            "\n## {}\n{}\n",
+            display(&path, workspace),
+            text.trim()
+        ));
     }
     if out.is_empty() {
         return None;
@@ -110,7 +118,9 @@ fn environment(workspace: &Workspace, repo_map: &str) -> String {
         chrono::Local::now().format("%Y-%m-%d"),
     );
     if !repo_map.is_empty() {
-        text.push_str(&format!("\n# Repository map (most referenced files)\n{repo_map}\n"));
+        text.push_str(&format!(
+            "\n# Repository map (most referenced files)\n{repo_map}\n"
+        ));
     }
     text
 }
@@ -127,21 +137,65 @@ pub fn cut(text: &str, max: usize) -> String {
 /// Built-in skills worth attaching to a delegated task. Vendor agents cannot see Varuna's skill tool.
 pub fn skills_for(objective: &str) -> Vec<&'static str> {
     const FRONTEND: &[&str] = &[
-        "ui", "ux", "frontend", "css", "tailwind", "react", "component", "page", "button", "layout", "design",
-        "landing", "dashboard", "modal", "responsive", "animation", "website",
+        "ui",
+        "ux",
+        "frontend",
+        "css",
+        "tailwind",
+        "react",
+        "component",
+        "page",
+        "button",
+        "layout",
+        "design",
+        "landing",
+        "dashboard",
+        "modal",
+        "responsive",
+        "animation",
+        "website",
     ];
     const BACKEND: &[&str] = &[
-        "api", "backend", "endpoint", "database", "migration", "sql", "queue", "worker", "webhook", "server",
-        "scraper", "cron", "auth", "integration",
+        "api",
+        "backend",
+        "endpoint",
+        "database",
+        "migration",
+        "sql",
+        "queue",
+        "worker",
+        "webhook",
+        "server",
+        "scraper",
+        "cron",
+        "auth",
+        "integration",
     ];
     const REVIEW: &[&str] = &[
-        "review", "reviewing", "audit", "bug", "debug", "debugging", "diagnose", "investigate", "crash", "crashes",
-        "crashing", "regression", "failing", "broken", "flaky",
+        "review",
+        "reviewing",
+        "audit",
+        "bug",
+        "debug",
+        "debugging",
+        "diagnose",
+        "investigate",
+        "crash",
+        "crashes",
+        "crashing",
+        "regression",
+        "failing",
+        "broken",
+        "flaky",
     ];
     let lower = objective.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
     let has = |list: &[&str]| {
-        list.iter().any(|w| words.iter().any(|x| x == w || x.strip_suffix('s') == Some(w)))
+        list.iter().any(|w| {
+            words
+                .iter()
+                .any(|x| x == w || x.strip_suffix('s') == Some(w))
+        })
     };
     let mut out = Vec::new();
     if has(FRONTEND) {
@@ -162,11 +216,20 @@ mod tests {
 
     #[test]
     fn picks_skills_by_whole_word() {
-        assert_eq!(skills_for("Fix the buttons on the settings page"), ["frontend"]);
-        assert_eq!(skills_for("add an API endpoint and a React page"), ["frontend", "backend"]);
+        assert_eq!(
+            skills_for("Fix the buttons on the settings page"),
+            ["frontend"]
+        );
+        assert_eq!(
+            skills_for("add an API endpoint and a React page"),
+            ["frontend", "backend"]
+        );
         assert_eq!(skills_for("Review the last commit"), ["code-review"]);
         assert_eq!(skills_for("debug the flaky parser test"), ["code-review"]);
-        assert_eq!(skills_for("find the bug in the API"), ["backend", "code-review"]);
+        assert_eq!(
+            skills_for("find the bug in the API"),
+            ["backend", "code-review"]
+        );
         assert!(skills_for("build a guide for the capital city").is_empty());
         assert!(skills_for("fix the preview of reviewed names").is_empty());
     }

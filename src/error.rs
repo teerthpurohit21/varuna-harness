@@ -63,7 +63,12 @@ pub enum Error {
 
 impl Error {
     pub fn backend(provider: &str, kind: BackendErrorKind, message: impl Into<String>) -> Self {
-        Self::Backend { provider: provider.into(), kind, message: message.into(), retry_after: None }
+        Self::Backend {
+            provider: provider.into(),
+            kind,
+            message: message.into(),
+            retry_after: None,
+        }
     }
 
     pub fn tool(message: impl Into<String>) -> Self {

@@ -15,9 +15,16 @@ pub fn estimate(messages: &[Message]) -> usize {
 fn size(message: &Message) -> usize {
     match message {
         Message::User { text } => text.len(),
-        Message::Assistant { text, calls, native } => {
+        Message::Assistant {
+            text,
+            calls,
+            native,
+        } => {
             text.len()
-                + calls.iter().map(|c| c.name.len() + c.arguments.to_string().len()).sum::<usize>()
+                + calls
+                    .iter()
+                    .map(|c| c.name.len() + c.arguments.to_string().len())
+                    .sum::<usize>()
                 + native.as_ref().map_or(0, |n| n.value.to_string().len())
         }
         Message::Tool { results } => results.iter().map(|r| r.content.len()).sum(),
@@ -29,8 +36,13 @@ pub fn evict(messages: &mut [Message]) -> Vec<String> {
     let end = messages.len().saturating_sub(KEEP_RECENT);
     let mut dropped = Vec::new();
     for message in &mut messages[..end] {
-        let Message::Tool { results } = message else { continue };
-        for result in results.iter_mut().filter(|r| r.content.len() > MIN_DROP_BYTES) {
+        let Message::Tool { results } = message else {
+            continue;
+        };
+        for result in results
+            .iter_mut()
+            .filter(|r| r.content.len() > MIN_DROP_BYTES)
+        {
             result.content = DROPPED.into();
             dropped.push(result.call_id.clone());
         }
@@ -56,11 +68,17 @@ pub fn transcript(messages: &[Message], max_bytes: usize) -> String {
         let text = match message {
             Message::User { text } => format!("USER: {text}"),
             Message::Assistant { text, calls, .. } => {
-                let calls: String =
-                    calls.iter().map(|c| format!("\nCALL {} {}", c.name, c.arguments)).collect();
+                let calls: String = calls
+                    .iter()
+                    .map(|c| format!("\nCALL {} {}", c.name, c.arguments))
+                    .collect();
                 format!("ASSISTANT: {text}{calls}")
             }
-            Message::Tool { results } => results.iter().map(render_result).collect::<Vec<_>>().join("\n"),
+            Message::Tool { results } => results
+                .iter()
+                .map(render_result)
+                .collect::<Vec<_>>()
+                .join("\n"),
         };
         let text = super::prompt::cut(&text, 4_000);
         if used + text.len() > max_bytes {
@@ -106,7 +124,11 @@ mod tests {
 
     #[test]
     fn transcript_keeps_the_newest() {
-        let messages: Vec<_> = (0..50).map(|i| Message::User { text: format!("m{i} {}", "z".repeat(100)) }).collect();
+        let messages: Vec<_> = (0..50)
+            .map(|i| Message::User {
+                text: format!("m{i} {}", "z".repeat(100)),
+            })
+            .collect();
         let text = transcript(&messages, 1_000);
         assert!(text.contains("m49") && !text.contains("m0 "));
     }

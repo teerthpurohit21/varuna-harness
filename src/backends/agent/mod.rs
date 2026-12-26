@@ -230,9 +230,13 @@ pub async fn traces(workdir: &Path) -> Result<Vec<String>> {
 /// One stored trace, by the id `traces` gives.
 pub async fn read_trace(workdir: &Path, id: &str) -> Result<String> {
     if !traces(workdir).await?.iter().any(|known| known == id) {
-        return Err(Error::Other(format!("there is no trace '{id}'. `varuna trace` lists them")));
+        return Err(Error::Other(format!(
+            "there is no trace '{id}'. `varuna trace` lists them"
+        )));
     }
-    Ok(std::fs::read_to_string(trace_dir(workdir).await.join(format!("{id}.ndjson")))?)
+    Ok(std::fs::read_to_string(
+        trace_dir(workdir).await.join(format!("{id}.ndjson")),
+    )?)
 }
 
 async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
@@ -317,20 +321,29 @@ impl AgentBackend for CliAgent {
         let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
         let mut traced = 0;
         let mut parsed = Parsed::default();
-        let finished = process::run(command, input, task.timeout, Some(self.idle), &cancel, |line| {
-            if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {
-                traced += line.len() + 1;
-                let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
-            }
-            if let Ok(event) = serde_json::from_slice::<Value>(line) {
-                let known = parsed.session.is_some();
-                (self.cli.parse)(&event, &mut parsed, &live);
-                if let (false, Some(id), Some(started)) = (known, &parsed.session, &task.started) {
-                    // Nobody listening just means nobody needs it early.
-                    let _ = started.send(id.clone());
+        let finished = process::run(
+            command,
+            input,
+            task.timeout,
+            Some(self.idle),
+            &cancel,
+            |line| {
+                if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {
+                    traced += line.len() + 1;
+                    let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
                 }
-            }
-        })
+                if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                    let known = parsed.session.is_some();
+                    (self.cli.parse)(&event, &mut parsed, &live);
+                    if let (false, Some(id), Some(started)) =
+                        (known, &parsed.session, &task.started)
+                    {
+                        // Nobody listening just means nobody needs it early.
+                        let _ = started.send(id.clone());
+                    }
+                }
+            },
+        )
         .await
         .map_err(|e| {
             Error::Other(format!(
@@ -349,8 +362,15 @@ impl AgentBackend for CliAgent {
         };
         let mut summary = parsed.summary;
         if status == DelegateStatus::TimedOut {
-            let (why, limit) = if finished.end == End::Stalled { ("went silent for", self.idle) } else { ("ran longer than", task.timeout) };
-            summary = format!("{id} {why} {} minutes and was stopped.\n{summary}", limit.as_secs() / 60);
+            let (why, limit) = if finished.end == End::Stalled {
+                ("went silent for", self.idle)
+            } else {
+                ("ran longer than", task.timeout)
+            };
+            summary = format!(
+                "{id} {why} {} minutes and was stopped.\n{summary}",
+                limit.as_secs() / 60
+            );
         }
         if status == DelegateStatus::Failed {
             let stderr = clip(finished.stderr.trim(), 4 << 10);
@@ -361,7 +381,9 @@ impl AgentBackend for CliAgent {
                         names if names.is_empty() => names,
                         names => format!(" after it was refused: {names}"),
                     };
-                    format!("{id} ended without a final answer{refused}\n{stderr}").trim_end().to_owned()
+                    format!("{id} ended without a final answer{refused}\n{stderr}")
+                        .trim_end()
+                        .to_owned()
                 }
                 None => stderr,
             };

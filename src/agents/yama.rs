@@ -304,12 +304,24 @@ struct Lesson {
 /// The newest lessons, one line each, for a model about to work here.
 pub fn lessons(store: &Path, limit: usize) -> Vec<String> {
     let text = std::fs::read_to_string(store).unwrap_or_default();
-    let known: Vec<Lesson> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let known: Vec<Lesson> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
     let newest = known.iter().rev().take(limit);
     newest
         .map(|l| {
-            let scope: Vec<String> = l.scope.iter().take(3).map(|p| p.display().to_string()).collect();
-            let changed = if scope.is_empty() { String::new() } else { format!("fixed in {}; ", scope.join(", ")) };
+            let scope: Vec<String> = l
+                .scope
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect();
+            let changed = if scope.is_empty() {
+                String::new()
+            } else {
+                format!("fixed in {}; ", scope.join(", "))
+            };
             format!("{} ({changed}checked by `{}`)", l.summary, l.command)
         })
         .collect()
@@ -484,6 +496,9 @@ mod tests {
         assert!(!promote(&store, &finding).unwrap());
         assert_eq!(std::fs::read_to_string(&store).unwrap().lines().count(), 1);
         let lessons = lessons(&store, 5);
-        assert!(lessons.len() == 1 && lessons[0].contains("boom (checked by"), "{lessons:?}");
+        assert!(
+            lessons.len() == 1 && lessons[0].contains("boom (checked by"),
+            "{lessons:?}"
+        );
     }
 }

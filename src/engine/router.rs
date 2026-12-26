@@ -24,7 +24,10 @@ impl Target {
         if backends::agent(spec).is_some() {
             return Ok(Self::Agent(spec.into()));
         }
-        let agents: Vec<String> = backends::agents().iter().map(|a| a.id().to_string()).collect();
+        let agents: Vec<String> = backends::agents()
+            .iter()
+            .map(|a| a.id().to_string())
+            .collect();
         Err(Error::Config(format!(
             "unknown model '{spec}'. Use provider/model (for example ollama/qwen3) or an agent: {}",
             agents.join(", ")
@@ -51,7 +54,11 @@ impl Router {
             Some(spec) => Target::parse(spec)?,
             None => default_target(&config).await?,
         };
-        Ok(Self { config, main, built: HashMap::new() })
+        Ok(Self {
+            config,
+            main,
+            built: HashMap::new(),
+        })
     }
 
     pub fn main(&self) -> &Target {
@@ -73,7 +80,9 @@ impl Router {
             (Some(spec), _) => spec.clone(),
             (None, Target::Model(spec)) => spec.clone(),
             (None, Target::Agent(id)) => {
-                return Err(Error::Config(format!("'{id}' runs whole tasks, not single steps. Set a provider/model")));
+                return Err(Error::Config(format!(
+                    "'{id}' runs whole tasks, not single steps. Set a provider/model"
+                )));
             }
         };
         if !spec.contains('/') {
@@ -87,7 +96,12 @@ impl Router {
 
     /// The stronger model, only when the user configured one and it is not the one in use.
     pub async fn escalation(&mut self, current: &str) -> Option<(String, Arc<dyn ModelBackend>)> {
-        let spec = self.config.roles.get(&Role::Escalate).filter(|s| *s != current && s.contains('/'))?.clone();
+        let spec = self
+            .config
+            .roles
+            .get(&Role::Escalate)
+            .filter(|s| *s != current && s.contains('/'))?
+            .clone();
         self.get(&spec).await.ok().map(|b| (spec, b))
     }
 
@@ -121,7 +135,11 @@ impl Router {
 
 /// Whether the user mentioned this provider themselves, in `providers` or in a role.
 fn names_provider(config: &Config, provider: &str) -> bool {
-    config.providers.contains_key(provider) || config.roles.values().any(|spec| spec.split('/').next() == Some(provider))
+    config.providers.contains_key(provider)
+        || config
+            .roles
+            .values()
+            .any(|spec| spec.split('/').next() == Some(provider))
 }
 
 async fn default_target(config: &Config) -> Result<Target> {
@@ -144,9 +162,16 @@ mod tests {
     #[test]
     fn only_a_provider_the_user_named_may_be_paid_as_a_fallback() {
         let mut config = Config::default();
-        config.roles.insert(Role::Escalate, "anthropic/claude-opus-5-6".into());
-        config.providers.insert("deepseek".into(), Default::default());
+        config
+            .roles
+            .insert(Role::Escalate, "anthropic/claude-opus-5-6".into());
+        config
+            .providers
+            .insert("deepseek".into(), Default::default());
         let named = |provider| names_provider(&config, provider);
-        assert_eq!([named("anthropic"), named("deepseek"), named("openai")], [true, true, false]);
+        assert_eq!(
+            [named("anthropic"), named("deepseek"), named("openai")],
+            [true, true, false]
+        );
     }
 }
