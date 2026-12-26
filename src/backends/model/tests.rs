@@ -1,5 +1,7 @@
 //! The adapters over real HTTP, against local servers only.
 
+use std::time::Duration;
+
 use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,7 +35,13 @@ fn at(spec: &str, base_url: &str, keys: &[&str], stall: Duration) -> Adapter {
         ..ProviderConfig::default()
     };
     let keys = keys.iter().map(|secret| key(secret)).collect();
-    adapter(spec, &settings, keys, None, base_url, stall).unwrap()
+    let mut adapter = adapter(spec, &settings, keys, None, base_url).unwrap();
+    adapter.endpoint.limits = http::Limits {
+        first: stall,
+        stall,
+        whole: 4 * stall,
+    };
+    adapter
 }
 
 fn hello() -> Request {
@@ -152,6 +160,74 @@ async fn both_wire_formats_give_the_same_tool_call() {
     }
 }
 
+#[test]
+fn only_newer_openai_models_use_the_responses_api() {
+    let url = |spec: &str, base_url: Option<&str>| {
+        let settings = ProviderConfig {
+            base_url: base_url.map(Into::into),
+            ..ProviderConfig::default()
+        };
+        let adapter = adapter(spec, &settings, Vec::new(), None, "").unwrap();
+        assert_eq!(
+            adapter.responses,
+            adapter.endpoint.url.ends_with("/responses")
+        );
+        adapter.endpoint.url
+    };
+    for model in [
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "gpt-6-astra",
+        "gpt-5.1-codex",
+        "gpt-5.4-pro",
+    ] {
+        assert_eq!(
+            url(&format!("openai/{model}"), None),
+            "https://api.openai.com/v1/responses"
+        );
+    }
+    for (spec, base_url) in [
+        ("openai/gpt-6-sol", None),
+        ("openai/gpt-5.5", None),
+        ("openai/gpt-6.2-sol", Some("http://proxy.test/v1")),
+        ("openrouter/openai/gpt-6.2-sol", None),
+    ] {
+        assert!(url(spec, base_url).ends_with("/chat/completions"), "{spec}");
+    }
+}
+
+#[tokio::test]
+async fn the_responses_api_streams_and_fails_like_the_others() {
+    let through = async |events: &[serde_json::Value]| {
+        let server = serve(sse(events)).await;
+        let mut adapter = at("openai/gpt-6.2-sol", &server.uri(), &["k"], STALL);
+        adapter.responses = true;
+        collect(&adapter).await
+    };
+    let done = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 3, "output_tokens": 1}}});
+    let text = json!({"type": "response.output_text.delta", "delta": "hi"});
+    let events = through(&[text, done.clone()]).await.unwrap();
+    assert_eq!(events[0], BackendEvent::Text("hi".into()));
+    assert_eq!(
+        events.last(),
+        Some(&BackendEvent::Stop(StopReason::EndTurn))
+    );
+
+    let error = |code: &str| json!({"code": code, "message": "x"});
+    let failed =
+        |code: &str| json!({"type": "response.failed", "response": {"error": error(code)}});
+    let mut bare = error("context_length_exceeded");
+    bare["type"] = json!("error");
+    for (event, want) in [
+        (done, BackendErrorKind::Malformed),
+        (failed("rate_limit_exceeded"), BackendErrorKind::RateLimit),
+        (failed("server_error"), BackendErrorKind::Transport),
+        (bare, BackendErrorKind::ContextOverflow),
+    ] {
+        assert_eq!(failure(through(&[event]).await).0, want);
+    }
+}
+
 #[tokio::test]
 async fn a_rejected_key_falls_back_to_the_next_and_stays_there() {
     let server = MockServer::start().await;
@@ -196,7 +272,10 @@ async fn anthropic_gets_its_own_headers() {
     Mock::given(path("/v1/messages"))
         .and(header("x-api-key", "sk-ant"))
         .and(header("anthropic-version", "2026-10-21"))
-        .respond_with(sse(&[json!({"type": "message_stop"})]))
+        .respond_with(sse(&claude(
+            &[json!({"type": "tool_use", "id": "t", "name": "ls", "input": {}})],
+            "tool_use",
+        )))
         .mount(&server)
         .await;
     for base in [server.uri(), format!("{}/v1/", server.uri())] {
@@ -217,6 +296,41 @@ async fn a_rate_limit_says_when_to_retry() {
         assert_eq!(error.0, BackendErrorKind::RateLimit);
         assert_eq!(error.2, Some(Duration::from_secs(12)));
     }
+}
+
+#[tokio::test]
+async fn a_limit_that_resets_much_later_says_so() {
+    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    let at_unix = (chrono::Utc::now() + WEEK).timestamp();
+    let body = |error: serde_json::Value| {
+        ResponseTemplate::new(429).set_body_json(json!({"error": error}))
+    };
+    let openrouter = json!({"code": 429, "message": "Rate limit exceeded: free-models-per-day",
+        "metadata": {"headers": {"X-RateLimit-Reset": (at_unix * 1000).to_string()}}});
+    for response in [
+        body(json!({"message": "usage limit"})).insert_header("retry-after", "604800"),
+        body(json!({"message": "slow down"}))
+            .insert_header("x-ratelimit-reset", at_unix.to_string().as_str()),
+        body(json!({"message": "The usage limit has been reached", "resets_in_seconds": 604_800})),
+        body(openrouter),
+    ] {
+        let server = serve(response).await;
+        let (kind, message, after) =
+            failure(collect(&at("lan/m", &server.uri(), &["k"], STALL)).await);
+        assert_eq!(kind, BackendErrorKind::RateLimit, "{message}");
+        let after = after.expect("no reset time");
+        assert!(
+            WEEK - after < Duration::from_secs(60),
+            "{after:?} {message}"
+        );
+    }
+    // Gemini suggests seconds even when the day's allowance is gone.
+    let daily = json!({"code": 429, "message": "quota", "details": [
+        {"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},
+        {"retryDelay": "34s"}]});
+    let server = serve(body(daily)).await;
+    let error = failure(collect(&at("gemini/gemini-4-neon", &server.uri(), &["k"], STALL)).await);
+    assert_eq!(error.0, BackendErrorKind::Unavailable);
 }
 
 #[tokio::test]
@@ -274,6 +388,222 @@ async fn an_unfinished_or_unreadable_answer_is_an_error() {
         let server = serve(response).await;
         let adapter = at("lan/model", &server.uri(), &["k"], STALL);
         assert_eq!(failure(collect(&adapter).await).0, want);
+    }
+}
+
+fn chat(delta: serde_json::Value, reason: Option<&str>) -> serde_json::Value {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
+}
+
+fn claude(blocks: &[serde_json::Value], reason: &str) -> Vec<serde_json::Value> {
+    let mut events: Vec<_> = blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| json!({"type": "content_block_start", "index": at, "content_block": block}))
+        .collect();
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": reason}}));
+    events.push(json!({"type": "message_stop"}));
+    events
+}
+
+async fn ending(spec: &str, response: ResponseTemplate) -> std::result::Result<StopReason, String> {
+    let server = serve(response).await;
+    match collect(&at(spec, &server.uri(), &["k"], STALL)).await {
+        Ok(events) => match events.last() {
+            Some(BackendEvent::Stop(stop)) => Ok(*stop),
+            other => panic!("{other:?}"),
+        },
+        Err(error) => {
+            let (kind, message, _) = failure(Err(error));
+            Err(format!("{kind:?}: {message}"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_ending_is_told_apart() {
+    let text = || chat(json!({"content": "hi"}), None);
+    let end = |reason: &str| chat(json!({}), Some(reason));
+    for (events, want) in [
+        (vec![text(), end("stop")], StopReason::EndTurn),
+        (vec![text(), end("length")], StopReason::MaxTokens),
+        (
+            vec![text(), end("model_context_window_exceeded")],
+            StopReason::MaxTokens,
+        ),
+        (vec![end("content_filter")], StopReason::Refused),
+        (
+            vec![end("content_filter: PROHIBITED_CONTENT")],
+            StopReason::Refused,
+        ),
+        (vec![end("sensitive")], StopReason::Refused),
+        (
+            vec![chat(json!({"refusal": "I can't help."}), None), end("stop")],
+            StopReason::Refused,
+        ),
+    ] {
+        let got = ending("lan/model", sse(&events)).await;
+        assert_eq!(got, Ok(want), "{events:?}");
+    }
+    let refused = sse(&claude(&[], "refusal"));
+    assert_eq!(
+        ending("anthropic/claude-opus-5-6", refused).await,
+        Ok(StopReason::Refused)
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_says_nothing_is_an_error_worth_retrying() {
+    let end = |reason: &str| chat(json!({}), Some(reason));
+    let thinking = json!({"type": "thinking", "thinking": "", "signature": "s"});
+    let mut reasoned = claude(&[thinking], "end_turn");
+    reasoned.insert(
+        1,
+        json!({"type": "content_block_delta", "index": 0,
+        "delta": {"type": "thinking_delta", "thinking": "hm"}}),
+    );
+    let opus = "anthropic/claude-opus-5-6";
+    for (spec, events, want) in [
+        (
+            "lan/model",
+            vec![end("stop")],
+            "Malformed: the answer was empty",
+        ),
+        (
+            "lan/model",
+            vec![chat(json!({"content": " \n"}), None), end("stop")],
+            "Malformed: the answer was empty",
+        ),
+        (
+            "lan/model",
+            vec![chat(json!({"reasoning_content": "hm"}), None), end("stop")],
+            "Malformed: the model reasoned but gave no answer",
+        ),
+        (
+            opus,
+            claude(&[], "end_turn"),
+            "Malformed: the answer was empty",
+        ),
+        (
+            opus,
+            reasoned,
+            "Malformed: the model reasoned but gave no answer",
+        ),
+        ("lan/model", vec![end("network_error")], "Transport: "),
+        (
+            "lan/model",
+            vec![
+                chat(json!({"content": "hi"}), None),
+                end("function_call_filter: MALFORMED_FUNCTION_CALL"),
+            ],
+            "Malformed: ",
+        ),
+    ] {
+        let got = ending(spec, sse(&events)).await.unwrap_err();
+        assert!(got.starts_with(want), "{got}");
+    }
+}
+
+#[tokio::test]
+async fn a_policy_error_is_a_refusal() {
+    let error =
+        json!({"error": {"code": "content_filter", "message": "The response was filtered."}});
+    let rejected = ResponseTemplate::new(400).set_body_json(&error);
+    let flagged = json!({"error": {"code": 403, "message": "The response was filtered.",
+        "metadata": {"reasons": ["violence"], "flagged_input": "x"}}});
+    let flagged = ResponseTemplate::new(403).set_body_json(flagged);
+    for response in [rejected, sse(&[error]), flagged] {
+        let server = serve(response).await;
+        let events = collect(&at("lan/model", &server.uri(), &["k"], STALL))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                BackendEvent::Text("The response was filtered.".into()),
+                BackendEvent::Stop(StopReason::Refused)
+            ]
+        );
+    }
+}
+
+/// Answers at once with headers, then sends a comment every few milliseconds and never an answer.
+async fn chattering_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        socket.write_all(head.as_bytes()).await.unwrap();
+        while socket.write_all(b": keep-alive\n\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn keep_alive_bytes_do_not_hold_an_answer_open_for_ever() {
+    let adapter = at(
+        "lan/model",
+        &chattering_server().await,
+        &[],
+        Duration::from_millis(100),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(3), collect(&adapter))
+        .await
+        .expect("still waiting");
+    assert_eq!(failure(result).0, BackendErrorKind::Timeout);
+}
+
+#[tokio::test]
+async fn a_slow_start_is_allowed_more_silence_than_a_stopped_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        let _ = socket.read(&mut buffer).await.unwrap();
+        let (head, chunk) = FIRST_CHUNK.split_at(FIRST_CHUNK.find("data").unwrap());
+        // Some servers send their headers at once and only then load the model.
+        for part in [head, chunk] {
+            socket.write_all(part.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let mut adapter = at("lan/model", &url, &[], STALL);
+    adapter.endpoint.limits.stall = Duration::from_millis(50);
+    let mut stream = adapter.stream(hello()).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap(),
+        BackendEvent::Text("hi".into())
+    );
+    let error = failure(stream.next().await.unwrap().map(|event| vec![event]));
+    assert_eq!(error.0, BackendErrorKind::Timeout);
+}
+
+#[test]
+fn local_servers_get_longer_to_start() {
+    let first = |url: &str| {
+        let settings = ProviderConfig {
+            base_url: Some(url.into()),
+            ..ProviderConfig::default()
+        };
+        adapter("lan/m", &settings, Vec::new(), None, "")
+            .unwrap()
+            .endpoint
+            .limits
+            .first
+    };
+    let remote = first("https://api.groq.com/openai/v1");
+    for local in [
+        "http://localhost:11434/v1",
+        "http://[::1]:8080",
+        "http://192.168.1.9:8000/v1",
+        "http://gpu-box:8000/v1",
+        "http://gpu-box.local/v1",
+    ] {
+        assert!(first(local) >= 4 * remote, "{local}");
     }
 }
 

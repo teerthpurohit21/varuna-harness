@@ -1,6 +1,7 @@
 //! One request, credential fallback, typed failures, and the bytes-to-events loop.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -11,18 +12,42 @@ use futures::stream::{self, BoxStream};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Response, Url, redirect};
 use serde_json::Value;
+use tokio::time::{Instant, timeout, timeout_at};
 
+use super::phrases;
 use super::sse::Sse;
 use crate::auth::{Credential, Secret};
-use crate::protocol::{BackendEvent, EventStream};
+use crate::protocol::{BackendEvent, EventStream, StopReason};
 use crate::redaction::MARKER;
 use crate::{BackendErrorKind, Error, Result};
 
 const CONNECT: Duration = Duration::from_secs(10);
-/// Longest silence allowed. Loading a local model or thinking hard sends nothing for minutes.
-pub(super) const STALL: Duration = Duration::from_secs(300);
+const MINUTE: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 500;
+
+/// How long to wait, so that a dead provider is noticed and a slow one is not cut off.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    /// Until the answer begins.
+    pub(super) first: Duration,
+    /// Between bytes once it has begun.
+    pub(super) stall: Duration,
+    /// For the whole answer. Keep-alive bytes hold off the other two, but not this one.
+    pub(super) whole: Duration,
+}
+
+impl Limits {
+    fn of(url: &str) -> Self {
+        // A model on this network may first load from disk, then read a long prompt slowly.
+        let (first, whole) = if self_hosted(url) { (30, 240) } else { (5, 60) };
+        Self {
+            first: first * MINUTE,
+            stall: 5 * MINUTE,
+            whole: whole * MINUTE,
+        }
+    }
+}
 
 pub(super) fn client(stall: Duration, local: bool) -> Result<Client> {
     let builder = Client::builder()
@@ -40,6 +65,21 @@ pub(super) fn client(stall: Duration, local: bool) -> Result<Client> {
 pub(super) fn is_loopback(url: &str) -> bool {
     Url::parse(url)
         .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+}
+
+fn self_hosted(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'].as_slice());
+    match host.parse() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        Err(_) => !host.contains('.') || host.ends_with(".local"),
+    }
 }
 
 /// Turns every way a provider can fail into a typed error that never contains a credential.
@@ -60,12 +100,13 @@ struct Detail {
 
 impl Detail {
     fn parse(body: &Value) -> Option<Self> {
-        // Gemini wraps the error in a one-element array.
-        let error = body
-            .get(0)
-            .unwrap_or(body)
-            .get("error")
-            .filter(|error| !error.is_null())?;
+        // Gemini wraps the error in a one-element array. OpenAI's Responses API puts it inside the
+        // response, or sends it as the whole event.
+        let body = body.get(0).unwrap_or(body);
+        let error = [&body["error"], &body["response"]["error"]]
+            .into_iter()
+            .find(|error| !error.is_null())
+            .or_else(|| (body["type"] == "error").then_some(body))?;
         if let Some(message) = error.as_str() {
             return Some(Self {
                 message: message.into(),
@@ -91,16 +132,37 @@ impl Detail {
                 .contains("API_KEY_INVALID")
                 .then(|| "invalid_api_key".into()),
         )
+        // OpenRouter's moderation answers 403, like a bad key, and gives its reasons only here.
+        .chain(
+            error["metadata"]["reasons"]
+                .is_array()
+                .then(|| "content_filter".into()),
+        )
+        // Gemini also sends a retry time of seconds when a whole day's allowance is gone.
+        .chain(
+            error["details"]
+                .to_string()
+                .contains("PerDay")
+                .then(|| "insufficient_quota".into()),
+        )
         .collect();
+        let text = |value: &Value| value.as_str().map(str::to_owned);
         let retry_after = error["details"]
             .as_array()
             .into_iter()
             .flatten()
             .find_map(|detail| detail["retryDelay"].as_str())
-            .and_then(|delay| seconds(delay.trim_end_matches('s')));
-        let message = error["message"]
-            .as_str()
-            .map_or_else(|| error.to_string(), str::to_owned);
+            .and_then(|delay| seconds(delay.trim_end_matches('s')))
+            .or_else(|| Duration::try_from_secs_f64(error["resets_in_seconds"].as_f64()?).ok())
+            .or_else(|| {
+                let at = text(&error["metadata"]["headers"]["X-RateLimit-Reset"])?;
+                until(&at, Utc::now())
+            });
+        let mut message = text(&error["message"]).unwrap_or_else(|| error.to_string());
+        // OpenRouter says only "Provider returned error" and puts the reason here.
+        if let Some(raw) = error["metadata"]["raw"].as_str() {
+            message = format!("{message}: {raw}");
+        }
         Some(Self {
             message,
             tags,
@@ -125,7 +187,7 @@ impl Detail {
             Some(match tag.as_str() {
                 "authentication_error" | "invalid_api_key" => 401,
                 "billing_error" => 402,
-                "permission_error" => 403,
+                "permission_error" | "permission_denied" => 403,
                 "not_found_error" => 404,
                 "request_too_large" => 413,
                 "rate_limit_error" | "rate_limit_exceeded" => 429,
@@ -137,50 +199,59 @@ impl Detail {
         self.tags.iter().find_map(known).unwrap_or(500)
     }
 
+    /// Refused by the provider's rules. That is an answer, and asking again changes nothing.
+    fn refuses(&self, status: u16) -> bool {
+        self.has(phrases::POLICY_CODES) || (status != 429 && phrases::policy(&self.message))
+    }
+
     fn kind(&self, status: u16) -> BackendErrorKind {
         use BackendErrorKind::*;
         // Neither waiting nor reconnecting helps until somebody pays; another provider does.
         let unpaid = status == 402
-            || self.has(&["insufficient_quota", "billing_error", "payment_required"])
+            || self.has(&[
+                "insufficient_quota",
+                "billing_error",
+                "payment_required",
+                "usage_not_included",
+            ])
             || self
                 .tags
                 .iter()
-                .any(|tag| tag.contains("spend_limit") || tag == "credit_balance_exhausted");
+                .any(|tag| tag.contains("spend_limit") || tag == "credit_balance_exhausted")
+            // One that says when it resets is a limit to wait for, however far away.
+            || (status == 429 && self.retry_after.is_none() && phrases::quota(&self.message));
+        let bad_key = self.has(&["invalid_api_key"])
+            || self
+                .message
+                .to_lowercase()
+                .contains("incorrect api key provided");
         match status {
             _ if unpaid => Unavailable,
             401 | 403 => Auth,
-            400 if self.has(&["invalid_api_key"]) => Auth,
-            429 => RateLimit,
-            _ if status == 413 || self.has(&["context_length_exceeded"]) || self.overflows() => {
+            400 if bad_key => Auth,
+            _ if self.has(&["context_length_exceeded", "model_context_window_exceeded"]) => {
                 ContextOverflow
             }
+            429 => RateLimit,
+            _ if status == 413 || phrases::overflow(&self.message) => ContextOverflow,
+            _ if self.tags.iter().any(|tag| tag.contains("rate_limit"))
+                || phrases::rate_limit(&self.message) =>
+            {
+                RateLimit
+            }
+            // Groq, when the model wrote a call that does not parse.
+            _ if self.has(&["tool_use_failed"]) => Malformed,
             408 | 504 => Timeout,
             _ if self.has(&["timeout_error"]) => Timeout,
             500.. => Transport,
             _ => InvalidRequest,
         }
     }
-
-    /// Only OpenAI has a code for this. Everyone else says it in prose.
-    fn overflows(&self) -> bool {
-        let message = self.message.to_lowercase();
-        [
-            "prompt is too long",
-            "maximum context length",
-            "context length exceeded",
-            "exceeds the context",
-            "exceeds the available context",
-            "input token count",
-            "context window",
-        ]
-        .iter()
-        .any(|phrase| message.contains(phrase))
-    }
 }
 
 impl Failures {
-    fn error(&self, kind: BackendErrorKind, message: &str, retry_after: Option<Duration>) -> Error {
-        use BackendErrorKind::*;
+    /// Without credentials, and short.
+    fn clean(&self, message: &str) -> String {
         let mut message = message.to_owned();
         for secret in &self.secrets {
             message = message.replace(secret.as_str(), MARKER);
@@ -188,16 +259,24 @@ impl Failures {
         if message.chars().count() > MAX_MESSAGE {
             message = message.chars().take(MAX_MESSAGE).chain(['…']).collect();
         }
+        message
+    }
+
+    fn error(&self, kind: BackendErrorKind, message: &str, retry_after: Option<Duration>) -> Error {
+        use BackendErrorKind::*;
+        let message = self.clean(message);
         let next = match kind {
             _ if message.contains("v1/responses") => {
-                "Varuna reaches OpenAI through Chat Completions, which has no tool calls for this \
-                 model: use openai/gpt-6-sol, or the same model through openrouter/openai/."
+                "Varuna uses the Responses API only for OpenAI's newer models and without a \
+                 base_url: use openai/gpt-6-sol, or the same model through openrouter/openai/."
             }
             Auth => "Reconnect this account with `varuna auth`.",
             RateLimit => "Wait and retry.",
             ContextOverflow => "Compact the conversation and retry.",
             Transport | Timeout => "Retry.",
-            Malformed => "Check the provider's base_url, then retry.",
+            Malformed => {
+                "Retry. If it keeps happening, check the model and the provider's base_url."
+            }
             InvalidRequest => "Check the model name and the provider's settings.",
             Unavailable if self.local => "Start the local server (for Ollama: `ollama serve`).",
             Unavailable => "Check this account's credit and limits, or use another provider.",
@@ -245,31 +324,42 @@ impl Failures {
         self.error(kind, &format!("{what}: {cause}"), None)
     }
 
-    async fn response(&self, response: Response) -> Error {
+    /// Still waiting at `limit`.
+    fn late(&self, what: &str, limit: Duration) -> Error {
+        let message = format!("{what} {} seconds", limit.as_secs());
+        self.error(BackendErrorKind::Timeout, &message, None)
+    }
+
+    /// `Ok` is a refusal, in the provider's words.
+    fn verdict(&self, detail: &Detail, status: u16, message: &str) -> Result<String> {
+        if detail.refuses(status) {
+            return Ok(self.clean(&detail.message));
+        }
+        Err(self.error(detail.kind(status), message, detail.retry_after))
+    }
+
+    async fn response(&self, response: Response) -> Result<String> {
         let status = response.status().as_u16();
         let after = retry_after(response.headers(), Utc::now());
         let body = bounded_body(response).await;
-        let detail = serde_json::from_str(&body)
+        let mut detail = serde_json::from_str(&body)
             .ok()
             .and_then(|body| Detail::parse(&body))
             .unwrap_or_else(|| Detail {
                 message: body.trim().into(),
                 ..Detail::default()
             });
+        detail.retry_after = after.or(detail.retry_after);
         let message = if detail.message.is_empty() {
             format!("HTTP {status}")
         } else {
             format!("HTTP {status}: {}", detail.message)
         };
-        self.error(detail.kind(status), &message, after.or(detail.retry_after))
+        self.verdict(&detail, status, &message)
     }
 
-    fn event(&self, detail: &Detail) -> Error {
-        self.error(
-            detail.kind(detail.status()),
-            &detail.message,
-            detail.retry_after,
-        )
+    fn event(&self, detail: &Detail) -> Result<String> {
+        self.verdict(detail, detail.status(), &detail.message)
     }
 }
 
@@ -290,13 +380,30 @@ fn seconds(text: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(text.trim().parse().ok()?).ok()
 }
 
-/// `retry-after-ms`, or `retry-after` as seconds or as an HTTP date.
+/// A reset time as seconds from now, or as a Unix time in seconds or milliseconds.
+fn until(text: &str, now: DateTime<Utc>) -> Option<Duration> {
+    const UNIX_SECONDS: f64 = 1e9;
+    const UNIX_MILLIS: f64 = 1e12;
+    let at = seconds(text)?.as_secs_f64();
+    #[allow(clippy::cast_precision_loss)] // Exact for any date this century.
+    let now = now.timestamp() as f64;
+    let left = match at {
+        _ if at >= UNIX_MILLIS => at / 1000.0 - now,
+        _ if at >= UNIX_SECONDS => at - now,
+        _ => at,
+    };
+    Duration::try_from_secs_f64(left.max(0.0)).ok()
+}
+
+/// `retry-after-ms`, or `retry-after` as seconds or as an HTTP date, or else the limit's reset time.
 fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
     let header = |name: &str| headers.get(name)?.to_str().ok();
     if let Some(ms) = header("retry-after-ms").and_then(seconds) {
         return Some(ms / 1000);
     }
-    let value = header("retry-after")?;
+    let Some(value) = header("retry-after") else {
+        return until(header("x-ratelimit-reset")?, now);
+    };
     seconds(value).or_else(|| {
         let at = DateTime::parse_from_rfc2822(value).ok()?;
         Some((at.with_timezone(&Utc) - now).to_std().unwrap_or_default())
@@ -305,7 +412,8 @@ fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
 
 pub(super) struct Endpoint {
     client: Client,
-    url: String,
+    pub(super) url: String,
+    pub(super) limits: Limits,
     credentials: Vec<Credential>,
     /// The credential that worked last, so a dead one costs one extra round trip, not one per step.
     preferred: AtomicUsize,
@@ -313,21 +421,18 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(super) fn new(
-        provider: &str,
-        url: String,
-        credentials: Vec<Credential>,
-        stall: Duration,
-    ) -> Result<Self> {
+    pub(super) fn new(provider: &str, url: String, credentials: Vec<Credential>) -> Result<Self> {
         let local = is_loopback(&url);
+        let limits = Limits::of(&url);
         let secrets = credentials
             .iter()
             .map(|credential| credential.secret.bearer().trim().to_owned())
             .filter(|secret| !secret.is_empty())
             .collect();
         Ok(Self {
-            client: client(stall, local)?,
+            client: client(limits.whole, local)?,
             url,
+            limits,
             credentials,
             preferred: AtomicUsize::new(0),
             failures: Arc::new(Failures {
@@ -346,13 +451,15 @@ impl Endpoint {
         decoder: impl Decoder,
     ) -> Result<EventStream> {
         let payload = serde_json::to_vec(body)?;
+        let deadline = Instant::now() + self.limits.whole;
         let count = self.credentials.len().max(1);
         let mut at = self.preferred.load(Ordering::Relaxed) % count;
         let mut tried = 1;
         loop {
-            match self
-                .attempt(payload.clone(), headers, self.credentials.get(at))
-                .await
+            let attempt = self.attempt(payload.clone(), headers, self.credentials.get(at));
+            let result = timeout(self.limits.first, attempt).await;
+            match result
+                .unwrap_or_else(|_| Err(self.failures.late("did not answer in", self.limits.first)))
             {
                 Err(Error::Backend {
                     kind: BackendErrorKind::Auth,
@@ -362,9 +469,15 @@ impl Endpoint {
                     tried += 1;
                 }
                 Err(error) => return Err(error),
-                Ok(response) => {
+                Ok(answer) => {
                     self.preferred.store(at, Ordering::Relaxed);
-                    return Ok(events(response, self.failures.clone(), decoder));
+                    return Ok(match answer {
+                        Answer::Refused(why) => stream::iter(refusal(why).map(Ok)).boxed(),
+                        Answer::Stream(response) => {
+                            let failures = self.failures.clone();
+                            events(response, failures, decoder, self.limits, deadline)
+                        }
+                    });
                 }
             }
         }
@@ -375,7 +488,7 @@ impl Endpoint {
         payload: Vec<u8>,
         headers: &[(&'static str, &'static str)],
         credential: Option<&Credential>,
-    ) -> Result<Response> {
+    ) -> Result<Answer> {
         let mut request = self
             .client
             .post(&self.url)
@@ -407,7 +520,7 @@ impl Endpoint {
             .await
             .map_err(|error| self.failures.transport(error))?;
         if !response.status().is_success() {
-            return Err(self.failures.response(response).await);
+            return self.failures.response(response).await.map(Answer::Refused);
         }
         let kind = response
             .headers()
@@ -419,24 +532,39 @@ impl Endpoint {
             let detail = serde_json::from_str(&body)
                 .ok()
                 .and_then(|body| Detail::parse(&body));
-            return Err(match detail {
-                Some(detail) => self.failures.event(&detail),
-                None => self
+            return match detail {
+                Some(detail) => self.failures.event(&detail).map(Answer::Refused),
+                None => Err(self
                     .failures
-                    .malformed(&format!("answered with {kind}, not a stream")),
-            });
+                    .malformed(&format!("answered with {kind}, not a stream"))),
+            };
         }
-        Ok(response)
+        Ok(Answer::Stream(response))
     }
 }
 
+enum Answer {
+    Stream(Response),
+    Refused(String),
+}
+
+fn refusal(why: String) -> [BackendEvent; 2] {
+    [
+        BackendEvent::Text(why),
+        BackendEvent::Stop(StopReason::Refused),
+    ]
+}
+
+/// Why an answer cannot be used although the connection was fine.
+pub(super) type Fault = (BackendErrorKind, String);
+
 /// Turns one provider's stream events into ours.
 pub(super) trait Decoder: Send + 'static {
-    /// Returns true when this event ended the answer. `Err` says why the provider gave up.
-    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, String>;
+    /// Returns true when this event ended the answer.
+    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, Fault>;
 
     /// The body ended, or the provider said `[DONE]`. Returns false if the answer is incomplete.
-    fn finish(&mut self, done: bool, out: &mut Vec<BackendEvent>) -> bool;
+    fn finish(&mut self, done: bool, out: &mut Vec<BackendEvent>) -> Result<bool, Fault>;
 }
 
 struct Reader<D> {
@@ -446,9 +574,19 @@ struct Reader<D> {
     decoder: D,
     failures: Arc<Failures>,
     ready: VecDeque<Result<BackendEvent>>,
+    /// An event arrived, and not only headers or keep-alive bytes.
+    begun: bool,
+    thought: bool,
+    answered: bool,
 }
 
-fn events(response: Response, failures: Arc<Failures>, decoder: impl Decoder) -> EventStream {
+fn events(
+    response: Response,
+    failures: Arc<Failures>,
+    decoder: impl Decoder,
+    limits: Limits,
+    deadline: Instant,
+) -> EventStream {
     let body = response
         .bytes_stream()
         .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
@@ -459,14 +597,33 @@ fn events(response: Response, failures: Arc<Failures>, decoder: impl Decoder) ->
         decoder,
         failures,
         ready: VecDeque::new(),
+        begun: false,
+        thought: false,
+        answered: false,
     };
-    stream::unfold(reader, |mut reader| async move {
+    stream::unfold(reader, move |mut reader| async move {
         loop {
             if let Some(event) = reader.ready.pop_front() {
                 return Some((event, reader));
             }
-            let chunk = reader.body.as_mut()?.next().await;
-            reader.accept(chunk);
+            let silence = if reader.begun {
+                limits.stall
+            } else {
+                limits.first
+            };
+            let until = deadline.min(Instant::now() + silence);
+            match timeout_at(until, reader.body.as_mut()?.next()).await {
+                Ok(chunk) => reader.accept(chunk),
+                Err(_) => {
+                    let (what, limit) = if until == deadline {
+                        ("the answer was not finished in", limits.whole)
+                    } else {
+                        ("sent nothing for", silence)
+                    };
+                    let error = reader.failures.late(what, limit);
+                    reader.end(Some(error));
+                }
+            }
         }
     })
     .boxed()
@@ -500,19 +657,17 @@ impl<D: Decoder> Reader<D> {
         }
         if let Some(error) = ended {
             // A provider may close, or drop, the connection right after a complete answer.
-            let complete = self.finish(false);
-            self.end((!complete).then_some(error));
+            self.finish(false, error);
         }
     }
 
     /// Returns true when nothing after this event matters.
     fn event(&mut self, data: &str) -> bool {
         if data.trim() == "[DONE]" {
-            let complete = self.finish(true);
             let error = self
                 .failures
                 .cut_off("the answer stopped before it was complete");
-            self.end((!complete).then_some(error));
+            self.finish(true, error);
             return true;
         }
         if data.trim().is_empty() {
@@ -524,31 +679,58 @@ impl<D: Decoder> Reader<D> {
             ));
             return true;
         };
+        self.begun = true;
         if let Some(detail) = Detail::parse(&event) {
-            self.end(Some(self.failures.event(&detail)));
+            let error = match self.failures.event(&detail) {
+                Ok(why) => self.deliver(refusal(why).into()),
+                Err(error) => Some(error),
+            };
+            self.end(error);
             return true;
         }
         let mut out = Vec::new();
         let result = self.decoder.event(&event, &mut out);
-        self.ready.extend(out.into_iter().map(Ok));
+        let empty = self.deliver(out);
         match result {
-            Ok(false) => false,
-            Ok(true) => {
-                self.end(None);
-                true
-            }
-            Err(why) => {
-                self.end(Some(self.failures.cut_off(&why)));
-                true
-            }
+            Ok(false) => return false,
+            Ok(true) => self.end(empty),
+            Err((kind, why)) => self.end(Some(self.failures.error(kind, &why, None))),
         }
+        true
     }
 
-    fn finish(&mut self, done: bool) -> bool {
+    /// Ends the answer, with `incomplete` if the decoder is still waiting for part of it.
+    fn finish(&mut self, done: bool, incomplete: Error) {
         let mut out = Vec::new();
-        let complete = self.decoder.finish(done, &mut out);
-        self.ready.extend(out.into_iter().map(Ok));
-        complete
+        let result = self.decoder.finish(done, &mut out);
+        let empty = self.deliver(out);
+        self.end(match result {
+            Ok(true) => empty,
+            Ok(false) => Some(incomplete),
+            Err((kind, why)) => Some(self.failures.error(kind, &why, None)),
+        });
+    }
+
+    /// Queues events. Returns an error in place of a normal end to an answer that said nothing.
+    fn deliver(&mut self, events: Vec<BackendEvent>) -> Option<Error> {
+        for event in events {
+            match &event {
+                BackendEvent::Text(text) => self.answered |= !text.trim().is_empty(),
+                BackendEvent::ToolCall(_) => self.answered = true,
+                BackendEvent::Thinking(_) => self.thought = true,
+                BackendEvent::Stop(StopReason::EndTurn | StopReason::ToolUse) if !self.answered => {
+                    let why = if self.thought {
+                        "the model reasoned but gave no answer"
+                    } else {
+                        "the answer was empty"
+                    };
+                    return Some(self.failures.malformed(why));
+                }
+                _ => {}
+            }
+            self.ready.push_back(Ok(event));
+        }
+        None
     }
 
     fn end(&mut self, error: Option<Error>) {
@@ -566,7 +748,10 @@ pub(super) fn decode(mut decoder: impl Decoder, events: &[Value]) -> Vec<Backend
             return out;
         }
     }
-    assert!(decoder.finish(false, &mut out), "the answer was incomplete");
+    assert!(
+        decoder.finish(false, &mut out).unwrap(),
+        "the answer was incomplete"
+    );
     out
 }
 
@@ -633,6 +818,85 @@ mod tests {
             ),
         ] {
             assert_eq!(kind(status, body.clone()), want, "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn prose_errors_become_the_right_kind() {
+        use BackendErrorKind::*;
+        for (status, message, want) in [
+            (
+                400,
+                "This endpoint's maximum context length is 131072 tokens.",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "input length and `max_tokens` exceed context limit: 9 + 9 > 10",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "Input is too long for requested model.",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "The input token count (9) exceeds the maximum number of tokens allowed (8).",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "Please reduce the length of the messages or completion.",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "Your request exceeded model token limit: 262144",
+                ContextOverflow,
+            ),
+            (400, "Prompt \u{8d85}\u{957f}", ContextOverflow),
+            (
+                400,
+                "the request exceeds the available context size",
+                ContextOverflow,
+            ),
+            (
+                400,
+                "max_tokens must be less than 8192, too many tokens requested",
+                InvalidRequest,
+            ),
+            (400, "Unknown field `context window`", InvalidRequest),
+            (
+                503,
+                "Too many tokens, please wait before trying again.",
+                Transport,
+            ),
+            (429, "too many tokens processed", RateLimit),
+            (400, "Request rate increased too quickly", RateLimit),
+            (503, "Rate limit reached", RateLimit),
+            (
+                429,
+                "Insufficient balance or no resource package.",
+                Unavailable,
+            ),
+            (429, "Your account's usage limit was hit", Unavailable),
+            (429, "token_quota_exceeded: tokens per minute", RateLimit),
+            (429, "rate limit exhausted", RateLimit),
+            (400, "Incorrect API key provided: xai-1", Auth),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(kind(status, body), want, "{status} {message}");
+        }
+        for (status, code, want) in [
+            (429, "usage_not_included", Unavailable),
+            (403, "insufficient_quota", Unavailable),
+            (400, "rate_limit_exceeded", RateLimit),
+            (400, "model_context_window_exceeded", ContextOverflow),
+            (400, "tool_use_failed", Malformed),
+        ] {
+            let body = json!({"error": {"code": code, "message": "x"}});
+            assert_eq!(kind(status, body), want, "{status} {code}");
         }
     }
 

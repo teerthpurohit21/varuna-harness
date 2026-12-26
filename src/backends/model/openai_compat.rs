@@ -6,18 +6,22 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 
 use super::catalog::{self, OLLAMA};
+use super::dsml::Leaks;
+use super::http::Fault;
 use super::normalize::{self, Piece, PrintedCalls};
+use crate::BackendErrorKind;
 use crate::protocol::{
     BackendEvent, Message, Native, Request, StopReason, ToolCall, ToolSpec, Usage,
 };
 
 /// OpenAI models that take tools here only with reasoning off. Older ones reject the setting, and
-/// gpt-6.1 and later take no tools here at all.
+/// gpt-6.1 and later take no tools here at all: they go through [`super::responses`].
 const NO_REASONING_WITH_TOOLS: &[&str] =
     &["gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6-sol", "gpt-6-luna"];
 
 pub(super) fn body(provider: &str, model: &str, request: &Request, max_tokens: u32) -> Value {
-    let mut messages = Vec::new();
+    let mistral = catalog::family(provider, model) == "mistralai";
+    let mut messages: Vec<Value> = Vec::new();
     // One block, because many local chat templates accept a single system message.
     let system = request.system.join("\n\n");
     if !system.trim().is_empty() {
@@ -25,7 +29,13 @@ pub(super) fn body(provider: &str, model: &str, request: &Request, max_tokens: u
     }
     for message in &request.messages {
         match message {
-            Message::User { text } => messages.push(json!({"role": "user", "content": text})),
+            Message::User { text } => {
+                if mistral && messages.last().is_some_and(|last| last["role"] == "tool") {
+                    // Mistral takes no user message straight after a tool result.
+                    messages.push(json!({"role": "assistant", "content": "Done."}));
+                }
+                messages.push(json!({"role": "user", "content": text}));
+            }
             // Says nothing, and some providers reject it.
             Message::Assistant { text, calls, .. }
                 if calls.is_empty() && text.trim().is_empty() => {}
@@ -34,12 +44,13 @@ pub(super) fn body(provider: &str, model: &str, request: &Request, max_tokens: u
                 calls,
                 native,
             } => {
-                messages.push(assistant(provider, model, text, calls, native.as_ref()));
+                let id = |call: &ToolCall| normalize::wire_id(&call.id, mistral);
+                messages.push(assistant(provider, model, text, calls, native.as_ref(), id));
             }
             Message::Tool { results } => messages.extend(results.iter().map(|result| {
                 json!({
                     "role": "tool",
-                    "tool_call_id": normalize::wire_name(&result.call_id),
+                    "tool_call_id": normalize::wire_id(&result.call_id, mistral),
                     "content": result.content,
                 })
             })),
@@ -91,6 +102,7 @@ fn assistant(
     text: &str,
     calls: &[ToolCall],
     native: Option<&Native>,
+    id: impl Fn(&ToolCall) -> String,
 ) -> Value {
     let native = native
         .filter(|native| native.provider == provider)
@@ -102,7 +114,7 @@ fn assistant(
             .iter()
             .map(|call| {
                 let mut wire = json!({
-                    "id": normalize::wire_name(&call.id),
+                    "id": id(call),
                     "type": "function",
                     "function": {
                         "name": normalize::wire_name(&call.name),
@@ -126,18 +138,20 @@ fn assistant(
         }
         message["tool_calls"] = json!(wire);
     }
-    match provider {
+    let same_model = kept("model").is_some_and(|made_by| made_by == model);
+    if provider == "deepseek" {
         // DeepSeek rejects a history with tools whose reasoning was left out.
-        "deepseek" => {
-            message["reasoning_content"] = kept("reasoning_content").cloned().unwrap_or(json!(""));
-        }
-        // Signed by the vendor behind the model, so useless to any other model.
-        "openrouter" if kept("model").is_some_and(|made_by| made_by == model) => {
-            if let Some(details) = kept("reasoning_details") {
-                message["reasoning_details"] = details.clone();
-            }
-        }
-        _ => {}
+        message["reasoning_content"] = kept("reasoning_content").cloned().unwrap_or(json!(""));
+    } else if same_model && let Some(reasoning) = kept("reasoning_content") {
+        // So do DeepSeek and Kimi models on other hosts. A host that sent the field also takes it.
+        message["reasoning_content"] = reasoning.clone();
+    }
+    // Signed by the vendor behind the model, so useless to any other model.
+    if provider == "openrouter"
+        && same_model
+        && let Some(details) = kept("reasoning_details")
+    {
+        message["reasoning_details"] = details.clone();
     }
     message
 }
@@ -147,13 +161,19 @@ pub(super) struct Decoder {
     model: String,
     /// Finds calls printed as text. Only for models that are not trained to use the real format.
     printed: Option<PrintedCalls>,
+    /// Finds DeepSeek's own markup in the text.
+    leaks: Option<Leaks>,
+    tools: Vec<String>,
     calls: Vec<Partial>,
     /// Ids already in the conversation. Some servers restart at `call_0` every turn.
     used_ids: HashSet<String>,
     reasoning: String,
+    /// The reasoning came as `reasoning_content`, which its host may want back.
+    reasoning_content: bool,
     reasoning_details: Vec<Value>,
     usage: Usage,
     stop: Option<StopReason>,
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -183,12 +203,16 @@ impl Decoder {
             provider: provider.into(),
             model: model.into(),
             printed: (!known && !request.tools.is_empty()).then(PrintedCalls::default),
+            leaks: (catalog::family(provider, model) == "deepseek").then(Leaks::default),
+            tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
             calls: Vec::new(),
             used_ids,
             reasoning: String::new(),
+            reasoning_content: false,
             reasoning_details: Vec::new(),
             usage: Usage::default(),
             stop: None,
+            refused: false,
         }
     }
 
@@ -235,7 +259,15 @@ impl Decoder {
 
     fn add_piece(&mut self, piece: Piece, out: &mut Vec<BackendEvent>) {
         match piece {
-            Piece::Text(text) => out.push(BackendEvent::Text(text)),
+            Piece::Text(text) => {
+                let text = match &mut self.leaks {
+                    Some(leaks) => leaks.push(&text),
+                    None => text,
+                };
+                if !text.is_empty() {
+                    out.push(BackendEvent::Text(text));
+                }
+            }
             Piece::Call { name, arguments } => self.calls.push(Partial {
                 name,
                 arguments: arguments.to_string(),
@@ -244,6 +276,34 @@ impl Decoder {
                 ..Partial::default()
             }),
         }
+    }
+
+    /// Deals with the text [`Leaks`] held back, now that the answer is complete.
+    fn end_leaks(&mut self, stop: StopReason, out: &mut Vec<BackendEvent>) -> Result<(), Fault> {
+        let Some(leaks) = &self.leaks else {
+            return Ok(());
+        };
+        let rest = leaks.rest().to_owned();
+        if !leaks.found {
+            out.extend((!rest.is_empty()).then_some(BackendEvent::Text(rest)));
+            return Ok(());
+        }
+        let calls = match stop {
+            StopReason::Refused => return Ok(()),
+            StopReason::MaxTokens => vec![("unknown".into(), json!(rest))],
+            // With real calls as well, there is no telling which are meant.
+            _ => leaks
+                .calls(&self.tools)
+                .filter(|_| self.calls.is_empty())
+                .ok_or_else(|| {
+                    let why = "the model printed tool-call markup instead of calling a tool";
+                    (BackendErrorKind::Malformed, why.to_owned())
+                })?,
+        };
+        for (name, arguments) in calls {
+            self.add_piece(Piece::Call { name, arguments }, out);
+        }
+        Ok(())
     }
 
     fn add_reasoning(&mut self, delta: &Value, out: &mut Vec<BackendEvent>) {
@@ -261,6 +321,7 @@ impl Decoder {
             );
             merge_detail(&mut self.reasoning_details, detail);
         }
+        self.reasoning_content |= delta["reasoning_content"].is_string();
         // The same reasoning may be sent under two names.
         if let Some(text) = delta["reasoning_content"]
             .as_str()
@@ -278,7 +339,10 @@ impl Decoder {
         let count = |value: &Value| value.as_u64().unwrap_or_default();
         let details = &usage["prompt_tokens_details"];
         let prompt = count(&usage["prompt_tokens"]);
-        let read = count(&details["cached_tokens"]).max(count(&usage["prompt_cache_hit_tokens"]));
+        // OpenAI's place, DeepSeek's, and the one Moonshot and Z.AI use.
+        let read = count(&details["cached_tokens"])
+            .max(count(&usage["prompt_cache_hit_tokens"]))
+            .max(count(&usage["cached_tokens"]));
         let written = count(&details["cache_write_tokens"]);
         self.usage = Usage {
             input_tokens: prompt.saturating_sub(read).saturating_sub(written),
@@ -292,7 +356,7 @@ impl Decoder {
 
     fn native(&mut self, extra: Map<String, Value>) -> Option<Native> {
         let mut value = Map::new();
-        if self.provider == "deepseek" && !self.reasoning.is_empty() {
+        if self.reasoning_content && !self.reasoning.is_empty() {
             value.insert(
                 "reasoning_content".into(),
                 json!(std::mem::take(&mut self.reasoning)),
@@ -325,7 +389,10 @@ fn merge_detail(details: &mut Vec<Value>, piece: &Value) {
         .last_mut()
         .and_then(Value::as_object_mut)
         .filter(|last| {
-            last.get("type") == fields.get("type") && last.get("index") == fields.get("index")
+            // Each encrypted entry is whole: two joined ones cannot be decrypted.
+            piece["type"] != "reasoning.encrypted"
+                && last.get("type") == fields.get("type")
+                && last.get("index") == fields.get("index")
         });
     let Some(last) = last else {
         details.push(piece.clone());
@@ -335,7 +402,7 @@ fn merge_detail(details: &mut Vec<Value>, piece: &Value) {
         match (last.get_mut(key), value) {
             (_, Value::Null) => {}
             (Some(Value::String(whole)), Value::String(part))
-                if matches!(key.as_str(), "text" | "summary" | "data") =>
+                if matches!(key.as_str(), "text" | "summary") =>
             {
                 whole.push_str(part);
             }
@@ -347,12 +414,15 @@ fn merge_detail(details: &mut Vec<Value>, piece: &Value) {
 }
 
 impl super::http::Decoder for Decoder {
-    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, String> {
-        if event["usage"].is_object() {
-            self.read_usage(&event["usage"]);
-            out.push(BackendEvent::Usage(self.usage));
-        }
+    fn event(&mut self, event: &Value, out: &mut Vec<BackendEvent>) -> Result<bool, Fault> {
         let choice = &event["choices"][0];
+        // Moonshot reports usage inside the choice.
+        for usage in [&event["usage"], &choice["usage"]] {
+            if usage.is_object() {
+                self.read_usage(usage);
+                out.push(BackendEvent::Usage(self.usage));
+            }
+        }
         let delta = &choice["delta"];
         self.add_reasoning(delta, out);
         if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
@@ -364,45 +434,65 @@ impl super::http::Decoder for Decoder {
                 self.add_piece(piece, out);
             }
         }
+        if let Some(text) = delta["refusal"].as_str().filter(|text| !text.is_empty()) {
+            self.refused = true;
+            out.push(BackendEvent::Text(text.into()));
+        }
         for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
             self.add_fragment(fragment);
         }
-        self.stop = match choice["finish_reason"].as_str() {
-            None => self.stop,
-            Some("length") => Some(StopReason::MaxTokens),
-            Some("content_filter") => Some(StopReason::Refused),
-            Some(reason @ ("error" | "aborted" | "insufficient_system_resource")) => {
-                return Err(format!("the provider gave up on the answer ({reason})"));
+        self.stop = match choice["finish_reason"].as_str().unwrap_or_default() {
+            "" => self.stop,
+            "stop" | "tool_calls" | "function_call" | "stop_sequence" | "end_turn" | "tool_use"
+            | "eos" | "eos_token" => Some(StopReason::EndTurn),
+            "length" | "max_tokens" | "model_context_window_exceeded" => {
+                Some(StopReason::MaxTokens)
             }
-            Some(_) => Some(StopReason::EndTurn),
+            "sensitive" | "refusal" => Some(StopReason::Refused),
+            // Gemini adds the rule: "content_filter: PROHIBITED_CONTENT".
+            reason if reason.starts_with("content_filter") => Some(StopReason::Refused),
+            reason @ ("error" | "aborted" | "insufficient_system_resource" | "network_error") => {
+                let why = format!("the provider gave up on the answer ({reason})");
+                return Err((BackendErrorKind::Transport, why));
+            }
+            // Success has a known name. This may be a call the provider could not read.
+            reason => {
+                let why = format!("the answer ended for an unknown reason ({reason})");
+                return Err((BackendErrorKind::Malformed, why));
+            }
         };
         Ok(false)
     }
 
-    fn finish(&mut self, done: bool, out: &mut Vec<BackendEvent>) -> bool {
+    fn finish(&mut self, done: bool, out: &mut Vec<BackendEvent>) -> Result<bool, Fault> {
         if self.stop.is_none() && !done {
-            return false;
+            return Ok(false);
         }
         if let Some(piece) = self.printed.as_mut().and_then(PrintedCalls::finish) {
             self.add_piece(piece, out);
         }
-        let calls = std::mem::take(&mut self.calls);
         let mut stop = self.stop.unwrap_or(StopReason::EndTurn);
-        if stop == StopReason::EndTurn && !calls.is_empty() {
+        if self.refused {
+            stop = StopReason::Refused;
+        }
+        self.end_leaks(stop, out)?;
+        let mut calls = std::mem::take(&mut self.calls);
+        if stop == StopReason::Refused {
+            calls.clear();
+        } else if stop == StopReason::EndTurn && !calls.is_empty() {
             // Several servers say "stop" even when they called a tool.
             stop = StopReason::ToolUse;
         }
-        let last = calls.len().saturating_sub(1);
         let mut extra = Map::new();
-        for (at, call) in calls.into_iter().enumerate() {
+        for call in calls {
             let fresh = !self.used_ids.contains(&call.id);
             let id = normalize::call_id(if fresh { &call.id } else { "" });
             self.used_ids.insert(id.clone());
             if let Some(content) = call.extra {
                 extra.insert(id.clone(), content);
             }
-            let cut_off = stop == StopReason::MaxTokens && at == last;
-            let arguments = if cut_off && call.arguments.trim().is_empty() {
+            let arguments = if stop == StopReason::MaxTokens {
+                // Shows the engine that a call was cut off, in a form that cannot run.
                 normalize::malformed(&call.arguments)
             } else {
                 normalize::arguments(&call.arguments)
@@ -416,7 +506,7 @@ impl super::http::Decoder for Decoder {
         out.extend(self.native(extra).map(BackendEvent::Native));
         out.push(BackendEvent::Usage(self.usage));
         out.push(BackendEvent::Stop(stop));
-        true
+        Ok(true)
     }
 }
 
@@ -604,6 +694,139 @@ mod tests {
     }
 
     #[test]
+    fn no_call_survives_an_answer_that_was_cut_off_or_filtered() {
+        let whole = |index: u64| {
+            call(json!({"index": index, "id": format!("c{index}"),
+                "function": {"name": "write", "arguments": "{\"path\": \"a.rs\"}"}}))
+        };
+        let cut = run("lan", "m", &[whole(0), whole(1), finish("length")]);
+        assert_eq!(cut.last(), Some(&BackendEvent::Stop(StopReason::MaxTokens)));
+        for call in calls(&cut) {
+            assert!(call.arguments["_malformed"].is_string(), "{call:?}");
+        }
+        let refused = run("lan", "m", &[whole(0), finish("content_filter")]);
+        assert!(calls(&refused).is_empty());
+    }
+
+    #[test]
+    fn usage_is_found_where_each_provider_puts_it() {
+        let moonshot = json!({"choices": [{"delta": {}, "finish_reason": "stop",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 60}}]});
+        let events = run("lan", "m", &[moonshot]);
+        let BackendEvent::Usage(usage) = events[0] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.output_tokens
+            ),
+            (40, 60, 5)
+        );
+    }
+
+    #[test]
+    fn call_ids_fit_every_provider() {
+        let long = |tail: &str| format!("call_{}{tail}", "x".repeat(60));
+        let (first, second) = (long("1"), long("2"));
+        let result = |id: &str| ToolResult {
+            call_id: id.into(),
+            outcome: Outcome::Success,
+            content: "ok".into(),
+            diff: None,
+            data: Value::Null,
+        };
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({}),
+        };
+        let history = vec![
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![call(&first), call(&second)],
+                native: None,
+            },
+            Message::Tool {
+                results: vec![result(&first), result(&second)],
+            },
+            Message::User {
+                text: "go on".into(),
+            },
+        ];
+        let sent = |provider: &str, model: &str| {
+            let body = body(provider, model, &with_tools(history.clone()), 5);
+            let messages = body["messages"].as_array().unwrap().clone();
+            let id = |at: usize| {
+                messages[1]["tool_calls"][at]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(messages[2]["tool_call_id"], id(0));
+            assert_eq!(messages[3]["tool_call_id"], id(1));
+            assert_ne!(id(0), id(1));
+            (id(0), messages)
+        };
+        let (id, messages) = sent("openai", "gpt-6-sol");
+        assert!(id.len() <= 40, "{id}");
+        assert_eq!(messages[4]["role"], "user");
+        for (provider, model) in [("mistral", "ministral-8b"), ("lan", "codestral-latest")] {
+            let (id, messages) = sent(provider, model);
+            assert_eq!(id.len(), 9);
+            assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+            // Mistral takes no user message straight after a tool result.
+            assert_eq!(messages[4]["role"], "assistant");
+            assert_eq!(messages[5]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn reasoning_goes_back_to_any_host_that_sent_it() {
+        let answer = |model: &str| {
+            let read =
+                json!({"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}});
+            let events = [
+                chunk(json!({"reasoning_content": "Hmm"})),
+                call(read),
+                finish("tool_calls"),
+            ];
+            stored(&run("lan", model, &events))
+        };
+        let kimi = answer("kimi-k3");
+        assert_eq!(
+            replayed("lan", "kimi-k3", &kimi)["reasoning_content"],
+            "Hmm"
+        );
+        for (provider, model) in [("lan", "other"), ("groq", "kimi-k3")] {
+            let wire = replayed(provider, model, &kimi);
+            assert!(
+                wire.get("reasoning_content").is_none(),
+                "{provider}/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_reasoning_is_never_joined() {
+        let secret = |data: &str| {
+            let detail = json!({"type": "reasoning.encrypted", "data": data, "index": 0});
+            chunk(json!({"reasoning_details": [detail]}))
+        };
+        let model = "openai/gpt-6-sol";
+        let read =
+            call(json!({"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}}));
+        let events = run(
+            "openrouter",
+            model,
+            &[secret("AA=="), secret("BB=="), read, finish("stop")],
+        );
+        let wire = replayed("openrouter", model, &stored(&events));
+        assert_eq!(wire["reasoning_details"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn printed_calls_count_only_for_weak_providers() {
         let text = "<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}</tool_call>";
         let events = [chunk(json!({"content": text})), finish("stop")];
@@ -615,15 +838,118 @@ mod tests {
         assert!(calls(&strong).is_empty());
     }
 
+    /// One `read` call as DeepSeek's templates write it, with the bars and wrapper of each version.
+    fn markup(bar: &str, gap: &str, wrapper: &str, name: &str) -> String {
+        let tag = format!("{bar}DSML{bar}{gap}");
+        format!(
+            "<{tag}{wrapper}>\n<{tag}invoke name=\"{name}\">\n\
+             <{tag}parameter name=\"path\" string=\"true\">a < b.rs\n</{tag}parameter>\n\
+             <{tag}parameter name=\"limit\" string=\"false\">3</{tag}parameter>\n\
+             </{tag}invoke>\n</{tag}{wrapper}>"
+        )
+    }
+
+    /// The answer as text, its calls, and how it ended.
+    fn printed(
+        text: &str,
+        size: usize,
+        reason: &str,
+    ) -> Result<(String, Vec<ToolCall>, StopReason), Fault> {
+        use super::super::http::Decoder as _;
+        let mut decoder = Decoder::new("deepseek", "deepseek-flash", &with_tools(Vec::new()));
+        let mut out = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(size) {
+            let piece: String = piece.iter().collect();
+            decoder.event(&chunk(json!({"content": piece})), &mut out)?;
+        }
+        decoder.event(&finish(reason), &mut out)?;
+        assert!(decoder.finish(false, &mut out)?);
+        let shown = out.iter().filter_map(|event| match event {
+            BackendEvent::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(BackendEvent::Stop(stop)) = out.last() else {
+            panic!("{out:?}")
+        };
+        Ok((shown.collect(), calls(&out), *stop))
+    }
+
+    #[test]
+    fn printed_deepseek_markup_becomes_calls() {
+        for markup in [
+            markup("｜", "", "function_calls", "read"),
+            markup("｜", "", "tool_calls", "read"),
+            markup("｜", " ", "calls", "functions::read"),
+            markup("||", "", "tool_calls", "read"),
+        ] {
+            for size in 1..9 {
+                let text = format!("Use `<x>`:\n```\nlet a;\n```\n\n{markup}\n");
+                let (shown, calls, stop) = printed(&text, size, "stop").unwrap();
+                assert_eq!(shown, "Use `<x>`:\n```\nlet a;\n```\n\n", "{size}");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "read");
+                assert_eq!(
+                    calls[0].arguments,
+                    json!({"path": "a < b.rs\n", "limit": 3})
+                );
+                assert_eq!(stop, StopReason::ToolUse);
+            }
+        }
+    }
+
+    #[test]
+    fn unclear_deepseek_markup_is_malformed_not_an_answer() {
+        let whole = markup("｜", "", "tool_calls", "read");
+        for text in [
+            whole[..whole.len() - 30].to_owned(),
+            markup("｜", "", "tool_calls", "launch"),
+            format!("{whole}\nThe file says hello."),
+            format!("It prints {whole}"),
+            whole.replace(">3<", ">three<"),
+            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>read<｜tool▁sep｜>{}".into(),
+        ] {
+            let error = printed(&text, 5, "stop").unwrap_err();
+            assert_eq!(error.0, BackendErrorKind::Malformed, "{text}");
+        }
+        let (shown, calls, stop) = printed(&whole[..60], 5, "length").unwrap();
+        assert_eq!((shown.as_str(), stop), ("", StopReason::MaxTokens));
+        assert!(calls[0].arguments["_malformed"].is_string());
+        assert!(printed(&whole, 5, "content_filter").unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn quoted_deepseek_markup_is_only_text() {
+        let whole = markup("｜", "", "tool_calls", "read");
+        let quote: String = whole.lines().map(|line| format!("> {line}\n")).collect();
+        let indented: String = whole.lines().map(|line| format!("    {line}\n")).collect();
+        for text in [
+            format!("The log:\n```xml\n{whole}\n```\nThat is a leak."),
+            format!("````md\n```\nx\n```\n{whole}"),
+            quote,
+            indented,
+            "It starts with `<｜DSML｜tool_calls>`, or ``<｜DSML｜calls>``.".into(),
+            "The marker is \"<｜DSML｜tool_calls>\".".into(),
+            "a <| b, c </ d <｜".into(),
+        ] {
+            for size in [1, 4, 1000] {
+                let (shown, calls, stop) = printed(&text, size, "stop").unwrap();
+                assert_eq!(shown, text);
+                assert!(calls.is_empty());
+                assert_eq!(stop, StopReason::EndTurn);
+            }
+        }
+    }
+
     #[test]
     fn an_answer_needs_an_ending() {
         let request = with_tools(Vec::new());
         let fresh = || Decoder::new("lan", "m", &request);
         use super::super::http::Decoder as _;
         let mut out = Vec::new();
-        assert!(!fresh().finish(false, &mut out) && out.is_empty());
+        assert!(!fresh().finish(false, &mut out).unwrap() && out.is_empty());
         // Some servers send `[DONE]` and no reason.
-        assert!(fresh().finish(true, &mut out));
+        assert!(fresh().finish(true, &mut out).unwrap());
         assert!(fresh().event(&finish("error"), &mut out).is_err());
         assert_eq!(
             run("lan", "m", &[finish("content_filter")]).last(),

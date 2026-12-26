@@ -2,7 +2,7 @@
 //!
 //! Prices and limits read on 2026-12-26 from:
 //! - platform.claude.com/docs/en/about-claude/pricing
-//! - developers.openai.com/api/docs/pricing and /models/gpt-6-sol
+//! - developers.openai.com/api/docs/pricing and /models/<id>
 //! - aistudio.google.com/docs/pricing and /models/gemini-4-neon
 //! - api-docs.deepseek.com/quick_start/pricing
 //! - openrouter.ai/api/v1/models
@@ -16,7 +16,8 @@ pub(super) const OLLAMA: &str = "ollama";
 
 /// Built-in remote providers in the order `usable` offers them: id, OpenAI-style base URL, default model.
 ///
-/// OpenAI's default is not its newest model: Chat Completions refuses tool calls for gpt-6.1 and later.
+/// OpenAI's default is not its newest model: the newer ones go through an adapter that has not yet
+/// answered a live request.
 pub(super) const PROVIDERS: &[(&str, &str, &str)] = &[
     ("anthropic", "https://api.anthropic.com", "claude-opus-5-6"),
     ("openai", "https://api.openai.com/v1", "gpt-6-sol"),
@@ -141,6 +142,30 @@ static MODELS: &[Model] = &[
         rates(100, 10, 125, 500),
         Some((272_000, rates(200, 20, 250, 750))),
     ),
+    model(
+        "openai",
+        "gpt-6.3-astra",
+        GPT,
+        true,
+        rates(8000, 400, 10_000, 40_000),
+        Some((272_000, rates(16_000, 800, 20_000, 60_000))),
+    ),
+    model(
+        "openai",
+        "gpt-6.2-sol",
+        GPT,
+        true,
+        rates(2000, 100, 2500, 10_000),
+        Some((272_000, rates(4000, 200, 5000, 15_000))),
+    ),
+    model(
+        "openai",
+        "gpt-6.1-terra",
+        GPT,
+        true,
+        rates(1000, 50, 1250, 5000),
+        Some((272_000, rates(2000, 100, 2500, 7500))),
+    ),
     // Google starts charging 1.25x for cache writes on 2027-01-12.
     model(
         "gemini",
@@ -155,8 +180,16 @@ static MODELS: &[Model] = &[
         "deepseek",
         "deepseek-flash",
         (1_000_000, 393_216),
-        false,
+        true,
         rates(150, 3, 150, 600),
+        None,
+    ),
+    model(
+        "deepseek",
+        "deepseek-v4-pro",
+        (1_000_000, 393_216),
+        false,
+        rates(660, 22, 660, 1980),
         None,
     ),
     model(
@@ -238,6 +271,8 @@ pub(super) fn family(provider: &str, model: &str) -> String {
         ("devstral", "mistralai"),
         ("magistral", "mistralai"),
         ("mistral", "mistralai"),
+        ("ministral", "mistralai"),
+        ("pixtral", "mistralai"),
         ("mixtral", "mistralai"),
         ("llama", "meta-llama"),
         ("phi", "microsoft"),
@@ -345,6 +380,19 @@ mod tests {
         for (provider, _, default) in PROVIDERS {
             assert!(find(provider, default).is_some(), "{provider}/{default}");
         }
+    }
+
+    #[test]
+    fn deepseek_models_match_its_model_page() {
+        let flash = find("deepseek", "deepseek-flash").unwrap();
+        let pro = find("deepseek", "deepseek-v4-pro").unwrap();
+        assert!(flash.vision && !pro.vision);
+        assert_eq!((pro.context_window, pro.max_output), (1_000_000, 393_216));
+        let million = usage(1_000_000, 1_000_000, 0, 1_000_000);
+        assert_eq!(
+            price("deepseek", "deepseek-v4-pro", million).unwrap(),
+            "2.662"
+        );
     }
 
     #[test]
