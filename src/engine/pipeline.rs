@@ -244,10 +244,10 @@ impl Engine {
                 synthetic(&call.id, Outcome::Cancelled, "Cancelled.")
             }
             Some(Ok(Err(error))) => synthetic(&call.id, Outcome::Error, error.to_string()),
-            Some(Err(_)) => synthetic(
+            Some(Err(crash)) => synthetic(
                 &call.id,
                 Outcome::Error,
-                "The tool crashed. This is a Varuna bug; try another way.",
+                format!("The tool crashed. This is a Varuna bug; try another way. ({crash})"),
             ),
         };
         let wrote = if result.outcome == Outcome::Success && result.diff.is_some() {

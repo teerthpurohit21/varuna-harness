@@ -17,6 +17,8 @@ const MAX_DIFF: usize = 16;
 const MAX_FAILURE: usize = 10;
 /// Lines of the paragraph being written that stay on screen before it is finished.
 const MAX_OPEN: usize = 8;
+/// Lines of one command shown while it runs, with details on. A flood would bury everything else.
+const MAX_OUTPUT: usize = 2_000;
 const STARTING: &str = "starting";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -67,6 +69,8 @@ struct Running {
     call: ToolCall,
     since: Instant,
     last: String,
+    /// Lines of output already in the scrollback.
+    shown: usize,
 }
 
 impl Track {
@@ -231,17 +235,21 @@ impl View {
                 out
             }
             LiveEvent::ToolOutput { call_id, chunk } => {
-                let running = self.lead.running.iter_mut();
-                if let Some(running) = running.into_iter().find(|r| r.call.id == *call_id)
-                    && let Some(line) = chunk.lines().rfind(|l| !l.trim().is_empty())
-                {
+                let mut running = self.lead.running.iter_mut();
+                let Some(running) = running.find(|r| r.call.id == *call_id) else {
+                    return String::new();
+                };
+                if let Some(line) = chunk.lines().rfind(|l| !l.trim().is_empty()) {
                     running.last = plain(line);
                 }
-                if self.details {
-                    self.dim_lines(chunk, usize::MAX)
-                } else {
-                    String::new()
+                if !self.details || running.shown > MAX_OUTPUT {
+                    return String::new();
                 }
+                running.shown += chunk.lines().count();
+                if running.shown > MAX_OUTPUT {
+                    return self.dim_lines("the rest of this output is not shown here", 1);
+                }
+                self.dim_lines(chunk, usize::MAX)
             }
             LiveEvent::ToolEnd { result } => {
                 let running = self.lead.end(&result.call_id);
@@ -307,7 +315,12 @@ impl View {
             }
             // A copy, because the line will be read again once it is whole.
             let mut markdown = Markdown::default();
-            let open = markdown.line(&self.open, paint, self.width);
+            // Only the end is shown, and working through a whole long line for each picture is slow.
+            let mut from = self.open.len().saturating_sub(MAX_OPEN * self.width * 4);
+            while !self.open.is_char_boundary(from) {
+                from += 1;
+            }
+            let open = markdown.line(&self.open[from..], paint, self.width);
             let skip = open.len().saturating_sub(MAX_OPEN);
             lines.extend(open.into_iter().skip(skip));
         }
@@ -328,7 +341,7 @@ impl View {
             let room = self
                 .width
                 .saturating_sub(text::width(&name) + time.len() + 6);
-            let doing = text::pad(&doing, room);
+            let doing = text::cut(&doing, room);
             let name = if track.done.is_some() {
                 paint.dim(&name)
             } else {
@@ -398,6 +411,7 @@ impl View {
             call: call.clone(),
             since: now,
             last: String::new(),
+            shown: 0,
         });
     }
 

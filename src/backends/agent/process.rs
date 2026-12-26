@@ -67,6 +67,8 @@ pub(crate) fn detach(command: &mut Command) {
             command.env(name, value);
         }
     }
+    // It names the user's terminal, where a password prompt would draw over the chat.
+    command.env_remove("GPG_TTY");
     // SAFETY: setsid is async-signal-safe and touches only the new child.
     unsafe {
         command.pre_exec(|| match libc::setsid() {
@@ -130,7 +132,13 @@ impl Drop for Group {
 pub(crate) fn kill_all() {
     let own = i32::try_from(std::process::id()).unwrap_or(0);
     if own > 1 {
-        kill_each(&below(own, &processes()));
+        let children = below(own, &processes());
+        for child in &children {
+            // SAFETY: as in `Group::signal`. Only a child that leads a group has one with its number,
+            // and the group still holds helpers whose own parent has already ended.
+            unsafe { libc::kill(-child, libc::SIGKILL) };
+        }
+        kill_each(&children);
     }
 }
 

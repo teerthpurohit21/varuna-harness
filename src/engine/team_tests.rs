@@ -105,6 +105,18 @@ async fn models_named_in_a_message_each_do_their_part() {
 }
 
 #[tokio::test]
+async fn a_file_with_the_name_of_a_model_is_a_file() {
+    let (dir, server) = (repo().await, workers().await);
+    std::fs::create_dir(dir.path().join("local")).unwrap();
+    std::fs::write(dir.path().join("local/client.py"), "").unwrap();
+    let mut engine = chat(dir.path(), config(&server), vec![say("It is empty.")]).await;
+    let message = "explain @local/client.py";
+    let done = engine.turn(message, &CancellationToken::new()).await;
+    assert_eq!(done.unwrap().text, "It is empty.");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_model_can_start_others() {
     let (dir, server) = (repo().await, workers().await);
     let tasks = json!([

@@ -253,16 +253,42 @@ pub fn preview(call: &ToolCall) -> Option<String> {
         }
         _ => format!("  {}", call.arguments),
     };
-    Some(plain(text.trim_end()))
+    Some(visible(text.trim_end()))
+}
+
+/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled.
+pub fn visible(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if unseen(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unseen(c: char) -> bool {
+    !matches!(c, '\n' | '\t')
+        && (c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
 }
 
 /// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
 /// able to change how an approval prompt reads. Joiners stay: Indic scripts and emoji need them.
 pub fn plain(text: &str) -> String {
-    let hidden = |c: char| matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    text.chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || hidden(*c)))
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // A whole colour or cursor code, not only the character that starts it.
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            chars.by_ref().find(|c| ('@'..='~').contains(c));
+        } else if !unseen(c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -513,13 +539,19 @@ mod tests {
             name: "bash".into(),
             arguments: json!({"command": "rm x\u{1b}[2K\rls"}),
         };
-        assert_eq!(preview(&call).unwrap(), "  $ rm x[2Kls");
+        assert_eq!(preview(&call).unwrap(), "  $ rm x\\u{1b}[2K\\u{d}ls");
     }
 
     #[test]
     fn hidden_characters_are_shown_as_nothing() {
         assert_eq!(plain("rm \u{202e}cod.txt\u{200b} ok"), "rm cod.txt ok");
         assert_eq!(plain("नमस्ते क्\u{200d}ष"), "नमस्ते क्\u{200d}ष");
+        assert_eq!(plain("\x1b[1;31merror\x1b[0m: no\x1b[2K"), "error: no");
+        // A question about permission leaves nothing out.
+        assert_eq!(
+            visible("rm \u{202e}cod\x1b[8m"),
+            "rm \\u{202e}cod\\u{1b}[8m"
+        );
     }
 
     #[test]

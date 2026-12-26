@@ -17,6 +17,9 @@ pub struct Screen {
     live: Live,
     size: (usize, usize),
     active: bool,
+    /// How the terminal was before Varuna. A program that borrowed it may leave it in another state.
+    #[cfg(unix)]
+    before: Option<libc::termios>,
 }
 
 impl Screen {
@@ -25,6 +28,8 @@ impl Screen {
             live: Live::default(),
             size: (80, 24),
             active: false,
+            #[cfg(unix)]
+            before: mode(),
         };
         screen.resume()?;
         Ok(screen)
@@ -37,6 +42,8 @@ impl Screen {
             live: Live::default(),
             size: (columns, rows),
             active: false,
+            #[cfg(unix)]
+            before: None,
         }
     }
 
@@ -54,11 +61,16 @@ impl Screen {
         let (columns, rows) = self.size;
         // A live area taller than the window could not be moved back over.
         let skip = lines.len().saturating_sub(rows.saturating_sub(1).max(1));
-        // One line each, or the count of rows to move back over would be wrong.
-        let lines = lines[skip..]
-            .iter()
-            .map(|l| text::cut(&l.replace(['\n', '\t'], " "), columns));
+        // One row each, or the count of rows to move back over would be wrong. The last column stays
+        // free, because clearing the rest of a full row takes its last character in some terminals.
+        let lines = lines[skip..].iter().map(|l| {
+            text::cut(
+                &l.replace(['\n', '\r', '\t'], " "),
+                columns.saturating_sub(1),
+            )
+        });
         let cursor = cursor.map(|(row, column)| (row.saturating_sub(skip), column));
+        self.live.columns = columns;
         let frame = self.live.frame(above, lines.collect(), cursor);
         write(&frame);
     }
@@ -74,7 +86,11 @@ impl Screen {
         let old = self.size;
         self.size = size();
         if old.0 != self.size.0 {
-            write(&self.live.reflowed(self.size.0));
+            write(
+                &self
+                    .live
+                    .reflowed(self.size.0, rewraps(|name| std::env::var(name).ok())),
+            );
         }
     }
 
@@ -89,6 +105,11 @@ impl Screen {
     }
 
     pub fn resume(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(before) = &self.before {
+            // SAFETY: a plain termios call on fd 0 with a struct the kernel filled.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, before) };
+        }
         terminal::enable_raw_mode()?;
         keep_line_ends();
         self.active = true;
@@ -108,9 +129,14 @@ impl Drop for Screen {
     }
 }
 
+/// Whether a chat has the terminal now.
+pub fn is_open() -> bool {
+    terminal::is_raw_mode_enabled().unwrap_or(false)
+}
+
 /// Also called when the program crashes, so it must be safe to call at any time.
 pub fn restore() {
-    if !terminal::is_raw_mode_enabled().unwrap_or(false) {
+    if !is_open() {
         return;
     }
     let _ = execute!(
@@ -140,14 +166,28 @@ fn write(frame: &str) {
 /// library or a child still reads normally.
 fn keep_line_ends() {
     #[cfg(unix)]
-    // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+    if let Some(mut mode) = mode() {
+        mode.c_oflag |= libc::OPOST | libc::ONLCR;
+        // SAFETY: a plain termios call on fd 0 with a struct the kernel filled.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &mode) };
+    }
+}
+
+#[cfg(unix)]
+fn mode() -> Option<libc::termios> {
+    // SAFETY: a plain termios call on fd 0 that fills the zeroed struct.
     unsafe {
         let mut mode: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut mode) == 0 {
-            mode.c_oflag |= libc::OPOST | libc::ONLCR;
-            libc::tcsetattr(0, libc::TCSANOW, &mode);
-        }
+        (libc::tcgetattr(0, &mut mode) == 0).then_some(mode)
     }
+}
+
+/// Whether the terminal breaks lines anew when its width changes. Most do.
+fn rewraps(env: impl Fn(&str) -> Option<String>) -> bool {
+    let old = env("TERM").is_some_and(|term| term == "linux" || term.starts_with("vt"));
+    let screen = env("STY").is_some() && env("TMUX").is_none();
+    let xterm = env("XTERM_VERSION").is_some() && env("TMUX").is_none();
+    !(old || screen || xterm)
 }
 
 /// What is on screen now, and where the cursor sits in it.
@@ -156,6 +196,7 @@ struct Live {
     lines: Vec<String>,
     cursor: (usize, usize),
     hidden: bool,
+    columns: usize,
 }
 
 impl Live {
@@ -173,10 +214,17 @@ impl Live {
         }
         for line in above.lines() {
             out += line;
-            out += "\x1b[K\r\n";
+            let wide = text::width(line);
+            // After a full row xterm still stands on its last character, and would clear that.
+            if wide == 0 || self.columns == 0 || !wide.is_multiple_of(self.columns) {
+                out += "\x1b[K";
+            }
+            out += "\r\n";
         }
+        // No wrapping here: a character the terminal finds wider than we do must not add a row.
+        out += "\x1b[?7l";
         out += &lines.join("\x1b[K\r\n");
-        out += "\x1b[K\x1b[J";
+        out += "\x1b[K\x1b[J\x1b[?7h";
         if last > at.0 {
             out += &format!("\x1b[{}A", last - at.0);
         }
@@ -195,8 +243,9 @@ impl Live {
         out
     }
 
-    /// The window changed width, so the terminal has already broken the live lines anew. Clear them all.
-    fn reflowed(&mut self, columns: usize) -> String {
+    /// The window changed width. Clear the live lines, which most terminals have already broken anew.
+    fn reflowed(&mut self, columns: usize, rewraps: bool) -> String {
+        let columns = if rewraps { columns } else { usize::MAX };
         let rows = |line: &String| text::width(line).div_ceil(columns).max(1);
         let above: usize = self.lines.iter().take(self.cursor.0).map(rows).sum();
         let up = above + self.cursor.1 / columns;
@@ -281,6 +330,43 @@ mod tests {
         let mut live = Live::default();
         live.frame("", lines(&["0123456789", "> 01234567"]), Some((1, 9)));
         // At five columns: two rows, and the cursor is on the second row of the last line.
-        assert_eq!(live.reflowed(5), "\r\x1b[3A\x1b[J");
+        assert_eq!(live.reflowed(5, true), "\r\x1b[3A\x1b[J");
+    }
+
+    #[test]
+    fn a_terminal_that_does_not_rewrap_keeps_its_output() {
+        let mut terminal = terminal(8, 40);
+        let mut live = Live::default();
+        let agents = [
+            "claude  reading files and more",
+            "codex   running the tests now",
+            "> ",
+        ];
+        terminal.process(
+            live.frame("one\ntwo", lines(&agents), Some((2, 2)))
+                .as_bytes(),
+        );
+        let size = [8, 20].map(|n| std::num::NonZeroU16::new(n).unwrap());
+        terminal.screen_mut().set_size(size[0], size[1]);
+        terminal.process(live.reflowed(20, false).as_bytes());
+        assert_eq!(terminal.screen().contents().trim_end(), "one\ntwo");
+
+        let env = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_string());
+        assert!(
+            rewraps(env("COLORTERM")) && !rewraps(env("XTERM_VERSION")) && !rewraps(env("STY"))
+        );
+    }
+
+    #[test]
+    fn a_full_row_is_not_cleared_behind_its_last_character() {
+        let mut live = Live {
+            columns: 4,
+            ..Live::default()
+        };
+        let frame = live.frame("abcd\nabc", Vec::new(), None);
+        assert!(
+            frame.contains("abcd\r\n") && frame.contains("abc\x1b[K\r\n"),
+            "{frame:?}"
+        );
     }
 }

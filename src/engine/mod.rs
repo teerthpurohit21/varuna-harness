@@ -249,7 +249,10 @@ impl Engine {
     /// Run one user request to an end state. Always leaves the ledger closed.
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
-        let jobs = mention::jobs(input, &|name| team::knows(name, &self.config));
+        // `@openai/client.py` is a file when the project has it.
+        let file = |name: &str| name.contains('/') && self.workspace.root().join(name).exists();
+        let known = |name: &str| team::knows(name, &self.config) && !file(name);
+        let jobs = mention::jobs(input, &known);
         self.turn_with(input, jobs, cancel).await
     }
 

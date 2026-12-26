@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::input::{Input, Typed};
 use super::menu::{Answer, Item, Menu};
 use super::screen::Screen;
-use super::ui::{Asking, Paint, Prompter, Question, approval, chosen, plain, preview};
+use super::ui::{Asking, Paint, Prompter, Question, approval, chosen, plain, preview, visible};
 use super::view::View;
 use super::{stop_signal, text};
 use crate::Result;
@@ -25,8 +25,15 @@ use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
 
-/// A key already on its way must not answer a question that has only just appeared.
+/// Someone still typing a message must not answer a question with it. A pause this long, with the
+/// question on screen, means they have seen it.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How long arriving events may hold up the next picture, and the keys with it.
+const PICTURE: Duration = Duration::from_millis(20);
+/// Longer than the engine gives its agents to end.
+const LEAVE_LIMIT: Duration = Duration::from_secs(12);
+const LEAVE: &str = "ctrl-c again to leave";
+const STOP_ALL: &str = "esc again stops all the agents";
 const FRAME: Duration = Duration::from_millis(100);
 const HINT: Duration = Duration::from_secs(2);
 /// After this long the user may have gone to another window.
@@ -52,6 +59,8 @@ pub struct Chat {
     pub names: Vec<Item>,
     /// Messages for after the running turn.
     queue: VecDeque<String>,
+    /// The turn before them was stopped or failed, so they wait for the user as well.
+    held: bool,
     /// Facts under the input box, the most important first.
     pub status: Vec<String>,
     hint: Option<(String, Instant)>,
@@ -64,7 +73,7 @@ pub struct Chat {
     events: UnboundedReceiver<LiveEvent>,
     asked: UnboundedReceiver<Asking>,
     approver: Arc<dyn Approver>,
-    stop: Pin<Box<dyn Future<Output = ()>>>,
+    stop: Pin<Box<dyn Future<Output = bool>>>,
 }
 
 /// Who has the place at the bottom.
@@ -80,7 +89,10 @@ struct Asked {
     choices: String,
     input: Input,
     hidden: bool,
-    since: Instant,
+    /// When it was first on screen.
+    since: Option<Instant>,
+    /// The user has paused since, so keys are meant for it.
+    ready: bool,
     to: To,
 }
 
@@ -134,6 +146,7 @@ impl Chat {
             unwanted: String::new(),
             names: Vec::new(),
             queue: VecDeque::new(),
+            held: false,
             status: Vec::new(),
             hint: None,
             last_key: Instant::now(),
@@ -192,16 +205,16 @@ impl Chat {
 
     /// The next message: one that was waiting, or what the user sends now. `None` means leave.
     pub fn waiting(&mut self) -> Option<String> {
+        if self.held {
+            return None;
+        }
         self.queue.pop_front()
     }
 
-    /// Give back what the user typed for a turn that did not run.
+    /// Give back a message whose turn did not run. It goes again when the user says so.
     pub fn give_back(&mut self, message: &str) {
-        let mut parts = vec![message.to_string()];
-        parts.extend(self.queue.drain(..));
-        parts.push(self.input.text().into());
-        parts.retain(|part| !part.is_empty());
-        self.input.set(&parts.join("\n"));
+        self.queue.push_front(message.into());
+        self.held = true;
     }
 
     /// Show work until it ends. The user can go on typing, answer questions, and stop it.
@@ -211,12 +224,18 @@ impl Chat {
         work: impl Future<Output = T>,
     ) -> T {
         let begun = Instant::now();
+        let mut limit = None;
         self.busy = true;
+        self.hint = None;
         self.view.begin(begun);
         tokio::pin!(work);
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
+                () = at(limit) => {
+                    self.screen.pause();
+                    super::quit();
+                }
                 did = self.next() => match did {
                     Did::Sent(message) if ["/exit", "/quit"].contains(&message.as_str()) => {
                         self.leaving = true;
@@ -230,6 +249,7 @@ impl Chat {
                     Did::Leave => {
                         self.leaving = true;
                         cancel.cancel();
+                        limit = limit.or(Some(Instant::now() + LEAVE_LIMIT));
                     }
                     Did::Stop | Did::Quit => {
                         cancel.cancel();
@@ -240,17 +260,16 @@ impl Chat {
                 },
             }
         };
-        self.drain();
+        self.drain(Duration::MAX);
         self.above += &self.view.end();
         self.busy = false;
+        self.hint = None;
         if begun.elapsed() > LONG {
             self.screen.bell();
         }
         // A question nobody waits for any more.
         self.seat = Seat::Typing;
-        if cancel.is_cancelled() && !self.queue.is_empty() {
-            self.give_back("");
-        }
+        self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
         result
     }
 
@@ -295,7 +314,9 @@ impl Chat {
             choices: choices.into(),
             input: Input::default(),
             hidden,
-            since: Instant::now(),
+            since: None,
+            // A key or a password must never land in the draft, where it can be read.
+            ready: hidden,
             to: To::Caller,
         }));
         loop {
@@ -315,50 +336,62 @@ impl Chat {
         self.redraw();
         self.keys = None;
         self.screen.pause();
-        let result = work.await;
+        let result = self.beside(work).await;
         self.screen.resume()?;
         self.keys = Some(EventStream::new().boxed());
         self.resized();
         Ok(result)
     }
 
-    /// Show lines that change by themselves until `work` ends and they say they are finished.
-    /// Any key skips them.
+    /// Wait for a program that has the terminal, and gets its signals too.
+    async fn beside<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        let mut closed = false;
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                // Ctrl-C is meant for the other program, a closed terminal for both.
+                interrupt = &mut self.stop, if !closed => {
+                    closed = !interrupt;
+                    self.stop = Box::pin(stop_signal());
+                }
+            }
+        };
+        self.stop = if closed {
+            Box::pin(std::future::ready(false))
+        } else {
+            Box::pin(stop_signal())
+        };
+        result
+    }
+
+    /// Show lines that change by themselves while `work` begins. A key, a paste or a new window size
+    /// ends them, and is handled as always.
     pub async fn play<T>(
         &mut self,
+        cancel: &CancellationToken,
         work: impl Future<Output = T>,
         frame: impl Fn(Duration) -> Option<Vec<String>>,
     ) -> T {
         let begun = Instant::now();
-        let mut skipped = false;
         let mut done = None;
         tokio::pin!(work);
-        loop {
-            let lines = if skipped {
-                None
-            } else {
-                frame(begun.elapsed())
-            };
-            match lines {
-                Some(lines) => self.screen.draw("", &lines, None),
-                None => {
-                    if let Some(result) = done {
-                        return result;
-                    }
-                }
-            }
+        while let Some(lines) = frame(begun.elapsed()) {
+            self.screen.draw("", &lines, None);
             tokio::select! {
                 result = &mut work, if done.is_none() => done = Some(result),
                 event = next_key(&mut self.keys) => {
-                    if let Event::Key(key) = event {
-                        skipped = true;
-                        if key.kind != KeyEventKind::Release {
-                            self.input.key(&key);
-                        }
+                    if let Some(Did::Sent(message)) = self.terminal(event) {
+                        self.queue.push_back(message);
                     }
+                    break;
                 }
                 () = tokio::time::sleep(Duration::from_millis(30)) => {}
             }
+        }
+        match done {
+            Some(result) => result,
+            None => self.during(cancel, work).await,
         }
     }
 
@@ -371,7 +404,9 @@ impl Chat {
                 event = next_key(&mut self.keys) => self.terminal(event),
                 Some(event) = self.events.recv() => {
                     self.take(&event);
-                    self.drain();
+                    self.drain(PICTURE);
+                    // The work runs in this same task, and must also get its turn.
+                    tokio::task::yield_now().await;
                     None
                 }
                 // Only once everything streamed before it is on screen.
@@ -383,7 +418,7 @@ impl Chat {
                     self.seat = Seat::Typing;
                     None
                 }
-                () = &mut self.stop => {
+                _ = &mut self.stop => {
                     self.stop = Box::pin(stop_signal());
                     Some(Did::Leave)
                 }
@@ -399,9 +434,12 @@ impl Chat {
         self.above += &self.view.event(event, Instant::now());
     }
 
-    /// Everything that has already arrived goes into the next picture together.
-    fn drain(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
+    /// What has already arrived goes into the next picture together.
+    fn drain(&mut self, limit: Duration) {
+        let begun = Instant::now();
+        while begun.elapsed() < limit
+            && let Ok(event) = self.events.try_recv()
+        {
             self.take(&event);
         }
     }
@@ -412,8 +450,12 @@ impl Chat {
         let (title, choices, to) = match asking {
             Asking::Approval(question) => {
                 // In full and in the scrollback, however long it is: this is what gets approved.
+                let command = question.call.arguments["command"].as_str();
+                let command = format!("run `{}`", command.unwrap_or_default());
                 self.say("");
-                self.words(&question.reason);
+                self.words(&visible(
+                    &question.reason.replace(&command, "run this command"),
+                ));
                 let preview = preview(&question.call).unwrap_or_default();
                 let change = matches!(question.call.name.as_str(), "edit" | "write");
                 for line in preview.lines() {
@@ -425,9 +467,13 @@ impl Chat {
                 }
                 let choices = format!(
                     "y once   a from now on in this chat: {}   n no   or type why not",
-                    plain(&question.rule)
+                    self.short(&question.rule)
                 );
-                ("Allow this?".into(), choices, To::Approver(question))
+                let title = match preview.lines().count() {
+                    0..=10 => "Allow this?".into(),
+                    lines => format!("Allow this? {lines} lines, all shown above"),
+                };
+                (title, choices, To::Approver(question))
             }
             Asking::Open {
                 text,
@@ -453,7 +499,8 @@ impl Chat {
             choices,
             input: Input::default(),
             hidden: false,
-            since: Instant::now(),
+            since: None,
+            ready: false,
             to,
         }));
     }
@@ -501,7 +548,12 @@ impl Chat {
         }
         #[cfg(unix)]
         if control && key.code == KeyCode::Char('z') {
-            self.suspend();
+            // Agents would go on alone, with nobody to check or stop them.
+            if self.busy {
+                self.hint("esc stops this, then ctrl-z works");
+            } else {
+                self.suspend();
+            }
             return None;
         }
         match std::mem::replace(&mut self.seat, Seat::Typing) {
@@ -526,12 +578,12 @@ impl Chat {
     fn answering(&mut self, mut asked: Box<Asked>, key: &KeyEvent, quiet: Duration) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let stop = control && matches!(key.code, KeyCode::Char('c' | 'd'));
-        let shown = asked.since.elapsed();
-        let caller = matches!(asked.to, To::Caller);
-        // The user was still typing a message when this appeared.
-        let early = shown < SETTLE || quiet < SETTLE && shown < 4 * SETTLE;
-        if early && !caller && !stop && asked.input.text().is_empty() {
-            if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+        let seen = asked.since.is_some_and(|since| since.elapsed() >= SETTLE);
+        asked.ready |= seen && quiet >= SETTLE;
+        if !asked.ready && !stop {
+            // A hasty "y" with no message begun is not the start of one.
+            let writing = !self.input.text().is_empty();
+            if writing && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 self.input.key(key);
             }
             self.seat = Seat::Asked(asked);
@@ -571,7 +623,7 @@ impl Chat {
         let told = match &approval {
             Approval::Once => paint.green("allowed once"),
             Approval::Session(rule) => {
-                paint.green(&format!("allowed this session: {}", plain(rule)))
+                paint.green(&format!("allowed in this chat: {}", self.short(rule)))
             }
             Approval::Deny(_) if line.len() > 1 => {
                 paint.yellow(&format!("not allowed: {}", plain(line)))
@@ -580,6 +632,21 @@ impl Chat {
         };
         self.say(&format!("  {told}"));
         let _ = question.answer.send(approval);
+    }
+
+    /// A rule for one long command only repeats what is already on screen.
+    fn short(&self, rule: &str) -> String {
+        let rule = visible(rule);
+        let exact = !rule.ends_with("*)") || rule.ends_with("\\*)");
+        if exact && (rule.contains('\n') || text::width(&rule) > self.columns()) {
+            return "exactly this".into();
+        }
+        rule
+    }
+
+    /// Whether this is what the user was last told, a moment ago.
+    fn told(&self, hint: &str) -> bool {
+        self.hint.as_ref().is_some_and(|(shown, _)| shown == hint)
     }
 
     /// Close an open list after its answer was read.
@@ -603,10 +670,10 @@ impl Chat {
             KeyCode::Char('c') if control => {
                 if !self.input.text().is_empty() {
                     self.input.set("");
-                } else if self.hint.is_some() {
+                } else if self.told(LEAVE) {
                     return Some(Did::Leave);
                 } else {
-                    self.hint("ctrl-c again to leave");
+                    self.hint(LEAVE);
                 }
                 return None;
             }
@@ -614,15 +681,21 @@ impl Chat {
                 return Some(Did::Leave);
             }
             // The work of several agents is a lot to throw away by mistake.
-            KeyCode::Esc if self.busy && self.view.team_size() > 1 && self.hint.is_none() => {
-                self.hint("esc again stops all the agents");
+            KeyCode::Esc if self.busy && self.view.team_size() > 1 && !self.told(STOP_ALL) => {
+                self.hint(STOP_ALL);
                 return None;
             }
             KeyCode::Esc if self.busy => return Some(Did::Stop),
             KeyCode::BackTab => return Some(Did::NextMode),
-            // Take back what is still waiting.
+            KeyCode::Enter if self.input.text().is_empty() && self.held && !self.busy => {
+                self.held = false;
+                return self.queue.pop_front().map(Did::Sent);
+            }
+            // Take back the last one that is still waiting.
             KeyCode::Up if self.input.text().is_empty() && !self.queue.is_empty() => {
-                self.give_back("");
+                let message = self.queue.pop_back()?;
+                self.input.set(&message);
+                self.held &= !self.queue.is_empty();
                 return None;
             }
             _ => {}
@@ -703,6 +776,9 @@ impl Chat {
         let (lines, cursor) = self.picture();
         let above = std::mem::take(&mut self.above);
         self.screen.draw(&above, &lines, cursor);
+        if let Seat::Asked(asked) = &mut self.seat {
+            asked.since.get_or_insert_with(Instant::now);
+        }
     }
 
     fn picture(&self) -> (Vec<String>, Option<(usize, usize)>) {
@@ -715,7 +791,8 @@ impl Chat {
         };
         for message in &self.queue {
             let line = message.lines().next().unwrap_or_default();
-            lines.push(paint.dim(&format!("  next: {line}")));
+            let when = if self.held { "held" } else { "next" };
+            lines.push(paint.dim(&format!("  {when}: {line}")));
         }
         lines.push(String::new());
         let room = self.rows().saturating_sub(6).max(1);
@@ -726,6 +803,7 @@ impl Chat {
                 let empty = match (self.input.text().is_empty(), self.busy) {
                     (false, _) => "",
                     (true, true) => "type ahead, it is sent when this is done",
+                    (true, false) if self.held => "enter sends what is held, up takes it back",
                     (true, false) => "what should be done?  @ names an agent, / lists commands",
                 };
                 cursor = Some(self.type_box(&mut lines, &self.input, "›", empty));
@@ -807,7 +885,7 @@ impl Chat {
             } else {
                 format!("{line}  ·  {fact}")
             };
-            if text::width(&next) > self.columns() {
+            if text::width(&next) >= self.columns() {
                 break;
             }
             line = next;
@@ -820,6 +898,13 @@ impl Drop for Chat {
     fn drop(&mut self) {
         let above = std::mem::take(&mut self.above);
         self.screen.draw(&above, &[], None);
+    }
+}
+
+async fn at(limit: Option<Instant>) {
+    match limit {
+        Some(limit) => tokio::time::sleep_until(limit.into()).await,
+        None => std::future::pending().await,
     }
 }
 

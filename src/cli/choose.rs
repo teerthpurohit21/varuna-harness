@@ -188,14 +188,7 @@ async fn vendor(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     let ended = chat
         .lend(async {
             let mut command = tokio::process::Command::new(program);
-            let mut child = command.args(args).kill_on_drop(true).spawn()?;
-            loop {
-                tokio::select! {
-                    ended = child.wait() => break ended,
-                    // Ctrl-C reaches the vendor's program too, and it decides what that means.
-                    () = super::stop_signal() => {}
-                }
-            }
+            command.args(args).kill_on_drop(true).spawn()?.wait().await
         })
         .await?;
     let ended = ended?;

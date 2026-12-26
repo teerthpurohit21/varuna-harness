@@ -41,13 +41,29 @@ impl Markdown {
     }
 }
 
-/// `code` and **bold**. An unclosed mark is shown as it is.
+/// `code`, **bold**, and links to files, which agents write with the whole path behind the short one.
+/// An unclosed mark is shown as it is.
 fn inline(line: &str, paint: Paint) -> String {
     let mut out = String::new();
     let mut rest = line;
-    while let Some(at) = rest.find(['`', '*']) {
+    while let Some(at) = rest.find(['`', '*', '[']) {
         let (before, from) = rest.split_at(at);
         out += before;
+        if let Some(from) = from.strip_prefix('[') {
+            let link = from.split_once("](");
+            let link = link.and_then(|(name, to)| Some((name, to.split_once(')')?)));
+            match link {
+                Some((name, (path, after))) if !name.is_empty() && path.ends_with(name) => {
+                    out += name;
+                    rest = after;
+                }
+                _ => {
+                    out.push('[');
+                    rest = from;
+                }
+            }
+            continue;
+        }
         let mark = if from.starts_with('`') {
             "`"
         } else if from.starts_with("**") {
@@ -112,7 +128,17 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_file_is_its_short_name() {
+        assert_eq!(
+            show("see [src/a.rs:3](/work/src/a.rs:3) [x]", 60),
+            ["see src/a.rs:3 [x]"]
+        );
+        let web = "[the guide](https://example.com/a)";
+        assert_eq!(show(web, 60), [web], "an address is never hidden");
+    }
+
+    #[test]
     fn a_reply_cannot_move_the_cursor() {
-        assert_eq!(show("a\u{1b}[2Jb", 40), ["a[2Jb"]);
+        assert_eq!(show("a\u{1b}[2Jb", 40), ["ab"]);
     }
 }

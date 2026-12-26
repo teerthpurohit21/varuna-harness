@@ -319,7 +319,13 @@ pub async fn main() -> ExitCode {
             .downcast_ref::<String>()
             .is_some_and(|m| m.starts_with("failed printing to stdout"))
         {
+            crate::backends::agent::process::kill_all();
             std::process::exit(0);
+        }
+        // A tool or an agent runs on another thread. The engine turns its crash into an error result
+        // with the message in it, and the chat goes on, so its terminal must stay as it is.
+        if screen::is_open() && std::thread::current().name() != Some("main") {
+            return;
         }
         // Or the message would be unreadable, and the shell after it unusable.
         screen::restore();
@@ -382,7 +388,8 @@ fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
 }
 
 /// Ctrl-C, a closed terminal, or a request to end. All must stop the children too.
-async fn stop_signal() {
+/// Says whether it was Ctrl-C.
+async fn stop_signal() -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -391,16 +398,16 @@ async fn stop_signal() {
             signal(SignalKind::terminate()),
         ) {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = hangup.recv() => {}
-                _ = end.recv() => {}
+                _ = tokio::signal::ctrl_c() => return true,
+                _ = hangup.recv() => return false,
+                _ = end.recv() => return false,
             }
-            return;
         }
     }
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
+    true
 }
 
 fn deny_all() -> Arc<dyn Approver> {

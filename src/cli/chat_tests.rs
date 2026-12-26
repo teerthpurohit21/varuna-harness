@@ -61,7 +61,7 @@ fn wait(chat: &mut Chat) {
     let long_ago = Instant::now() - Duration::from_secs(5);
     chat.last_key = long_ago;
     if let Seat::Asked(asked) = &mut chat.seat {
-        asked.since = long_ago;
+        asked.since = Some(long_ago);
     }
 }
 
@@ -134,17 +134,121 @@ async fn messages_wait_for_the_turn_and_come_back_when_it_is_stopped() {
 
     press(&keys, Esc);
     chat.during(&cancel, cancel.cancelled()).await;
-    assert_eq!(chat.waiting(), None);
-    assert_eq!(chat.input.text(), "second\ndra");
+    assert_eq!(chat.waiting(), None, "nothing runs by itself after a stop");
+    assert_eq!(chat.input.text(), "dra");
+    assert!(seen(&chat).contains("held: second"));
+
+    chat.input.set("");
+    press(&keys, Enter);
+    assert_eq!(catch_up(&mut chat).await, Some(Did::Sent("second".into())));
 }
 
 #[tokio::test]
-async fn up_takes_back_what_is_waiting() {
+async fn up_takes_back_the_last_message_that_is_waiting() {
     let (mut chat, keys) = chat();
-    chat.queue.push_back("later".into());
+    chat.queue.extend(["/verify".into(), "later".into()]);
     press(&keys, Up);
     catch_up(&mut chat).await;
-    assert_eq!((chat.input.text(), chat.queue.len()), ("later", 0));
+    assert_eq!((chat.input.text(), chat.queue.len()), ("later", 1));
+}
+
+/// The case that approved a command nobody had read: a sentence that happens to end in "y".
+#[tokio::test]
+async fn someone_who_keeps_typing_answers_nothing() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    chat.last_key = Instant::now();
+    write(&keys, "y");
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert_eq!(chat.input.text(), "", "a hasty answer is not a message");
+    chat.input.set("it is ");
+    write(&keys, "ready");
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished());
+    assert_eq!(chat.input.text(), "it is ready");
+}
+
+#[tokio::test]
+async fn a_question_from_the_chat_itself_also_waits_for_a_pause() {
+    let (mut chat, keys) = chat();
+    write(&keys, "y");
+    press(&keys, Enter);
+    let asked = chat.ask("Start these agents?", "y yes   n no", false);
+    let answered = tokio::time::timeout(Duration::from_millis(30), asked).await;
+    assert!(answered.is_err());
+}
+
+#[tokio::test]
+async fn a_long_script_leaves_room_for_the_question() {
+    let (mut chat, _keys) = chat();
+    let script = format!("python3 - <<'EOF'\n{}EOF", "print(1)\n".repeat(40));
+    let call = ToolCall {
+        id: "1".into(),
+        name: "bash".into(),
+        arguments: json!({ "command": script }),
+    };
+    let approver = chat.approver();
+    let (reason, rule) = (format!("bash: run `{script}`"), format!("bash({script})"));
+    let answer = tokio::spawn(async move { approver.approve(&call, &reason, &rule).await });
+    let question = tokio::time::timeout(Duration::from_secs(5), chat.asked.recv()).await;
+    chat.asked(question.unwrap().unwrap());
+    assert_eq!(
+        chat.above.matches("print(1)").count(),
+        40,
+        "all of it, once"
+    );
+    let live = seen(&chat);
+    assert!(
+        live.contains("Allow this? 42 lines, all shown above"),
+        "{live}"
+    );
+    assert!(
+        live.contains("in this chat: exactly this") && live.lines().count() < 6,
+        "{live}"
+    );
+    answer.abort();
+}
+
+#[tokio::test]
+async fn a_flood_of_output_does_not_hold_up_the_stop() {
+    let (mut chat, keys) = chat();
+    let live = chat.live();
+    let cancel = CancellationToken::new();
+    let flood = async {
+        while !cancel.is_cancelled() {
+            for _ in 0..500 {
+                live.send(LiveEvent::Text {
+                    text: "a line of text\n".into(),
+                });
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    press(&keys, Esc);
+    let ended = tokio::time::timeout(Duration::from_secs(5), chat.during(&cancel, flood)).await;
+    assert!(ended.is_ok());
+}
+
+#[tokio::test]
+async fn ctrl_c_in_a_borrowed_terminal_does_not_leave_the_chat() {
+    let (mut chat, _keys) = chat();
+    chat.stop = Box::pin(std::future::ready(true));
+    chat.beside(tokio::time::sleep(Duration::from_millis(20)))
+        .await;
+    assert_eq!(catch_up(&mut chat).await, None);
+
+    chat.stop = Box::pin(std::future::ready(false));
+    chat.beside(tokio::time::sleep(Duration::from_millis(20)))
+        .await;
+    assert_eq!(
+        catch_up(&mut chat).await,
+        Some(Did::Leave),
+        "a closed terminal does"
+    );
 }
 
 #[tokio::test]
@@ -234,6 +338,7 @@ async fn ctrl_c_leaves_only_the_second_time() {
     hold(&keys, Char('c'), KeyModifiers::CONTROL);
     assert_eq!(catch_up(&mut chat).await, None);
     assert_eq!(chat.input.text(), "");
+    chat.hint("something else");
     hold(&keys, Char('c'), KeyModifiers::CONTROL);
     assert_eq!(catch_up(&mut chat).await, None);
     hold(&keys, Char('c'), KeyModifiers::CONTROL);

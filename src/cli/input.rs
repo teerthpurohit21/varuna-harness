@@ -327,7 +327,7 @@ mod tests {
     fn a_paste_with_line_breaks_is_not_sent() {
         let mut input = Input::default();
         input.paste("one\r\ntwo\u{1b}[2J\n");
-        assert_eq!(input.text(), "one\ntwo[2J\n");
+        assert_eq!(input.text(), "one\ntwo\n");
     }
 
     #[test]

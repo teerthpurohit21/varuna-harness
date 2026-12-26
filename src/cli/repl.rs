@@ -108,7 +108,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         last_plan: None,
     };
     let root = session.cx.workspace.root().to_path_buf();
-    let mut files = tokio::task::spawn_blocking(move || files(&root));
+    let mut files = Some(tokio::task::spawn_blocking(move || files(&root)));
 
     loop {
         chat.status = status(&session.engine);
@@ -124,9 +124,9 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     }
                     _ => continue,
                 },
-                Ok(found) = &mut files, if !files.is_finished() || chat.names.iter().all(|n| n.note != "file") => {
-                    chat.names.extend(found);
-                    files = tokio::task::spawn_blocking(Vec::new);
+                found = async { files.as_mut().expect("checked").await }, if files.is_some() => {
+                    files = None;
+                    chat.names.extend(found.unwrap_or_default());
                     continue;
                 }
             },
@@ -154,21 +154,19 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
     let size = (chat.columns(), chat.rows());
     let agents = tokio::spawn(signed_in());
     let mut facts = facts(chat, cx).await;
+    let cancel = CancellationToken::new();
+    let resumed = cx.global.resume.is_some();
+    let light = |time| (!resumed).then(|| logo::moving(time, size, &facts))?;
     let mut engine = if cx.trusted {
         let work = cx.engine(live.clone(), chat.approver());
-        if cx.global.resume.is_some() {
-            Some(chat.play(work, |_| None).await)
-        } else {
-            Some(
-                chat.play(work, |time| logo::moving(time, size, &facts))
-                    .await,
-            )
-        }
+        Some(chat.play(&cancel, work, light).await)
     } else {
-        chat.play(async {}, |time| logo::moving(time, size, &facts))
-            .await;
+        chat.play(&cancel, async {}, light).await;
         None
     };
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let agents = agents.await.unwrap_or_default();
     if let Some(at) = facts.iter().position(|fact| fact.contains("agents")) {
         facts[at] = agents_fact(chat, &agents);
@@ -734,7 +732,8 @@ fn sign_in_hint(error: &Error) -> Option<&'static str> {
         Error::Backend { kind, .. } => *kind == BackendErrorKind::Auth,
         _ => false,
     };
-    sign_in.then_some("  /login signs in, then send the message again")
+    let said = error.to_string().contains("/login");
+    (sign_in && !said).then_some("  /login signs in, then send the message again")
 }
 
 /// One line on what the turn did, or nothing when it only talked.
