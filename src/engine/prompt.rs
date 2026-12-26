@@ -127,6 +127,10 @@ pub fn skills_for(objective: &str) -> Vec<&'static str> {
         "api", "backend", "endpoint", "database", "migration", "sql", "queue", "worker", "webhook", "server",
         "scraper", "cron", "auth", "integration",
     ];
+    const REVIEW: &[&str] = &[
+        "review", "reviewing", "audit", "bug", "debug", "debugging", "diagnose", "investigate", "crash", "crashes",
+        "crashing", "regression", "failing", "broken", "flaky",
+    ];
     let lower = objective.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
     let has = |list: &[&str]| {
@@ -139,6 +143,9 @@ pub fn skills_for(objective: &str) -> Vec<&'static str> {
     if has(BACKEND) {
         out.push("backend");
     }
+    if has(REVIEW) {
+        out.push("code-review");
+    }
     out
 }
 
@@ -150,7 +157,11 @@ mod tests {
     fn picks_skills_by_whole_word() {
         assert_eq!(skills_for("Fix the buttons on the settings page"), ["frontend"]);
         assert_eq!(skills_for("add an API endpoint and a React page"), ["frontend", "backend"]);
+        assert_eq!(skills_for("Review the last commit"), ["code-review"]);
+        assert_eq!(skills_for("debug the flaky parser test"), ["code-review"]);
+        assert_eq!(skills_for("find the bug in the API"), ["backend", "code-review"]);
         assert!(skills_for("build a guide for the capital city").is_empty());
+        assert!(skills_for("fix the preview of reviewed names").is_empty());
     }
 
     #[test]
