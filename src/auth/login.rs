@@ -1,5 +1,7 @@
-//! OpenRouter's PKCE login for third-party apps: https://openrouter.ai/docs/guides/overview/auth/oauth
+//! The local page a browser login comes back to, and OpenRouter's PKCE login for third-party apps:
+//! https://openrouter.ai/docs/guides/overview/auth/oauth
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use crate::{BackendErrorKind, Error, Result};
 
 pub(super) const SITE: &str = "https://openrouter.ai";
 const PROVIDER: &str = "openrouter";
+const CALLBACK: &str = "/callback";
 /// Its own label, so signing in again replaces the last login and never a key the user added.
 const LABEL: &str = "login";
 const MAX_REQUEST: usize = 16 * 1024;
@@ -34,23 +37,23 @@ pub(super) async fn openrouter(
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     // The documented loopback form is `localhost`, on any port.
-    let callback = format!(
-        "http://localhost:{}/callback",
-        listener.local_addr()?.port()
-    );
+    let port = listener.local_addr()?.port();
+    let callback = format!("http://localhost:{port}{CALLBACK}");
     let (verifier, state) = (random(), random());
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
     let mut url = Url::parse(&format!("{site}/auth"))
         .map_err(|error| Error::Other(format!("bad login address: {error}")))?;
     url.query_pairs_mut()
         .append_pair("callback_url", &callback)
-        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge", &challenge(&verifier))
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state);
     announce(url.as_str());
 
-    let code = tokio::time::timeout(wait, callback_code(&listener, &state)).await.map_err(|_| {
-        again("no answer came back from the browser. If the browser is on another machine, use a key")
+    let answer = answered(&listener, CALLBACK, move |query| judge(query, &state));
+    let code = tokio::time::timeout(wait, answer).await.map_err(|_| {
+        again(
+            "no answer came back from the browser. If the browser is on another machine, use a key",
+        )
     })??;
     let key = exchange(site, &code, &verifier).await?;
     let store = store.clone();
@@ -64,7 +67,7 @@ fn again(problem: &str) -> Error {
 }
 
 /// 244 random bits from the OS, in characters PKCE allows.
-fn random() -> String {
+pub(super) fn random() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -72,16 +75,30 @@ fn random() -> String {
     )
 }
 
+/// PKCE's S256 form of a verifier.
+pub(super) fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
+}
+
+/// The HTTP status and text to show in the browser, and how the login ended. `None` when the
+/// request was not the answer we wait for, so a stray page cannot end the login.
+pub(super) type Page<T> = (&'static str, &'static str, Option<Result<T>>);
+
+/// Waits for the browser to come back to `path`. `judge` reads the query it brings.
 /// Connections are served side by side: browsers open spare ones that never send anything.
-async fn callback_code(listener: &TcpListener, state: &str) -> Result<String> {
+pub(super) async fn answered<T: Send + 'static>(
+    listener: &TcpListener,
+    path: &'static str,
+    judge: impl Fn(&HashMap<String, String>) -> Page<T> + Clone + Send + 'static,
+) -> Result<T> {
     let mut open = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let state = state.to_owned();
+                let answer = answer(stream, path, judge.clone());
                 open.spawn(async move {
-                    tokio::time::timeout(REQUEST_TIMEOUT, answer(stream, &state)).await.ok().flatten()
+                    tokio::time::timeout(REQUEST_TIMEOUT, answer).await.ok().flatten()
                 });
             }
             Some(done) = open.join_next() => {
@@ -93,15 +110,21 @@ async fn callback_code(listener: &TcpListener, state: &str) -> Result<String> {
     }
 }
 
-/// `None` when the request was not the answer we wait for, so a stray page cannot end the login.
-async fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
+async fn answer<T>(
+    mut stream: TcpStream,
+    path: &str,
+    judge: impl Fn(&HashMap<String, String>) -> Page<T>,
+) -> Option<Result<T>> {
     let mut request = Vec::new();
     while !request.windows(4).any(|end| end == b"\r\n\r\n") {
         if request.len() > MAX_REQUEST || stream.read_buf(&mut request).await.ok()? == 0 {
             return None;
         }
     }
-    let (status, text, outcome) = judge(&request, state);
+    let (status, text, outcome) = match query(&request, path) {
+        Some(query) => judge(&query),
+        None => ("404 Not Found", "Nothing here.", None),
+    };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{text}",
@@ -113,37 +136,31 @@ async fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
     outcome
 }
 
-fn judge(request: &[u8], state: &str) -> (&'static str, &'static str, Option<Result<String>>) {
+/// What a GET of `path` asks for.
+fn query(request: &[u8], path: &str) -> Option<HashMap<String, String>> {
     let line = String::from_utf8_lossy(request);
-    let target = line
-        .strip_prefix("GET ")
-        .and_then(|rest| rest.split(' ').next());
-    let url = target.and_then(|target| Url::parse(&format!("http://localhost{target}")).ok());
-    let Some(url) = url.filter(|url| url.path() == "/callback") else {
-        return ("404 Not Found", "Nothing here.", None);
-    };
-    let query = |name: &str| {
-        url.query_pairs()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.into_owned())
-    };
-    match (query("code"), query("error")) {
-        (Some(code), _) if query("state").as_deref() == Some(state) => (
+    let target = line.strip_prefix("GET ")?.split(' ').next()?;
+    let url = Url::parse(&format!("http://localhost{target}")).ok()?;
+    (url.path() == path).then(|| url.query_pairs().into_owned().collect())
+}
+
+pub(super) const REFUSED: &str = "Access was not given. Go back to Varuna; you can close this tab.";
+pub(super) const NOT_OURS: &str = "This is not the login Varuna started.";
+
+fn judge(query: &HashMap<String, String>, state: &str) -> Page<String> {
+    match (query.get("code"), query.get("error")) {
+        (Some(code), _) if query.get("state").is_some_and(|sent| sent == state) => (
             "200 OK",
             "Signed in. Go back to Varuna; you can close this tab.",
-            Some(Ok(code)),
+            Some(Ok(code.clone())),
         ),
         // OpenRouter sends no state with a refusal, so it cannot be checked. It can only end the login.
         (None, Some(_)) => (
             "200 OK",
-            "Access was not given. Go back to Varuna; you can close this tab.",
+            REFUSED,
             Some(Err(again("access was refused in the browser"))),
         ),
-        _ => (
-            "400 Bad Request",
-            "This is not the login Varuna started.",
-            None,
-        ),
+        _ => ("400 Bad Request", NOT_OURS, None),
     }
 }
 

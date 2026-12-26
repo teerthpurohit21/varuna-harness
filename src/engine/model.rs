@@ -374,8 +374,12 @@ impl Engine {
 
     fn bill(&mut self, tier: &Tier, usage: Usage, elapsed: Duration) -> Result<()> {
         let backend = &tier.backend;
-        let cost_usd = backends::price_usd(backend.provider(), backend.model(), &usage);
+        let on_plan = backend.on_plan();
+        let cost_usd = (!on_plan)
+            .then(|| backends::price_usd(backend.provider(), backend.model(), &usage))
+            .flatten();
         let billing = match (backend.capabilities().local, &cost_usd) {
+            _ if on_plan => "subscription",
             (true, _) => "local",
             (_, Some(_)) => "metered",
             _ => "unknown",

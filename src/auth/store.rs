@@ -10,12 +10,13 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
-use super::{Credential, CredentialSummary, ENV_KEYS, Secret, fix};
-use crate::{Error, Result};
+use super::{Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt, fix};
+use crate::{BackendErrorKind, Error, Result};
 
 const SERVICE: &str = "varuna";
 const CATALOG: &str = "credentials.json";
 const LOCK: &str = "credentials.lock";
+const HOST: &str = "host-id";
 /// Long enough to type an unlock password.
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(60);
 const KNOWN_SECRETS_WAIT: Duration = Duration::from_secs(2);
@@ -71,8 +72,9 @@ impl SecretBackend for Keyring {
 }
 
 type Env = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
-/// `(provider, refresh token)` to the next `Secret::OAuth`, which must carry the next refresh token.
-type Refresh = Box<dyn Fn(String, String) -> BoxFuture<'static, Result<Secret>> + Send + Sync>;
+/// `(provider, expired value)` to the next `Secret::OAuth`, which must carry the next refresh token.
+/// `Error::Credential` means the provider will never renew this one again.
+type Refresh = Box<dyn Fn(String, Secret) -> BoxFuture<'static, Result<Secret>> + Send + Sync>;
 
 pub(super) struct Store {
     dir: PathBuf,
@@ -93,9 +95,14 @@ impl Store {
                 dir: crate::config::user_data_dir(),
                 secrets: Box::new(Keyring),
                 env: Box::new(|name| std::env::var(name).ok()),
-                // The one sanctioned login (OpenRouter) returns a plain key, so nothing renews yet.
-                refresh: Box::new(|_, _| {
-                    Box::pin(async { Err(Error::Credential("the sign-in expired".into())) })
+                // OpenRouter's login returns a plain key, so only OpenAI's has anything to renew.
+                refresh: Box::new(|provider, old| {
+                    Box::pin(async move {
+                        match provider.as_str() {
+                            chatgpt::PROVIDER => chatgpt::refresh(chatgpt::SITE, old).await,
+                            _ => Err(Error::Credential("the sign-in expired".into())),
+                        }
+                    })
                 }),
                 seen: Mutex::default(),
                 reading: Mutex::default(),
@@ -263,6 +270,27 @@ impl Store {
             .map_err(|error| not_saved(provider, &error))
     }
 
+    /// The value of a saved login as it is, expired or not. `None` when there is none.
+    pub fn login(&self, provider: &str, id: &str) -> Result<Option<Secret>> {
+        let value = self.keyring_ready(provider, id)?;
+        // One that cannot be read is as good as none: signing in again replaces it.
+        Ok(value.and_then(|value| decode("oauth", value).ok()))
+    }
+
+    /// An opaque name for this installation, made once and kept.
+    pub fn host_id(&self) -> Result<String> {
+        let _lock = self.lock()?;
+        let path = self.dir.join(HOST);
+        match std::fs::read_to_string(&path) {
+            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        self.write(HOST, id.as_bytes())?;
+        Ok(id)
+    }
+
     pub fn remove(&self, id: &str) -> Result<()> {
         if let Some(name) = id.strip_prefix("env:") {
             return Err(Error::Other(format!(
@@ -317,11 +345,15 @@ impl Store {
     }
 
     fn write_catalog(&self, entries: &[CredentialSummary]) -> Result<()> {
+        self.write(CATALOG, &serde_json::to_vec_pretty(entries)?)
+    }
+
+    fn write(&self, name: &str, content: &[u8]) -> Result<()> {
         // Created 0600, in the same directory so the rename is atomic.
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        file.write_all(&serde_json::to_vec_pretty(entries)?)?;
+        file.write_all(content)?;
         file.as_file().sync_all()?;
-        file.persist(self.dir.join(CATALOG))
+        file.persist(self.dir.join(name))
             .map_err(|error| error.error)?;
         Ok(())
     }
@@ -349,36 +381,61 @@ impl Store {
         Ok(secret)
     }
 
-    async fn load(self: &Arc<Self>, summary: &CredentialSummary) -> Result<Secret> {
-        let read = || {
-            let (store, summary) = (self.clone(), summary.clone());
-            blocking(move || store.read(&summary))
-        };
-        let secret = read().await?;
-        if !expired(&secret) {
+    /// The value of a saved credential, renewed first if it expired.
+    pub async fn load(self: &Arc<Self>, summary: &CredentialSummary) -> Result<Secret> {
+        let secret = self.current(summary).await?;
+        if !secret.expired() {
             return Ok(secret);
         }
+        let (store, summary) = (self.clone(), summary.clone());
+        // Its own task: a caller that gives up now must not lose the refresh token about to replace
+        // the used one.
+        let renewal = tokio::spawn(async move { store.renew(&summary).await });
+        let stopped = |error| Error::Other(format!("renewing the sign-in stopped early: {error}"));
+        renewal.await.map_err(stopped)?
+    }
+
+    async fn current(self: &Arc<Self>, summary: &CredentialSummary) -> Result<Secret> {
+        let (store, summary) = (self.clone(), summary.clone());
+        blocking(move || store.read(&summary)).await
+    }
+
+    async fn renew(self: &Arc<Self>, summary: &CredentialSummary) -> Result<Secret> {
         let store = self.clone();
         let _lock = blocking(move || store.lock()).await?;
         // Whoever held the lock before us may have refreshed it already.
-        let secret = read().await?;
-        if !expired(&secret) {
+        let secret = self.current(summary).await?;
+        if !secret.expired() {
             return Ok(secret);
         }
-        let Secret::OAuth {
-            refresh: Some(token),
-            ..
-        } = secret
-        else {
+        if !matches!(&secret, Secret::OAuth { refresh, .. } if refresh.is_some()) {
             return Err(Error::Credential("the sign-in expired".into()));
+        }
+        let keep = |secret: &Secret| {
+            let (store, id, value) = (self.clone(), summary.id.clone(), encode(secret));
+            blocking(move || store.secrets.set(&id, &value?))
         };
-        let renewed = (self.refresh)(summary.provider.clone(), token);
-        let fresh = tokio::time::timeout(REFRESH_TIMEOUT, renewed)
-            .await
-            .map_err(|_| Error::Credential("renewing the sign-in timed out".into()))??;
+        let renewed = (self.refresh)(summary.provider.clone(), secret.clone());
+        let renewed = tokio::time::timeout(REFRESH_TIMEOUT, renewed).await;
+        let fresh = match renewed {
+            Err(_) => {
+                let message = "renewing the sign-in timed out; try again";
+                let kind = BackendErrorKind::Timeout;
+                return Err(Error::backend(&summary.provider, kind, message));
+            }
+            Ok(Err(error @ Error::Credential(_))) => {
+                // Not asked again with a dead token. The rest is what signing in again needs.
+                let mut ended = secret;
+                if let Secret::OAuth { refresh, .. } = &mut ended {
+                    *refresh = None;
+                }
+                keep(&ended).await?;
+                return Err(error);
+            }
+            Ok(renewed) => renewed?,
+        };
         self.note(&summary.id, &fresh);
-        let (store, id, value) = (self.clone(), summary.id.clone(), encode(&fresh)?);
-        blocking(move || store.secrets.set(&id, &value)).await?;
+        keep(&fresh).await?;
         Ok(fresh)
     }
 
@@ -426,12 +483,6 @@ fn not_saved(provider: &str, error: &Error) -> Error {
     ))
 }
 
-fn expired(secret: &Secret) -> bool {
-    // A minute of margin, so a value does not expire on its way to the provider.
-    matches!(secret, Secret::OAuth { expires_at: Some(at), .. }
-        if *at <= Utc::now() + chrono::Duration::seconds(60))
-}
-
 /// Trims pasted whitespace and refuses what cannot travel in a header.
 fn tidy(secret: Secret) -> Result<Secret> {
     let token = |value: String| {
@@ -450,10 +501,12 @@ fn tidy(secret: Secret) -> Result<Secret> {
             access,
             refresh,
             expires_at,
+            registration,
         } => Secret::OAuth {
             access: token(access)?,
             refresh: refresh.map(token).transpose()?,
             expires_at,
+            registration,
         },
     })
 }
@@ -464,6 +517,8 @@ struct StoredOAuth {
     access: String,
     refresh: Option<String>,
     expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    registration: Option<Registration>,
 }
 
 fn encode(secret: &Secret) -> Result<String> {
@@ -473,10 +528,12 @@ fn encode(secret: &Secret) -> Result<String> {
             access,
             refresh,
             expires_at,
+            registration,
         } => Ok(serde_json::to_string(&StoredOAuth {
             access,
             refresh,
             expires_at,
+            registration,
         })?),
     }
 }
@@ -490,12 +547,14 @@ fn decode(kind: &str, value: String) -> Result<Secret> {
         access,
         refresh,
         expires_at,
+        registration,
     } = serde_json::from_str(&value)
         .map_err(|_| Error::Credential("its stored value is damaged".into()))?;
     Ok(Secret::OAuth {
         access,
         refresh,
         expires_at,
+        registration,
     })
 }
 

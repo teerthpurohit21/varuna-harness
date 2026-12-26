@@ -266,6 +266,224 @@ async fn a_rejected_key_falls_back_to_the_next_and_stays_there() {
     );
 }
 
+/// A signed-in ChatGPT plan. `valid_for` is in seconds.
+fn login(access: &str, valid_for: i64) -> Credential {
+    let mut credential = key("");
+    credential.summary.id = "openai/chatgpt".into();
+    credential.secret = Secret::OAuth {
+        access: access.into(),
+        refresh: Some("refresh".into()),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(valid_for)),
+        registration: None,
+    };
+    credential
+}
+
+/// Talks to `server` as if it were OpenAI itself.
+fn openai(model: &str, server: &MockServer, credentials: Vec<Credential>) -> Adapter {
+    let settings = ProviderConfig::default();
+    let mut adapter = adapter(model, &settings, credentials, None, "").unwrap();
+    let path = adapter
+        .endpoint
+        .url
+        .strip_prefix("https://api.openai.com/v1");
+    adapter.endpoint.url = format!("{}{}", server.uri(), path.unwrap());
+    adapter
+}
+
+fn with_tools() -> Request {
+    Request {
+        system: vec!["Be brief.".into()],
+        tools: vec![crate::protocol::ToolSpec {
+            name: "read".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+        }],
+        max_tokens: 9,
+        ..hello()
+    }
+}
+
+fn plan_answer() -> ResponseTemplate {
+    sse(&[
+        json!({"type": "response.output_text.delta", "delta": "from the plan"}),
+        json!({"type": "response.completed", "response": {"usage": {"input_tokens": 3, "output_tokens": 1}}}),
+    ])
+}
+
+#[tokio::test]
+async fn a_chatgpt_plan_gets_only_what_it_accepts_whatever_the_model() {
+    for model in ["openai/gpt-6-sol", "openai/gpt-6.2-sol"] {
+        let server = serve(plan_answer()).await;
+        let adapter = openai(model, &server, vec![login("access", 3600)]);
+        let answer: Vec<_> = adapter
+            .stream(with_tools())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(answer[0], BackendEvent::Text("from the plan".into()));
+        assert!(adapter.on_plan());
+
+        let sent = &server.received_requests().await.unwrap()[0];
+        assert_eq!(sent.url.path(), "/responses");
+        assert_eq!(sent.headers["authorization"], "Bearer access");
+        let body: serde_json::Value = sent.body_json().unwrap();
+        let tools = json!([{"type": "function", "name": "read", "description": "d",
+            "parameters": {"type": "object"}, "strict": false}]);
+        let want = json!({
+            "model": model.strip_prefix("openai/"),
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": tools},
+                {"role": "developer", "content": "Be brief."},
+                {"role": "user", "content": "hi"},
+            ],
+            "stream": true,
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+        });
+        assert_eq!(body, want);
+    }
+}
+
+#[tokio::test]
+async fn a_key_and_a_plan_each_get_their_own_request_in_the_order_given() {
+    let refused = || ResponseTemplate::new(401).set_body_json(json!({"detail": "not accepted"}));
+    let chat = || sse(&openai_answer());
+    for (first, second, plan, metered, text, on_plan) in [
+        (
+            key("sk"),
+            login("access", 3600),
+            plan_answer(),
+            refused(),
+            "from the plan",
+            true,
+        ),
+        (
+            login("access", 3600),
+            key("sk"),
+            refused(),
+            chat(),
+            "नमस्ते",
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path("/responses"))
+            .and(header("authorization", "Bearer access"))
+            .respond_with(plan)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/chat/completions"))
+            .and(header("authorization", "Bearer sk"))
+            .respond_with(metered)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = openai("openai/gpt-6-sol", &server, vec![first, second]);
+        let events = collect(&adapter).await.unwrap();
+        assert_eq!(events[0], BackendEvent::Text(text.into()));
+        assert_eq!(adapter.on_plan(), on_plan);
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_runs_out_during_a_session_is_renewed_once() {
+    let server = MockServer::start().await;
+    Mock::given(header("authorization", "Bearer renewed-access"))
+        .respond_with(plan_answer())
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut adapter = openai("openai/gpt-6-sol", &server, vec![login("old", 0)]);
+    adapter.endpoint.renew = |_| Box::pin(async { Ok(login("renewed-access", 3600).secret) });
+    collect(&adapter).await.unwrap();
+    adapter.endpoint.renew = |_| panic!("the new one is still good");
+    collect(&adapter).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_login_that_cannot_be_renewed_is_a_credential_error_or_the_next_credential() {
+    let server = serve(sse(&openai_answer())).await;
+    for (others, answers) in [(vec![], false), (vec![key("sk")], true)] {
+        let credentials = [vec![login("old", 0)], others].concat();
+        let mut adapter = openai("openai/gpt-6-sol", &server, credentials);
+        adapter.endpoint.renew =
+            |_| Box::pin(async { Err(Error::Credential("sign in again".into())) });
+        match collect(&adapter).await {
+            Ok(_) => assert!(answers),
+            Err(error) => assert!(!answers && matches!(error, Error::Credential(_))),
+        }
+    }
+}
+
+#[test]
+fn a_login_is_never_sent_to_a_proxy() {
+    let settings = ProviderConfig {
+        base_url: Some("http://proxy.test/v1".into()),
+        ..ProviderConfig::default()
+    };
+    let credentials = vec![login("access", 3600)];
+    let adapter = adapter("openai/gpt-6-sol", &settings, credentials, None, "").unwrap();
+    assert!(!adapter.plan);
+}
+
+#[tokio::test]
+async fn a_plan_that_says_no_is_told_apart() {
+    use BackendErrorKind::*;
+    for (status, code, want, part) in [
+        (
+            429,
+            "subscription_sharing_usage_limit_exceeded",
+            Unavailable,
+            "chatgpt.com/settings/usage",
+        ),
+        (
+            403,
+            "subscription_sharing_user_not_eligible",
+            Unavailable,
+            "another provider",
+        ),
+        (
+            503,
+            "subscription_sharing_usage_unavailable",
+            Transport,
+            "Retry",
+        ),
+        (
+            400,
+            "subscription_sharing_unsupported_capability",
+            InvalidRequest,
+            "tools[0]",
+        ),
+        (
+            403,
+            "subscription_sharing_route_not_supported",
+            InvalidRequest,
+            "route",
+        ),
+        (401, "subscription_sharing_invalid_user", Auth, "Reconnect"),
+    ] {
+        let error = json!({"code": code, "message": "x", "param": "tools[0]"});
+        let failed = json!({"type": "response.failed", "response": {"error": error}});
+        let refused = ResponseTemplate::new(status).set_body_json(json!({"error": error}));
+        // A limit can also be reached after the answer began.
+        let late = (status == 429).then(|| sse(&[failed]));
+        for response in [Some(refused), late].into_iter().flatten() {
+            let server = serve(response).await;
+            let adapter = openai("openai/gpt-6.2-sol", &server, vec![login("access", 3600)]);
+            let (kind, message, _) = failure(collect(&adapter).await);
+            assert_eq!(kind, want, "{code}");
+            assert!(
+                message.contains(part) && message.contains(code),
+                "{message}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn anthropic_gets_its_own_headers() {
     let server = MockServer::start().await;

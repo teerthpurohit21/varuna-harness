@@ -169,7 +169,7 @@ enum AuthCommand {
         #[arg(long, default_value = "default")]
         label: String,
     },
-    /// Sign in through the browser (openrouter)
+    /// Sign in through the browser: `openai` for a ChatGPT plan, or `openrouter`
     Login {
         provider: String,
     },

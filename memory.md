@@ -1464,3 +1464,28 @@ agent was known to the other two.
 - Claude Code asks for our tool by the name `mcp__varuna__agent`. Allowing the
   whole server would also allow a project's own server called `varuna`.
 - Not built: typing in the chat while helpers work.
+
+## 2026-12-27 - Sign in with a ChatGPT plan
+
+**Did:** `varuna auth login openai` runs OpenAI's sign-in for open-source and
+local apps (`auth/chatgpt.rs`; guide:
+https://developers.openai.com/siwc/token-sharing-open-source). It is kept as
+`openai/chatgpt` and renewed about every hour, also in the middle of a session.
+`varuna auth remove openai/chatgpt` ends it at OpenAI first. Plan calls are
+billed as `subscription`, without a price.
+
+**Evidence:** tests against a local fake of OpenAI, and each identity check was
+removed once to see a test fail. No real sign-in or model call has been made.
+
+**Gotchas:**
+- The plan route refuses `max_output_tokens`, sampling settings and plain
+  `tools`. `responses::for_plan` rewrites the finished request, so anything new
+  in `responses::body` also reaches the plan; check the guide's list first.
+- Each credential gets its own request: a key keeps Chat Completions for older
+  models, the login always uses the Responses API. A login is never sent to a
+  configured `base_url`.
+- A refresh token works once. Renewing runs in its own task, so stopping a turn
+  cannot lose the next one.
+- `Error::Credential` from the store's `refresh` hook means "gone for good" and
+  drops the refresh token. Anything that may pass must be another error.
+- `auth/chatgpt_test_key.der` signs test tokens only; it opens nothing.

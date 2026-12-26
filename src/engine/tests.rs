@@ -1055,9 +1055,11 @@ async fn dropped_reads_must_be_read_again_before_an_edit() {
 }
 
 #[tokio::test]
-async fn a_turn_stops_at_its_spending_limit() {
-    /// Every reply reads a file and costs 0.40 dollars.
-    struct Paid;
+async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
+    /// Every reply reads a file and costs 0.40 dollars, unless a plan covers it.
+    struct Paid {
+        on_plan: bool,
+    }
     #[async_trait]
     impl ModelBackend for Paid {
         fn provider(&self) -> &str {
@@ -1079,6 +1081,9 @@ async fn a_turn_stops_at_its_spending_limit() {
                 local: false,
             }
         }
+        fn on_plan(&self) -> bool {
+            self.on_plan
+        }
         async fn stream(&self, _: Request) -> Result<EventStream> {
             let mut script = call("read", json!({"path": "a.txt"}));
             script.insert(
@@ -1094,13 +1099,15 @@ async fn a_turn_stops_at_its_spending_limit() {
     let mut b = bench(
         Config {
             max_turn_usd: 0.5,
+            max_steps: 3,
             ..test_config()
         },
         vec![],
         vec![],
     )
     .await;
-    b.engine.router.insert("fake/main", Arc::new(Paid));
+    let metered = Arc::new(Paid { on_plan: false });
+    b.engine.router.insert("fake/main", metered);
     // The second turn has its own limit: what the first one cost does not count against it.
     for turns in 1..=2 {
         let outcome = b
@@ -1113,6 +1120,15 @@ async fn a_turn_stops_at_its_spending_limit() {
             (Stop::Budget, 2 * turns)
         );
     }
+    let covered = Arc::new(Paid { on_plan: true });
+    b.engine.router.insert("fake/main", covered);
+    let never = CancellationToken::new();
+    let outcome = b.engine.turn("read", &never).await.unwrap();
+    assert_eq!(outcome.stop, Stop::StepLimit);
+    let events = b.engine.session.events();
+    let cost = events.iter().rfind(|e| e.kind == "cost_recorded").unwrap();
+    assert_eq!(cost.payload["billing"], "subscription");
+    assert_eq!(cost.payload["cost_usd"], Value::Null);
 }
 
 #[tokio::test]

@@ -94,6 +94,22 @@ pub(super) fn body(model: &str, request: &Request, max_tokens: u32) -> Value {
     body
 }
 
+/// The same request for a ChatGPT plan, which refuses an output limit and a plain list of tools:
+/// https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+pub(super) fn for_plan(mut body: Value) -> Value {
+    let Some(fields) = body.as_object_mut() else {
+        return body;
+    };
+    fields.shift_remove("max_output_tokens");
+    if let Some(tools) = fields.shift_remove("tools")
+        && let Some(input) = fields["input"].as_array_mut()
+    {
+        let tools = json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        input.insert(0, tools);
+    }
+    body
+}
+
 fn is_call(item: &Value) -> bool {
     item["type"] == "function_call"
 }

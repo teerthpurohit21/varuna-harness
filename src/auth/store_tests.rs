@@ -59,7 +59,12 @@ impl SecretBackend for Memory {
     }
 }
 
-fn build(dir: &Path, memory: &Memory, env: &[(&str, &str)], refresh: Refresh) -> Arc<Store> {
+pub(in crate::auth) fn build(
+    dir: &Path,
+    memory: &Memory,
+    env: &[(&str, &str)],
+    refresh: Refresh,
+) -> Arc<Store> {
     let env: HashMap<String, String> = env
         .iter()
         .map(|(name, value)| ((*name).into(), (*value).into()))
@@ -89,6 +94,7 @@ fn oauth(access: &str, valid_for_secs: i64) -> Secret {
         access: access.into(),
         refresh: Some(format!("refresh-of-{access}")),
         expires_at: Some(Utc::now() + chrono::Duration::seconds(valid_for_secs)),
+        registration: None,
     }
 }
 
@@ -236,12 +242,9 @@ async fn an_expired_value_is_refreshed_once_for_all_callers() {
     let memory = Memory::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let refresh: Refresh = Box::new(move |provider, token| {
+    let refresh: Refresh = Box::new(move |provider, old| {
         counter.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            (provider.as_str(), token.as_str()),
-            ("openai", "refresh-of-old-access")
-        );
+        assert_eq!((provider.as_str(), old.bearer()), ("openai", "old-access"));
         Box::pin(async {
             tokio::task::yield_now().await;
             Ok(oauth("new-access", 3600))
@@ -271,6 +274,89 @@ async fn an_expired_value_is_refreshed_once_for_all_callers() {
     ] {
         assert!(known.contains(&value.to_string()), "{value}");
     }
+}
+
+#[tokio::test]
+async fn giving_up_on_a_renewal_does_not_lose_the_new_refresh_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let refresh: Refresh = Box::new(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(oauth("new-access", 3600))
+        })
+    });
+    let store = build(dir.path(), &Memory::default(), &[], refresh);
+    store.save("openai", "sub", oauth("old", -10)).unwrap();
+    let waiting = async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = store.resolve("openai", None) => panic!("the renewal is still running"),
+        () = waiting => {}
+    }
+    let found = store.resolve("openai", None).await.unwrap();
+    assert_eq!(found[0].secret.bearer(), "new-access");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_dead_login_is_asked_about_once_and_only_loses_its_refresh_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let refresh: Refresh = Box::new(move |_, _| {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Err(match call {
+                // Nothing wrong with the login itself.
+                0 => Error::backend("openai", BackendErrorKind::Transport, "no network"),
+                _ => Error::Credential("the grant was revoked".into()),
+            })
+        })
+    });
+    let store = build(dir.path(), &memory, &[], refresh);
+    store.save("openai", "sub", oauth("old", -10)).unwrap();
+    for (problem, asked) in [("no network", 1), ("revoked", 2), ("expired", 2)] {
+        let error = store.resolve("openai", None).await.unwrap_err();
+        assert!(matches!(error, Error::Credential(_)));
+        let text = error.to_string();
+        assert!(
+            text.contains(problem) && text.contains("varuna auth login openai"),
+            "{text}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), asked);
+    }
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_login_stored_by_an_older_version_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let store = store(dir.path(), &memory, &[]);
+    store.save("openai", "sub", oauth("new", 3600)).unwrap();
+    let old = r#"{"access":"old-access","refresh":"r","expires_at":null}"#;
+    memory.held().values.insert("openai/sub".into(), old.into());
+    let found = store.resolve("openai", None).await.unwrap();
+    assert_eq!(found[0].secret.bearer(), "old-access");
+}
+
+#[test]
+fn the_host_id_is_made_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = store(dir.path(), &Memory::default(), &[])
+        .host_id()
+        .unwrap();
+    let uuid = id.strip_prefix("urn:uuid:").unwrap();
+    assert_eq!(uuid.parse::<uuid::Uuid>().unwrap().get_version_num(), 4);
+    let again = store(dir.path(), &Memory::default(), &[]);
+    assert_eq!(again.host_id().unwrap(), id);
 }
 
 #[test]
