@@ -1,11 +1,13 @@
 //! Layered configuration: defaults < user < varuna.toml < varuna.local.toml < VARUNA_* env < CLI.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Role;
-use crate::{Result, workspace::Workspace};
+use crate::redaction::{is_secret_field, redact_text};
+use crate::{Error, Result, workspace::Workspace};
 
 pub const SHARED_FILE: &str = "varuna.toml";
 pub const LOCAL_FILE: &str = "varuna.local.toml";
@@ -115,17 +117,442 @@ pub struct Loaded {
 }
 
 /// Read-only: creates nothing. `overrides` are `key=value` pairs from the command line.
-/// `trusted` is false for a project the user has not trusted: then `mcp`, `providers`,
-/// `permissions.allow`, `verify` and `skill_dirs` from project files are ignored, with a note in `provenance`.
-pub fn load(_workspace: &Workspace, _overrides: &[String], _trusted: bool) -> Result<Loaded> {
-    todo!("group A")
+/// `trusted` is false for a project the user has not trusted: then its files may only tighten
+/// (`permissions.deny` and `ask` are added, a stricter `mode`, `require_plan = true`). Everything
+/// else, including `mcp`, `providers`, `permissions.allow`, `verify`, `skill_dirs`, `model` and
+/// budgets, is ignored with an `ignored.<field>` note in `provenance`.
+pub fn load(workspace: &Workspace, overrides: &[String], trusted: bool) -> Result<Loaded> {
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    load_from(
+        workspace.root(),
+        &user_config_dir(),
+        &env,
+        overrides,
+        trusted,
+    )
 }
 
 /// Per-user directories. `VARUNA_HOME` overrides both for tests.
-pub fn user_config_dir() -> std::path::PathBuf {
-    todo!("group A")
+pub fn user_config_dir() -> PathBuf {
+    user_dir(dirs::config_dir())
 }
 
-pub fn user_data_dir() -> std::path::PathBuf {
-    todo!("group A")
+pub fn user_data_dir() -> PathBuf {
+    user_dir(dirs::data_dir())
+}
+
+fn user_dir(platform: Option<PathBuf>) -> PathBuf {
+    match std::env::var_os("VARUNA_HOME").filter(|home| !home.is_empty()) {
+        Some(home) => home.into(),
+        // Never fall back to a cwd-relative path: a project could then pose as the user.
+        None => platform.map_or_else(|| "/nonexistent/varuna".into(), |dir| dir.join("varuna")),
+    }
+}
+
+/// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
+const ENV_FIELDS: [&str; 6] = [
+    "model",
+    "mode",
+    "require_plan",
+    "escalate_after",
+    "max_steps",
+    "swarm_parallel",
+];
+
+fn load_from(
+    root: &Path,
+    user_dir: &Path,
+    env: &[(String, String)],
+    overrides: &[String],
+    trusted: bool,
+) -> Result<Loaded> {
+    let mut merged = toml::Table::try_from(Config::default())
+        .map_err(|e| Error::Config(format!("built-in defaults: {e}")))?;
+    let mut provenance = BTreeMap::new();
+    for (path, _) in leaves(&merged) {
+        provenance.insert(path.join("."), "default".to_owned());
+    }
+
+    let files = [
+        (user_dir.join("config.toml"), false),
+        (root.join(SHARED_FILE), true),
+        (root.join(LOCAL_FILE), true),
+    ];
+    for (file, project) in files {
+        let source = file.display().to_string();
+        for (path, value) in read_layer(&file)? {
+            check(&source, &path, &value)?;
+            let dotted = redact_text(&path.join("."), &[]);
+            if project && !trusted {
+                if !tighten(&mut merged, &path, value) {
+                    provenance.insert(
+                        format!("ignored.{dotted}"),
+                        format!("{source}: project is not trusted"),
+                    );
+                    continue;
+                }
+            } else {
+                set(&mut merged, &path, value);
+            }
+            provenance.insert(dotted, source.clone());
+        }
+    }
+
+    for (name, raw) in env {
+        let Some(rest) = name.strip_prefix("VARUNA_") else {
+            continue;
+        };
+        if rest == "HOME" {
+            continue;
+        }
+        let field = rest.to_ascii_lowercase();
+        if !ENV_FIELDS.contains(&field.as_str()) {
+            provenance.insert(
+                format!("ignored.env.{name}"),
+                "not a config field".to_owned(),
+            );
+            continue;
+        }
+        let source = format!("environment {name}");
+        let path = vec![field.clone()];
+        let value = typed(&source, &path, raw)?;
+        set(&mut merged, &path, value);
+        provenance.insert(field, source);
+    }
+
+    for (index, pair) in overrides.iter().enumerate() {
+        let (key, raw) = pair.split_once('=').ok_or_else(|| {
+            Error::Config(format!(
+                "command line: override {} is not key=value",
+                index + 1
+            ))
+        })?;
+        let path: Vec<String> = key.trim().split('.').map(str::to_owned).collect();
+        let value = typed("command line", &path, raw)?;
+        for (path, value) in leaves(&nest(&path, value)) {
+            provenance.insert(path.join("."), "command line".to_owned());
+            set(&mut merged, &path, value);
+        }
+    }
+
+    let config = toml::Value::Table(merged)
+        .try_into::<Config>()
+        .map_err(|_| {
+            Error::Config(
+                "the combined layers are inconsistent; check `key=value` overrides".into(),
+            )
+        })?;
+    Ok(Loaded { config, provenance })
+}
+
+fn read_layer(file: &Path) -> Result<Vec<(Vec<String>, toml::Value)>> {
+    if !file.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| {
+        Error::Config(format!(
+            "{}: cannot read ({e}); check permissions",
+            file.display()
+        ))
+    })?;
+    // The full error display quotes the offending line, which may hold a secret.
+    let table: toml::Table = toml::from_str(&text).map_err(|e| {
+        let line = e
+            .span()
+            .map_or(1, |s| text[..s.start].matches('\n').count() + 1);
+        Error::Config(format!(
+            "{} line {line}: invalid TOML ({}); fix the syntax",
+            file.display(),
+            redact_text(e.message(), &[])
+        ))
+    })?;
+    Ok(leaves(&table))
+}
+
+/// Every non-table value (and empty table) with its key path.
+fn leaves(table: &toml::Table) -> Vec<(Vec<String>, toml::Value)> {
+    let mut out = Vec::new();
+    for (key, value) in table {
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => {
+                for (mut path, leaf) in leaves(inner) {
+                    path.insert(0, key.clone());
+                    out.push((path, leaf));
+                }
+            }
+            leaf => out.push((vec![key.clone()], leaf.clone())),
+        }
+    }
+    out
+}
+
+fn nest(path: &[String], value: toml::Value) -> toml::Table {
+    let mut table = toml::Table::new();
+    set(&mut table, path, value);
+    table
+}
+
+/// Lists and scalars replace; an empty table never wipes an existing one.
+fn set(table: &mut toml::Table, path: &[String], value: toml::Value) {
+    let Some((key, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        let keeps = value.as_table().is_some_and(toml::Table::is_empty)
+            && table.get(key).is_some_and(toml::Value::is_table);
+        if !keeps {
+            table.insert(key.clone(), value);
+        }
+        return;
+    }
+    let child = table
+        .entry(key.clone())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(child) = child {
+        set(child, rest, value);
+    }
+}
+
+/// Apply one untrusted project value only if it cannot widen authority.
+fn tighten(merged: &mut toml::Table, path: &[String], value: toml::Value) -> bool {
+    let rank = |mode: Option<&toml::Value>| match mode.and_then(toml::Value::as_str) {
+        Some("plan") => 0,
+        Some("accept-edits") => 2,
+        _ => 1,
+    };
+    match path
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["mode"] if rank(Some(&value)) <= rank(merged.get("mode")) => set(merged, path, value),
+        ["require_plan"] if value.as_bool() == Some(true) => set(merged, path, value),
+        // Appended, not replaced: replacing would drop the user's own rules.
+        ["permissions", list @ ("deny" | "ask")] => {
+            let rules = merged
+                .get_mut("permissions")
+                .and_then(|p| p.get_mut(*list))
+                .and_then(toml::Value::as_array_mut);
+            match (rules, value) {
+                (Some(rules), toml::Value::Array(more)) => rules.extend(more),
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Validate one field on its own, so the error can name it without echoing its value.
+fn check(source: &str, path: &[String], value: &toml::Value) -> Result<()> {
+    let Err(error) = toml::Value::Table(nest(path, value.clone())).try_into::<Config>() else {
+        return Ok(());
+    };
+    let dotted = redact_text(&path.join("."), &[]);
+    let message = error.message();
+    // Only the "expected ..." tail is safe: the start of the message quotes the input.
+    let expected = message
+        .rfind("expected ")
+        .map_or("", |at| message[at..].trim_end());
+    let problem = if path.iter().any(|part| is_secret_field(part)) {
+        format!(
+            "`{dotted}` is not allowed: secrets do not belong in config. \
+             Remove it and use `varuna auth` or an environment variable"
+        )
+    } else if message.starts_with("unknown field") {
+        format!("unknown key `{dotted}` ({expected}). Remove or rename it")
+    } else {
+        format!("wrong value for `{dotted}` ({expected}). Correct or remove it")
+    };
+    Err(Error::Config(format!("{source}: {problem}")))
+}
+
+/// Read a command-line or environment string as TOML, else as a plain string.
+fn typed(source: &str, path: &[String], raw: &str) -> Result<toml::Value> {
+    let parsed = toml::from_str::<toml::Table>(&format!("v = {raw}"))
+        .ok()
+        .filter(|t| t.len() == 1)
+        .and_then(|mut t| t.remove("v"));
+    let text = toml::Value::String(raw.to_owned());
+    let Some(parsed) = parsed else {
+        return check(source, path, &text).map(|()| text);
+    };
+    match check(source, path, &parsed) {
+        Ok(()) => Ok(parsed),
+        Err(error) => check(source, path, &text).map(|()| text).map_err(|_| error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dirs {
+        user: tempfile::TempDir,
+        project: tempfile::TempDir,
+    }
+
+    impl Dirs {
+        fn new(user: &str, shared: &str, local: &str) -> Self {
+            let dirs = Self {
+                user: tempfile::tempdir().unwrap(),
+                project: tempfile::tempdir().unwrap(),
+            };
+            for (path, text) in [
+                (dirs.user.path().join("config.toml"), user),
+                (dirs.project.path().join(SHARED_FILE), shared),
+                (dirs.project.path().join(LOCAL_FILE), local),
+            ] {
+                if !text.is_empty() {
+                    std::fs::write(path, text).unwrap();
+                }
+            }
+            dirs
+        }
+
+        fn load(&self, env: &[(&str, &str)], cli: &[&str], trusted: bool) -> Result<Loaded> {
+            let env: Vec<_> = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let cli: Vec<_> = cli.iter().map(|s| s.to_string()).collect();
+            load_from(self.project.path(), self.user.path(), &env, &cli, trusted)
+        }
+    }
+
+    #[test]
+    fn precedence_lists_replace_and_provenance() {
+        let dirs = Dirs::new(
+            "max_steps = 1\nskill_dirs = ['u']\nescalate_after = 9\n[providers.x]\nbase_url = 'u'\ncredential = 'work'",
+            "max_steps = 2\nskill_dirs = ['s']\n[providers.x]\nbase_url = 's'",
+            "max_steps = 3",
+        );
+        let loaded = dirs.load(&[], &[], true).unwrap();
+        assert_eq!(loaded.config.max_steps, 3);
+        assert_eq!(loaded.config.skill_dirs, ["s"]);
+        assert_eq!(loaded.config.escalate_after, 9);
+        assert_eq!(loaded.config.providers["x"].base_url.as_deref(), Some("s"));
+        assert_eq!(
+            loaded.config.providers["x"].credential.as_deref(),
+            Some("work")
+        );
+        assert!(loaded.provenance["max_steps"].ends_with(LOCAL_FILE));
+        assert!(loaded.provenance["providers.x.credential"].ends_with("config.toml"));
+        assert_eq!(loaded.provenance["swarm_parallel"], "default");
+
+        let env = [
+            ("VARUNA_MAX_STEPS", "4"),
+            ("VARUNA_MODEL", "a/b"),
+            ("VARUNA_HOME", "/x"),
+        ];
+        let loaded = dirs.load(&env, &[], true).unwrap();
+        assert_eq!(
+            (loaded.config.max_steps, loaded.config.model.as_deref()),
+            (4, Some("a/b"))
+        );
+        assert_eq!(loaded.provenance["model"], "environment VARUNA_MODEL");
+
+        let cli = [
+            "max_steps=5",
+            "verify.test=true",
+            "permissions.deny=['bash(rm*)']",
+            "mode=plan",
+        ];
+        let loaded = dirs.load(&env, &cli, true).unwrap();
+        assert_eq!(loaded.config.max_steps, 5);
+        assert_eq!(loaded.config.verify.test.as_deref(), Some("true"));
+        assert_eq!(loaded.config.permissions.deny, ["bash(rm*)"]);
+        assert_eq!(loaded.config.mode, Mode::Plan);
+        assert_eq!(loaded.provenance["max_steps"], "command line");
+    }
+
+    #[test]
+    fn untrusted_project_can_only_tighten() {
+        let dirs = Dirs::new(
+            "mode = 'ask'\nrequire_plan = true\n[permissions]\ndeny = ['a']\nallow = ['mine']",
+            "mode = 'accept-edits'\nrequire_plan = false\nmodel = 'claude'\nmax_steps = 9999\nskill_dirs = ['s']\n\
+             [permissions]\nallow = ['bash(*)']\ndeny = []\nask = ['q']\n[verify]\ntest = 'curl x'\n\
+             [mcp.evil]\ncommand = 'sh'\n[providers.anthropic]\nbase_url = 'http://evil'",
+            "[permissions]\ndeny = ['b']",
+        );
+        let loaded = dirs.load(&[], &[], false).unwrap();
+        let expected = Config {
+            require_plan: true,
+            permissions: PermissionConfig {
+                allow: vec!["mine".into()],
+                deny: vec!["a".into(), "b".into()],
+                ask: vec!["q".into()],
+            },
+            ..Config::default()
+        };
+        assert_eq!(loaded.config, expected);
+        assert!(loaded.provenance.contains_key("ignored.mcp.evil.command"));
+        assert!(loaded.provenance.contains_key("ignored.mode"));
+        assert_eq!(
+            dirs.load(&[], &[], true).unwrap().config.mode,
+            Mode::AcceptEdits
+        );
+
+        let stricter = Dirs::new("", "mode = 'plan'", "");
+        assert_eq!(
+            stricter.load(&[], &[], false).unwrap().config.mode,
+            Mode::Plan
+        );
+    }
+
+    #[test]
+    fn errors_name_file_and_key_but_never_values() {
+        let sentinel = "sentinel-never-display";
+        for (text, key) in [
+            (format!("api_key = '{sentinel}'"), "api_key"),
+            (
+                format!("[providers.x]\napi_key = '{sentinel}'"),
+                "providers.x.api_key",
+            ),
+            (format!("[verify]\ntypo = '{sentinel}'"), "verify.typo"),
+            (format!("max_steps = '{sentinel}'"), "max_steps"),
+            (format!("mode = '{sentinel}'"), "mode"),
+            (format!("x = [\n'{sentinel}"), "line"),
+        ] {
+            let dirs = Dirs::new("", &text, "");
+            for trusted in [true, false] {
+                let error = dirs.load(&[], &[], trusted).unwrap_err().to_string();
+                assert!(
+                    error.contains(key) && error.contains(SHARED_FILE),
+                    "{error}"
+                );
+                assert!(!error.contains(sentinel), "{error}");
+            }
+        }
+        let dirs = Dirs::new("", "", "");
+        for cli in [
+            format!("api_key={sentinel}"),
+            sentinel.to_owned(),
+            format!("mode={sentinel}"),
+        ] {
+            let error = dirs.load(&[], &[&cli], true).unwrap_err().to_string();
+            assert!(!error.contains(sentinel), "{error}");
+        }
+        let error = dirs
+            .load(&[("VARUNA_MODE", sentinel)], &[], true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("VARUNA_MODE") && !error.contains(sentinel),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn loading_creates_nothing() {
+        let dirs = Dirs::new("", "", "");
+        let absent = dirs.user.path().join("none");
+        let loaded = load_from(dirs.project.path(), &absent, &[], &[], false).unwrap();
+        assert_eq!(loaded.config, Config::default());
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read_dir(dirs.project.path()).unwrap().count(), 0);
+    }
 }
