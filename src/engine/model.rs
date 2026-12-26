@@ -67,7 +67,7 @@ impl Engine {
                 let step_wrote = dedupe(answers.iter().flat_map(|a| a.wrote.clone()));
                 let mut results: Vec<ToolResult> = answers.into_iter().map(|a| a.result).collect();
                 if !step_wrote.is_empty() && !cancel.is_cancelled() {
-                    let evidence = self.ladder.after_edit(&step_wrote, cancel).await;
+                    let evidence = self.check_edit(&step_wrote, cancel).await;
                     self.attach(&mut results, &evidence)?;
                 }
                 wrote.extend(step_wrote);
@@ -98,9 +98,9 @@ impl Engine {
             // Files changed by shell commands or delegated agents have not been checked yet.
             let unseen = dedupe(changed.iter().filter(|p| !wrote.contains(*p)).cloned());
             if !unseen.is_empty() {
-                evidence.extend(self.ladder.after_edit(&unseen, cancel).await);
+                evidence.extend(self.check_edit(&unseen, cancel).await);
             }
-            evidence.extend(self.ladder.tests(&changed, cancel).await);
+            evidence.extend(self.check_tests(&changed, cancel).await);
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }

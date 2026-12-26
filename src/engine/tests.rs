@@ -1,1 +1,291 @@
+//! The loop against a scripted model and a real workspace on disk.
 
+use std::collections::VecDeque;
+use std::sync::Mutex as StdMutex;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+
+use super::*;
+use crate::BackendErrorKind;
+use crate::permissions::DenyAll;
+
+type Script = Vec<Result<BackendEvent>>;
+
+struct Fake {
+    name: String,
+    replies: StdMutex<VecDeque<Script>>,
+    seen: Arc<StdMutex<Vec<Request>>>,
+    window: u32,
+}
+
+#[async_trait]
+impl ModelBackend for Fake {
+    fn provider(&self) -> &str {
+        "fake"
+    }
+    fn model(&self) -> &str {
+        &self.name
+    }
+    fn family(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { context_window: self.window, max_output: 1_000, parallel_calls: true, prompt_cache: false, vision: false, local: true }
+    }
+    async fn stream(&self, request: Request) -> Result<EventStream> {
+        self.seen.lock().unwrap().push(request);
+        let script = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| say("out of script"));
+        Ok(futures::stream::iter(script).boxed())
+    }
+}
+
+fn say(text: &str) -> Script {
+    vec![Ok(BackendEvent::Text(text.into())), Ok(BackendEvent::Stop(StopReason::EndTurn))]
+}
+
+fn call(name: &str, arguments: Value) -> Script {
+    calls(&[(name, arguments)])
+}
+
+fn calls(list: &[(&str, Value)]) -> Script {
+    let mut script: Script = list
+        .iter()
+        // Every reply reuses id "0", as weak local models do.
+        .map(|(name, arguments)| Ok(BackendEvent::ToolCall(ToolCall { id: "0".into(), name: (*name).into(), arguments: arguments.clone() })))
+        .collect();
+    script.push(Ok(BackendEvent::Stop(StopReason::ToolUse)));
+    script
+}
+
+fn fails(kind: BackendErrorKind) -> Script {
+    vec![Err(Error::Backend { provider: "fake".into(), kind, message: "scripted".into(), retry_after: Some(Duration::ZERO) })]
+}
+
+struct Bench {
+    dir: tempfile::TempDir,
+    engine: Engine,
+    seen: Arc<StdMutex<Vec<Request>>>,
+}
+
+fn test_config() -> Config {
+    Config { model: Some("fake/main".into()), mode: Mode::AcceptEdits, ..Config::default() }
+}
+
+async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    std::fs::create_dir(dir.path().join(".varuna")).unwrap();
+    let seen = Arc::default();
+    let engine = start(dir.path(), config, main, strong, &seen, None, 100_000).await;
+    Bench { dir, engine, seen }
+}
+
+async fn start(
+    root: &std::path::Path,
+    config: Config,
+    main: Vec<Script>,
+    strong: Vec<Script>,
+    seen: &Arc<StdMutex<Vec<Request>>>,
+    resume: Option<String>,
+    window: u32,
+) -> Engine {
+    let mut router = Router::new(config.clone()).await.unwrap();
+    for (name, replies) in [("main", main), ("strong", strong)] {
+        let fake = Fake { name: name.into(), replies: StdMutex::new(replies.into()), seen: seen.clone(), window };
+        router.insert(&format!("fake/{name}"), Arc::new(fake));
+    }
+    let workspace = Workspace::at(root).unwrap();
+    let store = SessionStore::new(workspace.state_dir(), Vec::new());
+    let options = Options { workspace, config, trusted: true, store, resume, approver: Arc::new(DenyAll), live: LiveSink::null() };
+    Engine::with_router(options, router).await.unwrap()
+}
+
+/// Every emitted call has exactly one terminal result.
+fn assert_ledger_closed(engine: &Engine) {
+    assert!(engine.session.pending_calls().is_empty());
+    let count = |kind: &str| engine.session.events().iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count("tool_call_emitted"), count("tool_result_recorded"));
+}
+
+#[tokio::test]
+async fn reads_edits_and_finishes() {
+    let script = vec![
+        call("read", json!({"path": "a.txt"})),
+        call("edit", json!({"path": "a.txt", "old": "one", "new": "two"})),
+        say("Changed it."),
+    ];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let outcome = b.engine.turn("change one to two", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Done);
+    assert_eq!(std::fs::read_to_string(b.dir.path().join("a.txt")).unwrap(), "two\n");
+    assert_eq!(outcome.changed.len(), 1);
+    assert_ledger_closed(&b.engine);
+
+    b.engine.undo(None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(b.dir.path().join("a.txt")).unwrap(), "one\n");
+}
+
+#[tokio::test]
+async fn unknown_tools_malformed_arguments_and_denials_are_answered() {
+    let script = vec![
+        calls(&[("nope", json!({})), ("read", json!({"_malformed": "{x"})), ("read", json!({"path": "../../etc/passwd"}))]),
+        call("bash", json!({"command": "touch made-by-bash"})),
+        say("done"),
+    ];
+    let mut b = bench(test_config(), script, vec![]).await;
+    b.engine.turn("try things", &CancellationToken::new()).await.unwrap();
+    assert!(!b.dir.path().join("made-by-bash").exists(), "an unanswerable approval must mean no");
+    assert_ledger_closed(&b.engine);
+    let seen = b.seen.lock().unwrap();
+    let Some(Message::Tool { results }) = seen[1].messages.last() else { panic!("results must follow calls") };
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.outcome != Outcome::Success));
+    let Some(Message::Tool { results }) = seen[2].messages.last() else { panic!() };
+    assert_eq!(results[0].outcome, Outcome::Denied);
+}
+
+#[tokio::test]
+async fn plan_mode_offers_no_way_to_write() {
+    let script = vec![call("write", json!({"path": "new.txt", "content": "x"})), say("1. a plan")];
+    let mut b = bench(Config { mode: Mode::Plan, ..test_config() }, script, vec![]).await;
+    let outcome = b.engine.turn("plan it", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.text, "1. a plan");
+    assert!(!b.dir.path().join("new.txt").exists());
+    assert!(!b.seen.lock().unwrap()[0].tools.iter().any(|t| ["write", "edit", "bash"].contains(&t.name.as_str())));
+}
+
+#[tokio::test]
+async fn an_unapproved_plan_blocks_writes() {
+    let script = vec![call("write", json!({"path": "new.txt", "content": "x"})), say("needs a plan")];
+    let mut b = bench(Config { require_plan: true, ..test_config() }, script, vec![]).await;
+    b.engine.turn("write it", &CancellationToken::new()).await.unwrap();
+    assert!(!b.dir.path().join("new.txt").exists());
+    plan::approve(&b.engine.workspace, "1. write it").unwrap();
+    assert!(plan::approved(&b.engine.workspace));
+}
+
+#[tokio::test]
+async fn limits_are_recovered_on_the_same_model() {
+    let script = vec![fails(BackendErrorKind::RateLimit), fails(BackendErrorKind::Transport), say("fine")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let outcome = b.engine.turn("hello", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.text, "fine");
+    let kinds: Vec<_> = b.engine.session.events().iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "recovery").count(), 2);
+    assert!(!kinds.contains(&"escalated"));
+}
+
+#[tokio::test]
+async fn a_rejected_login_is_not_a_model_failure() {
+    let mut b = bench(test_config(), vec![fails(BackendErrorKind::Auth)], vec![]).await;
+    let error = b.engine.turn("hello", &CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, Error::Credential(_)));
+}
+
+#[tokio::test]
+async fn failing_tests_escalate_with_evidence_and_no_transcript() {
+    let edit = |new: &str| call("write", json!({"path": "b.txt", "content": new}));
+    let main = vec![edit("bad1"), say("SECRET-REASONING done"), edit2("bad1", "bad2"), say("done again")];
+    let strong = vec![call("read", json!({"path": "b.txt"})), edit2("bad2", "good"), say("fixed")];
+    let mut config = test_config();
+    config.verify.test = Some("grep -q good b.txt".into());
+    config.roles.insert(Role::Escalate, "fake/strong".into());
+    let mut b = bench(config, main, strong).await;
+    let outcome = b.engine.turn("make b good", &CancellationToken::new()).await.unwrap();
+    assert_eq!((outcome.stop, outcome.checks), (Stop::Done, Status::Passed));
+    let kinds: Vec<_> = b.engine.session.events().iter().map(|e| e.kind.clone()).collect();
+    assert_eq!(kinds.iter().filter(|k| *k == "attempt_failed").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| *k == "escalated").count(), 1);
+    let seen = b.seen.lock().unwrap();
+    let first_strong = &seen[4];
+    let Message::User { text } = &first_strong.messages[0] else { panic!() };
+    assert_eq!(first_strong.messages.len(), 1);
+    assert!(text.contains("make b good") && text.contains("+bad2") && text.contains("FAILED"));
+    assert!(!text.contains("SECRET-REASONING"));
+    assert_ledger_closed(&b.engine);
+}
+
+fn edit2(old: &str, new: &str) -> Script {
+    call("edit", json!({"path": "b.txt", "old": old, "new": new}))
+}
+
+#[tokio::test]
+async fn gives_up_honestly_without_a_stronger_model() {
+    let main = vec![call("write", json!({"path": "b.txt", "content": "bad"})), say("done"), say("still done"), say("done!")];
+    let mut config = test_config();
+    config.verify.test = Some("false".into());
+    let mut b = bench(config, main, vec![]).await;
+    let outcome = b.engine.turn("make b good", &CancellationToken::new()).await.unwrap();
+    assert_eq!((outcome.stop, outcome.checks), (Stop::VerifyFailed, Status::Failed));
+}
+
+#[tokio::test]
+async fn going_in_circles_ends_the_turn() {
+    let script = (0..20).map(|_| call("read", json!({"path": "a.txt"}))).collect();
+    let mut b = bench(test_config(), script, vec![]).await;
+    let outcome = b.engine.turn("loop", &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.stop, Stop::NoProgress);
+    assert!(b.seen.lock().unwrap().len() <= 2 * MAX_REPEATS);
+}
+
+#[tokio::test]
+async fn cancelling_closes_every_call() {
+    let script = vec![calls(&[("read", json!({"path": "a.txt"})), ("read", json!({"path": "a.txt"}))])];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let outcome = b.engine.turn("x", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_ledger_closed(&b.engine);
+}
+
+#[tokio::test]
+async fn resumes_from_events_alone() {
+    let script = vec![call("read", json!({"path": "a.txt"})), say("It says one.")];
+    let b = {
+        let mut b = bench(test_config(), script, vec![]).await;
+        b.engine.turn("what does a.txt say?", &CancellationToken::new()).await.unwrap();
+        b
+    };
+    let (id, before, dir) = (b.engine.session.id().to_string(), b.engine.messages.clone(), b.dir);
+    drop(b.engine);
+    let seen = Arc::default();
+    let mut again = start(dir.path(), test_config(), vec![say("Still one.")], vec![], &seen, Some(id), 100_000).await;
+    assert_eq!(again.messages, before);
+    again.turn("and now?", &CancellationToken::new()).await.unwrap();
+    assert_eq!(seen.lock().unwrap()[0].messages.len(), before.len() + 1);
+}
+
+#[test]
+fn a_call_lost_in_a_crash_gets_an_answer() {
+    let mut messages = vec![
+        Message::Assistant {
+            text: String::new(),
+            calls: vec![ToolCall { id: "x".into(), name: "read".into(), arguments: json!({}) }],
+            native: None,
+        },
+        Message::User { text: "hello?".into() },
+    ];
+    close_dangling(&mut messages);
+    let Message::Tool { results } = &messages[1] else { panic!() };
+    assert_eq!(results[0].outcome, Outcome::Interrupted);
+}
+
+#[tokio::test]
+async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".varuna")).unwrap();
+    std::fs::write(dir.path().join("big.txt"), "word ".repeat(20_000)).unwrap();
+    let mut script: Vec<Script> = (0..3).map(|i| call("read", json!({"path": "big.txt", "offset": 1, "limit": i + 1}))).collect();
+    script.push(say("## Goal\nread the big file"));
+    script.push(say("finished"));
+    let seen = Arc::default();
+    let mut engine = start(dir.path(), test_config(), script, vec![], &seen, None, 24_000).await;
+    engine.turn("read the big file", &CancellationToken::new()).await.unwrap();
+    assert!(engine.session.events().iter().any(|e| e.kind == "context_reset"));
+    let last = seen.lock().unwrap().last().unwrap().messages.clone();
+    let Message::User { text } = &last[0] else { panic!() };
+    assert!(text.contains("## Goal") && text.contains("read the big file"));
+    assert_ledger_closed(&engine);
+}

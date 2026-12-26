@@ -94,9 +94,9 @@ impl Engine {
             if changed.is_empty() {
                 return Ok(TurnOutcome { stop: Stop::Done, text, changed, checks: Status::Skipped });
             }
-            let mut evidence = self.ladder.after_edit(&changed, cancel).await;
+            let mut evidence = self.check_edit(&changed, cancel).await;
             if verdict(&evidence) != Status::Failed {
-                evidence.extend(self.ladder.tests(&changed, cancel).await);
+                evidence.extend(self.check_tests(&changed, cancel).await);
             }
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);

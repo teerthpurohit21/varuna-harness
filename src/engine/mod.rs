@@ -246,6 +246,27 @@ impl Engine {
         checkpoint::diff(&self.workspace, before, &after.id).await.unwrap_or_default()
     }
 
+    /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
+    async fn check_edit(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+        if self.trusted { self.ladder.after_edit(changed, cancel).await } else { parse_only(changed) }
+    }
+
+    async fn check_tests(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+        if self.trusted {
+            return self.ladder.tests(changed, cancel).await;
+        }
+        vec![Evidence {
+            rung: Rung::Test,
+            status: Status::Unavailable,
+            command: "tests need `varuna trust`".into(),
+            exit_code: None,
+            signal: None,
+            duration_ms: 0,
+            scope: changed.to_vec(),
+            output: String::new(),
+        }]
+    }
+
     /// Record evidence durably and show it.
     fn record_checks(&mut self, call: Option<&str>, note: &str, evidence: &[Evidence]) -> Result<()> {
         for item in evidence {
@@ -385,6 +406,34 @@ fn close_dangling(messages: &mut Vec<Message>) {
 
 fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResult {
     ToolResult { call_id: id.into(), outcome, content: content.into(), diff: None, data: Value::Null }
+}
+
+fn parse_only(changed: &[PathBuf]) -> Vec<Evidence> {
+    let mut checked = false;
+    let mut output = String::new();
+    for path in changed {
+        let Ok(source) = std::fs::read_to_string(path) else { continue };
+        let Some(errors) = crate::graph::syntax::check(path, &source) else { continue };
+        checked = true;
+        for error in errors {
+            output.push_str(&format!("{}:{}:{}: {}\n", path.display(), error.line, error.column, error.message));
+        }
+    }
+    let status = match (checked, output.is_empty()) {
+        (false, _) => Status::Skipped,
+        (true, true) => Status::Passed,
+        (true, false) => Status::Failed,
+    };
+    vec![Evidence {
+        rung: Rung::Syntax,
+        status,
+        command: "parse".into(),
+        exit_code: None,
+        signal: None,
+        duration_ms: 0,
+        scope: changed.to_vec(),
+        output,
+    }]
 }
 
 /// Only a failing test is a reason to try a stronger model. Earlier rungs retry at the same tier.
