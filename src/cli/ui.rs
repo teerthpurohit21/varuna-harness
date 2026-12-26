@@ -263,6 +263,11 @@ impl Paint {
         Self(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
     }
 
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self(false)
+    }
+
     fn wrap(self, code: &str, text: &str) -> String {
         if self.0 {
             format!("\x1b[{code}m{text}\x1b[0m")
@@ -285,6 +290,10 @@ impl Paint {
     }
     pub fn yellow(self, text: &str) -> String {
         self.wrap("33", text)
+    }
+    /// Water blue. The one colour that means "this is Varuna, or this is where you are".
+    pub fn accent(self, text: &str) -> String {
+        self.wrap("38;5;75", text)
     }
     pub fn cyan(self, text: &str) -> String {
         self.wrap("36", text)

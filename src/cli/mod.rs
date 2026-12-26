@@ -7,7 +7,9 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
+use crate::backends::effort;
 use crate::config::{self, Config};
+use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
 use crate::permissions::{Approver, DenyAll, trust};
 use crate::session::SessionStore;
@@ -15,7 +17,12 @@ use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval};
 
 mod commands;
+mod input;
+mod logo;
+mod menu;
 mod repl;
+mod screen;
+mod text;
 pub mod ui;
 
 use ui::{Format, Ui};
@@ -42,6 +49,9 @@ struct Global {
     /// provider/model, or an agent: claude, codex, agy
     #[arg(short, long, global = true)]
     model: Option<String>,
+    /// How hard the model thinks. The same as ending its name with :high
+    #[arg(long, global = true, value_name = "LEVEL", value_parser = clap::builder::PossibleValuesParser::new(effort::LEVELS))]
+    effort: Option<String>,
     /// plan, ask or accept-edits
     #[arg(long, global = true)]
     mode: Option<String>,
@@ -260,7 +270,7 @@ impl Context {
         {
             config.model = Some(model);
         }
-        Engine::new(Options {
+        let mut engine = Engine::new(Options {
             workspace: self.workspace.clone(),
             config,
             trusted: self.trusted,
@@ -269,7 +279,12 @@ impl Context {
             approver,
             live: ui.live.clone(),
         })
-        .await
+        .await?;
+        if let Some(level) = &self.global.effort {
+            let spec = effort::set(engine.router.main().label(), Some(level));
+            engine.router.set_main(Target::parse(&spec)?);
+        }
+        Ok(engine)
     }
 
     fn prepare_state(&self) -> Result<()> {
@@ -385,6 +400,16 @@ mod tests {
     #[test]
     fn arguments_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn effort_takes_only_real_levels() {
+        let parse = |level| Cli::try_parse_from(["varuna", "run", "hi", "--effort", level]);
+        assert_eq!(
+            parse("high").unwrap().global.effort.as_deref(),
+            Some("high")
+        );
+        assert!(parse("huge").is_err());
     }
 
     #[test]

@@ -205,6 +205,16 @@ fn user_dir(platform: Option<PathBuf>) -> PathBuf {
     }
 }
 
+const PICKED_FILE: &str = "model";
+
+/// Start with this model next time, unless a config, the environment or a flag names another.
+pub fn remember_model(name: &str) -> Result<()> {
+    let dir = user_data_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(PICKED_FILE), name)?;
+    Ok(())
+}
+
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
 const ENV_FIELDS: [&str; 8] = [
     "model",
@@ -229,6 +239,14 @@ fn load_from(
     let mut provenance = BTreeMap::new();
     for (path, _) in leaves(&merged) {
         provenance.insert(path.join("."), "default".to_owned());
+    }
+
+    // Lowest layer: anything the user wrote down on purpose wins over what they picked last.
+    let picked = std::fs::read_to_string(user_dir.join(PICKED_FILE)).unwrap_or_default();
+    if !picked.trim().is_empty() {
+        let path = ["model".to_owned()];
+        set(&mut merged, &path, picked.trim().into());
+        provenance.insert("model".into(), "the model you picked last".into());
     }
 
     let mut files = vec![(user_dir.join("config.toml"), false)];
@@ -507,6 +525,19 @@ mod tests {
         fn load_lenient(&self, cli: &[&str]) -> (Loaded, Option<Error>) {
             or_user_config(self.load(&[], cli, true), self.user.path())
         }
+    }
+
+    #[test]
+    fn the_model_picked_last_gives_way_to_any_that_was_written_down() {
+        let dirs = Dirs::new("", "", "");
+        std::fs::write(dirs.user.path().join(PICKED_FILE), "claude:opus\n").unwrap();
+        let loaded = dirs.load(&[], &[], false).unwrap();
+        assert_eq!(loaded.config.model.as_deref(), Some("claude:opus"));
+        assert_eq!(loaded.provenance["model"], "the model you picked last");
+
+        std::fs::write(dirs.user.path().join("config.toml"), "model = 'codex'").unwrap();
+        let loaded = dirs.load(&[], &[], false).unwrap();
+        assert_eq!(loaded.config.model.as_deref(), Some("codex"));
     }
 
     #[test]

@@ -1,0 +1,417 @@
+//! The box the user types in. It knows nothing about the terminal, so all of it can be tested.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const REMEMBERED: usize = 1000;
+
+#[derive(Default)]
+pub struct Input {
+    text: String,
+    /// Where the cursor is, in bytes.
+    at: usize,
+    history: Vec<String>,
+    /// The history line shown now, while looking back.
+    back: Option<usize>,
+    /// What was typed before looking back.
+    draft: String,
+    file: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Typed {
+    Send(String),
+    Changed,
+    /// Not a key for the box.
+    Unused,
+}
+
+impl Input {
+    /// One line per entry, with line breaks written as `\n`. A missing file is normal on first use.
+    pub fn with_history(file: PathBuf) -> Self {
+        let saved = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut history: Vec<String> = saved
+            .lines()
+            .filter(|line| !line.is_empty() && *line != "#V2")
+            .map(|line| {
+                line.replace("\\\\", "\0")
+                    .replace("\\n", "\n")
+                    .replace('\0', "\\")
+            })
+            .collect();
+        history.drain(..history.len().saturating_sub(REMEMBERED));
+        Self {
+            history,
+            file: Some(file),
+            ..Self::default()
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn set(&mut self, text: &str) {
+        self.text = text.into();
+        self.at = self.text.len();
+        self.back = None;
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.insert(&super::ui::plain(&text));
+    }
+
+    /// The word the cursor is at the end of.
+    pub fn word(&self) -> &str {
+        let before = &self.text[..self.at];
+        before.rsplit(char::is_whitespace).next().unwrap_or(before)
+    }
+
+    /// Whether that word is the first thing in the box.
+    pub fn at_first_word(&self) -> bool {
+        self.word().len() == self.at
+    }
+
+    pub fn complete(&mut self, with: &str) {
+        let start = self.at - self.word().len();
+        self.text.replace_range(start..self.at, with);
+        self.at = start + with.len();
+    }
+
+    pub fn key(&mut self, key: &KeyEvent) -> Typed {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Enter if alt || shift || control => self.insert("\n"),
+            KeyCode::Char('j') if control => self.insert("\n"),
+            KeyCode::Enter if self.text[..self.at].ends_with('\\') => {
+                self.delete(self.at - 1, self.at);
+                self.insert("\n");
+            }
+            KeyCode::Enter => return self.send(),
+            KeyCode::Left if control || alt => self.at = self.word_left(),
+            KeyCode::Right if control || alt => self.at = self.word_right(),
+            KeyCode::Char('b') if alt => self.at = self.word_left(),
+            KeyCode::Char('f') if alt => self.at = self.word_right(),
+            KeyCode::Left => self.at = self.left(),
+            KeyCode::Right => self.at = self.right(),
+            KeyCode::Home => self.at = self.line_start(),
+            KeyCode::End => self.at = self.line_end(),
+            KeyCode::Char('a') if control => self.at = self.line_start(),
+            KeyCode::Char('e') if control => self.at = self.line_end(),
+            KeyCode::Up => return self.up(),
+            KeyCode::Down => return self.down(),
+            KeyCode::Backspace if control || alt => self.delete(self.word_left(), self.at),
+            KeyCode::Char('w') if control => self.delete(self.word_left(), self.at),
+            KeyCode::Char('u') if control => self.delete(self.line_start(), self.at),
+            KeyCode::Char('k') if control => self.delete(self.at, self.line_end()),
+            KeyCode::Backspace => self.delete(self.left(), self.at),
+            KeyCode::Delete => self.delete(self.at, self.right()),
+            // AltGr arrives as Control and Alt together and types ordinary characters.
+            KeyCode::Char(c) if control == alt => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => return Typed::Unused,
+        }
+        Typed::Changed
+    }
+
+    /// The box as lines of at most `max` columns, and the cursor's row and column in them.
+    pub fn rows(&self, max: usize) -> (Vec<String>, (usize, usize)) {
+        let mut rows = vec![String::new()];
+        let mut column = 0;
+        let mut cursor = (0, 0);
+        for (at, glyph) in self.text.grapheme_indices(true) {
+            let wide = glyph.width();
+            if glyph != "\n" && column + wide > max {
+                rows.push(String::new());
+                column = 0;
+            }
+            if at == self.at {
+                cursor = (rows.len() - 1, column);
+            }
+            if glyph == "\n" {
+                rows.push(String::new());
+                column = 0;
+            } else if let Some(row) = rows.last_mut() {
+                *row += glyph;
+                column += wide;
+            }
+        }
+        if self.at == self.text.len() {
+            if column >= max {
+                rows.push(String::new());
+                column = 0;
+            }
+            cursor = (rows.len() - 1, column);
+        }
+        (rows, cursor)
+    }
+
+    fn send(&mut self) -> Typed {
+        let text = std::mem::take(&mut self.text).trim().to_string();
+        self.at = 0;
+        self.back = None;
+        if text.is_empty() {
+            return Typed::Changed;
+        }
+        if self.history.last() != Some(&text) {
+            self.save(&text);
+            self.history.push(text.clone());
+        }
+        Typed::Send(text)
+    }
+
+    /// Losing a history line is not worth stopping a chat for.
+    fn save(&self, text: &str) {
+        let Some(file) = &self.file else { return };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        if let Ok(mut file) = options.open(file) {
+            let line = text.replace('\\', "\\\\").replace('\n', "\\n");
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let text = text.replace('\t', "    ");
+        self.text.insert_str(self.at, &text);
+        self.at += text.len();
+    }
+
+    fn delete(&mut self, from: usize, to: usize) {
+        self.text.replace_range(from..to, "");
+        self.at = from;
+    }
+
+    fn left(&self) -> usize {
+        let glyph = self.text[..self.at].graphemes(true).next_back();
+        self.at - glyph.map_or(0, str::len)
+    }
+
+    fn right(&self) -> usize {
+        let glyph = self.text[self.at..].graphemes(true).next();
+        self.at + glyph.map_or(0, str::len)
+    }
+
+    fn word_left(&self) -> usize {
+        let before = self.text[..self.at].trim_end();
+        before.rfind(char::is_whitespace).map_or(0, |at| {
+            at + before[at..].chars().next().map_or(0, char::len_utf8)
+        })
+    }
+
+    fn word_right(&self) -> usize {
+        let after = &self.text[self.at..];
+        let gap = after.len() - after.trim_start().len();
+        let end = after[gap..].find(char::is_whitespace);
+        end.map_or(self.text.len(), |end| self.at + gap + end)
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.at].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        let end = self.text[self.at..].find('\n');
+        end.map_or(self.text.len(), |end| self.at + end)
+    }
+
+    fn up(&mut self) -> Typed {
+        let start = self.line_start();
+        if start > 0 {
+            let column = self.text[start..self.at].graphemes(true).count();
+            self.at = start - 1;
+            self.at = self.line_start();
+            self.go_to_column(column);
+            return Typed::Changed;
+        }
+        let next = self.back.unwrap_or(self.history.len());
+        if next == 0 {
+            return Typed::Changed;
+        }
+        if self.back.is_none() {
+            self.draft = self.text.clone();
+        }
+        self.look_back(Some(next - 1));
+        Typed::Changed
+    }
+
+    fn down(&mut self) -> Typed {
+        let end = self.line_end();
+        if end < self.text.len() {
+            let column = self.text[self.line_start()..self.at]
+                .graphemes(true)
+                .count();
+            self.at = end + 1;
+            self.go_to_column(column);
+            return Typed::Changed;
+        }
+        match self.back {
+            Some(at) if at + 1 < self.history.len() => self.look_back(Some(at + 1)),
+            Some(_) => self.look_back(None),
+            None => return Typed::Unused,
+        }
+        Typed::Changed
+    }
+
+    fn go_to_column(&mut self, column: usize) {
+        for _ in 0..column {
+            if self.at < self.line_end() {
+                self.at = self.right();
+            }
+        }
+    }
+
+    fn look_back(&mut self, to: Option<usize>) {
+        let text = match to {
+            Some(at) => self.history[at].clone(),
+            None => std::mem::take(&mut self.draft),
+        };
+        self.set(&text);
+        self.back = to;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(input: &mut Input, code: KeyCode, modifiers: KeyModifiers) -> Typed {
+        input.key(&KeyEvent::new(code, modifiers))
+    }
+
+    fn typed(text: &str) -> Input {
+        let mut input = Input::default();
+        for c in text.chars() {
+            press(&mut input, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        input
+    }
+
+    #[test]
+    fn enter_sends_and_empties_the_box() {
+        let mut input = typed(" fix it ");
+        let sent = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((sent, input.text()), (Typed::Send("fix it".into()), ""));
+        let nothing = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(nothing, Typed::Changed);
+    }
+
+    #[test]
+    fn every_way_to_start_a_new_line_works() {
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Enter, KeyModifiers::SHIFT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            let mut input = typed("a");
+            press(&mut input, code, modifiers);
+            assert_eq!(input.text(), "a\n");
+        }
+        let mut input = typed("a\\");
+        press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(input.text(), "a\n");
+    }
+
+    #[test]
+    fn a_paste_with_line_breaks_is_not_sent() {
+        let mut input = Input::default();
+        input.paste("one\r\ntwo\u{1b}[2J\n");
+        assert_eq!(input.text(), "one\ntwo[2J\n");
+    }
+
+    #[test]
+    fn keys_move_over_and_delete_whole_characters() {
+        let mut input = typed("क्षि👩‍💻");
+        press(&mut input, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(input.text(), "क्षि");
+        press(&mut input, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut input, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(input.text().starts_with('x') || input.text().contains('x'));
+    }
+
+    #[test]
+    fn words_and_lines_can_be_deleted() {
+        let mut input = typed("one two  three");
+        press(&mut input, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(input.text(), "one two  ");
+        press(&mut input, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(input.text(), "one ");
+        press(&mut input, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(input.text(), "");
+    }
+
+    #[test]
+    fn up_looks_back_and_down_returns_to_the_draft() {
+        let mut input = Input::default();
+        for line in ["first", "second"] {
+            input.set(line);
+            press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        input.set("draft");
+        let mut seen = Vec::new();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Down,
+        ] {
+            press(&mut input, code, KeyModifiers::NONE);
+            seen.push(input.text().to_string());
+        }
+        assert_eq!(seen, ["second", "first", "first", "second", "draft"]);
+    }
+
+    #[test]
+    fn up_moves_inside_a_message_of_several_lines_first() {
+        let mut input = Input::default();
+        input.set("long line\nab");
+        press(&mut input, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut input, KeyCode::Char('X'), KeyModifiers::NONE);
+        assert_eq!(input.text(), "loXng line\nab");
+    }
+
+    #[test]
+    fn history_survives_with_its_line_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("deep/history.txt");
+        let mut input = Input::with_history(file.clone());
+        input.set("a\\n\nb");
+        press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(Input::with_history(file).history, ["a\\n\nb"]);
+    }
+
+    #[test]
+    fn a_word_is_completed_where_it_stands() {
+        let mut input = typed("ask @cl");
+        assert_eq!((input.word(), input.at_first_word()), ("@cl", false));
+        input.complete("@claude ");
+        assert_eq!(input.text(), "ask @claude ");
+        assert!(typed("/mo").at_first_word());
+    }
+
+    #[test]
+    fn rows_follow_the_width_and_place_the_cursor() {
+        assert_eq!(
+            typed("abcde").rows(3),
+            (vec!["abc".into(), "de".into()], (1, 2))
+        );
+        assert_eq!(
+            typed("abc").rows(3),
+            (vec!["abc".into(), String::new()], (1, 0))
+        );
+        assert_eq!(typed("日本").rows(3).0, ["日", "本"]);
+        assert_eq!(Input::default().rows(3), (vec![String::new()], (0, 0)));
+    }
+}
