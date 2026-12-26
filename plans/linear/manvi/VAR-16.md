@@ -8,9 +8,9 @@
 
 ## Rust result (2026-12-26)
 
-Rust: `src/backends/model/{openai_compat,ollama}.rs`.
+Rust: `src/backends/model/{openai_compat,ollama,responses}.rs`. Newer OpenAI models use the Responses API.
 
-Not done or changed: Tested against fake servers only: there is no DeepSeek key and Ollama is not installed on the machine.
+Not done or changed: Tested against fake servers and recorded provider streams only: there is no DeepSeek key and Ollama is not installed on the machine.
 
 The commands under the evidence gate below are the old Python ones; use `cargo test`.
 

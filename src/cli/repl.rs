@@ -250,12 +250,7 @@ async fn step(
             .iter()
             .for_each(|t| println!("  [{}] {}", t.status, plain(&t.text))),
         "cost" => {
-            let unpriced = engine
-                .session
-                .events()
-                .iter()
-                .filter(|e| e.kind == "cost_recorded" && e.payload["billing"] == "unknown")
-                .count();
+            let unpriced = engine.session.unpriced();
             println!(
                 "${} metered. Agent subscriptions are not counted.",
                 engine.session.total_cost_usd()

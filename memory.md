@@ -1419,3 +1419,22 @@ child forked at that moment shares it until it execs. Checkpoints do not hold
 untracked files over 2 MiB; ask `checkpoint::uncovered` after a restore. Any
 deny rule makes a shell command that uses `$X`, `$(...)` or a glob on a
 mutating program ask.
+
+## 2026-12-26 - Model endings, swarm resume and the last wiring
+
+**Did:** Model adapters tell a normal end, a cut-off, a refusal and an empty
+answer apart, and newer OpenAI models use the Responses API. Children run in
+their own session and are all killed at the end. A stopped swarm resumes.
+Varuna refuses to index or snapshot the home folder.
+
+**Evidence:** 358 tests pass; the suite ran 12 times in a row without a failure.
+Run live: claude and codex fixing a bug, a three-agent swarm with review and
+resume, claude and codex reviewing, the interactive prompt. The direct-model
+path ran against a local stand-in server, not a real provider.
+
+**Gotchas:**
+- agy refuses shell commands without a terminal, so a task that needs one ends
+  as "nothing was done" and exit 1. Give such tasks to claude or codex.
+- Swarm costs live in `.varuna/swarms/sessions`; `undo` ignores them.
+- A new source file that no other file includes passes the checks, because the
+  compiler never sees it. Say in the task where it must be used.

@@ -8,7 +8,7 @@
 
 ## Rust result (2026-12-26)
 
-Rust: `src/mcp/`, `src/extend/`, `src/swarm/`, `src/engine/review.rs`, `src/agents/shani.rs`.
+Rust: `src/mcp/`, `src/extend/`, `src/swarm/`, `src/engine/review.rs`, `src/agents/shani.rs`. A stopped swarm continues with `varuna swarm --resume`, and `swarm_review = true` has a different vendor review each part before it is merged.
 
 Not done or changed: Shani is a set of pattern checks on the changed lines, not a full security audit.
 

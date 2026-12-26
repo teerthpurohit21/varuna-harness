@@ -374,6 +374,13 @@ fn listing_follows_jsonl_and_survives_a_bad_cache() {
     session.append("step_finished", json!({})).unwrap();
     assert_eq!(store.list().unwrap()[0].events, 4);
 
+    let unknown = CostRecord {
+        billing: "unknown".into(),
+        ..cost(None)
+    };
+    session.record_cost(&unknown).unwrap();
+    assert_eq!(store.list().unwrap()[0].cost_usd, "1.50+");
+
     let cache = dir.path().join("state/sessions.sqlite3");
     fs::write(&cache, b"not a sqlite database, not even slightly....").unwrap();
     assert_eq!(store.list().unwrap().len(), 2);

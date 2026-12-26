@@ -38,6 +38,7 @@ varuna undo                # put the files back
 | look without touching | `--mode plan` |
 | stop being asked about each edit | `--mode accept-edits` (commands still ask) |
 | continue yesterday's session | `varuna --resume` |
+| continue a swarm that stopped | `varuna swarm --resume` |
 | use it from a script | `--output-format json`: one event per line, exit code 0 only when done |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |

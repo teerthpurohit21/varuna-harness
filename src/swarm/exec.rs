@@ -18,6 +18,7 @@ use crate::config::{Config, VerifyConfig};
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveEvent, LiveSink,
 };
+use crate::redaction::redact_text;
 use crate::vcs::forge::untrusted;
 use crate::vcs::git::{self, MergeOutcome};
 use crate::verify::{Evidence, Ladder, Rung, Status};
@@ -125,10 +126,12 @@ fn failures(evidence: &[Evidence]) -> String {
         .iter()
         .filter(|e| !matches!(e.status, Status::Passed | Status::Skipped))
         .map(|e| {
-            format!(
-                "`{}` {:?} (exit {:?}):\n{}",
-                e.command, e.status, e.exit_code, e.output
-            )
+            let how = match (e.status, e.exit_code) {
+                (Status::Failed, Some(code)) => format!("failed (exit {code})"),
+                (Status::TimedOut, _) => "ran out of time".into(),
+                (status, _) => format!("did not finish ({status:?})"),
+            };
+            format!("`{}` {how}:\n{}", e.command, redact_text(&e.output, &[]))
         })
         .collect();
     clip(&text.join("\n"), 8 << 10)
@@ -1050,4 +1053,34 @@ async fn drive(
         integration_branch: branch,
         tasks: reports.into_values().collect(),
     })
+}
+
+#[cfg(test)]
+mod failure_text {
+    use super::*;
+
+    #[test]
+    fn says_how_each_check_ended_in_plain_words() {
+        let ended = |status, exit_code| {
+            failures(&[Evidence {
+                rung: Rung::Test,
+                status,
+                command: "cargo test".into(),
+                exit_code,
+                signal: None,
+                duration_ms: 1,
+                scope: vec![],
+                output: "x".into(),
+            }])
+        };
+        assert_eq!(
+            ended(Status::Failed, Some(101)),
+            "`cargo test` failed (exit 101):\nx"
+        );
+        assert_eq!(
+            ended(Status::TimedOut, None),
+            "`cargo test` ran out of time:\nx"
+        );
+        assert_eq!(ended(Status::Passed, Some(0)), "");
+    }
 }

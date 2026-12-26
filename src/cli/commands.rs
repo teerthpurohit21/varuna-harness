@@ -724,10 +724,14 @@ fn review_notes(review: &review::Review) -> String {
         ));
     }
     for finding in &review.security.findings {
+        let line = match finding.line {
+            // About the whole file.
+            0 => String::new(),
+            line => format!(":{line}"),
+        };
         lines.push(format!(
-            "  security: {}:{} {}. {}",
+            "  security: {}{line}: {} {}",
             finding.path.display(),
-            finding.line,
             finding.why,
             finding.fix
         ));

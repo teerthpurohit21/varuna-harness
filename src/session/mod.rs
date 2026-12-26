@@ -39,6 +39,7 @@ pub struct SessionSummary {
     /// First user message, shortened.
     pub title: String,
     pub events: u64,
+    /// Ends in `+` when some replies had no known price, so the real cost is higher.
     pub cost_usd: String,
     /// The history is damaged: only `id` and the file's own times are known. Listed last.
     pub unreadable: bool,
@@ -415,6 +416,10 @@ impl Session {
         total(&self.events)
     }
 
+    pub fn unpriced(&self) -> usize {
+        unpriced(&self.events)
+    }
+
     /// Store large content by SHA-256; returns the digest. Durable before it is referenced.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
         let content = self.store.redact_bytes(bytes);
@@ -506,6 +511,12 @@ fn total(events: &[Event]) -> String {
 }
 
 /// `None` for a history that cannot be read; it still fails loudly on `resume` and `read`.
+/// Replies whose price is not known. Local models and agent subscriptions are not among them.
+fn unpriced(events: &[Event]) -> usize {
+    let unknown = |e: &&Event| e.kind == "cost_recorded" && e.payload["billing"] == "unknown";
+    events.iter().filter(unknown).count()
+}
+
 fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
     let raw = fs::read(path).ok()?;
     // A writer may be mid-line; only complete lines count here.
@@ -535,7 +546,7 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
             .take(TITLE_CHARS)
             .collect(),
         events: events.len() as u64,
-        cost_usd: total(&events),
+        cost_usd: total(&events) + if unpriced(&events) > 0 { "+" } else { "" },
         unreadable: false,
     })
 }

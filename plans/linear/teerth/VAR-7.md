@@ -10,7 +10,7 @@
 
 Rust: `src/engine/`. The loop is tested with a scripted model; real tasks ran through the claude, codex and agy command-line tools.
 
-Not done or changed: No live call through a provider API key yet. Without any credential or agent, Varuna refuses to start instead of offering read-only planning.
+Not done or changed: No live call through a provider API key yet: the direct-model path was run against a local stand-in server. Without any credential or agent, Varuna refuses to start instead of offering read-only planning.
 
 The commands under the evidence gate below are the old Python ones; use `cargo test`.
 
