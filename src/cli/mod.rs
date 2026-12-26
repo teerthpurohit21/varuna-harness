@@ -12,7 +12,7 @@ use crate::engine::{Engine, Options};
 use crate::permissions::{Approver, DenyAll, trust};
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
-use crate::{Error, Result, auth};
+use crate::{Error, Result, auth, eval};
 
 mod commands;
 mod repl;
@@ -48,6 +48,15 @@ struct Global {
     resume: Option<String>,
     #[arg(long, global = true, value_enum, default_value = "text")]
     output_format: Format,
+}
+
+impl Global {
+    fn overrides(&self) -> Vec<String> {
+        let mut overrides = self.set.clone();
+        overrides.extend(self.model.iter().map(|m| format!("model={m}")));
+        overrides.extend(self.mode.iter().map(|m| format!("mode={m}")));
+        overrides
+    }
 }
 
 #[derive(Subcommand)]
@@ -131,6 +140,10 @@ enum Command {
     /// Model Context Protocol
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Let an editor drive Varuna over stdio (Agent Client Protocol)
+    Acp,
+    /// Run a suite of test cases and record what happened, one JSON line per run
+    Eval(eval::Args),
     /// Write a starter varuna.toml
     Init,
     /// Show the effective config and where each value came from
@@ -187,10 +200,7 @@ impl Context {
         if trust::is_outdated(&workspace) {
             eprintln!("This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`.");
         }
-        let mut overrides = global.set.clone();
-        overrides.extend(global.model.iter().map(|m| format!("model={m}")));
-        overrides.extend(global.mode.iter().map(|m| format!("mode={m}")));
-        let loaded = config::load(&workspace, &overrides, trusted)?;
+        let loaded = config::load(&workspace, &global.overrides(), trusted)?;
         Ok(Self { global, workspace, trusted, config: loaded.config, provenance: loaded.provenance })
     }
 
@@ -219,16 +229,20 @@ impl Context {
         .await
     }
 
-    /// The state directory ignores itself, so the user's .gitignore stays untouched.
     fn prepare_state(&self) -> Result<()> {
-        let dir = self.workspace.state_dir();
-        std::fs::create_dir_all(&dir)?;
-        let ignore = dir.join(".gitignore");
-        if !ignore.exists() {
-            std::fs::write(ignore, "*\n")?;
-        }
-        Ok(())
+        prepare_state(&self.workspace)
     }
+}
+
+/// The state directory ignores itself, so the user's .gitignore stays untouched.
+pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
+    let dir = workspace.state_dir();
+    std::fs::create_dir_all(&dir)?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(ignore, "*\n")?;
+    }
+    Ok(())
 }
 
 pub async fn main() -> ExitCode {

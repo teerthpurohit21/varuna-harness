@@ -21,7 +21,7 @@ use crate::swarm::{self, SwarmReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
 use crate::verify::{Ladder, Status, verdict};
-use crate::{Error, Result, auth, backends, config, mcp, tools};
+use crate::{Error, Result, acp, auth, backends, config, eval, mcp, tools};
 
 const STARTER_CONFIG: &str = "\
 # Varuna project settings. Every line is optional.
@@ -194,6 +194,13 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             let registry = tools::builtin();
             let registry = if write { guarded(registry, &cx) } else { registry.read_only() };
             mcp::server::serve_stdio(registry, cx.workspace.clone()).await?;
+        }
+        Command::Acp => acp::serve_stdio(cx.global.overrides()).await?,
+        Command::Eval(args) => {
+            cx.prepare_state()?;
+            let (cancel, _guard) = cancel_on_ctrl_c();
+            let passed = eval::run(args, &cx.global.overrides(), &cx.workspace.state_dir().join("eval"), &cancel).await?;
+            return Ok(if cancel.is_cancelled() { ExitCode::from(130) } else { code(passed) });
         }
         Command::Init => {
             let path = root.join(config::SHARED_FILE);
