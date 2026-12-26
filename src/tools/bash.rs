@@ -1,0 +1,324 @@
+//! Shell commands in their own process group. Nothing they start outlives the call.
+
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
+use super::{int_arg, opt_str, spec, str_arg};
+use crate::protocol::{LiveEvent, ToolSpec};
+use crate::workspace::Workspace;
+use crate::{Error, Result};
+
+const KEEP: usize = MAX_OUTPUT_BYTES / 2 - 500;
+/// How long to wait for the pipes to close once the group is dead.
+const DRAIN: Duration = Duration::from_millis(500);
+
+/// The first and last `KEEP` bytes.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl Capture {
+    fn push(&mut self, chunk: &[u8]) {
+        let room = (KEEP - self.head.len()).min(chunk.len());
+        self.head.extend_from_slice(&chunk[..room]);
+        self.tail.extend(&chunk[room..]);
+        let excess = self.tail.len().saturating_sub(KEEP);
+        self.tail.drain(..excess);
+        self.dropped += excess;
+    }
+
+    fn text(mut self) -> String {
+        if self.dropped > 0 {
+            let note = format!("\n[... {} bytes omitted ...]\n", self.dropped);
+            self.head.extend_from_slice(note.as_bytes());
+        }
+        self.head.extend(self.tail);
+        // Invalid bytes expand under lossy decoding, so bound again.
+        super::cut_middle(
+            String::from_utf8_lossy(&self.head).into_owned(),
+            MAX_OUTPUT_BYTES - 200,
+        )
+    }
+}
+
+/// Kills the whole group, also when the future is dropped mid-command.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .0
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|p| *p > 1)
+        {
+            // SAFETY: plain syscall on the process group this call created.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Vec<u8>>) {
+    let mut buffer = [0u8; 8192];
+    while let Ok(n @ 1..) = from.read(&mut buffer).await {
+        if to.send(buffer[..n].to_vec()).await.is_err() {
+            break;
+        }
+    }
+}
+
+pub(super) struct Bash;
+
+#[async_trait]
+impl Tool for Bash {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "bash",
+            "Run a command with `bash -c`. No stdin and no terminal. Processes still running when it returns are killed, so do not use & for servers. Prefer read, grep and edit for files.",
+            json!({
+                "command": {"type": "string"},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Default 120"},
+                "cwd": {"type": "string", "description": "Directory inside the workspace, default its root"},
+            }),
+            &["command"],
+        )
+    }
+
+    fn subjects(&self, args: &Value, workspace: &Workspace) -> Result<Vec<Subject>> {
+        let command = str_arg(args, "command")?;
+        if command.trim().is_empty() {
+            return Err(Error::tool("`command` is empty."));
+        }
+        let mut subjects = vec![Subject::Exec(command.into())];
+        // The policy resolves the command's paths against this directory.
+        if let Some(cwd) = opt_str(args, "cwd")? {
+            subjects.push(Subject::Read(workspace.resolve(cwd)?));
+        }
+        Ok(subjects)
+    }
+
+    async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
+        let command = str_arg(&args, "command")?;
+        let timeout = int_arg(&args, "timeout_secs", 120, 1, 600)?;
+        let cwd = ctx
+            .workspace
+            .resolve(opt_str(&args, "cwd")?.unwrap_or("."))?;
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut process = Command::new("bash");
+        process
+            .args(["-c", command])
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .envs([
+                ("GIT_PAGER", "cat"),
+                ("PAGER", "cat"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ])
+            .kill_on_drop(true);
+        for (_, key) in crate::auth::ENV_KEYS {
+            process.env_remove(key);
+        }
+        #[cfg(unix)]
+        process.process_group(0);
+        let mut child = process
+            .spawn()
+            .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
+        let group = Group(child.id());
+
+        let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(64);
+        let mut pumps = tokio::task::JoinSet::new();
+        if let Some(out) = child.stdout.take() {
+            pumps.spawn(pump(out, sender.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            pumps.spawn(pump(err, sender.clone()));
+        }
+        drop(sender);
+
+        let mut capture = Capture::default();
+        let mut take = |chunk: Vec<u8>| {
+            ctx.live.send(LiveEvent::ToolOutput {
+                call_id: ctx.call_id.clone(),
+                chunk: String::from_utf8_lossy(&chunk).into_owned(),
+            });
+            capture.push(&chunk);
+        };
+        let deadline = tokio::time::sleep(Duration::from_secs(timeout));
+        tokio::pin!(deadline);
+        let (mut timed_out, mut cancelled) = (false, false);
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                Some(chunk) = chunks.recv() => take(chunk),
+                () = &mut deadline, if !timed_out => {
+                    timed_out = true;
+                    group.kill();
+                }
+                () = ctx.cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    group.kill();
+                }
+            }
+        };
+        // Background children may still hold the pipes: kill them, then drain what is left.
+        group.kill();
+        let _ = tokio::time::timeout(DRAIN, async {
+            while let Some(chunk) = chunks.recv().await {
+                take(chunk);
+            }
+        })
+        .await;
+        if cancelled {
+            return Err(Error::Cancelled);
+        }
+
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        let exit_code = status.code();
+        let mut content = capture.text();
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&match (timed_out, signal, exit_code) {
+            (true, ..) => format!("[timed out after {timeout}s; process group killed]"),
+            (_, Some(signal), _) => format!("[killed by signal {signal}]"),
+            (_, _, code) => format!("[exit code {}]", code.unwrap_or(-1)),
+        });
+        Ok(ToolOutput {
+            content,
+            diff: None,
+            data: json!({"exit_code": exit_code, "signal": signal, "timed_out": timed_out}),
+            is_error: timed_out || !status.success(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::protocol::LiveSink;
+    use crate::tools::test_ctx;
+
+    async fn run(ctx: &ToolCtx, command: &str) -> ToolOutput {
+        Bash.run(json!({"command": command}), ctx).await.unwrap()
+    }
+
+    /// Dead means gone, or a zombie waiting for init.
+    fn assert_dead(pid: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+                Err(_) => return,
+                Ok(stat)
+                    if stat
+                        .rsplit(')')
+                        .next()
+                        .unwrap()
+                        .trim_start()
+                        .starts_with('Z') =>
+                {
+                    return;
+                }
+                Ok(_) => assert!(Instant::now() < end, "process {pid} survived"),
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[tokio::test]
+    async fn separates_exit_signal_and_timeout_and_bounds_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let failed = run(&ctx, "echo out; echo err >&2; exit 3").await;
+        assert!(
+            failed.is_error && failed.data["exit_code"] == 3 && failed.data["signal"].is_null()
+        );
+        assert!(failed.content.contains("out") && failed.content.contains("err"));
+        let killed = run(&ctx, "kill -TERM $$").await;
+        assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
+        let slow = Bash
+            .run(json!({"command": "sleep 30", "timeout_secs": 1}), &ctx)
+            .await
+            .unwrap();
+        assert!(slow.is_error && slow.data["timed_out"] == true);
+        let big = run(
+            &ctx,
+            "echo FIRST; head -c 3000000 /dev/zero | tr '\\0' x; echo LAST",
+        )
+        .await;
+        assert!(big.content.len() <= MAX_OUTPUT_BYTES);
+        assert!(big.content.contains("FIRST") && big.content.contains("LAST"));
+        let env = run(&ctx, "env; echo $PAGER-$GIT_TERMINAL_PROMPT").await;
+        assert!(env.content.contains("cat-0"));
+        for (_, key) in crate::auth::ENV_KEYS {
+            assert!(!env.content.contains(&format!("{key}=")));
+        }
+        let outside = json!({"command": "ls", "cwd": ".."});
+        assert!(Bash.subjects(&outside, &ctx.workspace).is_err());
+    }
+
+    #[tokio::test]
+    async fn background_grandchild_neither_hangs_the_call_nor_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let started = Instant::now();
+        let out = run(&ctx, "sleep 30 & echo $!").await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_dead(out.content.lines().next().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_and_drop_kill_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        for drop_future in [false, true] {
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let mut ctx = test_ctx(dir.path());
+            ctx.live = LiveSink::new(sender);
+            let cancel = ctx.cancel.clone();
+            let task = tokio::spawn(async move {
+                Bash.run(
+                    json!({"command": "bash -c 'sleep 30 & echo $!; wait'"}),
+                    &ctx,
+                )
+                .await
+            });
+            // Output streams before the command ends, which is also the sync point.
+            let Some(LiveEvent::ToolOutput { chunk, .. }) = events.recv().await else {
+                panic!("no streamed output")
+            };
+            if drop_future {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                cancel.cancel();
+                assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+            }
+            assert_dead(&chunk);
+        }
+    }
+}
