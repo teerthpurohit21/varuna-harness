@@ -1,5 +1,7 @@
 //! Just enough shell parsing to judge a command. When in doubt it says `opaque`, which means Ask.
 
+use std::path::{Path, PathBuf};
+
 #[derive(Debug, Default)]
 pub(super) struct Segment {
     pub words: Vec<String>,
@@ -14,6 +16,8 @@ pub(super) struct Parsed {
     pub segments: Vec<Segment>,
     /// Substitutions, expansions, subshells, file redirections or anything unfinished.
     pub opaque: bool,
+    /// Some words are not what would run: an expansion, a `{ }` group or something unfinished.
+    pub unclear: bool,
     /// Text of substitutions inside double quotes, to be judged as commands too.
     pub nested: Vec<String>,
 }
@@ -27,6 +31,11 @@ struct Builder {
 }
 
 impl Builder {
+    fn unclear(&mut self) {
+        self.parsed.opaque = true;
+        self.parsed.unclear = true;
+    }
+
     fn push(&mut self, c: char) {
         self.word.get_or_insert_default().push(c);
     }
@@ -43,7 +52,9 @@ impl Builder {
 
     fn end_segment(&mut self) {
         self.end_word();
-        self.parsed.opaque |= std::mem::take(&mut self.redirect);
+        if std::mem::take(&mut self.redirect) {
+            self.unclear();
+        }
         let segment = std::mem::take(&mut self.segment);
         if !segment.words.is_empty() || !segment.writes.is_empty() {
             self.parsed.segments.push(segment);
@@ -68,7 +79,7 @@ pub(super) fn parse(command: &str) -> Parsed {
             '\\' => match chars.next() {
                 Some('\n') => {}
                 Some(next) => b.push(next),
-                None => b.parsed.opaque = true,
+                None => b.unclear(),
             },
             '\'' => {
                 b.word.get_or_insert_default();
@@ -77,7 +88,7 @@ pub(super) fn parse(command: &str) -> Parsed {
                         Some('\'') => break,
                         Some(c) => b.push(c),
                         None => {
-                            b.parsed.opaque = true;
+                            b.unclear();
                             break;
                         }
                     }
@@ -97,22 +108,22 @@ pub(super) fn parse(command: &str) -> Parsed {
                                 b.push('\\');
                                 b.push(n);
                             }
-                            None => b.parsed.opaque = true,
+                            None => b.unclear(),
                         },
                         Some(c) => {
                             if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
                                 substitutes = true;
-                                b.parsed.opaque = true;
+                                b.unclear();
                             } else if c == '$'
                                 && expands(chars.peek())
                                 && chars.peek() != Some(&'"')
                             {
-                                b.parsed.opaque = true;
+                                b.unclear();
                             }
                             b.push(c);
                         }
                         None => {
-                            b.parsed.opaque = true;
+                            b.unclear();
                             break;
                         }
                     }
@@ -126,11 +137,11 @@ pub(super) fn parse(command: &str) -> Parsed {
             }
             '$' if chars.peek() == Some(&'(') => {
                 chars.next();
-                b.parsed.opaque = true;
+                b.unclear();
                 b.end_segment();
             }
             '$' if chars.peek() == Some(&'{') => {
-                b.parsed.opaque = true;
+                b.unclear();
                 b.push('$');
                 for c in chars.by_ref() {
                     b.push(c);
@@ -140,15 +151,21 @@ pub(super) fn parse(command: &str) -> Parsed {
                 }
             }
             '$' => {
-                b.parsed.opaque |= expands(chars.peek());
+                if expands(chars.peek()) {
+                    b.unclear();
+                }
                 b.push('$');
             }
-            '`' | '(' | ')' => {
+            '(' | ')' => {
                 b.parsed.opaque = true;
                 b.end_segment();
             }
+            '`' => {
+                b.unclear();
+                b.end_segment();
+            }
             '{' | '}' => {
-                b.parsed.opaque = true;
+                b.unclear();
                 b.push(c);
             }
             '<' => {
@@ -221,8 +238,10 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
 }
 
 /// Every command that would run, including those inside substitutions, `sh -c` and `eval`.
-pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) {
+/// False when some of it stays unknown.
+pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) -> bool {
     let parsed = parse(command);
+    let mut clear = !parsed.unclear;
     let mut inner = parsed.nested;
     for segment in &parsed.segments {
         let words = unwrap(&segment.words);
@@ -240,7 +259,106 @@ pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) 
     out.extend(parsed.segments);
     if depth < 4 {
         for command in inner {
-            all_segments(&command, depth + 1, out);
+            clear &= all_segments(&command, depth + 1, out);
+        }
+    } else {
+        clear &= inner.is_empty();
+    }
+    clear
+}
+
+/// Paths a command would create, change or delete, as far as its words show.
+#[derive(Default)]
+pub(super) struct Written {
+    pub paths: Vec<PathBuf>,
+    /// `rm` and the like: everything below the paths goes too.
+    pub whole: bool,
+    /// It changes files that its words do not name.
+    pub unseen: bool,
+}
+
+pub(super) fn written(segment: &Segment) -> Written {
+    let words = unwrap(&segment.words);
+    let program = words.first().map(|w| basename(w)).unwrap_or_default();
+    let args = words.get(1..).unwrap_or_default();
+    let mut out = Written::default();
+    let mut into = None;
+    let mut operands: Vec<&String> = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            operands.extend(words.by_ref());
+        } else if word == "-t" || word == "--target-directory" {
+            into = words.next().map(String::as_str);
+        } else if let Some(dir) = word.strip_prefix("--target-directory=") {
+            into = Some(dir);
+        } else if !word.starts_with('-') {
+            operands.push(word);
         }
     }
+    let flag = |flags: &[&str]| args.iter().any(|a| flags.iter().any(|f| a.starts_with(f)));
+    let mut acts = true;
+    match program {
+        "tee" | "touch" | "truncate" | "rmdir" | "mkdir" | "chmod" | "chown" | "shred" => {
+            out.paths.extend(operands.iter().map(PathBuf::from));
+        }
+        "rm" => {
+            out.whole = true;
+            out.paths.extend(operands.iter().map(PathBuf::from));
+        }
+        "cp" | "mv" | "ln" | "install" | "rsync" => {
+            let target = into.or_else(|| operands.pop().map(String::as_str));
+            if program == "mv" {
+                out.whole = true;
+                out.paths.extend(operands.iter().map(PathBuf::from));
+            }
+            // The target may be a directory that receives each source under its own name.
+            let target = Path::new(target.unwrap_or_default());
+            let named = operands.iter().map(|source| target.join(basename(source)));
+            out.paths.extend(named);
+            out.paths.push(target.to_path_buf());
+        }
+        "sed" if flag(&["-i", "--in-place"]) => {
+            out.paths.extend(operands.iter().map(PathBuf::from));
+        }
+        "dd" => {
+            let files = args.iter().filter_map(|a| a.strip_prefix("of="));
+            out.paths.extend(files.map(PathBuf::from));
+        }
+        "find" if flag(&["-delete", "-exec", "-ok"]) => {
+            out.whole = true;
+            let places = args.iter().take_while(|a| !a.starts_with('-'));
+            out.paths.extend(places.map(PathBuf::from));
+        }
+        _ => acts = false,
+    }
+    let piped = segment.words.iter().any(|w| basename(w) == "xargs");
+    out.unseen = (acts && (segment.glob || piped)) || segment.writes.iter().any(|w| has_glob(w));
+    out.paths.extend(segment.writes.iter().map(PathBuf::from));
+    // Not files: `/dev/null`, `/dev/stdout`.
+    out.paths.retain(|p| !p.starts_with("/dev"));
+    out
+}
+
+fn has_glob(word: &str) -> bool {
+    word.contains(['*', '?', '['])
+}
+
+/// Each command with the directories it may run in: the first one, and wherever an earlier `cd` led.
+pub(super) fn places<'a>(segments: &'a [Segment], base: &Path) -> Vec<(&'a Segment, Vec<PathBuf>)> {
+    let mut places = vec![base.to_path_buf()];
+    let mut out = Vec::new();
+    for segment in segments {
+        out.push((segment, places.clone()));
+        let words = unwrap(&segment.words);
+        if let Some("cd" | "pushd") = words.first().map(String::as_str)
+            && let Some(dir) = words[1..].iter().find(|w| !w.starts_with('-'))
+        {
+            // Where a subshell ends is not tracked, so the directory it left stays possible too.
+            let moved = places.last().map(|last| last.join(dir));
+            places.push(base.join(dir));
+            places.extend(moved);
+        }
+    }
+    out
 }

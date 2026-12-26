@@ -1,5 +1,6 @@
 //! The workspace boundary. Every path a tool touches is resolved here.
 
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, Result};
@@ -73,15 +74,51 @@ impl Workspace {
         if resolved.starts_with(&self.root) { Ok(resolved) } else { Err(outside()) }
     }
 
+    /// Home, or anything above it: copying or indexing that would take in the user's whole life.
+    pub fn is_wide(&self) -> bool {
+        let home = dirs::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+        is_wide(&self.root, home.as_deref())
+    }
+
     /// Path relative to the root, for display.
     pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
         path.strip_prefix(&self.root).unwrap_or(path)
     }
 }
 
+/// An exclusive lock on a file. Excludes other processes and other handles in this one.
+pub(crate) struct FileLock(pub(crate) File);
+
+impl FileLock {
+    /// Waits until the lock is free.
+    pub(crate) fn wait(path: &Path) -> std::io::Result<Self> {
+        let file = File::create(path)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child forked just now shares the lock until it execs.
+        let _ = self.0.unlock();
+    }
+}
+
+fn is_wide(root: &Path, home: Option<&Path>) -> bool {
+    root.parent().is_none() || home.is_some_and(|home| home.starts_with(root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_and_everything_above_it_is_wide() {
+        let wide = |root| is_wide(Path::new(root), Some(Path::new("/home/me")));
+        assert!(["/", "/home", "/home/me"].into_iter().all(wide));
+        assert!(!["/home/me/project", "/home/other", "/srv/x"].into_iter().any(wide));
+    }
 
     #[test]
     fn refuses_escapes_and_allows_new_files() {

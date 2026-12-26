@@ -19,6 +19,8 @@ use extract::{Def, extract};
 use syntax::Lang;
 
 const SCHEMA: u32 = 1;
+/// Code files in one index. Past this, startup, memory and the index file grow without helping a search.
+const MAX_FILES: usize = 20_000;
 pub(crate) const MAX_FILE_BYTES: u64 = 1_000_000;
 /// A name defined in more files than this says nothing about who depends on whom.
 const COMMON_NAME: usize = 5;
@@ -29,6 +31,8 @@ pub struct RefreshStats {
     pub reused: usize,
     pub parsed: usize,
     pub removed: usize,
+    /// The project has more code files than the index holds.
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +81,12 @@ pub(crate) fn walk(root: &Path) -> impl Iterator<Item = ignore::DirEntry> {
 impl Graph {
     /// Load the saved index (discarding a corrupt or old one) and refresh it.
     pub fn open(workspace: &Workspace) -> Result<Self> {
+        if workspace.is_wide() {
+            return Err(Error::tool(format!(
+                "{} is too wide to index. Start Varuna in a project folder.",
+                workspace.root().display()
+            )));
+        }
         // `resolve` refuses a state directory that is a symlink out of the workspace.
         let index = workspace.resolve(Path::new(STATE_DIR).join("graph.json"))?;
         Self::open_at(workspace.root(), index)
@@ -103,6 +113,10 @@ impl Graph {
 
     /// Re-parse only files whose content hash changed. Gitignore-aware.
     pub fn refresh(&mut self) -> Result<RefreshStats> {
+        self.refresh_up_to(MAX_FILES)
+    }
+
+    fn refresh_up_to(&mut self, max_files: usize) -> Result<RefreshStats> {
         let mut old = std::mem::take(&mut self.files);
         let mut stale = Vec::new();
         let mut stats = RefreshStats::default();
@@ -110,6 +124,10 @@ impl Graph {
             let path = found.path();
             if Lang::of(path).is_none() {
                 continue;
+            }
+            if self.files.len() + stale.len() == max_files {
+                stats.partial = true;
+                break;
             }
             let Ok(meta) = found.metadata() else { continue };
             if meta.len() > MAX_FILE_BYTES {
@@ -292,6 +310,14 @@ impl Graph {
     /// Ranked symbols and files for a question, with `path:line` for each, within `max_tokens`.
     /// `scope` limits results to these workspace-relative prefixes; empty means everything.
     pub fn query(&self, question: &str, scope: &[String], max_tokens: usize) -> String {
+        let answer = self.search(question, scope, max_tokens);
+        if !self.stats.partial {
+            return answer;
+        }
+        format!("{answer}\n[The index covers only {} files of this project. Use grep for the rest.]", self.stats.files)
+    }
+
+    fn search(&self, question: &str, scope: &[String], max_tokens: usize) -> String {
         let terms: BTreeSet<String> = question
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .flat_map(words)
@@ -546,6 +572,16 @@ mod tests {
             assert!(graph.query("ledger parse widget", &[], budget).len() <= budget * 4);
             assert!(graph.repo_map(&[], budget).len() <= budget * 4);
         }
+    }
+
+    #[test]
+    fn a_huge_project_gets_a_partial_index_that_says_so() {
+        let (_dir, ws) = fixture();
+        let mut graph = Graph::open(&ws).unwrap();
+        assert!(!graph.query("parse", &[], 500).contains("covers only"));
+        assert_eq!(graph.refresh_up_to(3).unwrap().files, 3);
+        assert!(graph.query("parse", &[], 500).contains("covers only 3 files"));
+        assert!(Graph::open(&Workspace::at("/").unwrap()).is_err());
     }
 
     #[test]

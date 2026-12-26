@@ -194,6 +194,10 @@ struct Context {
 
 impl Context {
     fn load(global: Global) -> Result<Self> {
+        Self::load_with(global, config::load)
+    }
+
+    fn load_with(global: Global, read: impl Fn(&Workspace, &[String], bool) -> Result<config::Loaded>) -> Result<Self> {
         let start = match &global.dir {
             Some(dir) => dir.clone(),
             None => std::env::current_dir()?,
@@ -203,7 +207,7 @@ impl Context {
         if trust::is_outdated(&workspace) {
             eprintln!("This project's hooks, MCP servers or settings changed since you trusted it, so they are off. Look at them, then run `varuna trust`.");
         }
-        let loaded = config::load(&workspace, &global.overrides(), trusted)?;
+        let loaded = read(&workspace, &global.overrides(), trusted)?;
         Ok(Self { global, workspace, trusted, config: loaded.config, provenance: loaded.provenance })
     }
 
@@ -274,7 +278,15 @@ pub async fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
-    let context = Context::load(cli.global)?;
+    let context = match cli.command {
+        // Must work when the config is what is broken.
+        Some(Command::Doctor) => Context::load_with(cli.global, |workspace, overrides, trusted| {
+            let (loaded, error) = config::load_lenient(workspace, overrides, trusted);
+            error.into_iter().for_each(|e| println!("{e}\nVaruna will not run tasks here until this is fixed.\n"));
+            Ok(loaded)
+        })?,
+        _ => Context::load(cli.global)?,
+    };
     let Some(command) = cli.command else { return repl::run(context).await };
     commands::run(command, context).await
 }

@@ -1008,7 +1008,7 @@ for line in sys.stdin:
             command: Some("python3".into()),
             args: vec!["-I".into(), "fake.py".into()],
             env: [("GREETING".to_string(), "${VARUNA_UNSET_X:-hi}".to_string())].into(),
-            url: None,
+            ..Default::default()
         };
         let broken = McpServerConfig {
             command: Some("/no/such/server".into()),

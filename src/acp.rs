@@ -632,7 +632,7 @@ fn mcp_servers(list: &Value) -> std::result::Result<BTreeMap<String, McpServerCo
                 .flatten()
                 .filter_map(|e| Some((strings(&e["name"])?, strings(&e["value"])?)))
                 .collect(),
-            url: None,
+            ..McpServerConfig::default()
         };
         servers.insert(name, config);
     }

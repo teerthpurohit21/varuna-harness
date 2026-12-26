@@ -176,7 +176,10 @@ fn opt_str<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>> {
 fn int_arg(args: &Value, name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     let value = match args.get(name) {
         None | Some(Value::Null) => return Ok(default),
-        Some(v) => v.as_u64(),
+        // Models often quote numbers and booleans.
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|text| text.trim().parse().ok())),
     };
     value.filter(|v| (min..=max).contains(v)).ok_or_else(|| {
         Error::tool(format!(
@@ -190,6 +193,7 @@ fn bool_arg(args: &Value, name: &str) -> Result<bool> {
         None | Some(Value::Null) => Ok(false),
         Some(v) => v
             .as_bool()
+            .or_else(|| v.as_str().and_then(|text| text.trim().parse().ok()))
             .ok_or_else(|| Error::tool(format!("`{name}` must be true or false."))),
     }
 }
@@ -214,6 +218,71 @@ pub(crate) fn cut_middle(text: String, max: usize) -> String {
         tail - head,
         &text[tail..]
     )
+}
+
+const SAVED_FILES: usize = 20;
+const SAVED_BYTES: usize = 4_000_000;
+
+/// Writes one tool's full output, redacted, where the model can `read` and `grep` it.
+fn save_output(text: &str, workspace: &Workspace, secrets: &[String]) -> Result<PathBuf> {
+    use std::io::Write;
+
+    let dir = workspace.state_dir().join("outputs");
+    std::fs::create_dir_all(&dir)?;
+    // Old files are deleted below, so a symlink must not lead somewhere else.
+    if dir.canonicalize()? != dir {
+        return Err(Error::tool("The outputs directory is a symlink."));
+    }
+    std::fs::write(dir.join(".gitignore"), "*\n")?;
+    let text = cut_middle(crate::redaction::redact_text(text, secrets), SAVED_BYTES);
+    // tempfile creates it with mode 0600. The name sorts by time.
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%6f-").to_string();
+    let mut file = tempfile::Builder::new()
+        .prefix(&stamp)
+        .suffix(".txt")
+        .tempfile_in(&dir)?;
+    file.write_all(text.as_bytes())?;
+    let (_, path) = file.keep().map_err(|e| Error::Io(e.error))?;
+    let mut saved: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "txt"))
+        .collect();
+    saved.sort();
+    for old in saved.iter().rev().skip(SAVED_FILES) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
+}
+
+/// Saves the text and says where. Empty when it could not be saved: the cut text must still arrive.
+async fn saved_note(text: String, workspace: &Workspace) -> String {
+    let workspace = workspace.clone();
+    let saving = tokio::task::spawn_blocking(move || {
+        // Tests must not reach the real keyring.
+        let secrets = if cfg!(test) {
+            Vec::new()
+        } else {
+            crate::auth::known_secrets()
+        };
+        let path = save_output(&text, &workspace, &secrets)?;
+        Ok::<_, Error>(workspace.relative(&path).display().to_string())
+    });
+    match saving.await {
+        Ok(Ok(path)) => {
+            format!("\n[cut; the full output is in {path} ; use `grep` or `read` on it]")
+        }
+        _ => String::new(),
+    }
+}
+
+/// `cut_middle`, but nothing is lost: longer text is saved to a file that the result names.
+async fn bounded(text: String, max: usize, workspace: &Workspace) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let note = saved_note(text.clone(), workspace).await;
+    cut_middle(text, max.saturating_sub(note.len())) + &note
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -244,6 +313,91 @@ fn test_ctx(dir: &std::path::Path) -> ToolCtx {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The file a cut output points to.
+    pub(super) fn saved(output: &str, workspace: &Workspace) -> String {
+        let at = output.find(".varuna/outputs/").expect(output);
+        let path = output[at..].split([' ', ';', ']']).next().unwrap();
+        std::fs::read_to_string(workspace.root().join(path)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn long_output_is_saved_redacted_private_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        assert_eq!(bounded("short".into(), 100, &ws).await, "short");
+        assert!(!ws.state_dir().exists());
+
+        let long = format!("HEAD\n{}MIDDLE\n{0}TAIL", "é\n".repeat(2000));
+        let shown = bounded(long.clone(), 1000, &ws).await;
+        assert!(shown.len() <= 1000 && !shown.contains("MIDDLE"));
+        assert!(shown.contains("HEAD") && shown.contains("TAIL"));
+        assert_eq!(saved(&shown, &ws), long);
+
+        let key = format!("sk-{}", "a1".repeat(12));
+        let text = format!("{key} known-secret-value {}", "x".repeat(SAVED_BYTES));
+        let path = save_output(&text, &ws, &["known-secret-value".into()]).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.starts_with("[REDACTED] [REDACTED] x") && kept.len() <= SAVED_BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let mut last = path;
+        for i in 0..SAVED_FILES + 3 {
+            last = save_output(&i.to_string(), &ws, &[]).unwrap();
+        }
+        let dir = last.parent().unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+        let texts = left
+            .iter()
+            .filter(|e| e.path().extension().is_some_and(|e| e == "txt"));
+        assert_eq!(texts.count(), SAVED_FILES);
+        assert!(last.exists(), "the newest ones stay");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_that_cannot_be_saved_is_still_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("mine.txt"), "keep").unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        std::fs::create_dir(ws.state_dir()).unwrap();
+        // Old files are deleted from this directory, so it must be ours.
+        std::os::unix::fs::symlink(outside.path(), ws.state_dir().join("outputs")).unwrap();
+        let shown = bounded("a".repeat(500), 200, &ws).await;
+        assert!(shown.starts_with("aaa") && shown.contains("omitted") && shown.len() <= 200);
+        assert!(!shown.contains("outputs/"));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn arguments_accept_what_models_really_send() {
+        let args = json!({"n": "20", "s": " 7 ", "yes": "true", "no": "false", "null": null,
+                          "big": "99", "word": "x", "neg": "-1"});
+        assert_eq!(int_arg(&args, "n", 1, 1, 50).unwrap(), 20);
+        assert_eq!(int_arg(&args, "s", 1, 1, 50).unwrap(), 7);
+        assert_eq!(int_arg(&args, "null", 5, 1, 50).unwrap(), 5);
+        assert!(bool_arg(&args, "yes").unwrap() && !bool_arg(&args, "no").unwrap());
+        assert!(!bool_arg(&args, "null").unwrap());
+        assert_eq!(opt_str(&args, "null").unwrap(), None);
+        for bad in ["big", "word", "neg", "yes"] {
+            assert!(int_arg(&args, bad, 1, 1, 50).is_err(), "{bad}");
+        }
+        assert!(bool_arg(&args, "word").is_err() && bool_arg(&args, "n").is_err());
+        assert!(str_arg(&args, "null").is_err());
+    }
+
     #[test]
     fn registry_holds_the_nine_tools_with_object_schemas() {
         let all = super::builtin();

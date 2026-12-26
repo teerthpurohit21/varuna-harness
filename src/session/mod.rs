@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::protocol::{Outcome, ToolCall, ToolResult, Usage};
 use crate::redaction::{redact_text, redact_value};
+use crate::workspace::FileLock;
 use crate::{Error, Result};
 
 pub mod projection;
@@ -39,6 +40,8 @@ pub struct SessionSummary {
     pub title: String,
     pub events: u64,
     pub cost_usd: String,
+    /// The history is damaged: only `id` and the file's own times are known. Listed last.
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,21 +108,25 @@ impl SessionStore {
     pub fn resume(&self, id: &str) -> Result<Session> {
         let path = self.existing(id)?;
         let lock = self.lock(id)?;
-        let raw = fs::read(&path)?;
+        let mut raw = fs::read(&path)?;
+        // A crash can cut just the newline off a complete event.
+        let last = raw.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+        let unterminated = serde_json::from_slice::<Event>(last).is_ok();
+        if unterminated {
+            raw.push(b'\n');
+        }
         let valid = raw.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
         let (history, tail) = raw.split_at(valid);
-        if !tail.is_empty() {
-            if history.is_empty() {
-                return Err(corrupt(id, "no complete event before the damaged tail"));
-            }
-            if serde_json::from_slice::<Event>(tail).is_ok() {
-                return Err(corrupt(id, "the last event is complete but has no newline"));
-            }
+        if !tail.is_empty() && history.is_empty() {
+            return Err(corrupt(id, "no complete event before the damaged tail"));
         }
         // Validate everything we keep before touching the file.
-        let events = replay(history, id)?;
+        let events = replay(history, &path, id)?;
         let file = OpenOptions::new().append(true).open(&path)?;
         let mut session = self.session(id.to_owned(), path, file, lock, events);
+        if unterminated {
+            session.file.write_all(b"\n")?;
+        }
         if !tail.is_empty() {
             let recovery = self.root.join("recovery");
             create_private_dir(&recovery)?;
@@ -145,10 +152,11 @@ impl SessionStore {
 
     /// Strict replay without the lock.
     pub fn read(&self, id: &str) -> Result<Vec<Event>> {
-        replay(&fs::read(self.existing(id)?)?, id)
+        let path = self.existing(id)?;
+        replay(&fs::read(&path)?, &path, id)
     }
 
-    /// Newest first.
+    /// Newest first; damaged ones last, so the first entry can be resumed.
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
         let entries = match fs::read_dir(self.root.join("sessions")) {
             Ok(entries) => entries,
@@ -175,11 +183,23 @@ impl SessionStore {
                     cache.put(&summary, stamp);
                 }
                 out.push(summary);
+            } else {
+                let changed = meta.modified().map(Into::into).unwrap_or_default();
+                out.push(SessionSummary {
+                    id: id.to_owned(),
+                    started_at: changed,
+                    updated_at: changed,
+                    title: "(unreadable)".into(),
+                    events: 0,
+                    cost_usd: "0".into(),
+                    unreadable: true,
+                });
             }
         }
         out.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            a.unreadable
+                .cmp(&b.unreadable)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(out)
@@ -190,7 +210,7 @@ impl SessionStore {
         id: String,
         path: PathBuf,
         file: File,
-        lock: File,
+        lock: FileLock,
         events: Vec<Event>,
     ) -> Session {
         Session {
@@ -226,13 +246,13 @@ impl SessionStore {
         }
     }
 
-    fn lock(&self, id: &str) -> Result<File> {
+    fn lock(&self, id: &str) -> Result<FileLock> {
         let file = private()
             .append(true)
             .create(true)
             .open(self.root.join("sessions").join(format!("{id}.lock")))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(FileLock(file)),
             Err(TryLockError::WouldBlock) => Err(Error::SessionBusy(id.to_owned())),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
@@ -262,7 +282,7 @@ pub struct Session {
     path: PathBuf,
     store: SessionStore,
     file: File,
-    _lock: File,
+    _lock: FileLock,
     events: Vec<Event>,
     /// A failed write could not be rolled back; appending more would corrupt the history.
     broken: bool,
@@ -444,7 +464,7 @@ fn corrupt(id: &str, what: &str) -> Error {
 }
 
 /// Strict: every line is a schema-1 event of this session, in gap-free order.
-fn replay(raw: &[u8], id: &str) -> Result<Vec<Event>> {
+fn replay(raw: &[u8], path: &Path, id: &str) -> Result<Vec<Event>> {
     let body = raw.strip_suffix(b"\n").unwrap_or(raw);
     if body.is_empty() {
         return Err(corrupt(id, "the history is empty"));
@@ -453,7 +473,16 @@ fn replay(raw: &[u8], id: &str) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     for (index, line) in body.split(|b| *b == b'\n').enumerate() {
         let number = index as u64 + 1;
-        let bad = |what: &str| corrupt(id, &format!("line {number} {what}"));
+        let bad = |what: &str| {
+            let fix = match number {
+                1 => "Nothing before it can be saved, so start a new session".to_owned(),
+                _ => format!(
+                    "To keep everything before it, copy {} somewhere safe, then delete line {number} and all lines after it",
+                    path.display()
+                ),
+            };
+            corrupt(id, &format!("line {number} {what}. {fix}"))
+        };
         // The parser's message can quote file content, so it is not passed on.
         let event: Event = serde_json::from_slice(line).map_err(|_| bad("is not a valid event"))?;
         if event.schema_version != SCHEMA_VERSION || event.session_id != id {
@@ -481,7 +510,7 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
     let raw = fs::read(path).ok()?;
     // A writer may be mid-line; only complete lines count here.
     let complete = raw.iter().rposition(|b| *b == b'\n')? + 1;
-    let events = replay(&raw[..complete], id).ok()?;
+    let events = replay(&raw[..complete], path, id).ok()?;
     let title = events
         .iter()
         .find_map(|e| {
@@ -507,6 +536,7 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
             .collect(),
         events: events.len() as u64,
         cost_usd: total(&events),
+        unreadable: false,
     })
 }
 

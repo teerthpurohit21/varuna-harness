@@ -17,7 +17,7 @@ use crate::protocol::{LiveEvent, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
-const KEEP: usize = MAX_OUTPUT_BYTES / 2 - 500;
+const KEEP: usize = super::SAVED_BYTES / 2 - 500;
 /// How long to wait for the pipes to close once the group is dead.
 const DRAIN: Duration = Duration::from_millis(500);
 
@@ -45,11 +45,7 @@ impl Capture {
             self.head.extend_from_slice(note.as_bytes());
         }
         self.head.extend(self.tail);
-        // Invalid bytes expand under lossy decoding, so bound again.
-        super::cut_middle(
-            String::from_utf8_lossy(&self.head).into_owned(),
-            MAX_OUTPUT_BYTES - 200,
-        )
+        String::from_utf8_lossy(&self.head).into_owned()
     }
 }
 
@@ -172,7 +168,8 @@ impl Tool for Bash {
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
         let exit_code = status.code();
-        let mut content = capture.text();
+        let mut content =
+            super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
@@ -247,8 +244,12 @@ mod tests {
         .await;
         assert!(big.content.len() <= MAX_OUTPUT_BYTES);
         assert!(big.content.contains("FIRST") && big.content.contains("LAST"));
-        let env = run(&ctx, "env").await;
-        assert!(env.content.contains("GIT_PAGER=cat") && env.content.contains("GIT_EDITOR="));
+        let middle = run(&ctx, "seq 100000; echo -n DONE").await;
+        assert!(middle.content.ends_with("[exit code 0]") && !middle.content.contains("\n50000\n"));
+        let saved = crate::tools::tests::saved(&middle.content, &ctx.workspace);
+        assert!(saved.contains("\n50000\n") && saved.ends_with("DONE"));
+        let env = run(&ctx, "env; echo $PAGER-$GIT_TERMINAL_PROMPT").await;
+        assert!(env.content.contains("cat-0") && env.content.contains("GIT_EDITOR=") && env.content.contains("TERM=dumb"));
         for (_, key) in crate::auth::ENV_KEYS {
             assert!(!env.content.contains(&format!("{key}=")));
         }

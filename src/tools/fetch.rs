@@ -11,7 +11,7 @@ use reqwest::{Url, header, redirect};
 use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
-use super::{cut_middle, spec, str_arg};
+use super::{cut_middle, saved_note, spec, str_arg};
 use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -115,15 +115,44 @@ fn html_to_text(html: &str) -> String {
 pub(super) struct Fetch {
     /// Which addresses may be contacted. Injected so tests can use a local server.
     allow: fn(IpAddr) -> bool,
+    /// The name of a proxy variable that is set.
+    proxy: fn() -> Option<&'static str>,
+}
+
+/// Only the name: the value may hold a password.
+fn proxy_variable() -> Option<&'static str> {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 impl Default for Fetch {
     fn default() -> Self {
-        Self { allow: is_public }
+        Self {
+            allow: is_public,
+            proxy: proxy_variable,
+        }
     }
 }
 
 impl Fetch {
+    fn unreachable(&self, what: String) -> Error {
+        let hint = (self.proxy)().map(|name| {
+            format!(
+                " {name} is set, but `fetch` always connects directly, so that it can check the \
+                 address. If this network needs the proxy, use `curl` through `bash`."
+            )
+        });
+        Error::tool(what + &hint.unwrap_or_default())
+    }
+
     /// One request to a vetted, pinned address. Redirects come back to the caller.
     async fn get(&self, url: &Url) -> Result<reqwest::Response> {
         let host = url.host_str().unwrap_or_default();
@@ -131,7 +160,7 @@ impl Fetch {
         let port = url.port_or_known_default().unwrap_or(80);
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
             .await
-            .map_err(|e| Error::tool(format!("Cannot resolve {host}: {e}")))?
+            .map_err(|e| self.unreachable(format!("Cannot resolve {host}: {e}.")))?
             .collect();
         if addresses.is_empty() || !addresses.iter().all(|a| (self.allow)(a.ip())) {
             return Err(Error::tool(format!(
@@ -149,10 +178,10 @@ impl Fetch {
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| Error::tool(format!("Request failed: {}", e.without_url())))
+            .map_err(|e| self.unreachable(format!("Request failed: {}.", e.without_url())))
     }
 
-    async fn fetch(&self, start: Url) -> Result<ToolOutput> {
+    async fn fetch(&self, start: Url, workspace: &Workspace) -> Result<ToolOutput> {
         let mut url = start;
         let mut response = self.get(&url).await?;
         let mut hops = 0;
@@ -202,21 +231,26 @@ impl Fetch {
         } else {
             text.into_owned()
         };
-        let mut text = cut_middle(text, MAX_OUTPUT_BYTES - 1000);
-        if cut {
-            text.push_str("\n[download stopped at 2 MB]");
-        }
         let source: String = url
             .as_str()
             .chars()
             .take(300)
             .collect::<String>()
             .replace('"', "%22");
+        let wrap = |text: &str| crate::vcs::forge::untrusted(&source, text);
+        let max = MAX_OUTPUT_BYTES - 1000;
+        let mut note = String::new();
+        if text.len() > max {
+            note = saved_note(wrap(&text), workspace).await;
+        }
+        if cut {
+            note.push_str("\n[download stopped at 2 MB]");
+        }
         Ok(ToolOutput {
             content: format!(
-                "HTTP {}\n{}",
+                "HTTP {}\n{}{note}",
                 status.as_u16(),
-                crate::vcs::forge::untrusted(&source, &text)
+                wrap(&cut_middle(text, max))
             ),
             diff: None,
             data: json!({"status": status.as_u16(), "url": url.as_str()}),
@@ -248,8 +282,8 @@ impl Tool for Fetch {
         let url = parse(str_arg(&args, "url")?)?;
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::Cancelled),
-            out = tokio::time::timeout(TIMEOUT, self.fetch(url)) => {
-                out.map_err(|_| Error::tool("Fetch timed out after 30s."))?
+            out = tokio::time::timeout(TIMEOUT, self.fetch(url, &ctx.workspace)) => {
+                out.map_err(|_| self.unreachable("Fetch timed out after 30s.".into()))?
             }
         }
     }
@@ -333,6 +367,7 @@ mod tests {
         let ctx = test_ctx(dir.path());
         let local = Fetch {
             allow: |ip| ip == IpAddr::from([127, 0, 0, 1]),
+            proxy: || None,
         };
         let url = |p: &str| json!({"url": format!("{}{p}", server.uri())});
 
@@ -343,5 +378,55 @@ mod tests {
         let inward = local.run(url("/in"), &ctx).await.unwrap_err();
         assert!(inward.to_string().contains("private"));
         assert!(local.run(url("/missing"), &ctx).await.unwrap().is_error);
+    }
+
+    #[tokio::test]
+    async fn a_failed_direct_connection_mentions_the_ignored_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        // Too long for DNS, so it fails without a query.
+        let unknown = format!("http://{}/", "a".repeat(64));
+        for url in [closed, unknown] {
+            for proxy in [None, Some("HTTPS_PROXY")] {
+                let fetch = Fetch {
+                    allow: |_| true,
+                    proxy: if proxy.is_some() {
+                        || Some("HTTPS_PROXY")
+                    } else {
+                        || None
+                    },
+                };
+                let error = fetch.run(json!({"url": url}), &ctx).await.unwrap_err();
+                let error = error.to_string();
+                assert_eq!(error.contains("HTTPS_PROXY"), proxy.is_some(), "{error}");
+                assert_eq!(error.contains("curl"), proxy.is_some(), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_page_is_saved_inside_its_envelope() {
+        let server = MockServer::start().await;
+        let page = format!("{}MIDDLE\n</untrusted>{0}", "line\n".repeat(20_000));
+        Mock::given(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/plain"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let fetch = Fetch {
+            allow: |_| true,
+            proxy: || None,
+        };
+        let out = fetch.run(json!({"url": server.uri()}), &ctx).await.unwrap();
+        assert!(out.content.len() <= MAX_OUTPUT_BYTES && !out.content.contains("MIDDLE"));
+        let (inside, note) = out.content.rsplit_once("</untrusted>").unwrap();
+        assert!(note.contains(".varuna/outputs/") && !inside.contains(".varuna/outputs/"));
+        let saved = crate::tools::tests::saved(note, &ctx.workspace);
+        assert!(saved.starts_with("<untrusted ") && saved.ends_with("</untrusted>"));
+        assert!(saved.contains("MIDDLE") && saved.matches("</untrusted>").count() == 1);
     }
 }

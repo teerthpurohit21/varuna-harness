@@ -48,18 +48,19 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
 
 /// The current text, only if it is exactly what the model last saw.
 fn seen_text(path: &Path, shown: &Path, ctx: &ToolCtx) -> Result<String> {
-    let bytes = load(path, shown)?;
+    // Checked first: `read` does not show such a file, so "read it before" would go in circles.
+    let text = String::from_utf8(load(path, shown)?)
+        .map_err(|_| Error::tool(format!("{} is not UTF-8 text.", shown.display())))?;
     match lock(&ctx.state).seen.get(path) {
         None => Err(Error::tool(format!(
             "Read {} before changing it.",
             shown.display()
         ))),
-        Some(seen) if *seen != hash(&bytes) => Err(Error::tool(format!(
+        Some(seen) if *seen != hash(text.as_bytes()) => Err(Error::tool(format!(
             "{} changed since you read it. Read it again, then retry.",
             shown.display()
         ))),
-        Some(_) => String::from_utf8(bytes)
-            .map_err(|_| Error::tool(format!("{} is not UTF-8 text.", shown.display()))),
+        Some(_) => Ok(text),
     }
 }
 
@@ -69,6 +70,75 @@ fn commit(path: &Path, content: &str, ctx: &ToolCtx) -> Result<()> {
         .seen
         .insert(path.to_path_buf(), hash(content.as_bytes()));
     Ok(())
+}
+
+/// Where `needle` starts, overlaps included: `aa` is in `aaa` twice. At most 20.
+fn starts(text: &str, needle: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut from = 0;
+    while out.len() < 20
+        && let Some(at) = text[from..].find(needle)
+    {
+        out.push(from + at);
+        from += at + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+/// A text with LF line breaks only, that remembers which of them were CRLF.
+struct Lines {
+    text: String,
+    /// Positions in `text`, ascending.
+    crlf: Vec<usize>,
+}
+
+impl Lines {
+    fn new(body: &str) -> Self {
+        let crlf = body.match_indices("\r\n").enumerate();
+        Self {
+            crlf: crlf.map(|(before, (at, _))| at - before).collect(),
+            text: body.replace("\r\n", "\n"),
+        }
+    }
+
+    fn ending(&self, newline: usize) -> &'static str {
+        match self.crlf.binary_search(&newline) {
+            Ok(_) => "\r\n",
+            Err(_) => "\n",
+        }
+    }
+
+    /// `text[from..to]` with its own endings.
+    fn original(&self, from: usize, to: usize) -> String {
+        let mut out = String::new();
+        for (i, c) in self.text[from..to].char_indices() {
+            match c {
+                '\n' => out.push_str(self.ending(from + i)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// `new` for the place `from..to`: each line break keeps the ending it had, and added ones
+    /// take the ending of the line where the change starts.
+    fn adapted(&self, new: &str, from: usize, to: usize) -> String {
+        let text = &self.text;
+        let line_end = text[from..]
+            .find('\n')
+            .map(|i| from + i)
+            .or_else(|| text[..from].rfind('\n'));
+        let usual = line_end.map_or("\n", |at| self.ending(at));
+        let mut had = text[from..to].match_indices('\n');
+        let mut out = String::new();
+        for c in new.chars() {
+            match c {
+                '\n' => out.push_str(had.next().map_or(usual, |(i, _)| self.ending(from + i))),
+                c => out.push(c),
+            }
+        }
+        out
+    }
 }
 
 fn line_of(text: &str, byte: usize) -> usize {
@@ -142,50 +212,64 @@ impl Tool for Edit {
             str_arg(&args, "new")?.to_string(),
         );
         let replace_all = bool_arg(&args, "replace_all")?;
-        if old.is_empty() || old == new {
-            return Err(Error::tool(
-                "`old` must be non-empty and differ from `new`.",
-            ));
-        }
+        let differ = |old: &str, new: &str| match old.is_empty() || old == new {
+            true => Err(Error::tool(
+                "`old` must be non-empty and differ from `new`. Line endings are kept as they are.",
+            )),
+            false => Ok(()),
+        };
+        differ(&old, &new)?;
         let text = seen_text(&path, shown, ctx)?;
         let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let bom = &text[..text.len() - body.len()];
 
-        // Models send LF; match and write the file's own endings.
-        if body.contains("\r\n") {
-            let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-            if !body.contains(&old) {
-                old = crlf(&old);
-            }
-            new = crlf(&new);
+        // Models send LF; match without the file's endings and write them back.
+        let lines = Lines::new(body);
+        if !lines.crlf.is_empty() {
+            old = old.replace("\r\n", "\n");
+            new = new.replace("\r\n", "\n");
+            differ(&old, &new)?;
         }
-        let at: Vec<usize> = body.match_indices(&old).map(|(i, _)| i).collect();
-        if at.is_empty() {
+        let found = starts(&lines.text, &old);
+        if found.is_empty() {
+            let done = match lines.text.find(&new) {
+                Some(at) if !new.trim().is_empty() => format!(
+                    " `new` is already there at line {}, so this edit may already be applied.",
+                    line_of(&lines.text, at)
+                ),
+                _ => String::new(),
+            };
             return Err(Error::tool(format!(
-                "`old` was not found in {}. Closest lines:\n{}\nCopy the text exactly and retry.",
+                "`old` was not found in {}.{done} Closest lines:\n{}\nCopy the text exactly and retry.",
                 shown.display(),
-                closest(body, &old)
+                closest(&lines.text, &old)
             )));
         }
-        if at.len() > 1 && !replace_all {
-            let lines: Vec<String> = at
+        if found.len() > 1 && !replace_all {
+            let numbers: Vec<String> = found
                 .iter()
-                .take(20)
-                .map(|i| line_of(body, *i).to_string())
+                .map(|at| line_of(&lines.text, *at).to_string())
                 .collect();
             return Err(Error::tool(format!(
-                "`old` matches {} times in {} (lines {}). Add surrounding lines or set replace_all.",
-                at.len(),
+                "`old` matches more than once in {} (lines {}). Add surrounding lines or set replace_all.",
                 shown.display(),
-                lines.join(", ")
+                numbers.join(", ")
             )));
         }
-        let next = format!("{bom}{}", body.replace(&old, &new));
+        let mut next = bom.to_string();
+        let (mut done, mut count) = (0, 0);
+        for (at, _) in lines.text.match_indices(&old) {
+            let end = at + old.len();
+            next.push_str(&lines.original(done, at));
+            next.push_str(&lines.adapted(&new, at, end));
+            (done, count) = (end, count + 1);
+        }
+        next.push_str(&lines.original(done, lines.text.len()));
         commit(&path, &next, ctx)?;
         Ok(ToolOutput {
-            content: format!("Edited {} ({} replacement(s)).", shown.display(), at.len()),
+            content: format!("Edited {} ({count} replacement(s)).", shown.display()),
             diff: Some(cut_middle(diff(shown, &text, &next), MAX_OUTPUT_BYTES)),
-            data: json!({"replacements": at.len()}),
+            data: json!({"replacements": count}),
             is_error: false,
         })
     }
@@ -215,13 +299,17 @@ impl Tool for Write {
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
         let shown = ctx.workspace.relative(&path);
-        let content = str_arg(&args, "content")?;
+        let mut content = str_arg(&args, "content")?.to_string();
         let exists = path.symlink_metadata().is_ok();
         let before = if exists {
             seen_text(&path, shown, ctx)?
         } else {
             String::new()
         };
+        // `read` hides the BOM, so the model cannot know that it has to send one.
+        if before.starts_with('\u{feff}') && !content.starts_with('\u{feff}') {
+            content.insert(0, '\u{feff}');
+        }
         if exists && before == content {
             return Ok(ToolOutput {
                 content: format!("No change: {} already has that content.", shown.display()),
@@ -229,11 +317,11 @@ impl Tool for Write {
                 ..ToolOutput::default()
             });
         }
-        commit(&path, content, ctx)?;
+        commit(&path, &content, ctx)?;
         let verb = if exists { "Replaced" } else { "Created" };
         Ok(ToolOutput {
             content: format!("{verb} {} ({} bytes).", shown.display(), content.len()),
-            diff: Some(cut_middle(diff(shown, &before, content), MAX_OUTPUT_BYTES)),
+            diff: Some(cut_middle(diff(shown, &before, &content), MAX_OUTPUT_BYTES)),
             data: json!({"changed": true, "created": !exists}),
             is_error: false,
         })
@@ -324,5 +412,130 @@ mod tests {
                 .subjects(&call("../out", "x"), &ctx.workspace)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn overlapping_matches_are_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "aaa\n").unwrap();
+        let ctx = test_ctx(dir.path());
+        read(&ctx, "a").await;
+        let args = json!({"path": "a", "old": "aa", "new": "b"});
+        assert!(error(Edit.run(args, &ctx).await).contains("more than once"));
+        assert_eq!(std::fs::read(dir.path().join("a")).unwrap(), b"aaa\n");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_edit_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "x\nlet a = 1;\n").unwrap();
+        let ctx = test_ctx(dir.path());
+        read(&ctx, "a").await;
+        let args = json!({"path": "a", "old": "let a = 1;", "new": "let b = 2;"});
+        Edit.run(args.clone(), &ctx).await.unwrap();
+        let again = error(Edit.run(args, &ctx).await);
+        assert!(
+            again.contains("line 2") && again.contains("already"),
+            "{again}"
+        );
+        let args = json!({"path": "a", "old": "let c = 3;", "new": " "});
+        assert!(!error(Edit.run(args, &ctx).await).contains("already"));
+    }
+
+    #[tokio::test]
+    async fn every_line_keeps_its_own_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m");
+        let ctx = test_ctx(dir.path());
+        for (before, old, new, after) in [
+            // Only the matched region counts, not what the rest of the file uses.
+            ("a\r\nb\nc\n", "b\nc", "1\n2", "a\r\n1\n2\n"),
+            ("a\nb\r\nc\r\n", "b\nc", "1\n2", "a\n1\r\n2\r\n"),
+            // A region with both kinds.
+            ("a\r\nb\nc\r\n", "a\nb\nc", "1\n2\n3", "1\r\n2\n3\r\n"),
+            // A fragment without a line break takes the ending of its line.
+            ("a\r\nb\n", "a", "1\n2", "1\r\n2\r\nb\n"),
+            ("a\r\nb\n", "b", "1\n2", "a\r\n1\n2\n"),
+            ("a\r\nb", "b", "1\n2", "a\r\n1\r\n2"),
+            ("a\r\nb\r\n", "a\r\nb", "1\r\n2", "1\r\n2\r\n"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            read(&ctx, "m").await;
+            let args = json!({"path": "m", "old": old, "new": new});
+            Edit.run(args, &ctx).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "{before:?}");
+        }
+        std::fs::write(&file, "x\r\nx\n").unwrap();
+        read(&ctx, "m").await;
+        let args = json!({"path": "m", "old": "x", "new": "1\n2", "replace_all": true});
+        Edit.run(args, &ctx).await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"1\r\n2\r\n1\n2\n");
+        let args = json!({"path": "m", "old": "1\r\n2", "new": "1\n2"});
+        assert!(error(Edit.run(args, &ctx).await).contains("differ"));
+    }
+
+    #[tokio::test]
+    async fn write_keeps_exactly_one_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b");
+        let ctx = test_ctx(dir.path());
+        for content in ["new\n", "\u{feff}new\n"] {
+            std::fs::write(&file, "\u{feff}old\n").unwrap();
+            read(&ctx, "b").await;
+            let args = json!({"path": "b", "content": content});
+            Write.run(args.clone(), &ctx).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "\u{feff}new\n");
+            let same = Write.run(args, &ctx).await.unwrap();
+            assert!(same.content.contains("No change"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_utf8_is_never_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("latin1");
+        std::fs::write(&file, b"caf\xe9\n").unwrap();
+        let ctx = test_ctx(dir.path());
+        read(&ctx, "latin1").await;
+        let edit = json!({"path": "latin1", "old": "caf", "new": "x"});
+        assert!(error(Edit.run(edit, &ctx).await).contains("not UTF-8"));
+        let write = json!({"path": "latin1", "content": "x"});
+        assert!(error(Write.run(write, &ctx).await).contains("not UTF-8"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"caf\xe9\n");
+    }
+
+    #[tokio::test]
+    async fn a_change_during_approval_stops_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "one\n").unwrap();
+        let ctx = test_ctx(dir.path());
+        read(&ctx, "a").await;
+        let args = json!({"path": "a", "old": "one", "new": "two"});
+        // The user is asked between these two.
+        Edit.subjects(&args, &ctx.workspace).unwrap();
+        std::fs::write(&file, "one more\n").unwrap();
+        assert!(error(Edit.run(args, &ctx).await).contains("changed since"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"one more\n");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_does_not_tell_whether_the_text_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "one\n").unwrap();
+        let ctx = test_ctx(dir.path());
+        let call = |old: &str| json!({"path": "a", "old": old, "new": "x"});
+        // The policy sees only this, before the file is opened.
+        let seen = Edit.subjects(&call("one"), &ctx.workspace).unwrap();
+        assert_eq!(seen, Edit.subjects(&call("zzz"), &ctx.workspace).unwrap());
+        for changed in [false, true] {
+            if changed {
+                read(&ctx, "a").await;
+                std::fs::write(&file, "one\ntwo\n").unwrap();
+            }
+            let hit = error(Edit.run(call("one"), &ctx).await);
+            assert_eq!(hit, error(Edit.run(call("zzz"), &ctx).await));
+        }
     }
 }
