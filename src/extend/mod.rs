@@ -71,7 +71,7 @@ pub(crate) fn floor(text: &str, at: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// A regular file's text, if it is at most 1 MiB.
+/// A regular file's text without its byte order mark, if it is at most 1 MiB.
 pub(crate) fn read_small(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
@@ -79,6 +79,9 @@ pub(crate) fn read_small(path: &Path) -> Option<String> {
     }
     let mut text = String::new();
     file.take(1024 * 1024 + 1).read_to_string(&mut text).ok()?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     (text.len() <= 1024 * 1024).then_some(text)
 }
 

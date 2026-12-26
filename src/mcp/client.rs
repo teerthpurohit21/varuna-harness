@@ -10,6 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::redirect::{Action, Attempt, Policy};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
@@ -36,28 +38,90 @@ pub fn servers(
     config: &Config,
     trusted: bool,
 ) -> BTreeMap<String, McpServerConfig> {
-    let mut servers = BTreeMap::new();
-    if trusted
-        && let Some(text) = read_small(&workspace.root().join(".mcp.json"))
-        && let Ok(file) = serde_json::from_str::<Value>(&text)
-    {
-        for (name, entry) in file["mcpServers"].as_object().into_iter().flatten() {
-            // Unknown keys (`type`, `headers`) are dropped; the deprecated SSE transport is skipped.
-            if entry["type"] == "sse" {
-                continue;
-            }
-            let mut known = entry.clone();
-            if let Some(map) = known.as_object_mut() {
-                map.retain(|k, _| ["command", "args", "env", "url"].contains(&k.as_str()));
-            }
-            if let Ok(server) = serde_json::from_value(known) {
-                servers.insert(name.clone(), server);
-            }
-        }
-    }
+    let (mut servers, _) = import(workspace, trusted);
     // Varuna's own config wins over the imported file.
     servers.extend(config.mcp.clone());
     servers
+}
+
+/// What in `.mcp.json` could not be used, for the user. Names only: values may be secret.
+pub fn warnings(workspace: &Workspace, trusted: bool) -> Vec<String> {
+    import(workspace, trusted).1
+}
+
+fn import(
+    workspace: &Workspace,
+    trusted: bool,
+) -> (BTreeMap<String, McpServerConfig>, Vec<String>) {
+    let (mut servers, mut warnings) = (BTreeMap::new(), Vec::new());
+    let path = workspace.root().join(".mcp.json");
+    if !trusted || !path.exists() {
+        return (servers, warnings);
+    }
+    let Some(text) = read_small(&path) else {
+        warnings.push(
+            ".mcp.json is not a UTF-8 file of at most 1 MiB; its servers are not loaded.".into(),
+        );
+        return (servers, warnings);
+    };
+    let file: Value = match serde_json::from_str(&text) {
+        Ok(file) => file,
+        Err(e) => {
+            warnings.push(format!(
+                ".mcp.json is not valid JSON (line {}, column {}); its servers are not loaded.",
+                e.line(),
+                e.column()
+            ));
+            return (servers, warnings);
+        }
+    };
+    for (name, entry) in file["mcpServers"].as_object().into_iter().flatten() {
+        if entry["type"] == "sse" {
+            warnings.push(format!(
+                ".mcp.json: server `{name}` uses the old SSE transport, which is not supported."
+            ));
+            continue;
+        }
+        let known =
+            |key: &str| ["command", "args", "env", "url", "headers", "timeout_secs"].contains(&key);
+        let mut entry = entry.clone();
+        if let Some(map) = entry.as_object_mut() {
+            map.retain(|key, value| known(key) && !(key == "timeout_secs" && *value == 0));
+        }
+        match serde_json::from_value(entry) {
+            Ok(server) => drop(servers.insert(name.clone(), server)),
+            Err(_) => warnings.push(format!(
+                ".mcp.json: server `{name}` has a field of the wrong type; it is not loaded."
+            )),
+        }
+    }
+    (servers, warnings)
+}
+
+/// Everything of one server's own headers, marked so that nothing prints the values.
+fn own_headers(
+    config: &McpServerConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in &config.headers {
+        let bad = || format!("skipped: header `{name}` has a name or value that HTTP forbids");
+        let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad())?;
+        let mut value = HeaderValue::from_str(&expand(value, lookup)?).map_err(|_| bad())?;
+        value.set_sensitive(true);
+        headers.insert(key, value);
+    }
+    Ok(headers)
+}
+
+/// reqwest drops only the standard credential headers when another host takes over, not `X-Api-Key`.
+fn same_origin(attempt: Attempt) -> Action {
+    let start = attempt.previous().first().map(reqwest::Url::origin);
+    if start == Some(attempt.url().origin()) && attempt.previous().len() <= 10 {
+        attempt.follow()
+    } else {
+        attempt.stop()
+    }
 }
 
 /// Two tools keep the prompt small whatever is connected: `mcp_search` (find tools by words)
@@ -130,7 +194,9 @@ impl Hub {
                 "skipped: server names may use letters, digits, '-', '.' and single '_'".into(),
             );
         }
-        let conn = Arc::new(Conn::open(&server.config, cwd, self.timeout).await?);
+        let timeout = server.config.timeout_secs.map(Duration::from_secs);
+        let timeout = timeout.unwrap_or(self.timeout);
+        let conn = Arc::new(Conn::open(&server.config, cwd, timeout).await?);
         *slot = Some(conn.clone());
         Ok(conn)
     }
@@ -187,10 +253,18 @@ impl Failure {
         match self {
             Self::Rpc { code, message, .. } => format!("error {code}: {}", clip(message, 2000)),
             Self::Http(401 | 403) => {
-                "HTTP authorization failed; this server needs credentials".into()
+                "HTTP authorization failed; set this server's `headers` in the config or .mcp.json"
+                    .into()
+            }
+            Self::Http(300..=399) => {
+                "the server redirects to another address, and `headers` are not sent there; \
+                 put the final address in `url`"
+                    .into()
             }
             Self::Http(status) => format!("HTTP status {status}"),
-            Self::Timeout => "no answer before the request timeout".into(),
+            Self::Timeout => {
+                "no answer before the request timeout; raise this server's `timeout_secs`".into()
+            }
             Self::Broken(why) => why.clone(),
         }
     }
@@ -363,8 +437,13 @@ impl Conn {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("`url` must start with http:// or https://".into());
                 }
-                let client = reqwest::Client::builder()
-                    .connect_timeout(PROBE_TIMEOUT)
+                let mut client = reqwest::Client::builder().connect_timeout(PROBE_TIMEOUT);
+                if !config.headers.is_empty() {
+                    client = client
+                        .default_headers(own_headers(config, &env)?)
+                        .redirect(Policy::custom(same_origin));
+                }
+                let client = client
                     .build()
                     .map_err(|e| format!("HTTP client failed: {e}"))?;
                 Transport::Http {
@@ -422,8 +501,9 @@ impl Conn {
                     });
                 }
             }
-            Err(Failure::Rpc { .. } | Failure::Timeout | Failure::Http(400 | 404 | 405)) => {}
-            Err(failure) => return Err(failure),
+            // Older servers refuse the unknown request with any status; 401 asks for a login first.
+            Err(failure @ (Failure::Http(401) | Failure::Broken(_))) => return Err(failure),
+            Err(Failure::Rpc { .. } | Failure::Timeout | Failure::Http(_)) => {}
         }
         self.handshake = Some(HANDSHAKE_PROTOCOL.to_string());
         let params = json!({
@@ -694,8 +774,11 @@ impl Conn {
                 )
             })
             .collect();
-        if parts.is_empty() && !result["structuredContent"].is_null() {
-            parts.push(result["structuredContent"].to_string());
+        // Servers should repeat it as text for older clients; many send only a summary there.
+        let data = &result["structuredContent"];
+        let same = |part: &String| serde_json::from_str::<Value>(part).is_ok_and(|v| v == *data);
+        if !data.is_null() && !parts.iter().any(same) {
+            parts.push(data.to_string());
         }
         Ok(ToolOutput {
             content: parts.join("\n"),
@@ -1240,6 +1323,212 @@ for line in sys.stdin:
         assert_eq!(
             header_params(&json!({"properties": {"a": {"type": "number", "x-mcp-header": "A"}}})),
             None
+        );
+    }
+
+    use wiremock::matchers::{body_partial_json, header};
+    use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
+
+    fn method(name: &str) -> MockBuilder {
+        Mock::given(body_partial_json(json!({"method": name})))
+    }
+
+    fn answers(result: Value) -> impl Fn(&Request) -> ResponseTemplate {
+        move |request| {
+            let id = serde_json::from_slice::<Value>(&request.body).unwrap()["id"].clone();
+            let body = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            ResponseTemplate::new(200).set_body_json(body)
+        }
+    }
+
+    /// A handshake-era server with one tool, that answers the probe with `probe`.
+    async fn older(probe: u16, result: Value) -> MockServer {
+        let server = MockServer::start().await;
+        let tools = json!({"tools": [{"name": "run", "inputSchema": {}}]});
+        for (name, reply) in [
+            ("initialize", json!({"protocolVersion": HANDSHAKE_PROTOCOL})),
+            ("tools/list", tools),
+            ("tools/call", result),
+        ] {
+            method(name)
+                .respond_with(answers(reply))
+                .mount(&server)
+                .await;
+        }
+        for (name, status) in [
+            ("server/discover", probe),
+            ("notifications/initialized", 202),
+        ] {
+            let reply = ResponseTemplate::new(status);
+            method(name).respond_with(reply).mount(&server).await;
+        }
+        server
+    }
+
+    async fn run(config: McpServerConfig) -> std::result::Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let call = CallTool(Hub::new([("web".into(), config)].into(), REQUEST_TIMEOUT));
+        let args = json!({"server": "web", "tool": "run"});
+        let out = call.run(args, &ctx(dir.path())).await;
+        out.map(|o| o.content).map_err(|e| e.to_string())
+    }
+
+    fn at(server: &MockServer) -> McpServerConfig {
+        McpServerConfig {
+            url: Some(server.uri()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn any_http_error_on_the_probe_means_an_older_server_except_401() {
+        let done = json!({"content": [{"type": "text", "text": "done"}]});
+        for status in [400, 403, 404, 405, 406, 415, 500, 501, 503] {
+            let server = older(status, done.clone()).await;
+            let out = run(at(&server)).await;
+            assert!(
+                out.as_ref().is_ok_and(|o| o.contains("done")),
+                "{status}: {out:?}"
+            );
+        }
+        let server = older(401, done).await;
+        let error = run(at(&server)).await.unwrap_err();
+        assert!(error.contains("`headers`"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn structured_content_is_added_unless_the_text_repeats_it() {
+        let text = |text: &str| json!([{"type": "text", "text": text}]);
+        for (content, times) in [
+            (text("2 rows"), 1),
+            (text("{\"rows\": [1, 2]}"), 0),
+            (json!([]), 1),
+        ] {
+            let result = json!({"content": content, "structuredContent": {"rows": [1, 2]}});
+            let out = run(at(&older(400, result).await)).await.unwrap();
+            assert_eq!(out.matches("{\"rows\":[1,2]}").count(), times, "{out}");
+            assert_eq!(out.contains("2 rows"), content == text("2 rows"));
+        }
+        let null = json!({"content": text("only"), "structuredContent": null});
+        let out = run(at(&older(400, null).await)).await.unwrap();
+        assert!(out.contains("only") && !out.contains("null"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn headers_are_sent_expanded_and_never_to_another_origin() {
+        let done = json!({"content": [{"type": "text", "text": "done"}]});
+        let server = older(400, done.clone()).await;
+        let with = |server: &MockServer, name: &str, value: &str| McpServerConfig {
+            headers: [(name.to_string(), value.to_string())].into(),
+            ..at(server)
+        };
+        run(with(
+            &server,
+            "X-Api-Key",
+            "sentinel-${VARUNA_UNSET_X:-key}",
+        ))
+        .await
+        .unwrap();
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.headers["x-api-key"], "sentinel-key");
+        }
+        // The protocol's own headers cannot be replaced.
+        let server = MockServer::start().await;
+        method("server/discover")
+            .and(header("MCP-Protocol-Version", PROTOCOL))
+            .respond_with(answers(json!({"supportedVersions": [PROTOCOL]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _ = run(with(&server, "MCP-Protocol-Version", "1")).await;
+
+        for (name, value, why) in [
+            ("X-Key", "${VARUNA_UNSET_Z}", "VARUNA_UNSET_Z is not set"),
+            ("X-Key", "sentinel\nvalue", "`X-Key`"),
+            ("X Key", "sentinel", "`X Key`"),
+        ] {
+            let error = run(with(&server, name, value)).await.unwrap_err();
+            assert!(
+                error.contains(why) && !error.contains("sentinel"),
+                "{error}"
+            );
+        }
+
+        let target = older(400, done).await;
+        let redirecting = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+            .mount(&redirecting)
+            .await;
+        let error = run(with(&redirecting, "X-Api-Key", "sentinel"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("redirect") && error.contains("`url`"),
+            "{error}"
+        );
+        assert!(target.received_requests().await.unwrap().is_empty());
+        // Without headers there is nothing to protect, so it works as before.
+        run(at(&redirecting)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_server_can_have_its_own_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hub(dir.path(), REQUEST_TIMEOUT).servers["fake"]
+            .config
+            .clone();
+        config.timeout_secs = Some(1);
+        let hub = Hub::new([("fake".to_string(), config)].into(), REQUEST_TIMEOUT);
+        let hang = json!({"server": "fake", "tool": "hang"});
+        let run = CallTool(hub);
+        let ctx = ctx(dir.path());
+        let waited = tokio::time::timeout(Duration::from_secs(20), run.run(hang, &ctx)).await;
+        let error = waited.expect("it must not wait for a minute").unwrap_err();
+        assert!(error.to_string().contains("`timeout_secs`"), "{error}");
+    }
+
+    #[test]
+    fn an_mcp_file_loads_with_a_bom_and_its_mistakes_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let load = |text: &str| {
+            std::fs::write(dir.path().join(".mcp.json"), text).unwrap();
+            let found = servers(&ws, &Config::default(), true);
+            (found, warnings(&ws, true))
+        };
+        assert!(warnings(&ws, true).is_empty(), "no file is no mistake");
+        let (found, warned) = load(
+            "\u{feff}{\"mcpServers\": {\"a\": {\"type\": \"http\", \"url\": \"http://x\", \"timeout_secs\": 90, \"headers\": {\"K\": \"v\"}}}}",
+        );
+        assert_eq!(found["a"].headers["K"], "v");
+        assert_eq!(found["a"].timeout_secs, Some(90));
+        assert_eq!(warned, Vec::<String>::new());
+
+        let (found, warned) = load("{\"mcpServers\": {\"a\": sentinel}}");
+        assert!(found.is_empty() && warned.len() == 1);
+        assert!(
+            warned[0].contains(".mcp.json") && warned[0].contains("line 1"),
+            "{warned:?}"
+        );
+        assert!(!warned[0].contains("sentinel"), "{warned:?}");
+
+        let (found, warned) = load(
+            r#"{"mcpServers": {"good": {"command": "x", "timeout_secs": 0},
+                "bad": {"command": "x", "env": "sentinel"}, "old": {"type": "sse", "url": "u"}}}"#,
+        );
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["good"]);
+        assert_eq!(found["good"].timeout_secs, None, "zero would never answer");
+        assert_eq!(warned.len(), 2);
+        assert!(
+            warned.iter().any(|w| w.contains("`bad`"))
+                && warned.iter().any(|w| w.contains("`old`"))
+        );
+        assert!(!warned.concat().contains("sentinel"), "{warned:?}");
+        assert!(
+            warnings(&ws, false).is_empty(),
+            "an untrusted file is not read"
         );
     }
 }

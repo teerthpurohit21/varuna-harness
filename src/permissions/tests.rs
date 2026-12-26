@@ -474,3 +474,23 @@ fn a_read_rule_follows_cd_dots_and_symlinks_in_the_shell() {
     }
     assert_eq!(exec(&p, &f.ws, "cd src && cat x"), Decision::Allow);
 }
+
+#[test]
+fn approving_an_unclear_command_for_the_session_settles_it() {
+    let f = fixture();
+    for command in ["rm $X", "rm *.o", "ls | xargs rm", "echo x > a*"] {
+        let mut p = policy(Mode::Ask, &["bash"], &["edit(src/gen/**)"], &[]);
+        assert!(asks(&exec(&p, &f.ws, command)), "{command}");
+        let rule = p.suggest_rule("bash", &[Subject::Exec(command.into())], &f.ws);
+        p.allow_for_session(rule.clone());
+        assert_eq!(
+            exec(&p, &f.ws, command),
+            Decision::Allow,
+            "{command}: {rule}"
+        );
+        assert!(
+            asks(&exec(&p, &f.ws, "rm $Y")),
+            "{rule} must not cover more"
+        );
+    }
+}
