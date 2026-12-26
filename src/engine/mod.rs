@@ -1,1 +1,400 @@
-//! The step loop.
+//! The step loop. One engine; the REPL, `run`, eval and editor clients only render its events.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, Mode};
+use crate::extend::hooks::Hooks;
+use crate::extend::skills::SkillSet;
+use crate::permissions::{Approver, Policy, checkpoint};
+use crate::protocol::*;
+use crate::session::{Event, Session, SessionStore};
+use crate::tools::{Registry, SharedState, Todo};
+use crate::verify::{Evidence, Ladder, Rung, Status};
+use crate::workspace::Workspace;
+use crate::{Error, Result, extend, mcp, tools};
+
+pub mod context;
+mod delegate;
+mod graph_tool;
+mod model;
+mod pipeline;
+pub mod plan;
+pub mod prompt;
+pub mod review;
+pub mod router;
+
+use router::{Router, Target};
+
+/// Same call with the same result this many times in a row is refused; twice that ends the turn.
+const MAX_REPEATS: usize = 3;
+const REPO_MAP_TOKENS: usize = 1_200;
+/// Startup never waits longer than this for the index; it keeps building in the background.
+const INDEX_WAIT: Duration = Duration::from_millis(1_500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    Done,
+    /// Still failing its checks after every allowed attempt.
+    VerifyFailed,
+    StepLimit,
+    NoProgress,
+    AgentFailed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TurnOutcome {
+    pub stop: Stop,
+    pub text: String,
+    pub changed: Vec<PathBuf>,
+    pub checks: Status,
+}
+
+pub struct Options {
+    pub workspace: Workspace,
+    pub config: Config,
+    pub trusted: bool,
+    pub store: SessionStore,
+    pub resume: Option<String>,
+    pub approver: Arc<dyn Approver>,
+    pub live: LiveSink,
+}
+
+pub struct Engine {
+    pub workspace: Workspace,
+    pub config: Config,
+    pub session: Session,
+    pub skills: Arc<SkillSet>,
+    pub policy: Policy,
+    pub router: Router,
+    trusted: bool,
+    registry: Registry,
+    approver: Arc<dyn Approver>,
+    hooks: Hooks,
+    ladder: Ladder,
+    live: LiveSink,
+    state: Arc<Mutex<SharedState>>,
+    prompt: prompt::Prompt,
+    messages: Vec<Message>,
+    call_ids: HashSet<String>,
+    /// Vendor session to continue, per agent.
+    agent_sessions: HashMap<String, String>,
+    /// Agents the user let write for the rest of this session.
+    agents_allowed: HashSet<String>,
+    /// Extra context for the next turn, from hooks.
+    pending_context: Option<String>,
+    /// Snapshot taken before the first change of this turn.
+    checkpoint: Option<String>,
+}
+
+impl Engine {
+    pub async fn new(options: Options) -> Result<Self> {
+        let router = Router::new(options.config.clone()).await?;
+        Self::with_router(options, router).await
+    }
+
+    /// For tests and embedding: bring your own backends.
+    pub async fn with_router(options: Options, router: Router) -> Result<Self> {
+        let Options { workspace, config, trusted, store, resume, approver, live } = options;
+        let session = match &resume {
+            Some(id) => store.resume(id)?,
+            None => store.create()?,
+        };
+        let messages = rebuild(session.events());
+        let call_ids = session.events().iter().filter(|e| e.kind == "tool_call_emitted").filter_map(call_id).collect();
+        let agent_sessions = session
+            .events()
+            .iter()
+            .filter(|e| e.kind == "delegation")
+            .filter_map(|e| Some((text(&e.payload, "agent")?, text(&e.payload, "session_ref")?)))
+            .collect();
+
+        let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
+        let (graph, repo_map) = graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT).await;
+        let mut registry = tools::builtin();
+        registry.register(extend::skills::tool(skills.clone()));
+        registry.register(graph);
+        let servers = mcp::client::servers(&workspace, &config, trusted);
+        if !servers.is_empty() {
+            for tool in mcp::client::tools(servers) {
+                registry.register(tool);
+            }
+        }
+        if trusted {
+            registry.register(Arc::new(delegate::AgentTool));
+        }
+
+        let plan_pending = config.require_plan && !plan::approved(&workspace);
+        let hooks = Hooks::load(&workspace, &config, trusted);
+        let pending_context = hooks.session_start(session.id()).await;
+        Ok(Self {
+            prompt: prompt::Prompt::build(&workspace, &skills, &repo_map),
+            policy: Policy::new(config.mode, config.permissions.clone(), plan_pending),
+            ladder: Ladder::new(workspace.clone(), config.verify.clone()),
+            state: Arc::default(),
+            agents_allowed: HashSet::new(),
+            checkpoint: None,
+            workspace,
+            config,
+            session,
+            skills,
+            router,
+            trusted,
+            registry,
+            approver,
+            hooks,
+            live,
+            messages,
+            call_ids,
+            agent_sessions,
+            pending_context,
+        })
+    }
+
+    pub fn todos(&self) -> Vec<Todo> {
+        self.state.lock().map(|s| s.todos.clone()).unwrap_or_default()
+    }
+
+    /// Run one user request to an end state. Always leaves the ledger closed.
+    pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.checkpoint = None;
+        let input = match self.pending_context.take() {
+            Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
+            None => input.to_string(),
+        };
+        let outcome = match self.router.main().clone() {
+            Target::Model(_) => self.model_turn(&input, cancel).await,
+            Target::Agent(id) => self.agent_turn(&id, &input, cancel).await,
+        };
+        let outcome = match outcome {
+            Err(Error::Cancelled) => Ok(TurnOutcome {
+                stop: Stop::Cancelled,
+                text: String::new(),
+                changed: self.changed_this_turn("unknown").await,
+                checks: Status::Inconclusive,
+            }),
+            other => other,
+        };
+        match &outcome {
+            Ok(done) => {
+                self.session.append("turn_ended", json!({"stop": done.stop, "checks": done.checks}))?;
+            }
+            Err(error) => {
+                self.session.append("error", json!({"message": error.to_string()}))?;
+                self.live.send(LiveEvent::Error { message: error.to_string() });
+            }
+        }
+        self.live.send(LiveEvent::TurnEnd);
+        outcome
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.policy.mode = mode;
+    }
+
+    /// Restore the state before the last change, or a given checkpoint.
+    pub async fn undo(&mut self, id: Option<&str>) -> Result<Vec<PathBuf>> {
+        let id = match (id, &self.checkpoint) {
+            (Some(id), _) => id.to_string(),
+            (None, Some(id)) => id.clone(),
+            (None, None) => {
+                return Err(Error::Other("nothing to undo in this session. `varuna undo --list` shows checkpoints".into()));
+            }
+        };
+        let changed = checkpoint::restore(&self.workspace, &id).await?;
+        self.session.append("undo", json!({"checkpoint": id, "files": changed}))?;
+        if let Ok(mut state) = self.state.lock() {
+            state.seen.clear();
+        }
+        self.push_user("[I undid your last changes. Files are back to how they were before them.]", "undo")?;
+        Ok(changed)
+    }
+
+    fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
+        self.session.append("user_message", json!({"text": message, "source": source}))?;
+        push_user(&mut self.messages, message);
+        Ok(())
+    }
+
+    async fn ensure_checkpoint(&mut self, label: &str) {
+        if self.checkpoint.is_some() {
+            return;
+        }
+        match checkpoint::create(&self.workspace, label, "unknown").await {
+            Ok(point) => self.checkpoint = Some(point.id),
+            Err(error) => self.live.notice(format!("No undo point for this change: {error}")),
+        }
+    }
+
+    /// Every file changed since this turn's checkpoint, including by shell commands and agents.
+    async fn changed_this_turn(&self, health: &str) -> Vec<PathBuf> {
+        let Some(before) = &self.checkpoint else { return Vec::new() };
+        let Ok(after) = checkpoint::create(&self.workspace, "after turn", health).await else { return Vec::new() };
+        checkpoint::changed(&self.workspace, before, &after.id).await.unwrap_or_default()
+    }
+
+    async fn turn_diff(&self) -> String {
+        let Some(before) = &self.checkpoint else { return String::new() };
+        let Ok(after) = checkpoint::create(&self.workspace, "attempt", "failed").await else { return String::new() };
+        checkpoint::diff(&self.workspace, before, &after.id).await.unwrap_or_default()
+    }
+
+    /// Record evidence durably and show it.
+    fn record_checks(&mut self, call: Option<&str>, note: &str, evidence: &[Evidence]) -> Result<()> {
+        for item in evidence {
+            self.live.send(LiveEvent::Verify { evidence: item.clone() });
+        }
+        self.session.append("verification", json!({"call_id": call, "note": note, "evidence": evidence}))?;
+        Ok(())
+    }
+
+    fn route(&mut self, role: Role, backend: &str, trigger: &str) -> Result<()> {
+        self.session.append("routing", json!({"role": role, "backend": backend, "trigger": trigger}))?;
+        self.live.send(LiveEvent::Routing { role, backend: backend.into(), trigger: trigger.into() });
+        Ok(())
+    }
+
+    fn recovery(&mut self, action: &str) -> Result<()> {
+        self.session.append("recovery", json!({"action": action}))?;
+        self.live.send(LiveEvent::Recovery { action: action.into() });
+        Ok(())
+    }
+}
+
+/// Consecutive user messages are merged: some providers reject them, and it is the same speaker.
+fn push_user(messages: &mut Vec<Message>, message: &str) {
+    match messages.last_mut() {
+        Some(Message::User { text }) => {
+            text.push_str("\n\n");
+            text.push_str(message);
+        }
+        _ => messages.push(Message::User { text: message.into() }),
+    }
+}
+
+/// What the model reads after an edit. Failures in full, passes in one line.
+fn describe(evidence: &[Evidence]) -> String {
+    let mut out = String::from("[verification]");
+    for item in evidence {
+        let rung = format!("{:?}", item.rung).to_lowercase();
+        match item.status {
+            Status::Passed => out.push_str(&format!("\n{rung}: passed")),
+            Status::Skipped => {}
+            Status::Failed => {
+                out.push_str(&format!("\n{rung}: FAILED ({})\n{}", item.command, prompt::cut(&item.output, 6_000)));
+            }
+            other => out.push_str(&format!("\n{rung}: not checked ({other:?}: {})", item.command)),
+        }
+    }
+    out
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(String::from)
+}
+
+fn call_id(event: &Event) -> Option<String> {
+    text(&event.payload, "id")
+}
+
+/// Conversation state from durable events only.
+fn rebuild(events: &[Event]) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::new();
+    for event in events {
+        let payload = &event.payload;
+        match event.kind.as_str() {
+            "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
+            "assistant_message" => {
+                let calls = payload.get("calls").cloned().and_then(|v| serde_json::from_value(v).ok());
+                let native = payload.get("native").cloned().and_then(|v| serde_json::from_value(v).ok());
+                messages.push(Message::Assistant {
+                    text: text(payload, "text").unwrap_or_default(),
+                    calls: calls.unwrap_or_default(),
+                    native: native.unwrap_or_default(),
+                });
+            }
+            "tool_result_recorded" => {
+                let Ok(result) = serde_json::from_value::<ToolResult>(payload.clone()) else { continue };
+                // Delegations are ledger entries too, but no model asked for them.
+                if !asked_for(&messages, &result.call_id) {
+                    continue;
+                }
+                match messages.last_mut() {
+                    Some(Message::Tool { results }) => results.push(result),
+                    _ => messages.push(Message::Tool { results: vec![result] }),
+                }
+            }
+            "verification" => {
+                let (Some(id), Some(note)) = (text(payload, "call_id"), text(payload, "note")) else { continue };
+                if let Some(Message::Tool { results }) = messages.last_mut()
+                    && let Some(result) = results.iter_mut().find(|r| r.call_id == id)
+                {
+                    result.content.push_str(&format!("\n\n{note}"));
+                }
+            }
+            "context_reset" => {
+                messages = vec![Message::User { text: text(payload, "packet").unwrap_or_default() }];
+            }
+            _ => {}
+        }
+    }
+    close_dangling(&mut messages);
+    messages
+}
+
+fn asked_for(messages: &[Message], id: &str) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Assistant { calls, .. } => Some(calls.iter().any(|c| c.id == id)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// A crash between "the model asked" and "the call was emitted" leaves a call with no result.
+fn close_dangling(messages: &mut Vec<Message>) {
+    let mut index = 0;
+    while index < messages.len() {
+        if let Message::Assistant { calls, .. } = &messages[index]
+            && !calls.is_empty()
+        {
+            let wanted: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
+            if !matches!(messages.get(index + 1), Some(Message::Tool { .. })) {
+                messages.insert(index + 1, Message::Tool { results: Vec::new() });
+            }
+            if let Some(Message::Tool { results }) = messages.get_mut(index + 1) {
+                for id in wanted {
+                    if !results.iter().any(|r| r.call_id == id) {
+                        results.push(synthetic(&id, Outcome::Interrupted, "The process stopped before this ran."));
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
+fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResult {
+    ToolResult { call_id: id.into(), outcome, content: content.into(), diff: None, data: Value::Null }
+}
+
+/// Only a failing test is a reason to try a stronger model. Earlier rungs retry at the same tier.
+fn escalates(evidence: &[Evidence]) -> bool {
+    evidence.iter().any(|e| e.rung == Rung::Test && e.status == Status::Failed)
+}
+
+fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    paths.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,169 @@
+//! The one tool pipeline: emit, check, approve, snapshot, run, record. Nothing escapes it as a panic or an
+//! unanswered call; only a broken session store is an `Err`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::join_all;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::{Engine, synthetic};
+use crate::extend::hooks::HookVerdict;
+use crate::permissions::{Approval, Decision};
+use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
+use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
+use crate::{Error, Result};
+
+/// How long a cancelled tool gets to clean up its children before it is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+struct Ready {
+    call: ToolCall,
+    tool: Arc<dyn Tool>,
+    writes: Vec<PathBuf>,
+}
+
+/// One answered call and the files it wrote.
+pub(super) struct Answer {
+    pub result: ToolResult,
+    pub wrote: Vec<PathBuf>,
+}
+
+impl Engine {
+    /// Answers every call, in order. Neighbouring read-only calls run together.
+    pub(super) async fn run_calls(&mut self, calls: &[ToolCall], goal: &str, cancel: &CancellationToken) -> Result<Vec<Answer>> {
+        let mut answers = Vec::with_capacity(calls.len());
+        let mut index = 0;
+        while index < calls.len() {
+            let is_read = |call: &ToolCall| self.registry.get(&call.name).is_some_and(|t| t.read_only());
+            let run = calls[index..].iter().take_while(|c| is_read(c)).count().max(1);
+            let batch = &calls[index..index + run];
+            index += run;
+
+            let mut slots = Vec::with_capacity(batch.len());
+            for call in batch {
+                slots.push(self.prepare(call, goal, cancel).await?);
+            }
+            let work = slots.into_iter().map(|slot| async {
+                match slot {
+                    Ok(ready) => self.execute(ready, cancel).await,
+                    Err(result) => Answer { result, wrote: Vec::new() },
+                }
+            });
+            for mut answer in join_all(work).await {
+                self.session.record_result(&answer.result)?;
+                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id)
+                    && let Some(extra) = self.hooks.post_tool(self.session.id(), call, &answer.result).await
+                {
+                    answer.result.content.push_str(&format!("\n\n[hook]\n{extra}"));
+                }
+                self.live.send(LiveEvent::ToolEnd { result: answer.result.clone() });
+                answers.push(answer);
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Everything before execution. The outer `Err` is a broken store; the inner one is a finished answer.
+    async fn prepare(&mut self, call: &ToolCall, goal: &str, cancel: &CancellationToken) -> Result<Result<Ready, ToolResult>> {
+        self.session.emit_call(call)?;
+        self.live.send(LiveEvent::ToolStart { call: call.clone() });
+        let refuse = |outcome, text: String| Ok(Err(synthetic(&call.id, outcome, text)));
+
+        if cancel.is_cancelled() {
+            return refuse(Outcome::Cancelled, "Cancelled before it ran.".into());
+        }
+        let Some(tool) = self.registry.get(&call.name) else {
+            let names: Vec<String> = self.registry.specs().into_iter().map(|s| s.name).collect();
+            return refuse(Outcome::Error, format!("There is no tool '{}'. Tools: {}", call.name, names.join(", ")));
+        };
+        if let Some(raw) = call.arguments.get("_malformed") {
+            return refuse(Outcome::Error, format!("The arguments were not valid JSON. Send them again. Received: {raw}"));
+        }
+        let subjects = match tool.subjects(&call.arguments, &self.workspace) {
+            Ok(subjects) => subjects,
+            Err(error) => return refuse(Outcome::Error, error.to_string()),
+        };
+        // Hooks run first and may only deny; policy and the user still decide after an abstain.
+        if let HookVerdict::Deny(reason) = self.hooks.pre_tool(self.session.id(), call).await {
+            self.log_decision(call, "denied_by_hook", &reason)?;
+            return refuse(Outcome::Denied, format!("A project hook refused this: {reason}"));
+        }
+        match self.policy.decide(&call.name, &subjects, &self.workspace) {
+            Decision::Allow => {}
+            Decision::Deny(reason) => {
+                self.log_decision(call, "deny", &reason)?;
+                return refuse(Outcome::Denied, reason);
+            }
+            Decision::Ask(reason) => {
+                let rule = self.policy.suggest_rule(&call.name, &subjects, &self.workspace);
+                let approval = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for approval.".into()),
+                    approval = self.approver.approve(call, &reason, &rule) => approval,
+                };
+                match approval {
+                    Approval::Once => self.log_decision(call, "approved_once", &reason)?,
+                    Approval::Session(rule) => {
+                        self.log_decision(call, "approved_session", &rule)?;
+                        self.policy.allow_for_session(rule);
+                    }
+                    Approval::Deny(why) => {
+                        self.log_decision(call, "denied_by_user", &why)?;
+                        return refuse(Outcome::Denied, why);
+                    }
+                }
+            }
+        }
+        let changes = subjects.iter().any(|s| matches!(s, Subject::Write(_) | Subject::Exec(_) | Subject::External(_)));
+        if changes && !tool.read_only() {
+            self.ensure_checkpoint(goal).await;
+        }
+        let writes = subjects.into_iter().filter_map(|s| if let Subject::Write(p) = s { Some(p) } else { None }).collect();
+        Ok(Ok(Ready { call: call.clone(), tool, writes }))
+    }
+
+    async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {
+        let Ready { call, tool, writes } = ready;
+        let ctx = ToolCtx {
+            workspace: self.workspace.clone(),
+            state: self.state.clone(),
+            live: self.live.clone(),
+            cancel: cancel.clone(),
+            call_id: call.id.clone(),
+        };
+        let args = call.arguments.clone();
+        // Its own task, so a panic in a tool becomes an answer instead of ending the session.
+        let mut task = tokio::spawn(async move { tool.run(args, &ctx).await });
+        let joined = tokio::select! {
+            biased;
+            joined = &mut task => Some(joined),
+            () = async { cancel.cancelled().await; tokio::time::sleep(CANCEL_GRACE).await } => {
+                task.abort();
+                None
+            }
+        };
+        let result = match joined {
+            Some(Ok(Ok(output))) => finished(&call.id, output),
+            Some(Ok(Err(Error::Cancelled))) | None => synthetic(&call.id, Outcome::Cancelled, "Cancelled."),
+            Some(Ok(Err(error))) => synthetic(&call.id, Outcome::Error, error.to_string()),
+            Some(Err(_)) => synthetic(&call.id, Outcome::Error, "The tool crashed. This is a Varuna bug; try another way."),
+        };
+        let wrote = if result.outcome == Outcome::Success && result.diff.is_some() { writes } else { Vec::new() };
+        Answer { result, wrote }
+    }
+
+    fn log_decision(&mut self, call: &ToolCall, decision: &str, reason: &str) -> Result<()> {
+        self.session.append("permission", json!({"call_id": call.id, "decision": decision, "reason": reason}))?;
+        Ok(())
+    }
+}
+
+fn finished(id: &str, output: ToolOutput) -> ToolResult {
+    let ToolOutput { content, diff, data, is_error } = output;
+    let outcome = if is_error { Outcome::Error } else { Outcome::Success };
+    let content = if content.is_empty() { "(no output)".into() } else { content };
+    ToolResult { call_id: id.into(), outcome, content, diff, data: if data.is_null() { Value::Null } else { data } }
+}
