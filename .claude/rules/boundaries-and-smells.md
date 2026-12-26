@@ -1,6 +1,6 @@
 ---
 paths:
-  - "**/*.py"
+  - "**/*.rs"
 ---
 
 # Boundaries and general code smells

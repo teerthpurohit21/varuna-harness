@@ -276,17 +276,17 @@ fn a_call_lost_in_a_crash_gets_an_answer() {
 async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
-    std::fs::write(dir.path().join("big.txt"), "word ".repeat(20_000)).unwrap();
-    let mut script: Vec<Script> = (0..3).map(|i| call("read", json!({"path": "big.txt", "offset": 1, "limit": i + 1}))).collect();
-    script.push(say("## Goal\nread the big file"));
-    script.push(say("finished"));
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let script = vec![say("## Goal\nfix the pasted log"), call("read", json!({"path": "a.txt"})), say("finished")];
     let seen = Arc::default();
     let mut engine = start(dir.path(), test_config(), script, vec![], &seen, None, 24_000).await;
-    engine.turn("read the big file", &CancellationToken::new()).await.unwrap();
-    assert!(engine.session.events().iter().any(|e| e.kind == "context_reset"));
+    // Old tool output can be dropped, but a request cannot, so this one forces a rebuild.
+    let outcome = engine.turn(&format!("fix this log\n{}", "line of log\n".repeat(7_000)), &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.text, "finished");
+    assert_eq!(engine.session.events().iter().filter(|e| e.kind == "context_reset").count(), 1);
     let last = seen.lock().unwrap().last().unwrap().messages.clone();
     let Message::User { text } = &last[0] else { panic!() };
-    assert!(text.contains("## Goal") && text.contains("read the big file"));
+    assert!(text.contains("## Goal") && text.contains("fix this log"));
     assert_ledger_closed(&engine);
 }
 
@@ -347,4 +347,68 @@ async fn a_pass_does_not_count_when_files_change_during_the_checks() {
     assert_eq!(outcome.checks, Status::Inconclusive);
     let points = checkpoint::list(&b.engine.workspace).await.unwrap();
     assert!(points.iter().all(|p| p.health != "passed"));
+}
+
+async fn overfull(first_reply: Script, cancel: &CancellationToken) -> (tempfile::TempDir, Engine, Result<TurnOutcome>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".varuna")).unwrap();
+    let seen = Arc::default();
+    let mut engine = start(dir.path(), test_config(), vec![first_reply, say("finished")], vec![], &seen, None, 24_000).await;
+    let outcome = engine.turn(&format!("KEEP THIS GOAL\n{}", "line of log\n".repeat(7_000)), cancel).await;
+    (dir, engine, outcome)
+}
+
+#[tokio::test]
+async fn a_bad_summary_never_replaces_the_conversation() {
+    let cut_off = vec![Ok(BackendEvent::Text("## Goa".into())), Ok(BackendEvent::Stop(StopReason::MaxTokens))];
+    for bad in [say("  "), cut_off, fails(BackendErrorKind::Transport)] {
+        let (_dir, engine, outcome) = overfull(bad, &CancellationToken::new()).await;
+        assert_eq!(outcome.unwrap().text, "finished");
+        let Message::User { text } = &engine.messages[0] else { panic!() };
+        assert!(text.contains("USER: KEEP THIS GOAL"), "the conversation itself must survive");
+        assert!(!text.contains("## Goa\n"));
+    }
+}
+
+#[tokio::test]
+async fn cancelling_stops_a_summary_too() {
+    struct Hangs(CancellationToken);
+    #[async_trait]
+    impl ModelBackend for Hangs {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "hangs"
+        }
+        fn family(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { context_window: 8_000, max_output: 1_000, parallel_calls: true, prompt_cache: false, vision: false, local: true }
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            self.0.cancel();
+            Ok(futures::stream::pending().boxed())
+        }
+    }
+    let cancel = CancellationToken::new();
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    b.engine.router.insert("fake/main", Arc::new(Hangs(cancel.clone())));
+    let input = "x".repeat(60_000);
+    let turn = b.engine.turn(&input, &cancel);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn).await.expect("Ctrl-C must work").unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+}
+
+#[tokio::test]
+async fn tests_still_run_when_no_snapshot_could_be_taken() {
+    let script = vec![call("write", json!({"path": "b.txt", "content": "bad"})), say("done"), say("still done")];
+    let mut config = test_config();
+    config.verify.test = Some("grep -q good b.txt".into());
+    let mut b = bench(config, script, vec![]).await;
+    // A file where the snapshot folder belongs makes every snapshot fail.
+    std::fs::write(b.dir.path().join(".varuna/checkpoints"), "in the way").unwrap();
+    let outcome = b.engine.turn("make b good", &CancellationToken::new()).await.unwrap();
+    assert_eq!((outcome.stop, outcome.checks), (Stop::VerifyFailed, Status::Failed));
 }

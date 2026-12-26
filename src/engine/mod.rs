@@ -95,6 +95,8 @@ pub struct Engine {
     checkpoint: Option<String>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
+    /// Something may have changed files this turn without a snapshot to compare against.
+    unsnapshotted: bool,
 }
 
 impl Engine {
@@ -145,6 +147,7 @@ impl Engine {
             agents_allowed: HashSet::new(),
             checkpoint: None,
             tested: None,
+            unsnapshotted: false,
             workspace,
             config,
             session,
@@ -170,6 +173,7 @@ impl Engine {
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         self.checkpoint = None;
         self.tested = None;
+        self.unsnapshotted = false;
         let input = match self.pending_context.take() {
             Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
             None => input.to_string(),
@@ -240,7 +244,11 @@ impl Engine {
                 self.session.append("checkpoint", json!({"id": point.id}))?;
                 self.checkpoint = Some(point.id);
             }
-            Err(error) => self.live.notice(format!("No undo point for this change: {error}")),
+            Err(error) => {
+                if !std::mem::replace(&mut self.unsnapshotted, true) {
+                    self.live.notice(format!("No undo point for this change: {error}"));
+                }
+            }
         }
         Ok(())
     }

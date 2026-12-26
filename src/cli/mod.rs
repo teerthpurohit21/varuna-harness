@@ -246,6 +246,14 @@ pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
 }
 
 pub async fn main() -> ExitCode {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // `varuna skills | head` closes the pipe early, which is not a crash.
+        if info.payload().downcast_ref::<String>().is_some_and(|m| m.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
     let cli = Cli::parse();
     match dispatch(cli).await {
         Ok(code) => code,
