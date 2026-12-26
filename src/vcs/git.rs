@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::agent::process::{self, End};
+use crate::permissions::is_secret;
 use crate::{Error, Result};
 
 const MAX_OUTPUT: usize = 16 << 20;
@@ -212,6 +213,94 @@ pub async fn diff(dir: &Path) -> Result<String> {
     }
     checked(dir, &["add", "-A", "--", ":/"], &env, None).await?;
     checked(dir, &["diff", "--cached"], &env, None).await
+}
+
+/// Changed files larger than this are left out of a snapshot.
+const MAX_SNAPSHOT_FILE: u64 = 2 << 20;
+
+/// A commit of the files as they are now, on no branch. The user's index is not touched.
+/// Changed credentials and very large files stay as they were at the last commit.
+pub async fn snapshot(dir: &Path) -> Result<String> {
+    let head = run(dir, &["rev-parse", "HEAD"]).await?;
+    let changed = changed_files(dir).await?;
+    if changed.is_empty() {
+        return Ok(head);
+    }
+    let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    // A copy of the real index, so that unchanged files are not read again.
+    let real = dir.join(run(dir, &["rev-parse", "--git-path", "index"]).await?);
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    if std::fs::copy(real, &index).is_err() {
+        checked(dir, &["read-tree", "HEAD"], &env, None).await?;
+    }
+    let left_out: Vec<String> = changed
+        .iter()
+        .filter(|file| {
+            let meta = top.join(file).symlink_metadata();
+            is_secret(file) || meta.is_ok_and(|m| m.is_file() && m.len() > MAX_SNAPSHOT_FILE)
+        })
+        .map(|file| format!(":(exclude,top,literal){}", file.display()))
+        .collect();
+    let mut add = vec!["add", "-A", "--", ":/"];
+    add.extend(left_out.iter().map(String::as_str));
+    checked(dir, &add, &env, None).await?;
+    let tree = checked(dir, &["write-tree"], &env, None).await?;
+    let commit = [
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        &head,
+        "-m",
+        "your files as they were when the agents started",
+    ];
+    run(dir, &unattended(dir, &commit).await).await
+}
+
+/// Bring what changed between two commits into the files at `dir`: all of it, or nothing when it
+/// does not fit what is there now. Returns the files, relative to the top of the checkout.
+pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
+    let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
+    let names = [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        operand(from)?,
+        operand(to)?,
+    ];
+    let names = checked(&top, &names, &[], None).await?;
+    let files: Vec<PathBuf> = names
+        .trim_end_matches('\n')
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let temp = tempfile::tempdir()?;
+    // Through a file: the text of a change need not be UTF-8.
+    let patch = temp.path().join("patch");
+    let output = format!("--output={}", path_operand(&patch)?);
+    let diff = [
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        // The user's own settings may change these, and then the patch would not apply.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--submodule=short",
+        &output,
+        from,
+        to,
+    ];
+    run(&top, &diff).await?;
+    let apply = ["apply", "--whitespace=nowarn", path_operand(&patch)?];
+    run(&top, &apply).await?;
+    Ok(files)
 }
 
 pub async fn changed_files(dir: &Path) -> Result<Vec<PathBuf>> {

@@ -1,0 +1,128 @@
+//! A model reached by key or on this computer, doing a whole task with Varuna's own tools.
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use super::{Engine, Options, Stop, team};
+use crate::config::{Config, Mode};
+use crate::permissions::DenyAll;
+use crate::protocol::*;
+use crate::session::{Session, SessionStore};
+use crate::verify::Status;
+use crate::workspace::Workspace;
+use crate::{Result, auth, backends};
+use std::sync::Arc;
+
+pub(super) struct ModelWorker {
+    /// `provider/model`.
+    spec: String,
+    config: Config,
+    /// Apart from the user's own sessions, because `undo` and `--resume` act on the newest of those.
+    sessions: std::path::PathBuf,
+}
+
+impl ModelWorker {
+    pub fn new(spec: &str, config: &Config, workspace: &Workspace) -> Self {
+        let config = Config {
+            model: Some(spec.into()),
+            // The user named this model, so no other one does its work.
+            roles: Default::default(),
+            require_plan: false,
+            ..config.clone()
+        };
+        Self {
+            spec: spec.into(),
+            config,
+            sessions: workspace.state_dir().join("workers"),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for ModelWorker {
+    fn id(&self) -> &str {
+        &self.spec
+    }
+
+    fn family(&self) -> &str {
+        self.spec.split('/').next().unwrap_or(&self.spec)
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    async fn run(
+        &self,
+        task: Delegation,
+        live: LiveSink,
+        cancel: CancellationToken,
+    ) -> Result<DelegationResult> {
+        // Fails here, with what to do about it, when there is no key for the provider.
+        backends::model(&self.spec, &self.config).await?;
+        let mut config = self.config.clone();
+        config.mode = match task.access {
+            DelegateAccess::ReadOnly => Mode::Plan,
+            DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
+        };
+        let mut engine = Engine::new(Options {
+            workspace: Workspace::at(&task.workdir)?,
+            config,
+            // Agents are only started in a trusted project.
+            trusted: true,
+            store: SessionStore::new(&self.sessions, auth::known_secrets()),
+            resume: task.resume.clone(),
+            // Nobody watches this one closely enough to answer for it.
+            approver: Arc::new(DenyAll),
+            live,
+        })
+        .await?;
+        // A helper has no helpers.
+        engine.registry.remove(team::NAME);
+        let id = engine.session.id().to_owned();
+        if let Some(started) = &task.started {
+            let _ = started.send(id.clone());
+        }
+        let mut prompt = task.objective.clone();
+        for input in &task.inputs {
+            prompt.push_str("\n\n");
+            prompt.push_str(input);
+        }
+        // Not `turn`: the task may quote a message that names agents, and must not start them again.
+        let done = engine.turn_with(&prompt, Ok(Vec::new()), &cancel).await?;
+        let status = match done.stop {
+            Stop::Done | Stop::VerifyFailed => DelegateStatus::Completed,
+            Stop::Cancelled => DelegateStatus::Cancelled,
+            _ => DelegateStatus::Failed,
+        };
+        let mut summary = done.text;
+        if status == DelegateStatus::Failed {
+            summary = format!("{} stopped early ({:?}). {summary}", self.spec, done.stop);
+        }
+        if done.checks == Status::Failed {
+            summary.push_str("\n\nThe checks still failed in its own copy of the files.");
+        }
+        Ok(DelegationResult {
+            agent: self.spec.clone(),
+            status,
+            summary,
+            session_ref: Some(id),
+            usage: Some(used(&engine.session)),
+            exit_code: None,
+            trace_path: Some(engine.session.path().to_owned()),
+        })
+    }
+}
+
+fn used(session: &Session) -> Usage {
+    let records = session
+        .events()
+        .iter()
+        .filter(|e| e.kind == "cost_recorded");
+    records
+        .filter_map(|e| serde_json::from_value::<Usage>(e.payload["usage"].clone()).ok())
+        .fold(Usage::default(), |mut sum, usage| {
+            sum += usage;
+            sum
+        })
+}

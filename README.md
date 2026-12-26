@@ -12,8 +12,8 @@ Windows is not supported yet.
 ## Install
 
 ```bash
-cargo install --path .     # needs Rust 1.91 or newer
-varuna doctor              # what is installed, signed in and ready
+cargo install --path . --root ~/.local   # needs Rust 1.91 or newer; puts it in ~/.local/bin
+varuna doctor                            # what is installed, signed in and ready
 ```
 
 Nothing else is required if `claude`, `codex` or `agy` is installed and signed
@@ -27,6 +27,7 @@ cd your-project
 varuna trust               # let agents, hooks and MCP servers run in this folder
 varuna                     # interactive; /help lists the commands
 varuna run "fix the failing test in src/parser.rs"
+varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna swarm "add CSV export with tests and docs"
 varuna review              # a different vendor's agent reviews your changes
 varuna undo                # put the files back
@@ -48,6 +49,34 @@ varuna undo                # put the files back
 Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
 turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
+
+## Several agents in one chat
+
+Name them in the message. Each gets the text after its name, and all of them
+work at the same time:
+
+```
+@claude:opus fix the login bug @codex write tests for the cart @agy explain the build
+@claude @codex is this migration safe?
+```
+
+A name is `claude`, `codex` or `agy`, one of them with a model
+(`claude:haiku`), or `provider/model` for a model you have a key for. Each
+works in its own copy of your files as they are now, uncommitted work
+included. What they change is then put into your files and checked once, and
+`/undo` takes it all back. If two changes collide, the second agent redoes its
+part. If your files changed meanwhile and the result no longer fits, it stays
+on a branch and Varuna says which.
+
+You can also just ask: "have codex and gemini each review this". Claude, Codex
+and API models that lead a chat can start other agents themselves. Agents
+started this way cannot start more.
+
+This needs a git repository with at least one commit. The chat waits until all
+of them are done; Ctrl-C stops them.
+
+`varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
+leaves the result on a branch.
 
 ## Skills
 

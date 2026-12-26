@@ -16,21 +16,25 @@ use crate::permissions::{Approver, Policy, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
+use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
-use crate::verify::{Evidence, Ladder, Rung, Status};
+use crate::verify::{Evidence, Ladder, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod mention;
 mod model;
 mod pipeline;
 pub mod plan;
 pub mod prompt;
 pub mod review;
 pub mod router;
+mod team;
 pub mod undo;
+mod worker;
 
 use router::{Router, Target};
 
@@ -38,6 +42,8 @@ use router::{Router, Target};
 const MAX_REPEATS: usize = 3;
 const REPO_MAP_TOKENS: usize = 1_200;
 const MAX_LESSONS: usize = 5;
+/// How much of the chat an agent is told about, in bytes. The newest part is kept.
+const MAX_CHAT: usize = 16_000;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 
@@ -96,8 +102,10 @@ pub struct Engine {
     call_ids: HashSet<String>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
+    /// How many of `messages` each of those sessions knows.
+    agents_seen: HashMap<String, usize>,
     /// Agents the user let write for the rest of this session.
-    agents_allowed: HashSet<String>,
+    agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// Snapshot taken before the first change of this turn.
@@ -167,6 +175,7 @@ impl Engine {
             .filter(|e| e.kind == "delegation")
             .filter_map(|e| Some((text(&e.payload, "agent")?, text(&e.payload, "session_ref")?)))
             .collect();
+        let agents_seen = agents_seen(session.events());
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
         let (graph, repo_map) = graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT).await;
@@ -184,7 +193,7 @@ impl Engine {
             }
         }
         if trusted {
-            registry.register(Arc::new(delegate::AgentTool));
+            registry.register(Arc::new(team::TeamTool::new(config.clone())));
         }
 
         let plan_pending = config.require_plan && !plan::approved(&workspace);
@@ -203,7 +212,7 @@ impl Engine {
             policy: Policy::new(config.mode, config.permissions.clone(), plan_pending),
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             state: Arc::default(),
-            agents_allowed: HashSet::new(),
+            agents_allowed: Arc::default(),
             checkpoint: None,
             tested: None,
             unsnapshotted: false,
@@ -225,6 +234,7 @@ impl Engine {
             messages,
             call_ids,
             agent_sessions,
+            agents_seen,
             pending_context,
         })
     }
@@ -237,7 +247,18 @@ impl Engine {
     }
 
     /// Run one user request to an end state. Always leaves the ledger closed.
+    /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        let jobs = mention::jobs(input, &|name| team::knows(name, &self.config));
+        self.turn_with(input, jobs, cancel).await
+    }
+
+    async fn turn_with(
+        &mut self,
+        input: &str,
+        jobs: Result<Vec<Job>>,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
         self.checkpoint = None;
         self.tested = None;
         self.unsnapshotted = false;
@@ -256,9 +277,11 @@ impl Engine {
             Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
             None => input.to_string(),
         };
-        let outcome = match self.router.main().clone() {
-            Target::Model(_) => self.model_turn(&input, cancel).await,
-            Target::Agent(id) => self.agent_turn(&id, &input, cancel).await,
+        let outcome = match (jobs, self.router.main().clone()) {
+            (Err(error), _) => Err(error),
+            (Ok(jobs), _) if !jobs.is_empty() => self.team_turn(&input, jobs, cancel).await,
+            (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
+            (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
         let outcome = match outcome {
             Err(Error::Cancelled) => Ok(TurnOutcome {
@@ -326,6 +349,33 @@ impl Engine {
             .append("user_message", json!({"text": message, "source": source}))?;
         push_user(&mut self.messages, message);
         Ok(())
+    }
+
+    /// An answer that did not come from a model step. Kept so whoever is next knows what happened.
+    fn push_answer(&mut self, text: &str) -> Result<()> {
+        self.session.append(
+            "assistant_message",
+            json!({"text": text, "calls": [], "native": null}),
+        )?;
+        self.messages.push(Message::Assistant {
+            text: text.into(),
+            calls: Vec::new(),
+            native: None,
+        });
+        Ok(())
+    }
+
+    /// What was said since this agent last had a turn, or in the whole chat.
+    fn chat_since(&self, agent: Option<&str>) -> Option<String> {
+        let seen = agent.and_then(|id| self.agents_seen.get(id)).copied();
+        // Compaction can leave fewer messages than there were; then all of them are new.
+        let start = seen.filter(|n| *n <= self.messages.len()).unwrap_or(0);
+        let chat = context::transcript(&self.messages[start..], MAX_CHAT);
+        (!chat.is_empty()).then(|| {
+            format!(
+                "What was said in this chat before your task, for background. Other agents and models wrote parts of it.\n<chat>\n{chat}\n</chat>"
+            )
+        })
     }
 
     async fn ensure_checkpoint(&mut self, label: &str) -> Result<()> {
@@ -474,6 +524,23 @@ impl Engine {
             scope: changed.to_vec(),
             output: String::new(),
         }]
+    }
+
+    /// Every check on finished work, recorded.
+    async fn check_all(
+        &mut self,
+        changed: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Evidence>> {
+        let mut evidence = self.check_edit(changed, cancel).await;
+        if verdict(&evidence) != Status::Failed {
+            evidence.extend(self.check_tests(changed, cancel).await);
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.record_checks(None, &describe(&evidence), &evidence)?;
+        Ok(evidence)
     }
 
     /// Record evidence durably and show it.
@@ -630,6 +697,24 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
     messages
 }
 
+/// Every agent has read the chat up to its own last answer.
+fn agents_seen(events: &[Event]) -> HashMap<String, usize> {
+    let mut ends = HashMap::new();
+    for (at, event) in events.iter().enumerate() {
+        if event.kind == "delegation"
+            && let Some(agent) = text(&event.payload, "agent")
+        {
+            let answer = events[at..]
+                .iter()
+                .position(|e| e.kind == "assistant_message");
+            ends.insert(agent, answer.map_or(at, |n| at + n + 1));
+        }
+    }
+    ends.into_iter()
+        .map(|(agent, end)| (agent, rebuild(&events[..end]).len()))
+        .collect()
+}
+
 fn asked_for(messages: &[Message], id: &str) -> bool {
     messages
         .iter()
@@ -736,5 +821,7 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod team_tests;
 #[cfg(test)]
 mod tests;

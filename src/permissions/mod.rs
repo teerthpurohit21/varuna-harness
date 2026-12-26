@@ -204,6 +204,11 @@ impl Policy {
             Some(Subject::Network(url)) => {
                 format!("{tool}({})", host_of(url).unwrap_or_else(|| url.clone()))
             }
+            Some(Subject::External(name))
+                if subjects.len() == 1 && split_rule(name).1.is_some() =>
+            {
+                name.clone()
+            }
             _ => tool.to_string(),
         }
     }
@@ -764,6 +769,10 @@ fn grants(rule: &str, tool: &str, subject: &Subject, ws: &Workspace) -> bool {
         Subject::Read(path) | Subject::Write(path) => path_matches(pattern, path, ws, false),
         Subject::Network(url) if pattern.contains('/') => wildcard(pattern, url),
         Subject::Network(url) => host_of(url).is_some_and(|host| wildcard(pattern, &host)),
+        // `agent(claude)` is both the rule and what the call asks for.
+        Subject::External(external) => split_rule(external)
+            .1
+            .is_some_and(|what| wildcard(pattern, what)),
         _ => false,
     }
 }

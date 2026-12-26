@@ -1438,3 +1438,29 @@ path ran against a local stand-in server, not a real provider.
 - Swarm costs live in `.varuna/swarms/sessions`; `undo` ignores them.
 - A new source file that no other file includes passes the checks, because the
   compiler never sees it. Say in the task where it must be used.
+
+## 2026-12-27 - Several agents with different models in one chat
+
+**Did:** `@claude:opus fix x @codex test y` in any message starts every named
+agent at once (`engine/mention.rs`, `engine/team.rs`, `swarm/team.rs`). Each
+works in a copy of the files as they are, uncommitted work included, and the
+result lands in the user's files, all or nothing. A leading Claude, Codex or
+API model can start others with the `agent` tool; Claude and Codex reach it
+through `varuna mcp connect <socket>`. `provider/model` works as a helper too
+(`engine/worker.rs`). Whoever answers next is told what the others said.
+
+**Evidence:** 378 tests pass, clippy clean. Run live: claude, codex and agy
+from one message (19 s); claude leading codex and agy; codex leading claude and
+agy; Ctrl-C while helpers ran (1 s, nothing left running); a word told to one
+agent was known to the other two.
+
+**Gotchas:**
+- A helper's task quotes the whole message, `@` names included. It must go
+  through `turn_with` with no jobs, never `turn`, or it starts them again.
+- `agent(name)` permission rules matched nothing before; a deny rule for one
+  agent was silently ignored. `grants` now covers them.
+- The idle limit must not count while a lead waits for helpers
+  (`OfferedTools::running`).
+- Claude Code asks for our tool by the name `mcp__varuna__agent`. Allowing the
+  whole server would also allow a project's own server called `varuna`.
+- Not built: typing in the chat while helpers work.

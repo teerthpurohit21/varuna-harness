@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::journal::{Journal, Record, State};
 use super::{AgentRun, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::backends::agent::process::{self, End, clip};
+use crate::backends::split;
 use crate::config::{Config, VerifyConfig};
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveEvent, LiveSink,
@@ -283,7 +284,10 @@ impl Swarm {
         let (sender, mut ids) = tokio::sync::mpsc::unbounded_channel();
         task.started = Some(sender);
         let mut run = AgentRun {
-            agent: agent.id().to_owned(),
+            agent: match &task.model {
+                Some(model) => format!("{}:{model}", agent.id()),
+                None => agent.id().to_owned(),
+            },
             status: None,
             usage: None,
             session_ref: task.resume.clone(),
@@ -329,10 +333,16 @@ impl Swarm {
 
     /// The task's own agent. `None` when it completed.
     async fn implement(&self, work: &mut Work) -> Result<Option<Attempt>> {
+        let read_only = work.record.task.read_only;
         let mut inputs = vec![
-            "Work only inside the current directory. Do not commit, push or switch branches; the harness does that."
-                .to_owned(),
+            if read_only {
+                "Your answer is wanted, not a change: do not edit any file."
+            } else {
+                "Work only inside the current directory. Do not commit, push or switch branches; the harness does that."
+            }
+            .to_owned(),
         ];
+        inputs.extend(work.record.task.context.clone());
         let verify = work.record.task.verify.iter();
         inputs.extend(verify.map(|v| format!("This command must succeed when you are done: {v}")));
         match &work.record.feedback {
@@ -350,11 +360,16 @@ impl Swarm {
             inputs,
             scope: work.record.task.scope.clone(),
             workdir: work.workdir.clone(),
-            access: DelegateAccess::WorkspaceWrite,
+            access: if read_only {
+                DelegateAccess::ReadOnly
+            } else {
+                DelegateAccess::WorkspaceWrite
+            },
             timeout: AGENT_TIMEOUT,
-            model: None,
+            model: split(&work.record.report.agent).1.map(str::to_owned),
             resume: work.record.session(),
             started: None,
+            tools: None,
         };
         let agent = Arc::clone(&work.agent);
         let result = match self
@@ -395,6 +410,10 @@ impl Swarm {
             && let Some(failure) = self.implement(work).await?
         {
             return Ok(failure);
+        }
+        if work.record.task.read_only {
+            tidy(&work.worktree).await?;
+            return Ok(Attempt::Ready { changed: false });
         }
         commit_all(work).await?;
         let range = format!("{integration_head}...HEAD");
@@ -475,6 +494,7 @@ impl Swarm {
             model: None,
             resume: None,
             started: None,
+            tools: None,
         };
         let result = self
             .delegate(work, reviewer.as_ref(), |r| &mut r.reviews, task)
@@ -689,7 +709,7 @@ impl Swarm {
 }
 
 /// Keep `.varuna/` out of `git status` without touching the user's `.gitignore`.
-async fn ignore_state_dir(repo: &Path) -> Result<()> {
+pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
     let exclude = repo.join(git::run(repo, &["rev-parse", "--git-path", "info/exclude"]).await?);
     let line = format!("{STATE_DIR}/");
     let mut text = match std::fs::read_to_string(&exclude) {
@@ -712,7 +732,7 @@ async fn ignore_state_dir(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn check_repo(repo: &Path) -> Result<()> {
+pub(super) async fn check_repo(repo: &Path) -> Result<()> {
     if !git::is_repo(repo).await {
         return Err(Error::Config(format!(
             "a swarm needs a git repository; run `git init` and commit in {}",
@@ -731,13 +751,17 @@ async fn check_repo(repo: &Path) -> Result<()> {
 }
 
 /// The agents a swarm needs, looked up before anything starts.
-struct Crew {
+pub(super) struct Crew {
     /// Per task; `None` for one that is finished.
     authors: Vec<Option<Arc<dyn AgentBackend>>>,
     reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
 }
 
-fn crew(tasks: &[Record], agents: Vec<Arc<dyn AgentBackend>>, config: &Config) -> Result<Crew> {
+pub(super) fn crew(
+    tasks: &[Record],
+    agents: Vec<Arc<dyn AgentBackend>>,
+    config: &Config,
+) -> Result<Crew> {
     let installed: Vec<_> = agents.into_iter().filter(|a| a.available()).collect();
     let mut authors = Vec::new();
     for record in tasks {
@@ -746,11 +770,14 @@ fn crew(tasks: &[Record], agents: Vec<Arc<dyn AgentBackend>>, config: &Config) -
             continue;
         }
         let (task, id) = (&record.task.id, &record.report.agent);
-        let author = installed.iter().find(|a| a.id() == id).ok_or_else(|| {
-            Error::Config(format!(
-                "task '{task}': agent '{id}' is not installed; use claude, codex or agy"
-            ))
-        })?;
+        let author = installed
+            .iter()
+            .find(|a| a.id() == split(id).0)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "task '{task}': agent '{id}' is not installed; use claude, codex or agy"
+                ))
+            })?;
         if config.swarm_review && installed.iter().all(|a| a.family() == author.family()) {
             return Err(Error::Config(format!(
                 "task '{task}': swarm_review needs an agent from another vendor than {id}; install one or turn it off"
@@ -765,7 +792,7 @@ fn crew(tasks: &[Record], agents: Vec<Arc<dyn AgentBackend>>, config: &Config) -
 }
 
 /// Tasks that name no agent are spread across the installed ones.
-fn assign(plan: Plan, agents: &[Arc<dyn AgentBackend>]) -> Result<Vec<Record>> {
+pub(super) fn assign(plan: Plan, agents: &[Arc<dyn AgentBackend>]) -> Result<Vec<Record>> {
     let installed: Vec<_> = agents.iter().filter(|a| a.available()).collect();
     let mut turn = installed.iter().cycle();
     let mut records = Vec::new();
@@ -839,7 +866,8 @@ pub(super) async fn resume(
     drive(journal, crew, workspace, config, project, live, cancel).await
 }
 
-async fn drive(
+/// Starts from the integration branch when it is already there, else from HEAD.
+pub(super) async fn drive(
     journal: Journal,
     crew: Crew,
     workspace: &Workspace,
@@ -849,11 +877,11 @@ async fn drive(
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
     let repo = workspace.root();
-    if !git::changed_files(repo).await?.is_empty() {
-        live.notice("You have uncommitted changes. Agents start from HEAD and will not see them.");
-    }
     let state = journal.state();
     let branch = state.integration_branch;
+    if !has_branch(repo, &branch).await && !git::changed_files(repo).await?.is_empty() {
+        live.notice("You have uncommitted changes. Agents start from HEAD and will not see them.");
+    }
     let root = workspace.state_dir().join("worktrees").join(&state.id);
     std::fs::create_dir_all(&root)?;
     let integration = root.join("_integration");
@@ -994,8 +1022,11 @@ async fn drive(
                 if !changed {
                     let result = work.record.report.result.as_ref();
                     let summary = clip(result.map_or("", |r| first_line(&r.summary)), 300);
-                    work.record.report.note =
-                        format!("nothing was done, the agent changed no file: {summary}");
+                    work.record.report.note = if work.record.task.read_only {
+                        summary
+                    } else {
+                        format!("nothing was done, the agent changed no file: {summary}")
+                    };
                 }
                 if changed {
                     TaskState::Merged

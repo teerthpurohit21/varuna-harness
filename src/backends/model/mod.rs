@@ -25,8 +25,7 @@ use catalog::{OLLAMA, PROVIDERS};
 pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>> {
     let (provider, model) = split(spec)?;
     let settings = config.providers.get(provider).cloned().unwrap_or_default();
-    let built_in = provider == OLLAMA || PROVIDERS.iter().any(|(id, ..)| *id == provider);
-    if !built_in && settings.base_url.is_none() {
+    if !knows(provider, config) {
         let known: Vec<&str> = PROVIDERS.iter().map(|(id, ..)| *id).collect();
         return Err(Error::Config(format!(
             "unknown provider '{provider}'. Use {} or {OLLAMA}, or set `base_url` under \
@@ -62,6 +61,14 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
         None,
         &root,
     )?))
+}
+
+/// Built in, or given an address in the config.
+pub fn knows(provider: &str, config: &Config) -> bool {
+    let configured = config.providers.get(provider);
+    provider == OLLAMA
+        || PROVIDERS.iter().any(|(id, ..)| *id == provider)
+        || configured.is_some_and(|p| p.base_url.is_some())
 }
 
 /// `provider/model` specs that can run right now, best default first. Never fails; empty when none.

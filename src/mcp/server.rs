@@ -22,7 +22,7 @@ use super::{HANDSHAKE_PROTOCOL, META_VERSION, PROTOCOL, read_message};
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a call is refused, or `None` to run it.
-type Gate = Arc<dyn Fn(&str, &[Subject]) -> Option<String> + Send + Sync>;
+pub(crate) type Gate = Arc<dyn Fn(&str, &[Subject]) -> Option<String> + Send + Sync>;
 
 /// Serve until stdin closes. The caller passes a read-only registry unless the user opted into more.
 pub async fn serve_stdio(registry: Registry, workspace: Workspace) -> Result<()> {
@@ -41,7 +41,36 @@ pub async fn serve_stdio(registry: Registry, workspace: Workspace) -> Result<()>
         },
     );
     let input = BufReader::new(tokio::io::stdin());
-    serve(input, tokio::io::stdout(), registry, workspace, gate).await
+    let ctx = context(workspace, LiveSink::null(), CancellationToken::new());
+    serve(input, tokio::io::stdout(), registry, ctx, gate).await
+}
+
+/// What the tools of one connection share. Cancelling `stop` cancels the calls it is working on.
+pub(crate) fn context(workspace: Workspace, live: LiveSink, stop: CancellationToken) -> ToolCtx {
+    ToolCtx {
+        workspace,
+        state: Default::default(),
+        live,
+        cancel: stop,
+        call_id: String::new(),
+    }
+}
+
+/// Join stdin and stdout to a server another Varuna runs on `socket`. An agent can only start a
+/// program, and the tools must run where the user sees their progress and is asked.
+pub async fn connect_stdio(socket: &std::path::Path) -> Result<()> {
+    let (mut from, mut to) = tokio::net::UnixStream::connect(socket).await?.into_split();
+    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    tokio::select! {
+        done = tokio::io::copy(&mut from, &mut stdout) => done?,
+        done = async {
+            let done = tokio::io::copy(&mut stdin, &mut to).await;
+            // The agent left. The server sees the end, and stops what it was doing.
+            let _ = to.shutdown().await;
+            done
+        } => done?,
+    };
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -53,23 +82,17 @@ struct Shared {
     writes: Arc<RwLock<()>>,
 }
 
-async fn serve(
+pub(crate) async fn serve(
     mut input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     registry: Registry,
-    workspace: Workspace,
+    ctx: ToolCtx,
     gate: Gate,
 ) -> Result<()> {
-    let stop = CancellationToken::new();
+    let stop = ctx.cancel.child_token();
     let shared = Shared {
         registry,
-        ctx: ToolCtx {
-            workspace,
-            state: Default::default(),
-            live: LiveSink::null(),
-            cancel: stop.clone(),
-            call_id: String::new(),
-        },
+        ctx,
         gate,
         writes: Default::default(),
     };
@@ -347,11 +370,12 @@ mod tests {
         });
         let (near, far) = tokio::io::duplex(1 << 16);
         let (far_read, far_write) = tokio::io::split(far);
+        let ctx = context(workspace, LiveSink::null(), CancellationToken::new());
         let server = tokio::spawn(serve(
             BufReader::new(far_read),
             far_write,
             registry,
-            workspace,
+            ctx,
             gate,
         ));
         let (near_read, near_write) = tokio::io::split(near);

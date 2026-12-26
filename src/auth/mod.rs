@@ -134,7 +134,7 @@ pub async fn login(provider: &str, announce: &(dyn Fn(&str) + Sync)) -> Result<C
         _ => "",
     };
     Err(Error::Credential(format!(
-        "{provider} has no browser login for other apps; {}{agent}",
+        "Varuna has no browser login for {provider}; {}{agent}",
         fix(&provider)
     )))
 }

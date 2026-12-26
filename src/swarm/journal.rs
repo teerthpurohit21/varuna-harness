@@ -11,9 +11,10 @@ use serde_json::json;
 
 use super::{AgentRun, Plan, Task, TaskReport, TaskState, validate};
 use crate::backends::agent::process::at_work_in;
+use crate::backends::agent_cost;
 use crate::protocol::DelegateStatus;
 use crate::redaction::redact_value;
-use crate::session::{CostRecord, Session, SessionStore};
+use crate::session::{Session, SessionStore};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -184,13 +185,15 @@ impl Journal {
                 empty.insert(session)
             }
         };
-        session.record_cost(&CostRecord {
-            backend: run.agent.clone(),
-            usage: run.usage.unwrap_or_default(),
-            latency_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-            cost_usd: None,
-            billing: "subscription".into(),
-        })
+        session.record_cost(&agent_cost(&run.agent, run.usage.unwrap_or_default(), took))
+    }
+}
+
+/// Drop the state of a run nobody will resume. Branches and worktrees stay.
+pub(super) fn forget(workspace: &Workspace, id: &str) {
+    let dir = workspace.state_dir().join("swarms");
+    for kind in ["json", "lock"] {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.{kind}")));
     }
 }
 

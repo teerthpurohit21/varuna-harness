@@ -115,6 +115,8 @@ fn task(id: &str, objective: &str) -> Task {
         scope: vec![],
         needs: vec![],
         verify: None,
+        read_only: false,
+        context: None,
     }
 }
 
@@ -1077,4 +1079,210 @@ fn validate_refuses_bad_plans() {
         let error = validate(&Plan { tasks }).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
     }
+}
+
+fn job(agent: &str, task: &str) -> Job {
+    Job {
+        agent: agent.into(),
+        task: task.into(),
+        read_only: false,
+        context: None,
+    }
+}
+
+async fn run_team(dir: &Path, agents: Vec<Arc<Fake>>, jobs: Vec<Job>) -> TeamReport {
+    let workspace = Workspace::at(dir).unwrap();
+    let agents = agents.into_iter().map(|a| a as Arc<dyn AgentBackend>);
+    let (live, cancel) = (LiveSink::null(), CancellationToken::new());
+    team(
+        jobs,
+        &workspace,
+        &Config::default(),
+        agents.collect(),
+        live,
+        cancel,
+    )
+    .await
+    .unwrap()
+}
+
+fn read(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap_or_default()
+}
+
+/// Two agents that can only finish when both are running.
+fn pair() -> (Arc<Fake>, Arc<Fake>) {
+    let meet = Arc::new(std::sync::Barrier::new(2));
+    let agent = |id| {
+        let meet = Arc::clone(&meet);
+        Arc::new(Fake {
+            id,
+            ..Fake::new(move |task, attempt| {
+                meet.wait();
+                writes(task, attempt)
+            })
+        })
+    };
+    (agent("claude"), agent("codex"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_works_at_once_and_lands_in_the_users_files() {
+    let dir = repo().await;
+    let root = dir.path();
+    // Not committed: the agents must start from it, and it must still be there afterwards.
+    std::fs::write(root.join("mine.txt"), "draft").unwrap();
+    let (claude, codex) = pair();
+    let jobs = vec![job("claude:opus", "a.txt=A"), job("codex", "sub.txt=B")];
+    let report = run_team(root, vec![claude.clone(), codex], jobs).await;
+
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(read(root, "a.txt") + &read(root, "sub.txt"), "AB");
+    assert_eq!(read(root, "mine.txt"), "draft");
+    let call = claude.calls.lock().unwrap()[0].clone();
+    assert_eq!(call.model.as_deref(), Some("opus"));
+    let text = report.text();
+    assert!(
+        text.contains("## claude:opus\ndone") && text.contains("a.txt, sub.txt"),
+        "{text}"
+    );
+    // Nothing is left behind: no branch, no worktree, nothing for `swarm --resume` to pick up.
+    assert_eq!((branches(root).await, worktrees(root).await), (0, 1));
+    let workspace = Workspace::at(root).unwrap();
+    assert!(interrupted("latest", &workspace).is_err());
+}
+
+#[tokio::test]
+async fn a_team_sees_uncommitted_work_but_no_credentials() {
+    let dir = repo().await;
+    let root = dir.path();
+    std::fs::write(root.join("mine.txt"), "draft").unwrap();
+    std::fs::write(root.join(".env"), "KEY=1").unwrap();
+    let agent = Arc::new(Fake::new(|task, _| {
+        let found = |file| task.workdir.join(file).exists();
+        assert!(found("mine.txt") && !found(".env"));
+        std::fs::write(task.workdir.join("mine.txt"), "finished").unwrap();
+        DelegateStatus::Completed
+    }));
+    let staged = git::run(root, &["diff", "--cached", "--name-only"]).await;
+    let report = run_team(root, vec![agent], vec![job("claude", "finish it")]).await;
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(read(root, "mine.txt"), "finished");
+    assert_eq!(read(root, ".env"), "KEY=1");
+    let after = git::run(root, &["diff", "--cached", "--name-only"]).await;
+    assert_eq!(staged.unwrap(), after.unwrap());
+}
+
+#[tokio::test]
+async fn work_that_no_longer_fits_is_kept_on_a_branch() {
+    let dir = repo().await;
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("mine.txt"), "draft\n").unwrap();
+    let users = root.join("mine.txt");
+    let agent = Arc::new(Fake::new(move |task, _| {
+        std::fs::write(task.workdir.join("mine.txt"), "agent\n").unwrap();
+        std::fs::write(task.workdir.join("other.txt"), "agent\n").unwrap();
+        std::fs::write(&users, "typed meanwhile\n").unwrap();
+        DelegateStatus::Completed
+    }));
+    let report = run_team(&root, vec![agent], vec![job("claude", "edit it")]).await;
+    assert!(!report.complete() && report.landed.is_empty(), "{report:?}");
+    assert_eq!(read(&root, "mine.txt"), "typed meanwhile\n");
+    // All or nothing.
+    assert!(!root.join("other.txt").exists());
+    let branch = &report.swarm.integration_branch;
+    assert!(report.text().contains(branch));
+    assert_eq!(
+        show(&root, branch, "mine.txt").await.as_deref(),
+        Some("agent")
+    );
+}
+
+#[tokio::test]
+async fn answers_name_the_users_files_and_not_the_copies() {
+    struct Pointer;
+    #[async_trait]
+    impl AgentBackend for Pointer {
+        fn id(&self) -> &str {
+            "claude"
+        }
+        fn family(&self) -> &str {
+            "test"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        async fn run(
+            &self,
+            task: Delegation,
+            live: LiveSink,
+            cancel: CancellationToken,
+        ) -> Result<DelegationResult> {
+            let mut result = Fake::new(|_, _| DelegateStatus::Completed)
+                .run(task.clone(), live, cancel)
+                .await?;
+            result.summary = format!("see {}", task.workdir.join("a.txt").display());
+            Ok(result)
+        }
+    }
+    let dir = repo().await;
+    let workspace = Workspace::at(dir.path()).unwrap();
+    let report = team(
+        vec![job("claude", "where is it?")],
+        &workspace,
+        &Config::default(),
+        vec![Arc::new(Pointer)],
+        LiveSink::null(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let expected = format!("see {}/a.txt", workspace.root().display());
+    assert!(report.text().contains(&expected), "{}", report.text());
+}
+
+#[tokio::test]
+async fn a_reader_only_answers_and_one_failure_does_not_cost_the_others() {
+    let dir = repo().await;
+    let root = dir.path();
+    let reader = Arc::new(Fake {
+        reply: "it is safe",
+        ..Fake::new(|task, _| {
+            assert_eq!(task.access, DelegateAccess::ReadOnly);
+            DelegateStatus::Completed
+        })
+    });
+    let writer = Arc::new(Fake {
+        id: "codex",
+        ..Fake::new(writes)
+    });
+    let broken = Arc::new(Fake {
+        id: "agy",
+        ..Fake::new(|_, _| DelegateStatus::Failed)
+    });
+    let jobs = vec![
+        Job {
+            read_only: true,
+            ..job("claude", "is it safe?")
+        },
+        job("codex", "b.txt=B"),
+        job("agy", "c.txt=C"),
+    ];
+    let report = run_team(root, vec![reader, writer, broken], jobs).await;
+    assert_eq!(
+        states(&report.swarm),
+        [
+            TaskState::NoChange,
+            TaskState::Merged,
+            TaskState::AgentFailed
+        ]
+    );
+    assert_eq!(read(root, "b.txt"), "B");
+    let text = report.text();
+    assert!(
+        text.contains("it is safe") && text.contains("## agy\nNOT DONE"),
+        "{text}"
+    );
+    // The one that failed had changed nothing, so nothing of it is kept.
+    assert_eq!((branches(root).await, worktrees(root).await), (0, 1));
 }

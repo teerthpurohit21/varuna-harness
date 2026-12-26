@@ -1,0 +1,257 @@
+//! Several agents in one chat. The workers are models behind a local server, in a real repository.
+
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use wiremock::{Mock, MockServer, Request as HttpRequest, ResponseTemplate, matchers::method};
+
+use super::tests::{assert_ledger_closed, call, say, start, test_config};
+use super::*;
+use crate::config::ProviderConfig;
+use crate::permissions::Approval;
+use crate::vcs::git::tests::repo;
+
+/// Every model writes `<its name>.txt` on its first step and then says so.
+async fn workers() -> MockServer {
+    let server = MockServer::start().await;
+    let answer = |request: &HttpRequest| {
+        let body: Value = request.body_json().unwrap();
+        let model = body["model"].as_str().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let (delta, reason) = if messages.iter().any(|m| m["role"] == "tool") {
+            (json!({"content": format!("{model} is finished")}), "stop")
+        } else {
+            let arguments = json!({"path": format!("{model}.txt"), "content": model}).to_string();
+            let function = json!({"name": "write", "arguments": arguments});
+            let calls = json!([{"index": 0, "id": "1", "type": "function", "function": function}]);
+            (json!({"tool_calls": calls}), "tool_calls")
+        };
+        let events = [
+            json!({"choices": [{"index": 0, "delta": delta}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}], "usage": {"prompt_tokens": 7, "completion_tokens": 2}}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    };
+    Mock::given(method("POST"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn config(server: &MockServer) -> Config {
+    let provider = ProviderConfig {
+        base_url: Some(server.uri()),
+        ..ProviderConfig::default()
+    };
+    Config {
+        providers: [("local".to_owned(), provider)].into(),
+        ..test_config()
+    }
+}
+
+async fn chat(dir: &Path, config: Config, script: Vec<super::tests::Script>) -> Engine {
+    std::fs::create_dir_all(dir.join(".varuna")).unwrap();
+    start(dir, config, script, vec![], &Arc::default(), None, 100_000).await
+}
+
+fn read(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap_or_default()
+}
+
+fn billed(engine: &Engine) -> Vec<String> {
+    let costs = engine.session.events().iter();
+    let mut names: Vec<String> = costs
+        .filter(|e| e.kind == "cost_recorded" && e.payload["usage"]["input_tokens"] == 14)
+        .filter_map(|e| text(&e.payload, "backend"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn models_named_in_a_message_each_do_their_part() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let message = "@local/one write the code @local/two write the tests";
+    let done = engine
+        .turn(message, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(done.stop, Stop::Done, "{done:?}");
+    assert!(
+        done.text.contains("## local/one\none is finished")
+            && done.text.contains("two is finished"),
+        "{}",
+        done.text
+    );
+    assert_eq!(
+        read(dir.path(), "one.txt") + &read(dir.path(), "two.txt"),
+        "onetwo"
+    );
+    assert_eq!(done.changed.len(), 2);
+    // Two steps each. A worker that read the names in its task as its own order would start more.
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(billed(&engine), ["local/one", "local/two"]);
+    assert_ledger_closed(&engine);
+    // The next one to answer knows what happened.
+    assert!(engine.chat_since(None).unwrap().contains("two is finished"));
+
+    engine.undo(None).await.unwrap();
+    assert!(!dir.path().join("one.txt").exists() && !dir.path().join("two.txt").exists());
+}
+
+#[tokio::test]
+async fn a_model_can_start_others() {
+    let (dir, server) = (repo().await, workers().await);
+    let tasks = json!([
+        {"agent": "local/one", "task": "code"},
+        {"agent": "local/two", "task": "look", "read_only": true},
+    ]);
+    let script = vec![
+        call("agent", json!({"tasks": tasks})),
+        say("Both are done."),
+    ];
+    let rules = crate::config::PermissionConfig {
+        allow: vec!["agent".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        permissions: rules,
+        ..config(&server)
+    };
+    let mut engine = chat(dir.path(), config, script).await;
+    let done = engine
+        .turn("do both", &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(done.text, "Both are done.");
+    assert_eq!(read(dir.path(), "one.txt"), "one");
+    // It tried to write, and could not.
+    assert!(!dir.path().join("two.txt").exists());
+    assert_eq!(billed(&engine), ["local/one", "local/two"]);
+    assert_ledger_closed(&engine);
+}
+
+/// Speaks to the tool the way a leading agent does, through the socket.
+async fn ask_lead(lead: &team::LeadServer, tasks: Value) -> Value {
+    let socket = lead.offered.args.last().unwrap();
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "agent", "arguments": {"tasks": tasks}}});
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.unwrap();
+    serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+}
+
+#[tokio::test]
+async fn a_leading_agent_starts_others_and_it_is_on_the_record() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let mut lead = engine.serve_lead(DelegateAccess::WorkspaceWrite).unwrap();
+    let tasks = json!([{"agent": "local/one", "task": "code"}]);
+    let result = ask_lead(&lead, tasks).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(result.to_string().contains("one is finished"));
+    assert_eq!(read(dir.path(), "one.txt"), "one");
+    assert_eq!(lead.offered.running.load(Relaxed), 0);
+
+    let done = lead.done.recv().await.unwrap();
+    engine.note_team(done).unwrap();
+    assert_eq!(billed(&engine), ["local/one"]);
+    assert_ledger_closed(&engine);
+    let socket = lead.offered.args.last().unwrap().clone();
+    assert!(lead.close().await.is_empty());
+    assert!(!Path::new(&socket).exists());
+}
+
+#[tokio::test]
+async fn helpers_of_a_reading_agent_only_read() {
+    let (dir, server) = (repo().await, workers().await);
+    let engine = chat(dir.path(), config(&server), vec![]).await;
+    let lead = engine.serve_lead(DelegateAccess::ReadOnly).unwrap();
+    ask_lead(&lead, json!([{"agent": "local/one", "task": "code"}])).await;
+    assert!(!dir.path().join("one.txt").exists());
+    lead.close().await;
+}
+
+struct Answer(Approval, Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Approver for Answer {
+    async fn approve(&self, _: &ToolCall, reason: &str, _: &str) -> Approval {
+        self.1.lock().unwrap().push(reason.into());
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn one_question_covers_all_agents_and_a_deny_rule_wins() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let names = ["claude:opus".to_owned(), "codex".into(), "claude".into()];
+    let stop = CancellationToken::new();
+    let answer = |approval| Arc::new(Answer(approval, asked.clone()));
+
+    engine.approver = answer(Approval::Deny("no".into()));
+    let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+    assert_eq!(access, DelegateAccess::ReadOnly);
+    engine.approver = answer(Approval::Session("agent".into()));
+    for _ in 0..2 {
+        let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+        assert_eq!(access, DelegateAccess::WorkspaceWrite);
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].starts_with("claude and codex want to edit"),
+        "{asked:?}"
+    );
+
+    engine.policy.rules.deny = vec!["agent(codex)".into()];
+    let refused = engine.gate().access(&names, &stop).await;
+    assert!(matches!(refused, Err(Error::Permission(_))), "{refused:?}");
+    let allowed = engine.gate().access(&names[..1], &stop).await;
+    assert!(allowed.is_ok());
+}
+
+#[tokio::test]
+async fn agents_need_a_trusted_project() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.trusted = false;
+    let result = engine
+        .turn("@claude look around", &CancellationToken::new())
+        .await;
+    assert!(matches!(result, Err(Error::Trust(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_resumed_agent_is_told_only_what_it_missed() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.push_user("first", "user").unwrap();
+    let mark = json!({"agent": "claude", "session_ref": "s"});
+    engine.session.append("delegation", mark).unwrap();
+    engine.push_answer("by claude").unwrap();
+    engine.push_user("second", "user").unwrap();
+    engine.push_answer("by codex").unwrap();
+    engine.agents_seen = agents_seen(engine.session.events());
+    let missed = engine.chat_since(Some("claude")).unwrap();
+    assert!(
+        missed.contains("second") && missed.contains("by codex"),
+        "{missed}"
+    );
+    assert!(!missed.contains("by claude"), "{missed}");
+    // One that was not here yet gets all of it.
+    assert!(engine.chat_since(Some("codex")).unwrap().contains("first"));
+}

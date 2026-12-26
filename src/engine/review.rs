@@ -440,6 +440,7 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         model: None,
         resume: None,
         started: None,
+        tools: None,
     }
 }
 

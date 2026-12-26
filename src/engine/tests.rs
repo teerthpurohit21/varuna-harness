@@ -10,7 +10,7 @@ use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::DenyAll;
 
-type Script = Vec<Result<BackendEvent>>;
+pub(super) type Script = Vec<Result<BackendEvent>>;
 
 struct Fake {
     name: String,
@@ -52,14 +52,14 @@ impl ModelBackend for Fake {
     }
 }
 
-fn say(text: &str) -> Script {
+pub(super) fn say(text: &str) -> Script {
     vec![
         Ok(BackendEvent::Text(text.into())),
         Ok(BackendEvent::Stop(StopReason::EndTurn)),
     ]
 }
 
-fn call(name: &str, arguments: Value) -> Script {
+pub(super) fn call(name: &str, arguments: Value) -> Script {
     calls(&[(name, arguments)])
 }
 
@@ -94,7 +94,7 @@ struct Bench {
     seen: Arc<StdMutex<Vec<Request>>>,
 }
 
-fn test_config() -> Config {
+pub(super) fn test_config() -> Config {
     Config {
         model: Some("fake/main".into()),
         mode: Mode::AcceptEdits,
@@ -111,7 +111,7 @@ async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench 
     Bench { dir, engine, seen }
 }
 
-async fn start(
+pub(super) async fn start(
     root: &std::path::Path,
     config: Config,
     main: Vec<Script>,
@@ -145,7 +145,7 @@ async fn start(
 }
 
 /// Every emitted call has exactly one terminal result.
-fn assert_ledger_closed(engine: &Engine) {
+pub(super) fn assert_ledger_closed(engine: &Engine) {
     assert!(engine.session.pending_calls().is_empty());
     let count = |kind: &str| {
         engine

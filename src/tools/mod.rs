@@ -104,6 +104,10 @@ impl Registry {
         self.tools.insert(tool.spec().name, tool);
     }
 
+    pub fn remove(&mut self, name: &str) {
+        self.tools.remove(name);
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
     }

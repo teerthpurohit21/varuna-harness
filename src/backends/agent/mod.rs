@@ -7,10 +7,11 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -91,8 +92,20 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
         ),
         DelegateAccess::WorkspaceWrite => {
             args.extend(["--permission-mode", "acceptEdits"].map(String::from));
-            args.push(format!("--allowedTools={CLAUDE_COMMANDS}"));
         }
+    }
+    let mut allowed = Vec::new();
+    if task.access == DelegateAccess::WorkspaceWrite {
+        allowed.push(CLAUDE_COMMANDS);
+    }
+    if let Some(tools) = &task.tools {
+        let server = json!({"command": tools.command, "args": tools.args});
+        let config = json!({"mcpServers": {"varuna": server}});
+        args.push(format!("--mcp-config={config}"));
+        allowed.push("mcp__varuna__agent");
+    }
+    if !allowed.is_empty() {
+        args.push(format!("--allowedTools={}", allowed.join(",")));
     }
     args.extend(task.model.iter().map(|m| format!("--model={m}")));
     args.extend(task.resume.iter().map(|r| format!("--resume={r}")));
@@ -111,6 +124,18 @@ fn codex_args(task: &Delegation) -> Vec<OsString> {
         task.workdir.clone().into(),
     ];
     args.extend(["--sandbox", sandbox, "--skip-git-repo-check"].map(OsString::from));
+    if let Some(tools) = &task.tools {
+        // Values are TOML, and a JSON string or list is one too.
+        for (key, value) in [
+            ("command", json!(tools.command)),
+            ("args", json!(tools.args)),
+            ("tool_timeout_sec", json!(task.timeout.as_secs())),
+            ("default_tools_approval_mode", json!("approve")),
+        ] {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.varuna.{key}={value}").into());
+        }
+    }
     args.extend(task.model.iter().map(|m| format!("--model={m}").into()));
     // `resume` has no --sandbox of its own, so the flags above must come first.
     match &task.resume {
@@ -321,11 +346,13 @@ impl AgentBackend for CliAgent {
         let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
         let mut traced = 0;
         let mut parsed = Parsed::default();
-        let finished = process::run(
+        let waiting = task.tools.as_ref().map(|t| Arc::clone(&t.running));
+        let finished = process::run_unless_busy(
             command,
             input,
             task.timeout,
             Some(self.idle),
+            &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
             &cancel,
             |line| {
                 if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {

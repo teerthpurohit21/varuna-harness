@@ -325,6 +325,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 );
             }
         }
+        Command::Mcp(McpCommand::Connect { .. }) => {}
         Command::Mcp(McpCommand::Serve { write }) => {
             let registry = tools::builtin();
             let registry = if write {

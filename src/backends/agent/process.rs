@@ -200,10 +200,23 @@ pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
 
 /// Run to completion, cancellation, timeout or `idle` time without output. The child is reaped and its group killed on return.
 pub(crate) async fn run(
+    command: Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: &CancellationToken,
+    on_line: impl FnMut(&[u8]) + Send,
+) -> std::io::Result<Finished> {
+    run_unless_busy(command, input, limit, idle, &|| false, cancel, on_line).await
+}
+
+/// `run`, for a child that may be silent because it waits for us: `busy` says so.
+pub(crate) async fn run_unless_busy(
     mut command: Command,
     input: Option<Vec<u8>>,
     limit: Duration,
     idle: Option<Duration>,
+    busy: &(dyn Fn() -> bool + Sync),
     cancel: &CancellationToken,
     mut on_line: impl FnMut(&[u8]) + Send,
 ) -> std::io::Result<Finished> {
@@ -255,7 +268,12 @@ pub(crate) async fn run(
         tokio::select! {
             () = cancel.cancelled() => break End::Cancelled,
             () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
-            () = sleep_until(stalled_at), if idle.is_some() && !exited => break End::Stalled,
+            () = sleep_until(stalled_at), if idle.is_some() && !exited => {
+                if !busy() {
+                    break End::Stalled;
+                }
+                stalled_at = quiet_until(Instant::now());
+            }
             read = stdout.read(&mut chunk) => {
                 let n = read?;
                 stalled_at = quiet_until(Instant::now());

@@ -9,7 +9,7 @@ use futures::future::join_all;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Engine, synthetic};
+use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
 use crate::permissions::{Approval, Decision};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
@@ -75,14 +75,8 @@ impl Engine {
                 {
                     self.add_note(&mut answer.result, &format!("[hook]\n{extra}"))?;
                 }
-                if let Ok(usage) = serde_json::from_value(answer.result.data["usage"].clone()) {
-                    let agent = batch
-                        .iter()
-                        .find(|c| c.id == answer.result.call_id)
-                        .map_or("agent", |c| {
-                            c.arguments["agent"].as_str().unwrap_or("agent")
-                        });
-                    self.bill_agent(agent, usage, Duration::ZERO)?;
+                if batch.iter().any(|c| c.name == team::NAME) {
+                    self.bill_runs(&answer.result.data)?;
                 }
                 self.live.send(LiveEvent::ToolEnd {
                     result: answer.result.clone(),

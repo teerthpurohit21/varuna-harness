@@ -50,6 +50,7 @@ pub(super) async fn plan(
         model: None,
         resume: None,
         started: None,
+        tools: None,
     };
     let mut retried = false;
     loop {

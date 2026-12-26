@@ -25,8 +25,12 @@ use crate::{Error, Result, backends, extend};
 
 const HELP: &[(&str, &str)] = &[
     (
+        "@claude <task> @codex <task>",
+        "several agents at once. Also @claude:opus, @provider/model",
+    ),
+    (
         "/model [name]",
-        "show or switch: provider/model, claude, codex, agy",
+        "show or switch: provider/model, claude, claude:opus, codex",
     ),
     ("/mode [name]", "plan (read only), ask, accept-edits"),
     ("/plan <task>", "explore and propose a plan, read only"),
@@ -316,13 +320,15 @@ impl Completer for Names {
         pos: usize,
         _: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        let typed = &line[..pos];
-        if !typed.starts_with('/') || typed.contains(' ') {
+        let before = &line[..pos];
+        let typed = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+        let start = pos - typed.len();
+        if !(typed.starts_with('@') || typed.starts_with('/') && start == 0) {
             return Ok((pos, Vec::new()));
         }
         let found = self.0.iter().filter(|n| n.starts_with(typed));
         Ok((
-            0,
+            start,
             found
                 .map(|n| Pair {
                     display: n.clone(),
@@ -346,7 +352,13 @@ fn editor(
     let mut names: Vec<String> = HELP
         .iter()
         .filter_map(|(c, _)| c.split(' ').next().map(String::from))
+        .filter(|name| name.starts_with('/'))
         .collect();
+    names.extend(
+        crate::backends::agents()
+            .iter()
+            .map(|a| format!("@{}", a.id())),
+    );
     names.extend(
         extend::commands::list(&cx.workspace, cx.trusted)
             .into_iter()

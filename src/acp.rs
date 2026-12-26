@@ -18,7 +18,10 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::cli::{self, ui::plain};
+use crate::cli::{
+    self,
+    ui::{helpers, plain},
+};
 use crate::config::{self, McpServerConfig};
 use crate::engine::{Engine, Options, Stop};
 use crate::extend::clip;
@@ -854,7 +857,8 @@ fn title(call: &ToolCall) -> String {
         "name",
     ]
     .iter()
-    .find_map(|key| call.arguments[*key].as_str());
+    .find_map(|key| call.arguments[*key].as_str().map(String::from))
+    .or_else(|| helpers(call));
     let line = main
         .unwrap_or_default()
         .split_whitespace()

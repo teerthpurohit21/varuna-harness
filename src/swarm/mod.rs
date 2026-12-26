@@ -3,6 +3,7 @@
 mod exec;
 mod journal;
 mod planner;
+mod team;
 #[cfg(test)]
 mod tests;
 
@@ -18,13 +19,16 @@ use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
+pub use team::{Job, TeamReport, team};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
     /// Short and branch-safe.
     pub id: String,
     pub objective: String,
-    /// "claude", "codex" or "agy". Unset: spread across the installed ones.
+    /// "claude", "codex" or "agy", or one with a model: "claude:haiku". Unset: spread across
+    /// the installed ones.
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -35,6 +39,12 @@ pub struct Task {
     /// Shell command that proves the task is done. Falls back to the project ladder.
     #[serde(default)]
     pub verify: Option<String>,
+    /// Its answer is wanted, not a change.
+    #[serde(default)]
+    pub read_only: bool,
+    /// What the agent should know besides its task.
+    #[serde(default)]
+    pub context: Option<String>,
 }
 
 /// `[[task]]` tables in a TOML file.

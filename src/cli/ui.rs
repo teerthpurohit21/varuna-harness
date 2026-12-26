@@ -420,6 +420,13 @@ impl Painter {
     }
 }
 
+/// Who a call hands tasks to, such as "claude:opus, codex".
+pub(crate) fn helpers(call: &ToolCall) -> Option<String> {
+    let tasks = call.arguments["tasks"].as_array()?;
+    let names: Vec<&str> = tasks.iter().filter_map(|t| t["agent"].as_str()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 fn headline(call: &ToolCall) -> String {
     const MAX: usize = 100;
     let args = &call.arguments;
@@ -435,7 +442,9 @@ fn headline(call: &ToolCall) -> String {
     ]
     .iter()
     .find_map(|key| args.get(*key).and_then(Value::as_str))
-    .map_or_else(|| args.to_string(), String::from);
+    .map(String::from)
+    .or_else(|| helpers(call))
+    .unwrap_or_else(|| args.to_string());
     let line = plain(main.lines().next().unwrap_or_default());
     if line.chars().count() > MAX {
         format!("{}...", line.chars().take(MAX).collect::<String>())

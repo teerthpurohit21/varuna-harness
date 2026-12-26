@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
-use crate::protocol::{LiveEvent, Outcome, Usage};
+use crate::protocol::{LiveEvent, OfferedTools, Outcome, Usage};
 
 fn task(dir: &Path, access: DelegateAccess) -> Delegation {
     Delegation {
@@ -16,6 +16,7 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         model: Some("m".into()),
         resume: None,
         started: None,
+        tools: None,
     }
 }
 
@@ -175,6 +176,53 @@ fn agy_is_told_that_commands_are_refused() {
     };
     assert!(told("agy", DelegateAccess::WorkspaceWrite));
     assert!(!told("claude", DelegateAccess::WorkspaceWrite));
+}
+
+fn offered(running: usize) -> OfferedTools {
+    OfferedTools {
+        command: "/bin/varuna".into(),
+        args: vec!["mcp".into(), "connect".into(), "/tmp/a b.sock".into()],
+        running: Arc::new(running.into()),
+    }
+}
+
+#[test]
+fn varunas_tools_are_offered_to_agents_that_can_take_them() {
+    let line = |id: &str, access, tools| {
+        let cli = CLIS.iter().find(|c| c.id == id).unwrap();
+        let args = (cli.args)(&Delegation {
+            tools,
+            ..task(Path::new("/w"), access)
+        });
+        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+        args.join("\n")
+    };
+    use DelegateAccess::{ReadOnly, WorkspaceWrite};
+    let claude = line("claude", ReadOnly, Some(offered(0)));
+    let server = r#"--mcp-config={"mcpServers":{"varuna":{"command":"/bin/varuna","args":["mcp","connect","/tmp/a b.sock"]}}}"#;
+    assert!(claude.contains(server), "{claude}");
+    // Exactly this tool and nothing else, or reading would become writing.
+    assert!(
+        claude.contains("--allowedTools=mcp__varuna__agent"),
+        "{claude}"
+    );
+    assert!(!claude.contains("Bash("), "{claude}");
+    let claude = line("claude", WorkspaceWrite, Some(offered(0)));
+    assert!(
+        claude.contains("Bash(") && claude.contains(",mcp__varuna__agent"),
+        "{claude}"
+    );
+    let codex = line("codex", ReadOnly, Some(offered(0)));
+    for expected in [
+        r#"mcp_servers.varuna.command="/bin/varuna""#,
+        r#"mcp_servers.varuna.args=["mcp","connect","/tmp/a b.sock"]"#,
+        "mcp_servers.varuna.tool_timeout_sec=20",
+    ] {
+        assert!(codex.contains(expected), "{codex}");
+    }
+    for id in ["claude", "codex", "agy"] {
+        assert!(!line(id, WorkspaceWrite, None).contains("varuna"));
+    }
 }
 
 #[test]
@@ -452,6 +500,18 @@ async fn silence_ends_a_run_but_steady_output_does_not() {
     let mut busy = fake(dir.path(), script);
     busy.idle = Duration::from_millis(400);
     assert_eq!(run(busy).await.status, DelegateStatus::Completed);
+}
+
+#[tokio::test]
+async fn an_agent_waiting_for_its_helpers_is_not_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"sleep 0.8; echo '{"type":"result","result":"done","is_error":false}'"#;
+    let mut agent = fake(dir.path(), script);
+    agent.idle = Duration::from_millis(200);
+    let mut task = task(dir.path(), DelegateAccess::ReadOnly);
+    task.tools = Some(offered(1));
+    let run = agent.run(task, LiveSink::null(), CancellationToken::new());
+    assert_eq!(run.await.unwrap().status, DelegateStatus::Completed);
 }
 
 fn dir_of(agent: &CliAgent) -> &Path {

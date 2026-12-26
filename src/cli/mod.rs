@@ -192,6 +192,9 @@ enum McpCommand {
         #[arg(long)]
         write: bool,
     },
+    /// Used by the agents Varuna starts, to reach its tools
+    #[command(hide = true)]
+    Connect { socket: PathBuf },
 }
 
 /// Everything a command needs to know about where it runs.
@@ -309,6 +312,12 @@ pub async fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
+    // Needs nothing from the project, and must not write to stdout about it.
+    if let Some(Command::Mcp(McpCommand::Connect { socket })) = &cli.command {
+        crate::mcp::server::connect_stdio(socket).await?;
+        // Reading stdin cannot be interrupted, so the runtime would wait for the agent to close it.
+        std::process::exit(0);
+    }
     let context = match cli.command {
         // Must work when the config is what is broken.
         Some(Command::Doctor) => {

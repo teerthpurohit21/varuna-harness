@@ -5,6 +5,8 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -192,6 +194,18 @@ pub struct Delegation {
     /// Told the vendor's session id as soon as it is known.
     #[serde(skip)]
     pub started: Option<UnboundedSender<String>>,
+    /// Varuna's own tools, for an agent that can take them.
+    #[serde(skip)]
+    pub tools: Option<OfferedTools>,
+}
+
+/// An MCP server named `varuna` that an agent starts and then calls.
+#[derive(Debug, Clone)]
+pub struct OfferedTools {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    /// Calls being worked on. The agent is silent meanwhile, but not stuck.
+    pub running: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
