@@ -596,3 +596,29 @@ async fn a_turn_stops_at_its_spending_limit() {
         assert_eq!((outcome.stop, count(&b.engine, "cost_recorded")), (Stop::Budget, 2 * turns));
     }
 }
+
+#[tokio::test]
+async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
+    struct Answers(Option<&'static str>);
+    #[async_trait]
+    impl Approver for Answers {
+        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+            unreachable!("a question needs no permission")
+        }
+        async fn question(&self, _: &str, options: &[String]) -> Option<String> {
+            assert_eq!(options, ["red", "blue"]);
+            self.0.map(String::from)
+        }
+    }
+    for (answer, outcome, expected) in [(Some("blue"), Outcome::Success, "blue"), (None, Outcome::Error, "Nobody answered")] {
+        let script = vec![call("ask", json!({"question": "Which colour?", "options": ["red", "blue"]})), say("done")];
+        let mut b = bench(test_config(), script, vec![]).await;
+        b.engine.approver = Arc::new(Answers(answer));
+        b.engine.turn("paint it", &CancellationToken::new()).await.unwrap();
+        let seen = b.seen.lock().unwrap();
+        let Some(Message::Tool { results }) = seen[1].messages.last() else { panic!() };
+        assert_eq!(results[0].outcome, outcome);
+        assert!(results[0].content.starts_with(expected));
+        assert_ledger_closed(&b.engine);
+    }
+}

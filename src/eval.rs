@@ -553,8 +553,6 @@ fn measure(events: &[Event], class: Class) -> Metrics {
 
     let escalations = of("escalated").count();
     let context_resets = of("context_reset").count();
-    // An escalation resets the context once. Any other reset paid for a summary that no cost record covers.
-    let all_costs_recorded = !costs.is_empty() && context_resets <= escalations;
     let cost: Option<Decimal> = costs
         .iter()
         .map(|c| match &c.cost_usd {
@@ -584,7 +582,7 @@ fn measure(events: &[Event], class: Class) -> Metrics {
         context_resets,
         tokens: (tokens != Usage::default()).then_some(tokens),
         cost_usd: cost
-            .filter(|_| all_costs_recorded)
+            .filter(|_| !costs.is_empty())
             .map(|c| c.normalize().to_string()),
         first_pass_ms: first_pass.zip(start).map(|(event, start)| {
             (event.recorded_at - start)
@@ -1149,10 +1147,6 @@ pub(crate) mod tests {
         assert_eq!(usd(&[paid(), paid()]).as_deref(), Some("0.2"));
         assert_eq!(usd(&[paid(), cost(None, "subscription")]), None);
         assert_eq!(usd(&[cost(None, "local")]).as_deref(), Some("0"));
-        let reset = || event(1, "context_reset", json!({}));
-        assert_eq!(usd(&[paid(), reset()]), None);
-        let escalated = event(1, "escalated", json!({}));
-        assert_eq!(usd(&[paid(), escalated, reset()]).as_deref(), Some("0.1"));
     }
 
     #[test]

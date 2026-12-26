@@ -12,6 +12,7 @@ use crate::protocol::{LiveSink, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
+pub mod ask;
 mod bash;
 mod edit;
 mod fetch;

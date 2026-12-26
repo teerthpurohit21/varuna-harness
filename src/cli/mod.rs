@@ -98,6 +98,7 @@ enum Command {
         list: bool,
     },
     /// Ask the code index
+    #[command(visible_alias = "repo-map")]
     Graph { question: Vec<String> },
     /// Commit exactly these files
     Commit {
@@ -132,6 +133,8 @@ enum Command {
     Skills { name: Option<String> },
     /// Past sessions
     Sessions { id: Option<String> },
+    /// What a delegated agent did, step by step
+    Trace { id: Option<String> },
     /// Allow this project's hooks, MCP servers and agents to run
     Trust {
         #[arg(long)]

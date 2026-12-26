@@ -147,6 +147,7 @@ impl Engine {
         let mut registry = tools::builtin();
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
+        registry.register(Arc::new(tools::ask::Ask));
         let servers = mcp::client::servers(&workspace, &config, trusted);
         if !servers.is_empty() {
             for tool in mcp::client::tools(servers) {
@@ -204,6 +205,7 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        self.hooks.take_warnings().into_iter().for_each(|warning| self.live.notice(warning));
         let model = self.router.main().label().to_string();
         if model != self.logged_model {
             self.session.append("model", json!({"spec": model}))?;

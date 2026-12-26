@@ -36,6 +36,11 @@ pub enum Approval {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval;
+
+    /// A question from the model. `None` when nobody can answer.
+    async fn question(&self, _text: &str, _options: &[String]) -> Option<String> {
+        None
+    }
 }
 
 /// For non-interactive runs: an unanswerable question means deny.

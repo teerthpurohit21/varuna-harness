@@ -13,7 +13,7 @@ use super::{Engine, synthetic};
 use crate::extend::hooks::HookVerdict;
 use crate::permissions::{Approval, Decision};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
-use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
+use crate::tools::{Subject, Tool, ask, ToolCtx, ToolOutput};
 use crate::{Error, Result};
 
 /// How long a cancelled tool gets to clean up its children before it is dropped.
@@ -66,6 +66,7 @@ impl Engine {
                 self.live.send(LiveEvent::ToolEnd { result: answer.result.clone() });
                 answers.push(answer);
             }
+            self.hooks.take_warnings().into_iter().for_each(|warning| self.live.notice(warning));
         }
         Ok(answers)
     }
@@ -74,6 +75,7 @@ impl Engine {
     async fn prepare(&mut self, call: &ToolCall, goal: &str, cancel: &CancellationToken) -> Result<Result<Ready, ToolResult>> {
         self.session.emit_call(call)?;
         self.live.send(LiveEvent::ToolStart { call: call.clone() });
+        // An answer without running a tool; mostly refusals.
         let refuse = |outcome, text: String| Ok(Err(synthetic(&call.id, outcome, text)));
 
         if cancel.is_cancelled() {
@@ -97,6 +99,21 @@ impl Engine {
             Ok(subjects) => subjects,
             Err(error) => return refuse(Outcome::Error, error.to_string()),
         };
+        if call.name == ask::NAME {
+            let (question, options) = match ask::parse(&call.arguments) {
+                Ok(parsed) => parsed,
+                Err(error) => return refuse(Outcome::Error, error.to_string()),
+            };
+            let answer = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for an answer.".into()),
+                answer = self.approver.question(&question, &options) => answer,
+            };
+            return match answer {
+                Some(answer) => refuse(Outcome::Success, answer),
+                None => refuse(Outcome::Error, "Nobody answered. Take the safest reading of the request, and say in your reply what you assumed.".into()),
+            };
+        }
         // Hooks run first and may only deny; policy and the user still decide after an abstain.
         if let HookVerdict::Deny(reason) = self.hooks.pre_tool(self.session.id(), call).await {
             self.log_decision(call, "denied_by_hook", &reason)?;

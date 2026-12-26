@@ -197,12 +197,40 @@ fn on_path(program: &Path) -> bool {
 }
 
 /// `.varuna/traces/` under the git common dir, so a trace never shows up as a change.
-async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
+async fn trace_dir(workdir: &Path) -> PathBuf {
     let base = match crate::vcs::git::run(workdir, &["rev-parse", "--git-common-dir"]).await {
         Ok(dir) => workdir.join(dir),
         Err(_) => workdir.to_path_buf(),
     };
-    let dir = base.join(crate::workspace::STATE_DIR).join("traces");
+    base.join(crate::workspace::STATE_DIR).join("traces")
+}
+
+/// Ids of the stored traces, newest first.
+pub async fn traces(workdir: &Path) -> Result<Vec<String>> {
+    let Ok(entries) = std::fs::read_dir(trace_dir(workdir).await) else {
+        return Ok(Vec::new());
+    };
+    let mut found: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_str()?.strip_suffix(".ndjson")?.to_string();
+            Some((e.metadata().ok()?.modified().ok()?, id))
+        })
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|(_, id)| id).collect())
+}
+
+/// One stored trace, by the id `traces` gives.
+pub async fn read_trace(workdir: &Path, id: &str) -> Result<String> {
+    if !traces(workdir).await?.iter().any(|known| known == id) {
+        return Err(Error::Other(format!("there is no trace '{id}'. `varuna trace` lists them")));
+    }
+    Ok(std::fs::read_to_string(trace_dir(workdir).await.join(format!("{id}.ndjson")))?)
+}
+
+async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
+    let dir = trace_dir(workdir).await;
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{agent}-{}.ndjson", uuid::Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();

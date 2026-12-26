@@ -29,7 +29,7 @@ struct Question {
 /// Owns stdout for the life of a session, so streamed text, prompts and tool cards never interleave.
 pub struct Ui {
     pub live: LiveSink,
-    questions: mpsc::UnboundedSender<Question>,
+    questions: mpsc::UnboundedSender<Asking>,
     /// Whether the current turn printed any reply text.
     spoke: Arc<AtomicBool>,
     flush: mpsc::UnboundedSender<oneshot::Sender<()>>,
@@ -38,7 +38,7 @@ pub struct Ui {
 impl Ui {
     pub fn start(format: Format) -> Self {
         let (live, mut events) = mpsc::unbounded_channel();
-        let (questions, mut asked) = mpsc::unbounded_channel::<Question>();
+        let (questions, mut asked) = mpsc::unbounded_channel::<Asking>();
         let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let spoke = Arc::new(AtomicBool::new(false));
         let mut painter = Painter::new(format, spoke.clone());
@@ -50,7 +50,11 @@ impl Ui {
                     Some(event) = events.recv() => painter.paint(&event),
                     Some(question) = asked.recv() => {
                         painter.line_end();
-                        let answer = tokio::task::spawn_blocking(move || ask(question)).await;
+                        let answer = tokio::task::spawn_blocking(move || match question {
+                            Asking::Approval(question) => ask(question),
+                            Asking::Open { text, options, answer } => ask_open(&text, &options, answer),
+                        })
+                        .await;
                         drop(answer);
                     }
                     Some(done) = flushes.recv() => {
@@ -78,19 +82,55 @@ impl Ui {
     }
 }
 
-struct Prompter(mpsc::UnboundedSender<Question>);
+struct Prompter(mpsc::UnboundedSender<Asking>);
+
+/// What the painter stops for.
+enum Asking {
+    Approval(Question),
+    Open { text: String, options: Vec<String>, answer: oneshot::Sender<String> },
+}
 
 #[async_trait]
 impl Approver for Prompter {
     async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
         let (answer, wait) = oneshot::channel();
         let question = Question { call: call.clone(), reason: reason.into(), rule: rule.into(), answer };
-        if self.0.send(question).is_err() {
+        if self.0.send(Asking::Approval(question)).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
         // A dropped sender means nobody answered: fail closed.
         wait.await.unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
+
+    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
+        let (answer, wait) = oneshot::channel();
+        self.0.send(Asking::Open { text: text.into(), options: options.to_vec(), answer }).ok()?;
+        wait.await.ok()
+    }
+}
+
+fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
+    let paint = Paint::detect();
+    println!("\n{} {}", paint.yellow("Question:"), plain(text));
+    for (number, option) in options.iter().enumerate() {
+        println!("  {}. {}", number + 1, plain(option));
+    }
+    print!("  {}", if options.is_empty() { "> " } else { "a number, or your own answer: " });
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if !wait_for_line(&answer) || std::io::stdin().read_line(&mut line).is_err() {
+        println!();
+        return;
+    }
+    if let Some(reply) = chosen(line.trim(), options) {
+        let _ = answer.send(reply);
+    }
+}
+
+/// What the typed line means. An empty one is no answer.
+fn chosen(line: &str, options: &[String]) -> Option<String> {
+    let picked = line.parse::<usize>().ok().and_then(|n| options.get(n.checked_sub(1)?)).cloned();
+    picked.or_else(|| (!line.is_empty()).then(|| line.into()))
 }
 
 fn ask(question: Question) {
@@ -122,7 +162,7 @@ fn ask(question: Question) {
 /// Wait for typed input, or give up when the turn was cancelled. Drops anything typed before the question,
 /// so a stray earlier "y" cannot approve something the user has not seen.
 #[cfg(unix)]
-fn wait_for_line(answer: &oneshot::Sender<Approval>) -> bool {
+fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
     const POLL_MS: i32 = 100;
     // SAFETY: fd 0 is valid for the process lifetime and `poll` gets one initialised entry.
     unsafe { libc::tcflush(0, libc::TCIFLUSH) };
@@ -138,7 +178,7 @@ fn wait_for_line(answer: &oneshot::Sender<Approval>) -> bool {
 }
 
 #[cfg(not(unix))]
-fn wait_for_line(_: &oneshot::Sender<Approval>) -> bool {
+fn wait_for_line<T>(_: &oneshot::Sender<T>) -> bool {
     true
 }
 
@@ -323,6 +363,20 @@ mod tests {
     fn control_characters_cannot_reach_the_prompt() {
         let call = ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({"command": "rm x\u{1b}[2K\rls"}) };
         assert_eq!(preview(&call).unwrap(), "  $ rm x[2Kls");
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_as_nothing() {
+        assert_eq!(plain("rm \u{202e}cod.txt\u{200b} ok"), "rm cod.txt ok");
+        assert_eq!(plain("नमस्ते क्\u{200d}ष"), "नमस्ते क्\u{200d}ष");
+    }
+
+    #[test]
+    fn a_number_picks_an_option() {
+        let options = ["red".to_string(), "blue".to_string()];
+        let read = |line| chosen(line, &options);
+        assert_eq!([read("2"), read("green"), read("3")], [Some("blue".into()), Some("green".into()), Some("3".into())]);
+        assert_eq!((read(""), read("0")), (None, Some("0".into())));
     }
 
     #[tokio::test]

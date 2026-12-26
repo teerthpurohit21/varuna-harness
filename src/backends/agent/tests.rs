@@ -215,6 +215,10 @@ echo '{"type":"result","result":"done","is_error":false,"session_id":"s9","usage
     assert!(prompt.contains("do it") && prompt.contains("- fact") && prompt.contains("src"));
     let trace = result.trace_path.unwrap();
     assert!(trace.starts_with(dir.path().join(".varuna/traces")));
+    let ids = traces(dir.path()).await.unwrap();
+    let stored = read_trace(dir.path(), &ids[0]).await.unwrap();
+    assert_eq!(stored, std::fs::read_to_string(&trace).unwrap());
+    assert!(read_trace(dir.path(), "../prompt").await.is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

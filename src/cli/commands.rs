@@ -181,6 +181,10 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             }
             None => print_sessions(&cx)?,
         },
+        Command::Trace { id } => match id {
+            Some(id) => print!("{}", plain(&backends::agent::read_trace(cx.workspace.root(), &id).await?)),
+            None => backends::agent::traces(cx.workspace.root()).await?.iter().for_each(|id| println!("{id}")),
+        },
         Command::Trust { revoke } => {
             trust::set_trusted(&cx.workspace, !revoke)?;
             println!("{} is {}.", root.display(), if revoke { "no longer trusted" } else { "trusted: its hooks, MCP servers and agents may run" });
