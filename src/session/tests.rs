@@ -1,0 +1,320 @@
+use super::*;
+
+fn store(dir: &tempfile::TempDir, secrets: &[&str]) -> SessionStore {
+    SessionStore::new(
+        dir.path().join("state"),
+        secrets.iter().map(|s| s.to_string()).collect(),
+    )
+}
+
+fn call(id: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "bash".into(),
+        arguments: json!({"command": "echo"}),
+    }
+}
+
+fn result(id: &str, outcome: Outcome, content: &str) -> ToolResult {
+    ToolResult {
+        call_id: id.into(),
+        outcome,
+        content: content.into(),
+        diff: None,
+        data: Value::Null,
+    }
+}
+
+fn cost(amount: Option<&str>) -> CostRecord {
+    CostRecord {
+        backend: "x/y".into(),
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+        },
+        latency_ms: 5,
+        cost_usd: amount.map(str::to_owned),
+        billing: "metered".into(),
+    }
+}
+
+fn new_session(store: &SessionStore) -> (String, PathBuf) {
+    let session = store.create().unwrap();
+    (session.id().to_owned(), session.path().to_owned())
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .flat_map(|p| if p.is_dir() { files(&p) } else { vec![p] })
+        .collect()
+}
+
+#[test]
+fn survives_restart_with_one_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let mut session = store.create().unwrap();
+    let id = session.id().to_owned();
+    session
+        .append("user_message", json!({"text": "fix  the\nbug"}))
+        .unwrap();
+    assert!(matches!(store.resume(&id), Err(Error::SessionBusy(_))));
+    assert_eq!(store.read(&id).unwrap(), session.events());
+    drop(session);
+
+    let session = store.resume(&id).unwrap();
+    let kinds: Vec<_> = session
+        .events()
+        .iter()
+        .map(|e| (e.sequence, e.kind.as_str()))
+        .collect();
+    assert_eq!(kinds, [(1, STARTED), (2, "user_message")]);
+    fn send<T: Send>(_: &T) {}
+    send(&session);
+}
+
+#[test]
+fn ledger_closes_every_call_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &["hunter2-secret"]);
+    let mut session = store.create().unwrap();
+    let id = session.id().to_owned();
+    session.emit_call(&call("a")).unwrap();
+    session.emit_call(&call("b")).unwrap();
+    assert!(matches!(
+        session.emit_call(&call("a")),
+        Err(Error::Ledger(_))
+    ));
+    assert!(
+        session
+            .record_result(&result("ghost", Outcome::Success, ""))
+            .is_err()
+    );
+    let done = result("a", Outcome::Success, "hunter2-secret");
+    session.record_result(&done).unwrap();
+    session.record_result(&done).unwrap();
+    assert!(
+        session
+            .record_result(&result("a", Outcome::Error, ""))
+            .is_err()
+    );
+    assert_eq!(session.pending_calls(), ["b"]);
+    assert!(matches!(session.complete(), Err(Error::Ledger(_))));
+    drop(session);
+
+    drop(store.resume(&id).unwrap());
+    let mut session = store.resume(&id).unwrap();
+    assert!(session.pending_calls().is_empty());
+    let results: Vec<_> = session.payloads(RESULT).collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1]["outcome"], "interrupted");
+    session.record_result(&done).unwrap();
+    session.complete().unwrap();
+    session.complete().unwrap();
+    assert!(session.emit_call(&call("c")).is_err());
+    assert_eq!(
+        session
+            .events()
+            .iter()
+            .filter(|e| e.kind == COMPLETED)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn costs_are_exact_and_unknown_is_not_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = store(&dir, &[]).create().unwrap();
+    assert_eq!(session.total_cost_usd(), "0");
+    for amount in [Some("0.1"), Some("0.2"), None, Some("0.000000001")] {
+        session.record_cost(&cost(amount)).unwrap();
+    }
+    for bad in ["NaN", "Infinity", "-1", "abc", ""] {
+        assert!(session.record_cost(&cost(Some(bad))).is_err(), "{bad}");
+    }
+    assert_eq!(session.total_cost_usd(), "0.300000001");
+    let stored: CostRecord =
+        serde_json::from_value(session.events().last().unwrap().payload.clone()).unwrap();
+    assert_eq!(
+        stored,
+        cost(Some("0.000000001")),
+        "usage counts must not be redacted"
+    );
+    assert!(session.events()[3].payload["cost_usd"].is_null());
+}
+
+#[test]
+fn only_an_incomplete_tail_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let (id, path) = new_session(&store);
+    let valid = fs::read(&path).unwrap();
+    fs::write(&path, [valid.as_slice(), b"{\"incomplete\":"].concat()).unwrap();
+    assert!(matches!(store.read(&id), Err(Error::SessionCorrupt(_))));
+
+    let session = store.resume(&id).unwrap();
+    assert_eq!(session.events().last().unwrap().kind, RECOVERED);
+    assert!(fs::read(&path).unwrap().starts_with(&valid));
+    let kept = files(&dir.path().join("state/recovery"));
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"{\"incomplete\":");
+    assert_eq!(store.read(&id).unwrap().len(), 2);
+}
+
+#[test]
+fn damage_fails_loudly_and_leaves_the_file_and_lock_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let mut session = store.create().unwrap();
+    session.append("step_started", json!({})).unwrap();
+    let (id, path) = (session.id().to_owned(), session.path().to_owned());
+    drop(session);
+    let good = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = good.lines().collect();
+    for bad in [
+        format!("{}\nnot-json\n{}\n", lines[0], lines[1]),
+        format!("{}\n", lines[1]),
+        format!("{}\n{}\n", lines[0], lines[0]),
+        good.replace(&id, "someone-else"),
+        good.replace("\"schema_version\":1", "\"schema_version\":2"),
+        good.trim_end().to_owned(),
+        format!("{}\nnot-json\n{{\"half", lines[0]),
+        String::new(),
+    ] {
+        fs::write(&path, &bad).unwrap();
+        assert!(
+            matches!(store.resume(&id), Err(Error::SessionCorrupt(_))),
+            "{bad}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+    fs::write(&path, good).unwrap();
+    store.resume(&id).unwrap();
+}
+
+#[test]
+fn ids_cannot_escape_and_missing_sessions_leave_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    for id in ["../outside", "", "a/b", "nope"] {
+        assert!(matches!(store.resume(id), Err(Error::Other(_))), "{id}");
+        assert!(store.read(id).is_err());
+    }
+    assert!(store.list().unwrap().is_empty());
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn secrets_never_reach_any_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sentinel-var5-secret";
+    let shaped = format!("ghp_{}", "Ab1".repeat(12));
+    let store = store(&dir, &[secret]);
+    let mut session = store.create().unwrap();
+    let id = session.id().to_owned();
+    session
+        .put_blob(format!("output {secret} {shaped}").as_bytes())
+        .unwrap();
+    session
+        .put_blob(&[b"\xff\xfe".as_slice(), secret.as_bytes()].concat())
+        .unwrap();
+    session
+        .append(
+            "user_message",
+            json!({"text": format!("{secret} {shaped}"), secret: 1, "api_key": "opaque-value"}),
+        )
+        .unwrap();
+    let mut with_secret = call("a");
+    with_secret.arguments =
+        json!({"command": format!("echo {secret}"), "password": "opaque-value"});
+    session.emit_call(&with_secret).unwrap();
+    session
+        .record_result(&result("a", Outcome::Success, &shaped))
+        .unwrap();
+    assert!(!format!("{store:?} {session:?}").contains(secret));
+    let path = session.path().to_owned();
+    drop(session);
+    // A torn line holding the secret must be scrubbed on its way into recovery/.
+    let mut raw = fs::read(&path).unwrap();
+    raw.extend_from_slice(format!("{{\"torn\":\"{secret}").as_bytes());
+    fs::write(&path, raw).unwrap();
+    drop(store.resume(&id).unwrap());
+    store.list().unwrap();
+
+    let written = files(dir.path());
+    assert!(written.len() >= 6, "{written:?}");
+    for file in written {
+        let text = String::from_utf8_lossy(&fs::read(&file).unwrap()).into_owned();
+        for needle in [secret, shaped.as_str(), "opaque-value"] {
+            assert!(!text.contains(needle), "{}", file.display());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn state_is_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let session = store.create().unwrap();
+    session.put_blob(b"x").unwrap();
+    store.list().unwrap();
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    for file in files(dir.path()) {
+        assert_eq!(mode(&file), 0o600, "{}", file.display());
+    }
+    for sub in ["state", "state/sessions", "state/blobs"] {
+        assert_eq!(mode(&dir.path().join(sub)), 0o700, "{sub}");
+    }
+}
+
+#[test]
+fn listing_follows_jsonl_and_survives_a_bad_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let (old, _) = new_session(&store);
+    let mut session = store.create().unwrap();
+    let new = session.id().to_owned();
+    session
+        .append("user_message", json!({"text": "fix  the\nbug"}))
+        .unwrap();
+    session.record_cost(&cost(Some("1.50"))).unwrap();
+
+    let first = store.list().unwrap();
+    assert_eq!(
+        first.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&new, &old]
+    );
+    assert_eq!(
+        (
+            first[0].title.as_str(),
+            first[0].events,
+            first[0].cost_usd.as_str()
+        ),
+        ("fix the bug", 3, "1.50")
+    );
+    assert_eq!(store.list().unwrap(), first, "cached rows match");
+
+    session.append("step_finished", json!({})).unwrap();
+    assert_eq!(store.list().unwrap()[0].events, 4);
+
+    let cache = dir.path().join("state/sessions.sqlite3");
+    fs::write(&cache, b"not a sqlite database, not even slightly....").unwrap();
+    assert_eq!(store.list().unwrap().len(), 2);
+    let names: Vec<String> = files(&dir.path().join("state"))
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("sessions.sqlite3.corrupt-")),
+        "{names:?}"
+    );
+    assert!(projection::Projection::open(&cache).is_ok());
+}

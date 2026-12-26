@@ -1,12 +1,19 @@
 //! Canonical JSONL session history, the tool-call ledger, and the disposable SQLite projection.
 
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::Result;
-use crate::protocol::{ToolCall, ToolResult, Usage};
+use crate::protocol::{Outcome, ToolCall, ToolResult, Usage};
+use crate::redaction::{redact_text, redact_value};
+use crate::{Error, Result};
 
 pub mod projection;
 
@@ -45,96 +52,497 @@ pub struct CostRecord {
     pub billing: String,
 }
 
+const SCHEMA_VERSION: u32 = 1;
+const STARTED: &str = "session_started";
+const RECOVERED: &str = "session_recovered";
+const CALL: &str = "tool_call_emitted";
+const RESULT: &str = "tool_result_recorded";
+const COST: &str = "cost_recorded";
+const COMPLETED: &str = "session_completed";
+/// Kinds that must survive a power cut before anything acts on them.
+const DURABLE: [&str; 5] = [STARTED, RECOVERED, CALL, RESULT, COMPLETED];
+const TITLE_CHARS: usize = 80;
+
 /// Locates sessions under `<root>/sessions/<id>.jsonl`, with `blobs/` and `recovery/` beside it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionStore {
-    #[allow(dead_code)]
     root: PathBuf,
-    #[allow(dead_code)]
     secrets: Vec<String>,
+}
+
+// Hand-written so that `{:?}` can never print the registered secrets.
+impl std::fmt::Debug for SessionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStore")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionStore {
     /// `secrets` are exact values scrubbed from everything written.
     pub fn new(root: impl Into<PathBuf>, secrets: Vec<String>) -> Self {
-        Self { root: root.into(), secrets }
+        Self {
+            root: root.into(),
+            secrets,
+        }
     }
 
     pub fn create(&self) -> Result<Session> {
-        todo!("group A")
+        let id = uuid::Uuid::new_v4().to_string();
+        let sessions = self.root.join("sessions");
+        create_private_dir(&sessions)?;
+        let lock = self.lock(&id)?;
+        let path = self.event_path(&id);
+        let file = private().append(true).create_new(true).open(&path)?;
+        let mut session = self.session(id, path, file, lock, Vec::new());
+        session.append(STARTED, json!({}))?;
+        sync_dir(&sessions)?;
+        Ok(session)
     }
 
     /// Take the writer lock, repair an incomplete last line, close interrupted calls.
-    pub fn resume(&self, _id: &str) -> Result<Session> {
-        todo!("group A")
+    pub fn resume(&self, id: &str) -> Result<Session> {
+        let path = self.existing(id)?;
+        let lock = self.lock(id)?;
+        let raw = fs::read(&path)?;
+        let valid = raw.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        let (history, tail) = raw.split_at(valid);
+        if !tail.is_empty() {
+            if history.is_empty() {
+                return Err(corrupt(id, "no complete event before the damaged tail"));
+            }
+            if serde_json::from_slice::<Event>(tail).is_ok() {
+                return Err(corrupt(id, "the last event is complete but has no newline"));
+            }
+        }
+        // Validate everything we keep before touching the file.
+        let events = replay(history, id)?;
+        let file = OpenOptions::new().append(true).open(&path)?;
+        let mut session = self.session(id.to_owned(), path, file, lock, events);
+        if !tail.is_empty() {
+            let recovery = self.root.join("recovery");
+            create_private_dir(&recovery)?;
+            let name = format!("{id}-{}.tail", uuid::Uuid::new_v4().simple());
+            write_durable(&recovery.join(&name), &self.redact_bytes(tail))?;
+            session.file.set_len(history.len() as u64)?;
+            session.file.sync_all()?;
+            session.append(RECOVERED, json!({ "rejected_tail": name }))?;
+        }
+        for call_id in session.pending_calls() {
+            session.record_result(&ToolResult {
+                call_id,
+                outcome: Outcome::Interrupted,
+                content: "Interrupted: the process stopped before this call finished. \
+                          Check what it changed before retrying."
+                    .into(),
+                diff: None,
+                data: Value::Null,
+            })?;
+        }
+        Ok(session)
     }
 
     /// Strict replay without the lock.
-    pub fn read(&self, _id: &str) -> Result<Vec<Event>> {
-        todo!("group A")
+    pub fn read(&self, id: &str) -> Result<Vec<Event>> {
+        replay(&fs::read(self.existing(id)?)?, id)
     }
 
     /// Newest first.
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
-        todo!("group A")
+        let entries = match fs::read_dir(self.root.join("sessions")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only a cache: every failure in it falls back to reading the JSONL.
+        let cache = projection::Projection::open(&self.root.join("sessions.sqlite3")).ok();
+        let mut out = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = path.metadata() else { continue };
+            let stamp = projection::Stamp::of(&meta);
+            if let Some(summary) = cache.as_ref().and_then(|c| c.get(id, stamp)) {
+                out.push(summary);
+            } else if let Some(summary) = summarize(&path, id) {
+                if let Some(cache) = &cache {
+                    cache.put(&summary, stamp);
+                }
+                out.push(summary);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    fn session(
+        &self,
+        id: String,
+        path: PathBuf,
+        file: File,
+        lock: File,
+        events: Vec<Event>,
+    ) -> Session {
+        Session {
+            id,
+            path,
+            store: self.clone(),
+            file,
+            _lock: lock,
+            events,
+            broken: false,
+        }
+    }
+
+    fn event_path(&self, id: &str) -> PathBuf {
+        self.root.join("sessions").join(format!("{id}.jsonl"))
+    }
+
+    /// The history file of a session that exists. Rejects ids that could leave the root.
+    fn existing(&self, id: &str) -> Result<PathBuf> {
+        let portable = (1..=128).contains(&id.len())
+            && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let path = self.event_path(id);
+        if portable && path.is_file() {
+            Ok(path)
+        } else {
+            Err(Error::Other(format!(
+                "Session '{}' does not exist. List sessions to find a valid id.",
+                redact_text(id, &self.secrets)
+            )))
+        }
+    }
+
+    fn lock(&self, id: &str) -> Result<File> {
+        let file = private()
+            .append(true)
+            .create(true)
+            .open(self.root.join("sessions").join(format!("{id}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(Error::SessionBusy(id.to_owned())),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return redact_text(text, &self.secrets).into_bytes();
+        }
+        let mut out = bytes.to_vec();
+        for secret in self.secrets.iter().filter(|s| !s.is_empty()) {
+            let needle = secret.as_bytes();
+            let mut from = 0;
+            while let Some(at) = out[from..].windows(needle.len()).position(|w| w == needle) {
+                let at = from + at;
+                out.splice(at..at + needle.len(), crate::redaction::MARKER.bytes());
+                from = at + crate::redaction::MARKER.len();
+            }
+        }
+        out
     }
 }
 
 /// An open session. Holds the single-writer lock until dropped.
-#[derive(Debug)]
 pub struct Session {
-    _private: (),
+    id: String,
+    path: PathBuf,
+    store: SessionStore,
+    file: File,
+    _lock: File,
+    events: Vec<Event>,
+    /// A failed write could not be rolled back; appending more would corrupt the history.
+    broken: bool,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("events", &self.events.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
     pub fn id(&self) -> &str {
-        todo!("group A")
+        &self.id
     }
 
     pub fn path(&self) -> &Path {
-        todo!("group A")
+        &self.path
     }
 
     /// Redact, append one line, flush. Fsyncs for calls, results, recovery and completion.
-    pub fn append(&mut self, _kind: &str, _payload: Value) -> Result<Event> {
-        todo!("group A")
+    pub fn append(&mut self, kind: &str, payload: Value) -> Result<Event> {
+        if self.broken {
+            return Err(Error::Other(format!(
+                "Session '{}' had a failed write. Resume it again to repair it.",
+                self.id
+            )));
+        }
+        let event = Event {
+            schema_version: SCHEMA_VERSION,
+            event_id: uuid::Uuid::new_v4().to_string(),
+            session_id: self.id.clone(),
+            sequence: self.events.len() as u64 + 1,
+            recorded_at: chrono::Utc::now(),
+            kind: kind.to_owned(),
+            payload: redact_value(&payload, &self.store.secrets),
+        };
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        let before = self.file.metadata()?.len();
+        let written = self.file.write_all(&line).and_then(|()| {
+            if DURABLE.contains(&kind) {
+                self.file.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = written {
+            self.broken = self.file.set_len(before).is_err();
+            return Err(error.into());
+        }
+        self.events.push(event.clone());
+        Ok(event)
     }
 
     /// In-memory view of everything written so far.
     pub fn events(&self) -> &[Event] {
-        todo!("group A")
+        &self.events
     }
 
     /// Durable before dispatch. Kind `tool_call_emitted`, payload = the ToolCall.
-    pub fn emit_call(&mut self, _call: &ToolCall) -> Result<()> {
-        todo!("group A")
+    pub fn emit_call(&mut self, call: &ToolCall) -> Result<()> {
+        if self.completed() {
+            return Err(Error::Ledger(
+                "the session is completed; start a new session to run more tools".into(),
+            ));
+        }
+        let payload = redact_value(&serde_json::to_value(call)?, &self.store.secrets);
+        if self.payloads(CALL).any(|p| p["id"] == payload["id"]) {
+            return Err(Error::Ledger(format!(
+                "tool call '{}' was already emitted",
+                call.id
+            )));
+        }
+        self.append(CALL, payload).map(drop)
     }
 
     /// Exactly one terminal result per call. An identical repeat is a no-op; a different one is `Error::Ledger`.
-    pub fn record_result(&mut self, _result: &ToolResult) -> Result<()> {
-        todo!("group A")
+    pub fn record_result(&mut self, result: &ToolResult) -> Result<()> {
+        let payload = redact_value(&serde_json::to_value(result)?, &self.store.secrets);
+        let id = &payload["call_id"];
+        if !self.payloads(CALL).any(|p| p["id"] == *id) {
+            return Err(Error::Ledger(format!(
+                "tool call '{}' was not emitted",
+                result.call_id
+            )));
+        }
+        let repeat = self
+            .payloads(RESULT)
+            .find(|p| p["call_id"] == *id)
+            .map(|p| *p == payload);
+        match repeat {
+            Some(true) => Ok(()),
+            Some(false) => Err(Error::Ledger(format!(
+                "tool call '{}' already has a different result",
+                result.call_id
+            ))),
+            None => self.append(RESULT, payload).map(drop),
+        }
     }
 
     pub fn pending_calls(&self) -> Vec<String> {
-        todo!("group A")
+        let done: HashSet<&str> = self
+            .payloads(RESULT)
+            .filter_map(|p| p["call_id"].as_str())
+            .collect();
+        self.payloads(CALL)
+            .filter_map(|p| p["id"].as_str())
+            .filter(|id| !done.contains(id))
+            .map(str::to_owned)
+            .collect()
     }
 
-    pub fn record_cost(&mut self, _cost: &CostRecord) -> Result<()> {
-        todo!("group A")
+    pub fn record_cost(&mut self, cost: &CostRecord) -> Result<()> {
+        if let Some(amount) = &cost.cost_usd
+            && !Decimal::from_str_exact(amount).is_ok_and(|d| d >= Decimal::ZERO)
+        {
+            return Err(Error::Ledger(
+                "cost_usd must be a non-negative exact decimal string, or None if unknown".into(),
+            ));
+        }
+        self.append(COST, serde_json::to_value(cost)?).map(drop)
     }
 
     /// Exact metered total. Unknown amounts are not counted as zero-cost silently; see `CostRecord`.
     pub fn total_cost_usd(&self) -> String {
-        todo!("group A")
+        total(&self.events)
     }
 
     /// Store large content by SHA-256; returns the digest. Durable before it is referenced.
-    pub fn put_blob(&self, _bytes: &[u8]) -> Result<String> {
-        todo!("group A")
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
+        let content = self.store.redact_bytes(bytes);
+        let digest: String = Sha256::digest(&content)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let blobs = self.store.root.join("blobs");
+        create_private_dir(&blobs)?;
+        let path = blobs.join(&digest);
+        if !path.exists() {
+            write_durable(&path, &content)?;
+        }
+        Ok(digest)
     }
 
     /// Refused while calls are pending.
     pub fn complete(&mut self) -> Result<()> {
-        todo!("group A")
+        let pending = self.pending_calls().len();
+        if pending > 0 {
+            return Err(Error::Ledger(format!(
+                "{pending} tool calls have no result; record them before completing"
+            )));
+        }
+        if self.completed() {
+            return Ok(());
+        }
+        self.append(COMPLETED, json!({})).map(drop)
+    }
+
+    fn completed(&self) -> bool {
+        self.events.iter().any(|e| e.kind == COMPLETED)
+    }
+
+    fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.events
+            .iter()
+            .filter(move |e| e.kind == kind)
+            .map(|e| &e.payload)
     }
 }
+
+fn corrupt(id: &str, what: &str) -> Error {
+    Error::SessionCorrupt(format!(
+        "session {id}: {what}. The file was left unchanged."
+    ))
+}
+
+/// Strict: every line is a schema-1 event of this session, in gap-free order.
+fn replay(raw: &[u8], id: &str) -> Result<Vec<Event>> {
+    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    if body.is_empty() {
+        return Err(corrupt(id, "the history is empty"));
+    }
+    let mut seen = HashSet::new();
+    let mut events = Vec::new();
+    for (index, line) in body.split(|b| *b == b'\n').enumerate() {
+        let number = index as u64 + 1;
+        let bad = |what: &str| corrupt(id, &format!("line {number} {what}"));
+        // The parser's message can quote file content, so it is not passed on.
+        let event: Event = serde_json::from_slice(line).map_err(|_| bad("is not a valid event"))?;
+        if event.schema_version != SCHEMA_VERSION || event.session_id != id {
+            return Err(bad("has the wrong schema version or session id"));
+        }
+        if event.sequence != number || !seen.insert(event.event_id.clone()) {
+            return Err(bad("breaks the sequence"));
+        }
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn total(events: &[Event]) -> String {
+    events
+        .iter()
+        .filter(|e| e.kind == COST)
+        .filter_map(|e| Decimal::from_str(e.payload["cost_usd"].as_str()?).ok())
+        .fold(Decimal::ZERO, Decimal::saturating_add)
+        .to_string()
+}
+
+/// `None` for a history that cannot be read; it still fails loudly on `resume` and `read`.
+fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
+    let raw = fs::read(path).ok()?;
+    // A writer may be mid-line; only complete lines count here.
+    let complete = raw.iter().rposition(|b| *b == b'\n')? + 1;
+    let events = replay(&raw[..complete], id).ok()?;
+    let title = events
+        .iter()
+        .find_map(|e| {
+            let user = e.kind.starts_with("user") || e.payload["role"] == "user";
+            let text = if user {
+                &e.payload["text"]
+            } else {
+                &e.payload["goal"]
+            };
+            text.as_str()
+        })
+        .unwrap_or_default();
+    Some(SessionSummary {
+        id: id.to_owned(),
+        started_at: events.first()?.recorded_at,
+        updated_at: events.last()?.recorded_at,
+        title: title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(TITLE_CHARS)
+            .collect(),
+        events: events.len() as u64,
+        cost_usd: total(&events),
+    })
+}
+
+/// Open options for files only the user may read.
+fn private() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    Ok(builder.create(dir)?)
+}
+
+/// Atomic and durable. The temporary file is created 0600.
+fn write_durable(path: &Path, content: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(content)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    sync_dir(dir)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    // Windows cannot open a directory this way.
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
