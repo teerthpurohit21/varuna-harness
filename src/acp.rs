@@ -765,6 +765,7 @@ impl View {
             | LiveEvent::Checking { .. }
             | LiveEvent::Routing { .. }
             | LiveEvent::Usage { .. }
+            | LiveEvent::Context { .. }
             | LiveEvent::TurnEnd => return None,
         })
     }

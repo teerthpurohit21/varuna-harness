@@ -1601,3 +1601,29 @@ in `.agents/skills/`, plus their plan notes.
 **Gotcha:** `plan.md` and `VAR-5.md` kept main's text; the branch's versions
 describe the removed Python build. `change-review` overlaps with the built-in
 `code-review` skill in `assets/skills/`.
+
+## 2026-12-27 - The chat got a new look, and Claude asks through Varuna
+
+**Did:** The owner found the first interface unpolished and asked for
+oh-my-pi's way of doing it. Taken from there are ideas only: a centred opening
+with one tip, facts and a context gauge set into the border of the box, a band
+for the user's words, one frame for a step from its head to its result. The
+face, the colours and the words are our own. Claude now asks before each change
+through our `approve` MCP tool (`engine/consent.rs`) instead of once at the
+start. Several Claude accounts can be listed and picked (`backends/agent/
+account.rs`).
+**Gotchas:**
+- `claude auth status` still says "signed in" for a login that ran out. Look at
+  `loginExpiresAt`.
+- Claude tells the size of a request with every message and the size of the
+  window only in the last `result` (`modelUsage`), so the gauge moves once per
+  turn. Codex and Antigravity never say it; their box has a plain line.
+- Frames have a bar on the left only. A border on the right breaks in the
+  scrollback when the window gets narrower. The band around the user's words
+  still does; it is whole again when the window is wide again.
+- A refused step is dropped from the view in `View::answered`, because the
+  question has said it already. An allowed edit too: the question showed it.
+- `git status` for the box runs with `--no-optional-locks`, or a slow one that
+  is killed could leave a lock in the user's repository.
+- Test a sign-in with `env -u CLAUDE_CONFIG_DIR`: a shell started from Claude
+  Code has that set, the owner's does not.

@@ -3,12 +3,14 @@
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::logo::Colours;
+use super::text;
 use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall};
 use crate::verify::Status;
@@ -365,9 +367,20 @@ impl Paint {
     pub fn yellow(self, text: &str) -> String {
         self.wrap("38;5;179", text)
     }
-    /// The user's own words. Both colours are set, so it can be read on a light window too.
-    pub fn bubble(self, text: &str) -> String {
-        self.wrap("48;5;237;38;5;255", text)
+    /// The user's own words, in a band with half a row of air above and below. Both colours are set, so
+    /// it can be read on a light window too.
+    pub fn band(self, rows: &[String], width: usize) -> Vec<String> {
+        if !self.0 {
+            return [rows, &[String::new()]].concat();
+        }
+        let edge = |half: &str| self.wrap("38;5;236", &half.repeat(width));
+        let words = rows.iter().map(|row| text::pad(row, width));
+        let words = words.map(|row| self.wrap("48;5;236;38;5;255", &row));
+        [edge("▄")]
+            .into_iter()
+            .chain(words)
+            .chain([edge("▀")])
+            .collect()
     }
     pub fn violet(self, text: &str) -> String {
         self.wrap("38;5;140", text)
@@ -384,7 +397,7 @@ impl Paint {
     /// `y yes   n no`: the keys stand out, what they do does not.
     pub fn keys(self, choices: &str) -> String {
         let parts = choices.split("   ").map(|part| match part.split_once(' ') {
-            Some((key, what)) if key.len() < 4 || KEY_NAMES.contains(&key) => {
+            Some((key, what)) if key.chars().count() < 4 || KEY_NAMES.contains(&key) => {
                 format!("{} {}", self.accent(key), self.dim(what))
             }
             _ => self.dim(part),
@@ -395,9 +408,29 @@ impl Paint {
     pub fn accent(self, text: &str) -> String {
         self.wrap("38;5;75", text)
     }
+    /// In the accent, with a light that runs along the letters.
+    pub fn ripple(self, text: &str, time: Duration) -> String {
+        const STEP_MS: u128 = 100;
+        /// Letters the light is away between two runs.
+        const REST: usize = 8;
+        if !self.0 {
+            return text.into();
+        }
+        let steps = usize::try_from(time.as_millis() / STEP_MS).unwrap_or(0);
+        let light = steps % (text.chars().count() + REST);
+        let letters = text.chars().enumerate().map(|(at, letter)| {
+            let letter = letter.to_string();
+            match at.abs_diff(light) {
+                0 => self.wrap("1;38;5;195", &letter),
+                1 => self.wrap("38;5;153", &letter),
+                _ => self.accent(&letter),
+            }
+        });
+        letters.collect()
+    }
     /// Paler than the accent, for code inside a sentence.
     pub fn code(self, text: &str) -> String {
-        self.wrap("38;5;152", text)
+        self.wrap("38;5;109", text)
     }
     pub fn cyan(self, text: &str) -> String {
         self.wrap("36", text)
@@ -531,6 +564,7 @@ impl Painter {
             | LiveEvent::Thinking { .. }
             | LiveEvent::ToolOutput { .. }
             | LiveEvent::Usage { .. }
+            | LiveEvent::Context { .. }
             | LiveEvent::Checking { .. }
             | LiveEvent::Routing { .. } => {}
         }

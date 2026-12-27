@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/varuna.png" width="288" alt="A blue water god with a ring of light behind him, in pixels"></p>
+<p align="center"><img src="assets/varuna.png" width="720" alt="The chat: a small blue water god with a crown, a message, two questions about permission, and the box to type in"></p>
 
 # Varuna
 
@@ -56,8 +56,10 @@ turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
 ## The chat
 
 Everything finished is ordinary text you can scroll and copy. Only the few
-lines at the bottom move: what is going on, your box, and one line of facts
-(who answers, how much it asks first, what it costs).
+lines at the bottom move: what is going on, and your box. The top edge of the
+box says who answers, in which folder and branch, how full the conversation is
+(for Claude and for models with a key) and what it costs. The bottom edge says
+how much it asks first, and the colour of the box says the same.
 
 | Key | What it does |
 |---|---|
@@ -73,14 +75,18 @@ lines at the bottom move: what is going on, your box, and one line of facts
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
-`/login` opens the four ways in.
+`/login` opens the four ways in. With several Claude accounts on one computer
+(`~/.claude`, `~/.claude-work`, ...) it also lists them, and the choice is
+remembered. When a sign-in has run out, the list opens by itself and your
+message is sent again afterwards.
 
 What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
   says so, and is never counted as passed.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
-- **Questions in place.** `y` allows it once, `a` allows it from now on in this
+- **Questions in place**, one for each real change, also when Claude leads.
+  `y` allows it once, `a` allows it from now on in this
   chat, `n` or a typed reason refuses. A question waits until you have stopped
   typing, so a half-written message cannot approve anything.
 - **`/review`**, by an agent of a different vendor than the one who wrote it.

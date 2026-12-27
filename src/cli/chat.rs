@@ -53,6 +53,13 @@ const MAX_BOX: usize = 8;
 const KEYS: &str = "shift-tab mode   / commands   @ agents";
 /// What the frame of the box and the sign in it take from a row.
 const FRAME_WIDTH: usize = 6;
+/// The dash and the two blanks around words in an edge of the box.
+const AROUND: usize = 3;
+/// So much of an edge stays a line, or it would not look like one.
+const MIN_RULE: usize = 3;
+const BETWEEN: &str = " · ";
+/// In percent. From here on the conversation is soon made shorter.
+const NEARLY_FULL: usize = 80;
 
 type Keys = BoxStream<'static, std::io::Result<Event>>;
 
@@ -74,8 +81,10 @@ pub struct Chat {
     held: bool,
     /// What agents may do now.
     pub mode: Mode,
-    /// Facts under the input box, the most important first.
+    /// Who works, and where: in the top edge of the box, the most important first.
     pub status: Vec<String>,
+    /// What it costs.
+    pub cost: String,
     hint: Option<(String, Instant)>,
     last_key: Instant,
     busy: bool,
@@ -162,6 +171,7 @@ impl Chat {
             held: false,
             mode: Mode::Ask,
             status: Vec::new(),
+            cost: String::new(),
             hint: None,
             last_key: Instant::now(),
             busy: false,
@@ -219,9 +229,11 @@ impl Chat {
         format!(" It is {rows} rows long, scroll up to read all of it.")
     }
 
-    /// Lines that belong together, with a bar down their left side.
-    pub fn card(&mut self, bar: &str, lines: &[String]) {
+    /// Lines of a question, held together by a bar on their left. `sign` begins it or ends it.
+    fn card(&mut self, sign: &str, lines: &[String]) {
         let room = self.columns().saturating_sub(MARGIN);
+        let mut sign = sign;
+        let next = if sign == "╰" { " " } else { "│" };
         for line in lines {
             let bare = plain(line);
             let indent = bare.len() - bare.trim_start().len();
@@ -231,8 +243,20 @@ impl Chat {
             } else {
                 vec![line.clone()]
             };
-            rows.iter()
-                .for_each(|row| self.above += &format!("{bar} {row}\n"));
+            for row in rows {
+                self.above += &format!("{} {row}\n", self.paint.yellow(sign));
+                sign = next;
+            }
+        }
+    }
+
+    /// Put the box back in its place. A question that nobody waits for any more ends here.
+    fn clear_seat(&mut self) {
+        let seat = std::mem::replace(&mut self.seat, Seat::Typing);
+        if let Seat::Asked(asked) = seat
+            && !matches!(asked.to, To::Caller)
+        {
+            self.card("╰", &[self.paint.dim("not needed any more")]);
         }
     }
 
@@ -320,8 +344,7 @@ impl Chat {
         if begun.elapsed() > LONG {
             self.screen.bell();
         }
-        // A question nobody waits for any more.
-        self.seat = Seat::Typing;
+        self.clear_seat();
         self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
         result
     }
@@ -473,7 +496,7 @@ impl Chat {
                     None
                 }
                 () = gone(&mut self.seat) => {
-                    self.seat = Seat::Typing;
+                    self.clear_seat();
                     None
                 }
                 _ = &mut self.stop => {
@@ -505,7 +528,6 @@ impl Chat {
 
     fn asked(&mut self, asking: Asking) {
         let paint = self.paint;
-        let bar = paint.yellow("▌");
         self.popup = None;
         // Whatever was said or done before it stays above it.
         self.above += &self.view.pause();
@@ -515,13 +537,20 @@ impl Chat {
                 // In full and in the scrollback, however long it is: this is what gets approved.
                 let preview = preview(&question.call).unwrap_or_default();
                 let change = matches!(question.call.name.as_str(), "edit" | "write");
-                let mut lines = vec![paint.bold(&self.wish(&question))];
-                lines.extend(preview.lines().map(|line| match line.get(..4) {
-                    Some("  - ") if change => paint.red(line),
-                    Some("  + ") if change => paint.green(line),
+                let wish = self.wish(&question);
+                let mut lines = vec![paint.bold(&wish)];
+                let preview = preview
+                    .lines()
+                    .map(|line| line.strip_prefix("  ").unwrap_or(line));
+                // The name of the file is already in the first line.
+                let preview =
+                    preview.filter(|line| !(change && wish.ends_with(&format!(" {line}"))));
+                lines.extend(preview.map(|line| match line.get(..2) {
+                    Some("- ") if change => paint.red(line),
+                    Some("+ ") if change => paint.green(line),
                     _ => paint.dim(line),
                 }));
-                self.card(&bar, &lines);
+                self.card("╭", &lines);
                 // The rule holds the command alone.
                 let anywhere = match question.call.arguments["cwd"] {
                     Value::String(_) => ", in any folder",
@@ -540,9 +569,9 @@ impl Chat {
                 let mut lines: Vec<String> = plain(&text).lines().map(|l| paint.bold(l)).collect();
                 for (number, option) in options.iter().enumerate() {
                     let number = paint.accent(&(number + 1).to_string());
-                    lines.push(format!("  {number} {}", plain(option)));
+                    lines.push(format!("{number} {}", plain(option)));
                 }
-                self.card(&bar, &lines);
+                self.card("╭", &lines);
                 let choices = if options.is_empty() {
                     "type your answer"
                 } else {
@@ -676,9 +705,8 @@ impl Chat {
             To::Approver(question) => self.reply(question, &line),
             To::Model(options, answer) => {
                 if let Some(reply) = chosen(&line, &options) {
-                    let bar = self.paint.green("▌");
-                    self.card(&bar, &[self.paint.green(&plain(&reply))]);
-                    self.view.answered("", Instant::now());
+                    self.card("╰", &[self.paint.green(&plain(&reply))]);
+                    self.view.answered("", true, Instant::now());
                     let _ = answer.send(reply);
                 }
             }
@@ -691,20 +719,18 @@ impl Chat {
     fn reply(&mut self, question: Question, line: &str) {
         let paint = self.paint;
         let approval = approval(line, &question.rule);
-        let (bar, told) = match &approval {
-            Approval::Once => (paint.green("▌"), paint.green("yes")),
-            Approval::Session(rule) => {
-                let told = format!("yes, {}", self.always(rule));
-                (paint.green("▌"), paint.green(&told))
-            }
+        let told = match &approval {
+            Approval::Once => paint.green("yes"),
+            Approval::Session(rule) => paint.green(&format!("yes, {}", self.always(rule))),
             Approval::Deny(_) if yes_or_no(line).is_none() => {
-                let why = format!("no: {}", plain(line));
-                (paint.red("▌"), paint.red(&why))
+                paint.red(&format!("no: {}", plain(line)))
             }
-            Approval::Deny(_) => (paint.red("▌"), paint.red("no")),
+            Approval::Deny(_) => paint.red("no"),
         };
-        self.card(&bar, &[told]);
-        self.view.answered(&question.call.id, Instant::now());
+        self.card("╰", &[told]);
+        let allowed = !matches!(approval, Approval::Deny(_));
+        self.view
+            .answered(&question.call.id, allowed, Instant::now());
         let _ = question.answer.send(approval);
     }
 
@@ -903,9 +929,8 @@ impl Chat {
                     (true, false) => "what shall we make?",
                 };
                 cursor = Some(self.type_box(&mut lines, &self.input, empty));
-                match &self.popup {
-                    Some(popup) => lines.extend(popup.rows(paint, MAX_COMMANDS.min(room))),
-                    None => lines.push(self.status_line()),
+                if let Some(popup) = &self.popup {
+                    lines.extend(popup.rows(paint, MAX_COMMANDS.min(room)));
                 }
             }
             Seat::Asked(asked) => {
@@ -960,7 +985,15 @@ impl Chat {
         self.boxed(lines, &shown, (row - from, column))
     }
 
-    /// Lines in a frame, whose colour says what agents may do. Returns where the cursor goes.
+    /// The colour of the box says what agents may do, or that there is a question.
+    fn frame(&self, text: &str) -> String {
+        match self.seat {
+            Seat::Asked(_) => self.paint.yellow(text),
+            _ => self.mode.tint(self.paint, text),
+        }
+    }
+
+    /// Lines in a frame. Returns where the cursor goes.
     fn boxed(
         &self,
         lines: &mut Vec<String>,
@@ -969,51 +1002,125 @@ impl Chat {
     ) -> (usize, usize) {
         // The screen keeps the last column free.
         let room = self.columns().saturating_sub(FRAME_WIDTH + 1).max(4);
-        let paint = self.paint;
-        let frame = |text: &str| match self.seat {
-            Seat::Asked(_) => paint.yellow(text),
-            _ => self.mode.tint(paint, text),
+        let (above, below) = match self.seat {
+            Seat::Asked(_) => Default::default(),
+            _ => (self.facts(), self.keys_line()),
         };
-        let edge = "─".repeat(room + FRAME_WIDTH - 2);
-        lines.push(frame(&format!("╭{edge}╮")));
+        let wide = room + FRAME_WIDTH - 2;
+        lines.push(self.frame("╭") + &self.edge(wide, above) + &self.frame("╮"));
         let top = lines.len();
         for (n, row) in rows.iter().enumerate() {
             let sign = if n == 0 { "❯" } else { " " };
             lines.push(format!(
                 "{} {} {} {}",
-                frame("│"),
-                frame(sign),
+                self.frame("│"),
+                self.frame(sign),
                 text::pad(row, room),
-                frame("│")
+                self.frame("│")
             ));
         }
-        lines.push(frame(&format!("╰{edge}╯")));
+        lines.push(self.frame("╰") + &self.edge(wide, below) + &self.frame("╯"));
         (top + cursor.0, 4 + cursor.1)
     }
 
-    /// As many facts as fit, whole, and on the right the keys worth knowing.
-    fn status_line(&self) -> String {
+    /// Who works where, how full the conversation is, and what it costs.
+    fn facts(&self) -> Edge {
         let paint = self.paint;
-        if let Some((hint, _)) = &self.hint {
-            return format!("  {}", paint.yellow(hint));
+        let used = self.view.context.map(|(used, window)| {
+            let percent = used as f64 * 100.0 / window.max(1) as f64;
+            let percent = (percent.round() as usize).clamp(1, 100);
+            (percent, format!("{percent}% of {}", tokens(window)))
+        });
+        let full = used.as_ref().map(|(percent, label)| match *percent {
+            NEARLY_FULL.. => paint.yellow(label),
+            _ => paint.dim(label),
+        });
+        let cost = (!self.cost.is_empty()).then(|| paint.dim(&self.cost));
+        let right: Vec<String> = full.into_iter().chain(cost).collect();
+        Edge {
+            left: self.status.clone(),
+            right: right.join(&paint.dim(BETWEEN)),
+            gauge: used.map(|(percent, _)| percent),
         }
-        let mut facts = self.mode.name().to_owned();
-        let mut used = MARGIN + 2 + text::width(&facts);
-        for fact in &self.status {
-            let more = text::width(fact) + 3;
-            if used + more >= self.columns() {
+    }
+
+    /// What agents may do, or a hint, and the keys worth knowing.
+    fn keys_line(&self) -> Edge {
+        let paint = self.paint;
+        let left = match &self.hint {
+            Some((hint, _)) => paint.yellow(hint),
+            None => format!(
+                "{} {}",
+                self.mode.tint(paint, "●"),
+                paint.dim(self.mode.name())
+            ),
+        };
+        Edge {
+            left: vec![left],
+            right: paint.keys(KEYS),
+            gauge: None,
+        }
+    }
+
+    /// `─ left ───── right ─`, exactly this wide. What does not fit is left out whole.
+    fn edge(&self, wide: usize, edge: Edge) -> String {
+        let paint = self.paint;
+        let mut room = wide.saturating_sub(MIN_RULE);
+        let first = edge
+            .left
+            .first()
+            .map_or(0, |fact| text::width(fact) + AROUND);
+        let mut right = String::new();
+        let taken = text::width(&edge.right) + AROUND;
+        if !edge.right.is_empty() && first + taken <= room {
+            right = format!(" {} {}", edge.right, self.frame("─"));
+            room -= taken;
+        }
+        let room = room.saturating_sub(AROUND);
+        let mut facts = String::new();
+        for fact in &edge.left {
+            if facts.is_empty() {
+                facts = text::cut(fact, room);
+            } else if text::width(&facts) + text::width(BETWEEN) + text::width(fact) <= room {
+                facts += &(paint.dim(BETWEEN) + fact);
+            } else {
                 break;
             }
-            facts += &format!(" · {fact}");
-            used += more;
         }
-        let mut line = format!("  {} {}", self.mode.tint(paint, "●"), paint.dim(&facts));
-        // One less for the free column, one to line up with the frame.
-        let room = self.columns().saturating_sub(used + 2);
-        if let Some(gap) = room.checked_sub(text::width(KEYS)).filter(|gap| *gap > 2) {
-            line += &format!("{}{}", " ".repeat(gap), paint.keys(KEYS));
+        let mut left = String::new();
+        if !facts.is_empty() {
+            left = format!("{} {facts} ", self.frame("─"));
         }
-        line
+        let rule = wide.saturating_sub(text::width(&left) + text::width(&right));
+        let Some(percent) = edge.gauge else {
+            return left + &self.frame(&"─".repeat(rule)) + &right;
+        };
+        let lit = (rule * percent).div_ceil(100).min(rule);
+        let (full, rest) = ("━".repeat(lit), "─".repeat(rule - lit));
+        let full = match percent {
+            NEARLY_FULL.. => paint.yellow(&full),
+            _ => self.frame(&full),
+        };
+        left + &full + &paint.dim(&rest) + &right
+    }
+}
+
+/// Words set into the top or the bottom of the box.
+#[derive(Default)]
+struct Edge {
+    /// The most important first.
+    left: Vec<String>,
+    right: String,
+    /// The line between them shows a share, in percent.
+    gauge: Option<usize>,
+}
+
+/// `200k`, `1M`.
+fn tokens(count: u64) -> String {
+    match count {
+        1_000_000.. => format!("{}M", count / 1_000_000),
+        1_000.. => format!("{}k", count / 1_000),
+        _ => count.to_string(),
     }
 }
 

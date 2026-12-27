@@ -283,6 +283,11 @@ pub enum LiveEvent {
         usage: Usage,
         cost_usd: Option<String>,
     },
+    /// How full the conversation is, in tokens. Not every agent says so.
+    Context {
+        used: u64,
+        window: u64,
+    },
     Routing {
         role: Role,
         backend: String,

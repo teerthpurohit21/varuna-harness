@@ -16,6 +16,8 @@ pub(super) struct Parsed {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub auth_failed: bool,
+    /// The model of the last request and how many tokens it carried.
+    carried: Option<(String, u64)>,
     /// Actions the vendor refused during the run.
     pub denied: Vec<String>,
 }
@@ -31,6 +33,28 @@ impl Parsed {
             usage,
             cost_usd: None,
         });
+    }
+}
+
+/// Claude tells the size of a request with each message, and the room its model has only at the end.
+fn claude_context(carried: Option<&(String, u64)>, models: &Value) -> Option<LiveEvent> {
+    let (model, used) = carried?;
+    // The key can say more than the message does, such as the longer window.
+    let mut models = models.as_object()?.iter();
+    let (_, about) = models.find(|(name, _)| name.starts_with(model))?;
+    let window = about["contextWindow"].as_u64().filter(|size| *size > 0)?;
+    Some(LiveEvent::Context {
+        used: *used,
+        window,
+    })
+}
+
+fn claude_usage(usage: &Value) -> Usage {
+    Usage {
+        input_tokens: count(usage, "input_tokens"),
+        output_tokens: count(usage, "output_tokens"),
+        cache_read_tokens: count(usage, "cache_read_input_tokens"),
+        cache_write_tokens: count(usage, "cache_creation_input_tokens"),
     }
 }
 
@@ -127,7 +151,14 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         }
         // Tool input arrives whole here; the stream deltas only carry fragments of it.
         "assistant" | "user" => {
-            for block in event["message"]["content"].as_array().into_iter().flatten() {
+            let message = &event["message"];
+            // Its own helpers have conversations of their own.
+            if message["usage"].is_object() && event["parent_tool_use_id"].is_null() {
+                let usage = claude_usage(&message["usage"]);
+                let used = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+                parsed.carried = Some((text(message, "model").into(), used));
+            }
+            for block in message["content"].as_array().into_iter().flatten() {
                 match text(block, "type") {
                     "tool_use" => start(
                         live,
@@ -187,15 +218,10 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             }
             let usage = &event["usage"];
             if usage.is_object() {
-                parsed.set_usage(
-                    Usage {
-                        input_tokens: count(usage, "input_tokens"),
-                        output_tokens: count(usage, "output_tokens"),
-                        cache_read_tokens: count(usage, "cache_read_input_tokens"),
-                        cache_write_tokens: count(usage, "cache_creation_input_tokens"),
-                    },
-                    live,
-                );
+                parsed.set_usage(claude_usage(usage), live);
+            }
+            if let Some(context) = claude_context(parsed.carried.as_ref(), &event["modelUsage"]) {
+                live.send(context);
             }
         }
         _ => {}

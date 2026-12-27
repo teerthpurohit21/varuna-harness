@@ -81,6 +81,23 @@ fn parses_claude() {
 }
 
 #[test]
+fn claude_says_how_full_its_conversation_is() {
+    let said = |parent: &str, tokens: u32| {
+        format!(
+            r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"model":"claude-x","usage":{{"input_tokens":2,"cache_read_input_tokens":{tokens}}}}}}}"#
+        )
+    };
+    let end = r#"{"type":"result","result":"ok","modelUsage":{"claude-small":{"contextWindow":5},"claude-x[1m]":{"contextWindow":1000}}}"#;
+    let lines = [said("null", 98), said("\"helper\"", 900), end.into()];
+    let (_, events) = replay("claude", &lines.join("\n"));
+    let found = events.iter().find_map(|event| match event {
+        LiveEvent::Context { used, window } => Some((*used, *window)),
+        _ => None,
+    });
+    assert_eq!(found, Some((100, 1000)));
+}
+
+#[test]
 fn parses_codex() {
     let (parsed, events) = replay("codex", include_str!("fixtures/codex.jsonl"));
     assert_eq!(parsed.summary, "ok");

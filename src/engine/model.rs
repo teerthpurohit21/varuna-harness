@@ -269,6 +269,10 @@ impl Engine {
                         } = reply.usage;
                         let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
                         self.measured = (size > 0).then_some((self.messages.len(), size));
+                        self.live.send(LiveEvent::Context {
+                            used: self.context_size() as u64,
+                            window: tier.backend.capabilities().context_window.into(),
+                        });
                         return Ok(reply);
                     }
                     Err(error) => error,

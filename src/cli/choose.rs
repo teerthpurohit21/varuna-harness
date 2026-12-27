@@ -64,7 +64,7 @@ pub(super) async fn model(
     drop(sender);
 
     let mut groups: Vec<Vec<Choice>> = vec![Vec::new(); sources.len()];
-    let title = "pick a model   ‹ › sets how hard it thinks   type to search   esc goes back";
+    let title = "pick a model   ‹/› sets how hard it thinks   type to search   esc goes back";
     chat.show_menu(
         title,
         Menu::new(vec![Item::new("sign in or add a key…", "")], 0),

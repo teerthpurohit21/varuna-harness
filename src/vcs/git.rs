@@ -306,7 +306,14 @@ pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
 pub async fn changed_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let out = checked(
         dir,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        // Without its lock, so it is never in the way of the user's own git.
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+        ],
         &[],
         None,
     )

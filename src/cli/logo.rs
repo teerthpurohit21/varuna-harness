@@ -95,57 +95,69 @@ const INTRO: Duration = Duration::from_millis(900);
 const RISEN: f32 = 0.6;
 const BLINK: std::ops::Range<f32> = 0.8..0.95;
 const GAP: usize = 3;
-const MARGIN: &str = "  ";
+/// A tip in longer lines is hard to read.
+const TIP_WIDTH: usize = 72;
+
+/// What the opening says beside and below the picture, in its colours already.
+pub struct Words {
+    /// Lines under the name.
+    pub facts: Vec<String>,
+    pub tip: String,
+}
 
 /// One picture of the opening, or `None` when it has finished moving.
-pub fn moving(time: Duration, size: (usize, usize), facts: &[String]) -> Option<Vec<String>> {
+pub fn moving(time: Duration, size: (usize, usize), words: &Words) -> Option<Vec<String>> {
     let still = time >= INTRO || Colours::detect() == Colours::Few || !fits(size);
     (!still).then(|| {
         let passed = time.as_secs_f32() / INTRO.as_secs_f32();
-        opening(Colours::detect(), size, facts, passed)
+        opening(Colours::detect(), size, words, passed)
     })
 }
 
-/// The face with the name and a few facts beside it, or without it in a small window.
-pub fn opening(
-    colours: Colours,
-    size: (usize, usize),
-    facts: &[String],
-    passed: f32,
-) -> Vec<String> {
-    let mut side = if colours == Colours::Few {
+/// In the middle of the window: the face beside the name, and a tip below. A small window has no face.
+pub fn opening(colours: Colours, size: (usize, usize), words: &Words, passed: f32) -> Vec<String> {
+    // The screen keeps the last column free.
+    let columns = size.0.saturating_sub(1);
+    let pictured = colours != Colours::Few && fits(size);
+    let mut side = if colours == Colours::Few || columns < NAME[0].len() {
         vec!["varuna".to_owned()]
     } else {
         halves(colours, &NAME.map(|row| row.to_owned()), |c, y| {
             (c == '#').then_some(WATER[y])
         })
     };
-    side.push(String::new());
-    side.extend(facts.iter().cloned());
-    let face = if colours == Colours::Few || !fits(size) {
-        Vec::new()
-    } else {
-        face(colours, passed)
-    };
-    let mut lines = vec![String::new()];
-    for row in 0..face.len().max(side.len()) {
-        let mut line = MARGIN.to_owned();
-        if !face.is_empty() {
-            let blank = " ".repeat(FACE[0].len());
-            line += face.get(row).unwrap_or(&blank);
-            line += &" ".repeat(GAP);
-        }
-        let room = size.0.saturating_sub(text::width(&line) + 1);
+    side.extend(words.facts.iter().cloned());
+    let block = if pictured {
         // One lower than the crown, so the name is beside the face.
-        let at = row.checked_sub(usize::from(face.len() > side.len()));
-        line += &text::cut(at.and_then(|at| side.get(at)).map_or("", |s| s), room);
-        lines.push(line);
-    }
+        side.insert(0, String::new());
+        side.resize(FACE.len() / 2, String::new());
+        let gap = " ".repeat(GAP);
+        let rows = face(colours, passed).into_iter().zip(side);
+        rows.map(|(face, words)| format!("{face}{gap}{words}"))
+            .collect()
+    } else {
+        side
+    };
+    // Not by the widest line: that one changes when the agents have answered.
+    let wide = NAME[0].len() + if pictured { FACE[0].len() + GAP } else { 0 };
+    let left = " ".repeat(columns.saturating_sub(wide) / 2);
+    let mut lines = vec![String::new()];
+    lines.extend(
+        block
+            .iter()
+            .map(|line| text::cut(&format!("{left}{line}"), columns)),
+    );
+    lines.push(String::new());
+    let tip = text::wrap(&words.tip, TIP_WIDTH.min(columns), 0);
+    lines.extend(tip.iter().map(|line| {
+        let left = columns.saturating_sub(text::width(line)) / 2;
+        " ".repeat(left) + line
+    }));
     lines
 }
 
 fn fits((columns, rows): (usize, usize)) -> bool {
-    columns > MARGIN.len() + FACE[0].len() + GAP + NAME[0].len() && rows >= 16
+    columns > FACE[0].len() + GAP + NAME[0].len() && rows >= 16
 }
 
 /// `passed` from 0 to 1: the face comes up out of the water, then blinks.
@@ -279,23 +291,42 @@ mod tests {
         assert!(at(0).iter().all(|line| text::width(line) == SMALL_WIDTH));
     }
 
-    #[test]
-    fn the_facts_stand_beside_the_face_only_where_there_is_room() {
-        let facts = ["~/code/shop on main".to_string()];
-        let wide = opening(Colours::True, (80, 24), &facts, 1.0);
-        assert_eq!(wide.len(), 1 + FACE.len() / 2);
-        assert!(wide.iter().all(|line| text::width(line) < 80));
-        assert!(wide.iter().any(|line| line.contains("~/code/shop")));
-        for size in [(50, 24), (80, 12)] {
-            let narrow = opening(Colours::True, size, &facts, 1.0);
-            assert_eq!(narrow.len(), 5);
-            assert_eq!(narrow[4], format!("  {}", facts[0]));
+    fn words() -> Words {
+        Words {
+            facts: vec!["claude  codex".into()],
+            tip: "one two ".repeat(20).trim_end().into(),
         }
     }
 
     #[test]
+    fn the_opening_stands_in_the_middle_with_a_face_where_there_is_room() {
+        for (size, pictured) in [((100, 24), true), ((50, 24), false), ((100, 12), false)] {
+            let lines = opening(Colours::True, size, &words(), 1.0);
+            assert!(lines.iter().all(|line| text::width(line) < size.0));
+            assert_eq!(lines.concat().contains("255;205;96"), pictured, "the crown");
+            let tip: Vec<&String> = lines.iter().filter(|l| l.contains("one two")).collect();
+            assert!(tip.len() > 1);
+            for line in tip {
+                let left = line.len() - line.trim_start().len();
+                assert!(text::width(line.trim_start()) <= TIP_WIDTH);
+                assert!((size.0 - text::width(line)).abs_diff(left) <= 2, "{line:?}");
+            }
+        }
+    }
+
+    /// The agents answer after the picture has begun to move.
+    #[test]
+    fn nothing_jumps_when_the_agents_have_answered() {
+        let mut words = words();
+        let first = opening(Colours::True, (100, 24), &words, 1.0);
+        words.facts[0] = "claude signed out  codex signed out  agy signed out".into();
+        let then = opening(Colours::True, (100, 24), &words, 1.0);
+        assert_eq!(first[..4], then[..4]);
+    }
+
+    #[test]
     fn without_colours_there_are_no_colour_codes() {
-        let plain = opening(Colours::Few, (80, 24), &[], 1.0);
+        let plain = opening(Colours::Few, (80, 24), &words(), 1.0);
         assert!(!plain.concat().contains('\x1b'));
     }
 

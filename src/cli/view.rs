@@ -16,6 +16,8 @@ use crate::verify::{Evidence, Rung, Status};
 
 const MAX_DIFF: usize = 16;
 const MAX_FAILURE: usize = 10;
+/// Lines that say why a read, an edit or the like did not work.
+const MAX_REASON: usize = 2;
 /// Lines of the paragraph being written that stay on screen before it is finished.
 const MAX_OPEN: usize = 8;
 /// Lines of one command shown while it runs, with details on. A flood would bury everything else.
@@ -68,6 +70,8 @@ pub struct View {
     hidden: String,
     /// Whether the reply had any text.
     spoke: bool,
+    /// Tokens of the conversation, and how many fit.
+    pub context: Option<(u64, u64)>,
     started: Option<Instant>,
 }
 
@@ -100,6 +104,22 @@ struct Running {
     shown: usize,
     /// The user was asked about it, so what it does is in the scrollback.
     asked: bool,
+}
+
+/// The bar on the left of what belongs to one step.
+#[derive(Clone, Copy)]
+enum Rail {
+    Quiet,
+    Failed,
+}
+
+impl Rail {
+    fn tint(self, paint: Paint, sign: &str) -> String {
+        match self {
+            Self::Quiet => paint.dim(sign),
+            Self::Failed => paint.red(sign),
+        }
+    }
 }
 
 impl Track {
@@ -178,6 +198,7 @@ impl View {
             told: HashSet::new(),
             hidden: String::new(),
             spoke: false,
+            context: None,
             started: None,
         }
     }
@@ -220,15 +241,18 @@ impl View {
         lines.collect()
     }
 
-    /// The user has answered the question about this call, and only now does it start.
-    pub fn answered(&mut self, call_id: &str, now: Instant) {
+    /// The user has answered the question about this call. Only now does it start, or it never does.
+    pub fn answered(&mut self, call_id: &str, allowed: bool, now: Instant) {
         let tracks = self.team.iter_mut().map(|(_, track)| track);
-        let calls = tracks.chain([&mut self.lead]).flat_map(|t| &mut t.running);
-        let calls = calls.filter(|running| running.call.id == call_id);
-        calls.for_each(|running| {
-            running.since = now;
-            running.asked = true;
-        });
+        for track in tracks.chain([&mut self.lead]) {
+            // The question has said already that it was not allowed.
+            track.running.retain(|r| allowed || r.call.id != call_id);
+            let calls = track.running.iter_mut().filter(|r| r.call.id == call_id);
+            calls.for_each(|running| {
+                running.since = now;
+                running.asked = true;
+            });
+        }
         // The question stood between what came before and what follows.
         self.after = After::Work;
         self.spaced = false;
@@ -289,7 +313,7 @@ impl View {
                     return String::new();
                 };
                 let lines: String = self.thought.drain(..=end).collect();
-                self.dim_lines(&lines, usize::MAX)
+                self.thoughts(&lines)
             }
             LiveEvent::ToolStart { call } => {
                 let out = self.close_thought() + &self.close_words();
@@ -313,14 +337,22 @@ impl View {
                 if let Some(line) = newest.find(|l| !l.trim().is_empty()) {
                     running.last = plain(line);
                 }
-                if !self.details || running.shown > MAX_OUTPUT {
+                if !self.details || lines.is_empty() || running.shown > MAX_OUTPUT {
                     return String::new();
                 }
+                let first = running.shown == 0;
                 running.shown += lines.lines().count();
-                if running.shown > MAX_OUTPUT {
-                    return self.dim_lines("the rest of this output is not shown here", 1);
+                let full = running.shown > MAX_OUTPUT;
+                let call = running.call.clone();
+                let mut out = String::new();
+                if first {
+                    out += &self.open_frame(Rail::Quiet, &format!("$ {}", self.headline(&call)));
                 }
-                self.dim_lines(&lines, usize::MAX)
+                let lines = match full {
+                    true => "the rest of this output is not shown here",
+                    false => &lines,
+                };
+                out + &self.body(Rail::Quiet, lines, usize::MAX).0
             }
             LiveEvent::ToolEnd { result } => {
                 let running = self.lead.end(&result.call_id);
@@ -382,6 +414,10 @@ impl View {
                 }
                 String::new()
             }
+            LiveEvent::Context { used, window } => {
+                self.context = Some((*used, *window));
+                String::new()
+            }
             LiveEvent::Usage { .. } | LiveEvent::TurnEnd => String::new(),
         }
     }
@@ -418,7 +454,12 @@ impl View {
         lines.push(String::new());
         let wide = self.team.iter().map(|(name, _)| text::width(name)).max();
         let wide = wide.unwrap_or(0).min(width / 2);
-        for (name, track) in &self.team {
+        for (at, (name, track)) in self.team.iter().enumerate() {
+            let branch = if at + 1 < self.team.len() {
+                "├"
+            } else {
+                "╰"
+            };
             let doing = match track.done {
                 Some(_) if track.failed => "failed".into(),
                 Some(_) => "done".into(),
@@ -427,7 +468,7 @@ impl View {
             let time = track.done.or(track.since.map(|s| now - s));
             let time = clock(time.unwrap_or_default());
             let name = text::pad(name, wide);
-            let room = width.saturating_sub(text::width(&name) + time.len() + 6);
+            let room = width.saturating_sub(text::width(&name) + time.len() + 8);
             let doing = text::cut(&doing, room);
             let name = if track.done.is_some() {
                 paint.dim(&name)
@@ -435,7 +476,8 @@ impl View {
                 paint.agent(&name, &name)
             };
             lines.push(format!(
-                "  {name}  {}  {}",
+                "  {} {name}  {}  {}",
+                paint.dim(branch),
                 paint.dim(&doing),
                 paint.dim(&time)
             ));
@@ -447,7 +489,7 @@ impl View {
     /// What is going on, beside the small picture where there is room for it.
     fn busy(&self, time: Duration, width: usize) -> Vec<String> {
         let paint = self.paint;
-        let verb = paint.accent(&format!("{}…", BUSY[self.turns % BUSY.len()]));
+        let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
         let clock = paint.dim(&format!("{}   esc stops", clock(time)));
         let parts = [self.doing(&self.lead), self.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
@@ -522,75 +564,149 @@ impl View {
         let what = self.headline(&running.call);
         let time = took(now - running.since);
         let kind = Kind::of(&running.call);
-        let failed = result.outcome != Outcome::Success;
-        if !failed {
-            match kind {
-                Kind::Read => return self.quietly("read"),
-                Kind::Search => return self.quietly("searched"),
-                Kind::Other => return self.quietly("other"),
-                Kind::Team => return String::new(),
-                Kind::Change => {
-                    let mut out = self.work(&format!("± {what}{}", totals(paint, result)));
-                    // The user has just read it in the question.
-                    if let Some(diff) = result.diff.as_ref().filter(|_| !running.asked) {
-                        let most = if self.details { usize::MAX } else { MAX_DIFF };
-                        out += &self.diff(diff, most);
-                    }
-                    return out;
-                }
-                Kind::Run => {
-                    let out = self.work(&format!("$ {what}  {}", paint.dim(&time)));
-                    return match self.details {
-                        true => out + &self.unshown(running, &result.content),
-                        false => out,
-                    };
-                }
-            }
+        if result.outcome == Outcome::Success {
+            return match kind {
+                Kind::Read => self.quietly("read"),
+                Kind::Search => self.quietly("searched"),
+                Kind::Other => self.quietly("other"),
+                Kind::Team => String::new(),
+                // The question has shown it, and said yes.
+                Kind::Change if running.asked => String::new(),
+                Kind::Change => self.change(&format!("± {what}"), result),
+                Kind::Run if self.details => self.output(running, result, &paint.dim(&time)),
+                Kind::Run => self.work(&format!("$ {what}  {}", paint.dim(&time))),
+            };
         }
-        let how = match result.outcome {
-            Outcome::Denied => "not allowed",
-            Outcome::Cancelled => "stopped",
-            _ => "failed",
-        };
-        let sign = if kind == Kind::Run { "$ " } else { "" };
-        let name = match kind {
-            Kind::Run | Kind::Change => String::new(),
-            _ => format!("{} ", plain(&running.call.name)),
-        };
         let how = match result.outcome {
             // It never ran, so the time is only how long the user took to say so.
-            Outcome::Denied => how.into(),
-            _ => format!("{how} {time}"),
+            Outcome::Denied => "not allowed".into(),
+            Outcome::Cancelled => format!("stopped {time}"),
+            _ => format!("failed {time}"),
         };
-        let out = self.work(&format!("{sign}{name}{what}  {}", paint.red(&how)));
-        if self.details {
-            return out + &self.unshown(running, &result.content);
-        }
-        if kind != Kind::Run {
-            return out + &self.dim_lines(&result.content, 2);
-        }
-        out + &self.last_lines(&result.content)
+        self.output(running, result, &paint.red(&how))
     }
 
-    /// The output that has not been in the scrollback yet. Only Varuna's own commands send theirs while they run.
-    fn unshown(&mut self, running: &Running, output: &str) -> String {
-        let rest = match running.shown {
-            0 => output,
-            1..=MAX_OUTPUT => &running.open,
-            _ => "",
+    /// What a step printed, between what it was and how it ended.
+    fn output(&mut self, running: &Running, result: &ToolResult, foot: &str) -> String {
+        let paint = self.paint;
+        let what = self.headline(&running.call);
+        let kind = Kind::of(&running.call);
+        let head = match kind {
+            Kind::Run => format!("$ {what}"),
+            Kind::Change => format!("± {what}"),
+            _ => format!("{} {what}", plain(&running.call.name).to_lowercase()),
         };
-        self.dim_lines(rest, usize::MAX)
+        let rail = match result.outcome {
+            Outcome::Success => Rail::Quiet,
+            _ => Rail::Failed,
+        };
+        // Only Varuna's own commands send their output while they run.
+        if running.shown > 0 {
+            let rest = match running.shown {
+                ..=MAX_OUTPUT => running.open.as_str(),
+                _ => "",
+            };
+            let rest = self.body(rail, rest, usize::MAX).0;
+            return rest + &self.close_frame(rail, foot);
+        }
+        let content = result.content.trim_end();
+        if content.is_empty() {
+            return self.work(&joined(&[&head, foot]));
+        }
+        let short = joined(&[&head, foot, &paint.dim(&plain(content))]);
+        if kind != Kind::Run && !content.contains('\n') && text::width(&short) + MARGIN < self.width
+        {
+            return self.work(&short);
+        }
+        let out = self.open_frame(rail, &head);
+        // The reason stands at the end of what a command printed, and at the start of anything else.
+        let (body, more) = match kind {
+            Kind::Run => self.ending(rail, content),
+            _ => self.body(rail, content, MAX_REASON),
+        };
+        out + &body + &self.close_frame(rail, &joined(&[foot, &more]))
     }
 
-    /// The end of what a command or a test run printed, which is where the reason is.
-    fn last_lines(&mut self, output: &str) -> String {
+    /// The end of what a command or a test run printed, and a word on what was left out before it.
+    fn ending(&mut self, rail: Rail, output: &str) -> (String, String) {
         let lines: Vec<&str> = output.trim_end().lines().collect();
         let from = lines.len().saturating_sub(MAX_FAILURE);
         if self.details || from == 0 {
-            return self.dim_lines(output, usize::MAX);
+            return self.body(rail, output, usize::MAX);
         }
-        let end = self.dim_lines(&lines[from..].join("\n"), MAX_FAILURE);
-        self.shorten(output, from) + &end
+        let end = self.body(rail, &lines[from..].join("\n"), MAX_FAILURE).0;
+        (end, self.shorten(output, from))
+    }
+
+    fn change(&mut self, head: &str, result: &ToolResult) -> String {
+        let paint = self.paint;
+        let Some(diff) = &result.diff else {
+            return self.work(head);
+        };
+        let totals = totals(paint, diff);
+        let mut hunks = 0;
+        let lines = diff.lines().filter(|line| {
+            hunks += usize::from(line.starts_with("@@"));
+            // Where it is matters only between two places.
+            !line.starts_with("---")
+                && !line.starts_with("+++")
+                && !(line.starts_with("@@") && hunks == 1)
+        });
+        let lines: Vec<&str> = lines.collect();
+        let most = if self.details { usize::MAX } else { MAX_DIFF };
+        let mut out = self.open_frame(Rail::Quiet, head);
+        for line in lines.iter().take(most) {
+            let shown = self.fitted(line, diff);
+            out += &self.railed(
+                Rail::Quiet,
+                &match line.as_bytes().first() {
+                    Some(b'+') => paint.green(&shown),
+                    Some(b'-') => paint.red(&shown),
+                    Some(b'@') => paint.dim("⋮"),
+                    _ => paint.dim(&shown),
+                },
+            );
+        }
+        let more = match lines.len().saturating_sub(most) {
+            0 => String::new(),
+            left_out => self.shorten(&lines.join("\n"), left_out),
+        };
+        out + &self.close_frame(Rail::Quiet, &joined(&[&totals, &more]))
+    }
+
+    /// The first line of something with a body. The bar down its left side ends with `close_frame`.
+    fn open_frame(&mut self, rail: Rail, head: &str) -> String {
+        let out = self.close_work();
+        let line = self.indented(head);
+        // The mark of the frame stands in the margin, so its words line up with everything else.
+        let at = line.len() - line.trim_start_matches('\n').len();
+        let (gap, line) = line.split_at(at);
+        let line = line.strip_prefix(' ').unwrap_or(line);
+        format!("{out}{gap}{}{line}", rail.tint(self.paint, "╭"))
+    }
+
+    fn close_frame(&mut self, rail: Rail, foot: &str) -> String {
+        format!("{} {foot}\n", rail.tint(self.paint, "╰"))
+    }
+
+    fn railed(&self, rail: Rail, line: &str) -> String {
+        format!("{} {line}\n", rail.tint(self.paint, "│"))
+    }
+
+    /// Lines inside a frame, and a word on what was left out after them.
+    fn body(&mut self, rail: Rail, lines: &str, most: usize) -> (String, String) {
+        let most = if self.details { usize::MAX } else { most };
+        let all: Vec<&str> = lines.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut out = String::new();
+        for line in all.iter().take(most) {
+            let line = self.fitted(line, lines);
+            out += &self.railed(rail, &self.paint.dim(&line));
+        }
+        let more = match all.len().saturating_sub(most) {
+            0 => String::new(),
+            left_out => self.shorten(&all.join("\n"), left_out),
+        };
+        (out, more)
     }
 
     fn check(&mut self, evidence: &Evidence) -> String {
@@ -618,14 +734,15 @@ impl View {
                 String::new()
             }
             Status::Failed => {
-                self.checks.push(paint.red(&format!("✗ {name} failed")));
                 let mut out = self.close_words();
                 out += &self.close_work();
-                out += &match evidence.rung {
-                    Rung::Test => self.last_lines(&evidence.output),
-                    _ => self.dim_lines(&evidence.output, MAX_FAILURE),
+                out += &self.open_frame(Rail::Failed, &paint.red(&format!("✗ {name} failed")));
+                let (body, more) = match evidence.rung {
+                    Rung::Test => self.ending(Rail::Failed, &evidence.output),
+                    _ => self.body(Rail::Failed, &evidence.output, MAX_FAILURE),
                 };
-                out
+                let command = paint.dim(&plain(&evidence.command));
+                out + &body + &self.close_frame(Rail::Failed, &joined(&[&command, &more]))
             }
             other => {
                 let why = match other {
@@ -676,7 +793,9 @@ impl View {
                     && Kind::of(&running.call) == Kind::Change
                 {
                     let what = self.headline(&running.call);
-                    return self.work(&told(format!("± {what}{}", totals(paint, result))));
+                    let totals = result.diff.as_ref().map(|diff| totals(paint, diff));
+                    let line = joined(&[&format!("± {what}"), &totals.unwrap_or_default()]);
+                    return self.work(&told(line));
                 }
             }
             LiveEvent::Checking { what } => track.doing.clone_from(what),
@@ -755,7 +874,7 @@ impl View {
 
     fn close_thought(&mut self) -> String {
         let thought = std::mem::take(&mut self.thought);
-        self.dim_lines(&thought, usize::MAX)
+        self.thoughts(&thought)
     }
 
     fn close_words(&mut self) -> String {
@@ -831,16 +950,11 @@ impl View {
         out
     }
 
-    fn dim_lines(&mut self, lines: &str, most: usize) -> String {
-        let most = if self.details { usize::MAX } else { most };
-        let all: Vec<&str> = lines.lines().filter(|l| !l.trim().is_empty()).collect();
+    fn thoughts(&mut self, lines: &str) -> String {
         let mut out = String::new();
-        for line in all.iter().take(most) {
+        for line in lines.lines().filter(|l| !l.trim().is_empty()) {
             let line = self.fitted(line, lines);
             out += &format!("    {}\n", self.paint.dim(&line));
-        }
-        if all.len() > most {
-            out += &self.shorten(&all.join("\n"), all.len() - most);
         }
         if !out.is_empty() {
             self.after = After::Work;
@@ -864,29 +978,7 @@ impl View {
     fn shorten(&mut self, whole: &str, left_out: usize) -> String {
         self.hidden = plain(whole).replace('\t', "    ");
         let more = format!("{left_out} more lines, ctrl-o shows them");
-        format!("    {}\n", self.paint.dim(&more))
-    }
-
-    fn diff(&mut self, diff: &str, most: usize) -> String {
-        let paint = self.paint;
-        let lines: Vec<&str> = diff
-            .lines()
-            .filter(|l| !l.starts_with("---") && !l.starts_with("+++"))
-            .collect();
-        let mut out = String::new();
-        for line in lines.iter().take(most) {
-            let shown = self.fitted(line, diff);
-            let shown = match line.as_bytes().first() {
-                Some(b'+') => paint.green(&shown),
-                Some(b'-') => paint.red(&shown),
-                _ => paint.dim(&shown),
-            };
-            out += &format!("    {shown}\n");
-        }
-        if lines.len() > most {
-            out += &self.shorten(&lines.join("\n"), lines.len() - most);
-        }
-        out
+        self.paint.dim(&more)
     }
 
     /// The one argument that says what a call is about, with paths as the user knows them.
@@ -938,10 +1030,7 @@ fn same(a: &str, b: &str) -> bool {
     a.eq(b)
 }
 
-fn totals(paint: Paint, result: &ToolResult) -> String {
-    let Some(diff) = &result.diff else {
-        return String::new();
-    };
+fn totals(paint: Paint, diff: &str) -> String {
     let count = |sign: char| {
         let head = sign.to_string().repeat(3);
         let lines = diff.lines();
@@ -950,10 +1039,16 @@ fn totals(paint: Paint, result: &ToolResult) -> String {
             .count()
     };
     format!(
-        "  {} {}",
+        "{} {}",
         paint.green(&format!("+{}", count('+'))),
         paint.red(&format!("-{}", count('-')))
     )
+}
+
+/// The parts that are not empty, with some room between them.
+fn joined(parts: &[&str]) -> String {
+    let parts = parts.iter().filter(|part| !part.is_empty());
+    parts.copied().collect::<Vec<_>>().join("  ")
 }
 
 /// For something still running: `48s`, `1m 12s`.

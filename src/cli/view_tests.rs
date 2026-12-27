@@ -105,7 +105,7 @@ fn many_quiet_steps_are_one_line_and_changes_have_their_own() {
     turn.say("Done.");
     assert_eq!(
         turn.end(),
-        "● Looking.\n\n  read 2 files, 1 search\n  ± src/a.rs  +2 -1\n    @@ -1 +1,2 @@\n    -old\n    +new\n    +more\n\n● Done.\n"
+        "● Looking.\n\n  read 2 files, 1 search\n╭ ± src/a.rs\n│ -old\n│ +new\n│ +more\n╰ +2 -1\n\n● Done.\n"
     );
 }
 
@@ -116,9 +116,9 @@ fn a_failed_command_shows_the_end_of_its_output() {
     let run = json!({"command": "cargo test"});
     turn.step("bash", run, Outcome::Error, &output.join("\n"));
     let out = turn.end();
-    let start = "  $ cargo test  failed 0.0s\n    20 more lines, ctrl-o shows them\n    line 21\n";
-    assert!(out.starts_with(start), "{out}");
-    assert!(out.ends_with("    line 30\n"), "{out}");
+    assert!(out.starts_with("╭ $ cargo test\n│ line 21\n"), "{out}");
+    let end = "│ line 30\n╰ failed 0.0s  20 more lines, ctrl-o shows them\n";
+    assert!(out.ends_with(end), "{out}");
 }
 
 #[test]
@@ -170,8 +170,8 @@ fn a_failed_test_run_shows_its_end() {
     }
     turn.send(&event);
     let out = turn.end();
-    assert!(out.contains("20 more lines"), "{out}");
-    assert!(out.ends_with("line 30\n"), "{out}");
+    let end = "│ line 30\n╰ cargo test  20 more lines, ctrl-o shows them\n";
+    assert!(out.ends_with(end), "{out}");
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn checks_share_a_line_and_say_what_was_not_checked() {
         .send(&verified(Rung::Test, Status::Failed));
     assert_eq!(
         turn.end(),
-        "  ✓ syntax  ? lint not checked, none set up here\n  ? types not checked, tool missing  ✗ tests failed\n    error: it broke\n"
+        "  ✓ syntax  ? lint not checked, none set up here\n  ? types not checked, tool missing\n╭ ✗ tests failed\n│ error: it broke\n╰ cargo test\n"
     );
     turn.out.clear();
     turn.send(&verified(Rung::Lint, Status::Skipped));
@@ -239,12 +239,12 @@ fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
     let live: Vec<String> = live.iter().map(|l| l.trim_end().into()).collect();
     assert_eq!(live.len(), 4);
     assert!(
-        live[1].starts_with("  claude:opus  reading src/a.rs"),
+        live[1].starts_with("  ├ claude:opus  reading src/a.rs"),
         "{}",
         live[1]
     );
     assert!(live[1].ends_with("1m 12s"));
-    assert!(live[2].starts_with("  codex        done"), "{}", live[2]);
+    assert!(live[2].starts_with("  ╰ codex        done"), "{}", live[2]);
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn a_change_that_was_just_read_in_the_question_is_not_shown_again() {
         let mut turn = Turn::new();
         turn.start("Edit", json!({"file_path": "/work/a.rs"}));
         if asked {
-            turn.view.answered("1", turn.now);
+            turn.view.answered("1", true, turn.now);
         }
         turn.send(&LiveEvent::ToolEnd {
             result: result(Outcome::Success, "", Some(diff)),
@@ -338,7 +338,7 @@ fn a_change_that_was_just_read_in_the_question_is_not_shown_again() {
         turn.end().to_owned()
     };
     assert!(shown(false).contains("+new"));
-    assert_eq!(shown(true), "  ± a.rs  +1 -1\n");
+    assert_eq!(shown(true), "");
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn output_that_arrives_in_pieces_is_shown_in_whole_lines() {
     turn.send(&LiveEvent::ToolEnd {
         result: result(Outcome::Success, "one two\nthree", None),
     });
-    assert_eq!(turn.end(), "    one two\n  $ x  0.0s\n    three\n");
+    assert_eq!(turn.end(), "╭ $ x\n│ one two\n│ three\n╰ 0.0s\n");
 }
 
 #[test]
@@ -368,7 +368,40 @@ fn details_also_show_what_another_program_printed() {
     let mut turn = Turn::new();
     turn.view.details = true;
     turn.step("Bash", json!({"command": "ls"}), Outcome::Success, "a\nb");
-    assert_eq!(turn.end(), "  $ ls  0.0s\n    a\n    b\n");
+    assert_eq!(turn.end(), "╭ $ ls\n│ a\n│ b\n╰ 0.0s\n");
+}
+
+#[test]
+fn a_step_the_user_said_no_to_is_not_reported_again() {
+    let mut turn = Turn::new();
+    turn.start("Bash", json!({"command": "rm -r x"}));
+    turn.view.answered("1", false, turn.now);
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Error, "the user said no", None),
+    });
+    assert_eq!(turn.end(), "");
+}
+
+#[test]
+fn a_step_that_failed_for_one_reason_is_one_line() {
+    let mut turn = Turn::new();
+    let read = json!({"file_path": "/work/a.rs"});
+    turn.step("Read", read, Outcome::Error, "no such file");
+    assert_eq!(turn.end(), "  read a.rs  failed 0.0s  no such file\n");
+}
+
+#[test]
+fn places_in_one_file_are_told_apart() {
+    let mut turn = Turn::new();
+    turn.start("edit", json!({"path": "a.rs"}));
+    let diff = "@@ -1 +1 @@\n-a\n+b\n@@ -9 +9 @@\n-c\n+d";
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(diff)),
+    });
+    assert_eq!(
+        turn.end(),
+        "╭ ± a.rs\n│ -a\n│ +b\n│ ⋮\n│ -c\n│ +d\n╰ +2 -2\n"
+    );
 }
 
 #[test]
@@ -385,7 +418,7 @@ fn the_time_a_question_waited_is_not_the_commands_time() {
     let mut turn = Turn::new();
     turn.start("bash", json!({"command": "x"}));
     turn.now += Duration::from_secs(90);
-    turn.view.answered("1", turn.now);
+    turn.view.answered("1", true, turn.now);
     turn.now += Duration::from_secs(2);
     turn.send(&LiveEvent::ToolEnd {
         result: result(Outcome::Success, "", None),

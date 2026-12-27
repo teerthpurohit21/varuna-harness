@@ -3,13 +3,14 @@
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did, or_cancelled};
 use super::commands::{self, first_words, short, signed_in};
 use super::menu::{Item, Menu};
-use super::ui::{Format, plain, visible, yes_or_no};
+use super::ui::{Format, Paint, plain, visible, yes_or_no};
 use super::{Context, OUTDATED, choose, logo, text};
 use crate::backends::agent::account;
 use crate::config::{self, Mode};
@@ -43,6 +44,31 @@ const HELP: &[(&str, &str)] = &[
     ("/help", "this list, and the keys"),
     ("/exit", "leave, like ctrl-d"),
 ];
+/// One of them stands under the opening.
+const TIPS: &[(&str, &str)] = &[
+    (
+        "@",
+        "brings another agent into this chat, or points at a file",
+    ),
+    ("/model", "picks who answers and how hard it thinks"),
+    (
+        "shift-tab",
+        "goes from asking first to editing freely to only planning",
+    ),
+    ("/undo", "puts your files back to before the last change"),
+    ("/review", "lets another vendor's agent look over the work"),
+    (
+        "enter",
+        "works while it is busy too, your message waits its turn",
+    ),
+    (
+        "ctrl-o",
+        "shows the thinking and everything that was printed",
+    ),
+    ("/swarm", "splits one big goal across several agents"),
+];
+/// Longer than this and the box does without the branch.
+const GIT_LIMIT: Duration = Duration::from_millis(300);
 const KEYS: &[(&str, &str)] = &[
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
@@ -111,10 +137,14 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     };
     let root = session.cx.workspace.root().to_path_buf();
     let mut files = Some(tokio::task::spawn_blocking(move || files(&root)));
+    let mut here = place(session.cx.workspace.root()).await;
 
     while !chat.leaving {
         chat.mode = session.engine.policy.mode;
-        chat.status = status(&session.engine);
+        chat.cost = cost(&session.engine);
+        let paint = chat.paint;
+        chat.status = who(paint, &session.engine);
+        chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
         let message = match chat.waiting() {
             Some(message) => message,
             None => tokio::select! {
@@ -142,6 +172,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         if let Err(error) = session.step(&mut chat, &message).await {
             session.trouble(&mut chat, &message, &error);
         }
+        here = place(session.cx.workspace.root()).await;
     }
     let said = |e: &Event| e.kind == "user_message";
     if session.engine.session.events().iter().any(said) {
@@ -159,10 +190,10 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
     let live = chat.live();
     let size = (chat.columns(), chat.rows());
     let agents = tokio::spawn(signed_in());
-    let mut facts = facts(chat, cx).await;
+    let mut words = opening_words(chat.paint);
     let cancel = CancellationToken::new();
     let resumed = cx.global.resume.is_some();
-    let light = |time| (!resumed).then(|| logo::moving(time, size, &facts))?;
+    let light = |time| (!resumed).then(|| logo::moving(time, size, &words))?;
     let mut engine = if cx.trusted {
         let work = or_cancelled(&cancel, cx.engine(live.clone(), chat.approver()));
         Some(chat.play(&cancel, work, light).await)
@@ -175,10 +206,10 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
         return Ok(None);
     }
     let agents = agents.await.unwrap_or_default();
-    if let Some(last) = facts.last_mut() {
-        *last = agents_fact(chat, &agents);
+    if let Some(last) = words.facts.last_mut() {
+        *last = agents_fact(chat.paint, &agents);
     }
-    let card = logo::opening(logo::Colours::detect(), size, &facts, 1.0);
+    let card = logo::opening(logo::Colours::detect(), size, &words, 1.0);
     chat.say(&card.join("\n"));
     if engine.is_none() && !ask_trust(chat, cx).await? {
         return Ok(None);
@@ -306,8 +337,7 @@ async fn settle(
 }
 
 /// Who is here, each with a light in its colour: on when it can start working.
-fn agents_fact(chat: &Chat, agents: &[(String, bool)]) -> String {
-    let paint = chat.paint;
+fn agents_fact(paint: Paint, agents: &[(String, bool)]) -> String {
     let names = agents.iter().map(|(id, ready)| match ready {
         true => format!("{} {id}", paint.agent(id, "●")),
         false => paint.dim(&format!("○ {id} signed out")),
@@ -315,28 +345,36 @@ fn agents_fact(chat: &Chat, agents: &[(String, bool)]) -> String {
     names.collect::<Vec<_>>().join("  ")
 }
 
-/// Where we are, and who is here. The last one is written again once the agents have answered.
-async fn facts(chat: &Chat, cx: &Context) -> Vec<String> {
-    let root = cx.workspace.root();
-    let mut facts = vec![plain(&shorter(&home(root), chat.columns() / 2))];
-    if let Ok(branch) = git::current_branch(root).await {
-        facts.push(chat.paint.dim(&format!("on {}", plain(&branch))));
-    }
+/// The last fact is written again once the agents have answered.
+fn opening_words(paint: Paint) -> logo::Words {
     let agents = backends::agents().into_iter().filter(|a| a.available());
     let agents: Vec<(String, bool)> = agents.map(|a| (a.id().into(), true)).collect();
-    facts.push(agents_fact(chat, &agents));
-    facts
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let turn = usize::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let (key, what) = TIPS[turn % TIPS.len()];
+    logo::Words {
+        facts: vec![
+            paint.dim(version),
+            String::new(),
+            agents_fact(paint, &agents),
+        ],
+        tip: format!("{} {}", paint.accent(key), paint.dim(what)),
+    }
 }
 
-/// A long path without its middle, because its end says the most.
-fn shorter(path: &str, room: usize) -> String {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    let mut short = path.to_owned();
-    while text::width(&short) > room && parts.len() > 2 {
-        parts.remove(1);
-        short = format!("{}/…/{}", parts[0], parts[1..].join("/"));
+/// The folder, its branch, and whether something in it is not committed.
+async fn place(root: &Path) -> Vec<String> {
+    let name = root.file_name().unwrap_or(root.as_os_str());
+    let mut place = vec![plain(&name.to_string_lossy())];
+    let git = async {
+        let branch = git::current_branch(root).await?;
+        Ok::<_, Error>((branch, git::changed_files(root).await?.len()))
+    };
+    if let Ok(Ok((branch, changed))) = tokio::time::timeout(GIT_LIMIT, git).await {
+        place.push(plain(&branch));
+        place.extend((changed > 0).then(|| format!("{changed} changed")));
     }
-    short
+    place
 }
 
 /// Where an earlier session stopped.
@@ -376,16 +414,16 @@ impl Session {
         let rest = rest.trim();
         match name {
             "help" => {
+                /// Where the explanations begin.
+                const COLUMN: usize = 13;
                 let paint = chat.paint;
-                chat.say("");
-                for (command, what) in HELP {
-                    let command = paint.accent(&format!("{command:<10}"));
-                    chat.say(&format!("  {command} {}", paint.dim(what)));
-                }
-                chat.say("");
-                for (key, what) in KEYS {
-                    let key = paint.accent(&format!("{key:<10}"));
-                    chat.say(&format!("  {key} {}", paint.dim(what)));
+                for list in [HELP, KEYS] {
+                    chat.say("");
+                    for (key, what) in list {
+                        let key = paint.accent(&format!("{key:<10}"));
+                        let line = format!("  {key} {}", paint.dim(what));
+                        chat.say(&text::wrap(&line, chat.columns(), COLUMN).join("\n"));
+                    }
                 }
                 chat.say(&paint.dim(TEAM_HELP));
             }
@@ -776,6 +814,7 @@ impl Session {
             ask_trust(chat, &mut cx).await?;
         }
         self.engine = chat.wait(cx.engine(chat.live(), chat.approver())).await?;
+        chat.view.context = None;
         self.engine.set_mode(mode);
         chat.names.retain(|name| name.note == FILE);
         chat.names.splice(..0, names(&self.engine, &cx));
@@ -809,6 +848,7 @@ impl Session {
         }
         self.cx.config.model = Some(name.to_owned());
         self.engine.router.set_main(target);
+        chat.view.context = None;
         config::remember_model(name)?;
         chat.hint(&format!("now using {name}"));
         if let Some(line) = set_elsewhere(&self.cx) {
@@ -941,30 +981,34 @@ fn ending(chat: &Chat, cx: &Context, outcome: &TurnOutcome) -> Option<String> {
 }
 
 fn echo(chat: &Chat, message: &str) -> String {
-    let room = chat.columns().saturating_sub(4);
+    // The screen keeps the last column free, and the band as much on its right as on its left.
+    let wide = chat.columns().saturating_sub(1);
     let message = plain(message);
-    let rows: Vec<String> = message
+    let rows = message
         .lines()
-        .flat_map(|line| text::wrap(line, room, 0))
-        .collect();
-    let wide = rows.iter().map(|row| text::width(row)).max().unwrap_or(0);
-    let mut out = String::new();
-    for (n, row) in rows.iter().enumerate() {
-        let sign = if n == 0 { "❯" } else { " " };
-        let row = format!("{sign} {} ", text::pad(row, wide));
-        out += &format!("\n{}", chat.paint.bubble(&row));
-    }
-    out + "\n"
+        .flat_map(|line| text::wrap(line, wide.saturating_sub(4), 0));
+    let rows = rows.enumerate().map(|(n, row)| match n {
+        0 => format!("❯ {row}"),
+        _ => format!("  {row}"),
+    });
+    let rows: Vec<String> = rows.collect();
+    format!("\n{}\n", chat.paint.band(&rows, wide).join("\n"))
 }
 
-/// The most important first: what is dropped in a narrow window is dropped from the end.
-fn status(engine: &Engine) -> Vec<String> {
-    let main = engine.router.main();
-    let mut facts = vec![main.label().to_owned()];
+/// Who is in charge, and with which account when there are several.
+fn who(paint: Paint, engine: &Engine) -> Vec<String> {
+    let name = engine.router.main().label();
     let home = account::current();
-    if main.label().starts_with("claude") && home != account::Home::Default {
-        facts.push(plain(&home.name()));
-    }
+    let account = name.starts_with("claude") && home != account::Home::Default;
+    let account = account.then(|| paint.dim(&plain(&home.name())));
+    [paint.agent(name, name)]
+        .into_iter()
+        .chain(account)
+        .collect()
+}
+
+fn cost(engine: &Engine) -> String {
+    let main = engine.router.main();
     let spent = engine.session.total_cost_usd();
     let paid = !spent.trim_matches(['0', '.', '+']).is_empty();
     // Who pays for a model is known from its last reply: one provider can have a plan and a key.
@@ -978,16 +1022,14 @@ fn status(engine: &Engine) -> Vec<String> {
     } else {
         ""
     };
-    facts.push(match (paid, subscription) {
+    match (paid, subscription) {
         (true, true) => format!("{least}${spent} + subscription"),
         (true, false) => format!("{least}${spent}"),
         (false, true) => "subscription".into(),
         (false, false) if billing == "local" => "free, on this computer".into(),
         (false, false) if !billing.is_empty() => "paid by the token".into(),
         (false, false) => String::new(),
-    });
-    facts.retain(|fact| !fact.is_empty());
-    facts
+    }
 }
 
 fn home(path: &Path) -> String {
@@ -1064,15 +1106,6 @@ mod tests {
         let (question, answer) = last_exchange(&events);
         assert_eq!(question.as_deref(), Some("second"));
         assert_eq!(answer.as_deref(), Some("two"));
-    }
-
-    #[test]
-    fn a_long_path_keeps_its_end() {
-        let path = "~/Desktop/Personal Projects/shop/api";
-        assert_eq!(shorter(path, 60), path);
-        assert_eq!(shorter(path, 30), "~/…/Personal Projects/shop/api");
-        assert_eq!(shorter(path, 12), "~/…/shop/api");
-        assert_eq!(shorter("~/a-very-long-name", 5), "~/a-very-long-name");
     }
 
     #[test]

@@ -329,10 +329,72 @@ async fn a_question_says_who_wants_what_below_everything_said_before_it() {
     });
     let question = chat.asked.recv().await.unwrap();
     chat.asked(question);
-    let card = "● I will change it.\n\n▌ claude wants to edit a.rs\n▌   a.rs\n▌   - x\n▌   + y\n";
+    let card = "● I will change it.\n\n╭ claude wants to edit a.rs\n│ - x\n│ + y\n";
     assert_eq!(chat.above, card);
     assert!(seen(&chat).contains("a always in this chat: a.rs"));
+    // Not left open when nobody waits for the answer any more.
+    chat.above.clear();
+    chat.clear_seat();
+    assert_eq!(chat.above, "╰ not needed any more\n");
     answer.abort();
+}
+
+/// The first and the last line of the box.
+fn edges(chat: &Chat) -> [String; 2] {
+    let (lines, _) = chat.picture();
+    ['╭', '╰'].map(|corner| {
+        lines
+            .iter()
+            .find(|l| l.starts_with(corner))
+            .unwrap()
+            .clone()
+    })
+}
+
+#[tokio::test]
+async fn the_box_says_who_works_where_and_how_full_the_conversation_is() {
+    let (mut chat, _keys) = chat();
+    chat.status = ["claude:opus", "shop", "main", "2 changed"]
+        .map(String::from)
+        .into();
+    chat.cost = "subscription".into();
+    let [top, bottom] = edges(&chat);
+    assert!(
+        top.starts_with("╭─ claude:opus · shop · main · 2 changed ───"),
+        "{top}"
+    );
+    assert!(top.ends_with("─── subscription ─╮"), "{top}");
+    assert!(bottom.starts_with("╰─ ● asks first ──"), "{bottom}");
+    assert!(!top.contains('━'), "nobody has said how full it is");
+
+    chat.take(&LiveEvent::Context {
+        used: 250_000,
+        window: 1_000_000,
+    });
+    let [top, _] = edges(&chat);
+    assert!(top.ends_with("─ 25% of 1M · subscription ─╮"), "{top}");
+    let [lit, rest] = ['━', '─'].map(|sign| top.matches(sign).count());
+    assert!(
+        (lit * 3).abs_diff(rest) <= 4,
+        "a quarter of the line: {top}"
+    );
+}
+
+#[tokio::test]
+async fn a_narrow_box_keeps_the_most_important_facts() {
+    let (mut chat, _keys) = chat();
+    chat.status = ["claude:opus", "shop", "a-long-branch-name"]
+        .map(String::from)
+        .into();
+    chat.cost = "subscription".into();
+    let mut top = |columns| {
+        chat.screen = Screen::off(columns, 24);
+        edges(&chat)[0].clone()
+    };
+    assert!(top(45).starts_with("╭─ claude:opus · shop ──"));
+    assert!(top(45).ends_with("── subscription ─╮"));
+    assert_eq!(top(20), "╭─ claude:opus ───╮");
+    assert_eq!(top(16), "╭─ claude… ───╮");
 }
 
 #[tokio::test]
