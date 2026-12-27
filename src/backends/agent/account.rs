@@ -104,7 +104,7 @@ pub async fn all() -> Vec<Account> {
         let mut command = Command::new("claude");
         super::process::scrub_env(&mut command);
         home.apply(&mut command);
-        let said = ask_with(command, &["auth", "status"], ASK_LIMIT).await;
+        let said = ask_with(command, &["auth", "status"], "", ASK_LIMIT).await;
         let (state, plan) = read(&said.unwrap_or_default(), Utc::now());
         Account { home, state, plan }
     });

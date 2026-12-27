@@ -1,7 +1,7 @@
 //! The interactive session: what each message and command does.
 
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,7 +13,8 @@ use super::menu::{Item, Menu};
 use super::ui::{Format, Paint, plain, visible, yes_or_no};
 use super::{Context, OUTDATED, choose, logo, text};
 use crate::backends::agent::account;
-use crate::config::{self, Mode};
+use crate::config::{self, Config, Mode};
+use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
 use crate::engine::{Engine, Stop, TurnOutcome, installed, plan};
 use crate::permissions::trust;
@@ -125,6 +126,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         ));
     }
     let mut chat = Chat::open(&cx.workspace)?;
+    let mut account = account::current();
     let engine = open(&mut chat, &mut cx).await?;
     let Some(engine) = engine else {
         return Ok(ExitCode::SUCCESS);
@@ -136,10 +138,15 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         last_plan: None,
     };
     let root = session.cx.workspace.root().to_path_buf();
-    let mut files = Some(tokio::task::spawn_blocking(move || files(&root)));
+    let mut late = Some(tokio::spawn(late_names(root, session.cx.config.clone())));
     let mut here = place(session.cx.workspace.root()).await;
 
     while !chat.leaving {
+        if account != account::current() {
+            account = account::current();
+            session.engine.rescan_skills();
+            rename(&mut chat, &session.engine, &session.cx);
+        }
         chat.mode = session.engine.policy.mode;
         chat.cost = cost(&session.engine);
         let paint = chat.paint;
@@ -157,8 +164,8 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     }
                     _ => continue,
                 },
-                found = async { files.as_mut().expect("checked").await }, if files.is_some() => {
-                    files = None;
+                found = async { late.as_mut().expect("checked").await }, if late.is_some() => {
+                    late = None;
                     chat.names.extend(found.unwrap_or_default());
                     continue;
                 }
@@ -555,10 +562,8 @@ impl Session {
                 "there is no /{name}. Type / to see what there is"
             )));
         }
-        Ok(format!(
-            "Use this skill for the task.\n\n<skill name=\"{name}\">\n{}\n</skill>\n\nTask: {rest}",
-            self.engine.skills.load(name)?
-        ))
+        let body = self.engine.skills.load(name)?;
+        Ok(with_skill(name, &body, rest))
     }
 
     /// One turn. When it cannot even begin, `line` is held, so it must be what the user would type to
@@ -816,8 +821,7 @@ impl Session {
         self.engine = chat.wait(cx.engine(chat.live(), chat.approver())).await?;
         chat.view.context = None;
         self.engine.set_mode(mode);
-        chat.names.retain(|name| name.note == FILE);
-        chat.names.splice(..0, names(&self.engine, &cx));
+        rename(chat, &self.engine, &cx);
         self.cx = cx;
         self.last_plan = None;
         Ok(())
@@ -1055,15 +1059,39 @@ fn names(engine: &Engine, cx: &Context) -> Vec<Item> {
     }
     for agent in backends::agents().iter().filter(|a| a.available()) {
         names.push(Item::new(format!("@{}", agent.id()), "agent"));
-        if agent.id() == "claude" {
-            let models = ["opus", "sonnet", "haiku", "fable"];
-            names.extend(models.map(|m| Item::new(format!("@claude:{m}"), "agent")));
-        }
     }
     names
 }
 
+/// Names again, with those that took long to find kept.
+fn rename(chat: &mut Chat, engine: &Engine, cx: &Context) {
+    let late = |name: &Item| name.note == FILE || name.label.starts_with(CLAUDE);
+    chat.names.retain(late);
+    chat.names.splice(..0, names(engine, cx));
+}
+
 const FILE: &str = "file";
+const CLAUDE: &str = "@claude:";
+
+/// Claude's models and the project's files, which the chat does not wait for.
+async fn late_names(root: PathBuf, config: Config) -> Vec<Item> {
+    let files = tokio::task::spawn_blocking(move || files(&root));
+    let models = async {
+        match backends::agent("claude").is_some_and(|agent| agent.available()) {
+            true => backends::choices::models("claude", &config).await,
+            false => Vec::new(),
+        }
+    };
+    let (files, models) = tokio::join!(files, models);
+    let models = models
+        .into_iter()
+        .map(|m| (format!("@{}", m.name), m.title));
+    models
+        .filter(|(name, _)| name.starts_with(CLAUDE))
+        .map(|(name, title)| Item::new(name, title))
+        .chain(files.unwrap_or_default())
+        .collect()
+}
 
 fn files(root: &Path) -> Vec<Item> {
     let found = ignore::WalkBuilder::new(root).build().flatten();

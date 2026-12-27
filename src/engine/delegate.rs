@@ -1,5 +1,6 @@
 //! Whole tasks handed to a vendor agent. Varuna owns trust, scope, cancellation and the checks afterwards.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,9 +37,11 @@ impl Engine {
         }
         let agent = installed(id)?;
         let mut inputs: Vec<String> = self.chat_since(Some(id)).into_iter().collect();
-        if !self.agent_sessions.contains_key(id) {
-            inputs.extend(skill_texts(input));
-        }
+        let (mut skills, new) = self.skills_for(id);
+        inputs.extend(skill_texts(&new));
+        self.show_skills(id, &new);
+        skills.extend(new.into_iter().map(String::from));
+        skills.extend(prompt::typed_skill(&self.goal).0.map(String::from));
         if self.policy.mode == crate::config::Mode::Plan || self.policy.plan_pending {
             inputs.push(PLAN_ONLY.into());
         }
@@ -128,12 +131,14 @@ impl Engine {
                 && self.agent_sessions.remove(id).is_some()
             {
                 inputs.clone_from(&whole);
-                inputs.extend(skill_texts(input));
+                inputs.extend(skill_texts(&skills));
                 continue;
             }
             self.session.append("delegation", json!({
                 "agent": id, "status": result.status, "session_ref": result.session_ref, "trace": result.trace_path,
+                "skills": skills,
             }))?;
+            self.agent_skills.insert(id.into(), skills.clone());
             self.bill_agent(name, result.usage.unwrap_or_default(), started.elapsed())?;
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
@@ -187,6 +192,21 @@ impl Engine {
         }
     }
 
+    /// The skills this agent's conversation has already, and those that the user's message calls for on top.
+    pub(super) fn skills_for(&self, id: &str) -> (BTreeSet<String>, Vec<&'static str>) {
+        let known = self.agent_sessions.get(id).and(self.agent_skills.get(id));
+        let known = known.cloned().unwrap_or_default();
+        let mut new = prompt::skills_for(&self.goal);
+        new.retain(|name| !known.contains(*name));
+        (known, new)
+    }
+
+    pub(super) fn show_skills(&self, who: &str, names: &[&str]) {
+        if !names.is_empty() {
+            self.live.notice(format!("{who} uses {}", names.join(", ")));
+        }
+    }
+
     pub(super) fn bill_agent(&mut self, id: &str, usage: Usage, elapsed: Duration) -> Result<()> {
         let cost = backends::agent_cost(id, usage, elapsed);
         self.session.record_cost(&cost)
@@ -210,13 +230,14 @@ pub(crate) fn installed(id: &str) -> Result<Arc<dyn AgentBackend>> {
     ))
 }
 
-/// Vendor agents cannot call Varuna's skill tool, so the matching built-in lessons travel with the task.
-pub(super) fn skill_texts(objective: &str) -> Vec<String> {
-    let wanted = prompt::skills_for(objective);
-    builtin::SKILLS
-        .iter()
-        .filter(|(name, _)| wanted.contains(name))
-        .map(|(name, text)| format!("Follow these {name} rules for this task:\n{text}"))
+pub(super) fn skill_texts(names: impl IntoIterator<Item: AsRef<str>>) -> Vec<String> {
+    let text = |name: &str| builtin::SKILLS.iter().find(|(known, _)| *known == name);
+    names
+        .into_iter()
+        .filter_map(|name| text(name.as_ref()))
+        .map(|(name, text)| {
+            format!("Follow these {name} rules where they fit, now and later in this conversation:\n{text}")
+        })
         .collect()
 }
 

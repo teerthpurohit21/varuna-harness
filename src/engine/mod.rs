@@ -104,6 +104,8 @@ pub struct Engine {
     call_ids: HashSet<String>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
+    /// The built-in skills each of those sessions has been given.
+    agent_skills: HashMap<String, BTreeSet<String>>,
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
     /// Agents the user let write for the rest of this session.
@@ -178,6 +180,7 @@ impl Engine {
             .filter_map(|e| Some((text(&e.payload, "agent")?, text(&e.payload, "session_ref")?)))
             .collect();
         let agents_seen = agents_seen(session.events());
+        let agent_skills = agent_skills(session.events());
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
         let (graph, repo_map) = graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT).await;
@@ -236,9 +239,19 @@ impl Engine {
             messages,
             call_ids,
             agent_sessions,
+            agent_skills,
             agents_seen,
             pending_context,
         })
+    }
+
+    /// After the user has picked another Claude account, whose skills are others. The list in the
+    /// instructions stays as it was, for the provider's cache.
+    pub fn rescan_skills(&mut self) {
+        let found = SkillSet::discover(&self.workspace, &self.config, self.trusted);
+        self.skills = Arc::new(found);
+        self.registry
+            .register(extend::skills::tool(self.skills.clone()));
     }
 
     pub fn todos(&self) -> Vec<Todo> {
@@ -758,6 +771,18 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
 }
 
 /// Every agent has read the chat up to its own last answer.
+fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
+    let told = events.iter().filter(|e| e.kind == "delegation");
+    told.filter_map(|e| {
+        let skills = e.payload.get("skills")?.clone();
+        Some((
+            text(&e.payload, "agent")?,
+            serde_json::from_value(skills).ok()?,
+        ))
+    })
+    .collect()
+}
+
 fn agents_seen(events: &[Event]) -> HashMap<String, usize> {
     let mut ends = HashMap::new();
     for (at, event) in events.iter().enumerate() {

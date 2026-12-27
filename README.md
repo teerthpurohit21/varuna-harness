@@ -127,6 +127,11 @@ separate skills and lessons this project grew out of. `harness-lessons` holds
 what building Varuna taught, `yama` is for tests and `shani` for security.
 `varuna skills` lists them all; `/<skill> <task>` runs one.
 
+The six built-in ones also start by themselves. When a message mentions a page,
+an API, a bug, a test, a password or an agent, the skill that fits goes along,
+once per chat, and a grey line says so: `claude uses frontend, yama`. A model
+with a key sees the list and picks for itself.
+
 ## What it does not protect you from
 
 Permissions stop mistakes, not attacks: there is no sandbox yet. A trusted

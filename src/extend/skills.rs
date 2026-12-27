@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use crate::backends::agent::account;
 use crate::config::Config;
 use crate::protocol::ToolSpec;
 use crate::tools::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
@@ -37,7 +38,7 @@ pub struct SkillSet {
 #[derive(Debug, Clone, Default)]
 pub struct Dirs {
     pub home: Option<PathBuf>,
-    /// `$CLAUDE_CONFIG_DIR`.
+    /// Of the Claude account in use, unless that is `~/.claude`.
     pub claude_config: Option<PathBuf>,
     /// `$CODEX_HOME`.
     pub codex_home: Option<PathBuf>,
@@ -52,7 +53,10 @@ impl Dirs {
         };
         Self {
             home: dirs::home_dir(),
-            claude_config: var("CLAUDE_CONFIG_DIR"),
+            claude_config: match account::current() {
+                account::Home::At(dir) => Some(dir),
+                account::Home::Default => None,
+            },
             codex_home: var("CODEX_HOME"),
         }
     }
@@ -61,7 +65,7 @@ impl Dirs {
         self.home.as_ref().map(|home| home.join(path))
     }
 
-    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    /// The folder of the Claude account in use.
     pub(crate) fn active_claude(&self) -> Option<PathBuf> {
         self.claude_config
             .clone()

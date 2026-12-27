@@ -273,6 +273,52 @@ async fn a_resumed_agent_is_told_only_what_it_missed() {
     assert!(engine.chat_since(Some("codex")).unwrap().contains("first"));
 }
 
+#[tokio::test]
+async fn an_agent_gets_each_skill_once_whenever_it_first_fits() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let needs = |engine: &mut Engine, agent: &str, goal: &str| {
+        engine.goal = goal.into();
+        engine.skills_for(agent).1
+    };
+    let told = |engine: &mut Engine, session: &str, skills: Value| {
+        let mark = json!({"agent": "claude", "session_ref": session, "skills": skills});
+        engine.session.append("delegation", mark).unwrap();
+        engine
+            .agent_sessions
+            .insert("claude".into(), session.into());
+        engine.agent_skills = agent_skills(engine.session.events());
+    };
+    assert!(needs(&mut engine, "claude", "heyy").is_empty());
+    told(&mut engine, "s", json!([]));
+    // Not only the first message counts.
+    assert_eq!(
+        needs(&mut engine, "claude", "fix the settings page"),
+        ["frontend"]
+    );
+    told(&mut engine, "s", json!(["frontend"]));
+    let goal = "now test that page";
+    assert_eq!(needs(&mut engine, "claude", goal), ["yama"]);
+    // The others have not read it.
+    assert_eq!(needs(&mut engine, "codex", goal), ["frontend", "yama"]);
+    // Nor has a new conversation with the same agent.
+    engine.agent_sessions.remove("claude");
+    assert_eq!(needs(&mut engine, "claude", goal), ["frontend", "yama"]);
+}
+
+#[tokio::test]
+async fn skills_that_appear_later_can_be_used_without_a_restart() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let skill = dir.path().join(".claude/skills/late-one");
+    std::fs::create_dir_all(&skill).unwrap();
+    let text = "---\nname: late-one\ndescription: d\n---\nbody";
+    std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    assert!(engine.skills.get("late-one").is_none());
+    engine.rescan_skills();
+    assert!(engine.skills.load("late-one").unwrap().starts_with("body"));
+}
+
 /// A plan or a review can quote anything, and only the user may start an agent.
 #[tokio::test]
 async fn a_name_in_a_plan_starts_nobody() {

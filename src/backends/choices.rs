@@ -17,13 +17,7 @@ pub struct Choice {
 /// model, so its own setting decides.
 pub async fn models(source: &str, config: &Config) -> Vec<Choice> {
     let mut found = match source {
-        "claude" => ["fable", "opus", "sonnet", "haiku"]
-            .map(|alias| Choice {
-                name: format!("claude:{alias}"),
-                title: format!("latest {alias}"),
-                efforts: usual("claude"),
-            })
-            .into(),
+        "claude" => claude(&agent::greet_claude().await.unwrap_or_default()),
         "codex" => {
             let list = agent::ask("codex", &["debug", "models"]).await;
             codex(&list.unwrap_or_default())
@@ -70,7 +64,39 @@ pub fn usual(name: &str) -> Vec<String> {
     levels.iter().map(|level| (*level).into()).collect()
 }
 
-/// The JSON of `codex debug models`. Levels Varuna does not know, such as one that never stops, are left out.
+/// The answer to `greet_claude`. Older versions are left out, as in Claude's own menu. They can be typed.
+fn claude(answer: &str) -> Vec<Choice> {
+    let mut lines = answer
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let answer = lines.find(|line| line["type"] == "control_response");
+    let answer = answer.unwrap_or_default();
+    let models = answer["response"]["response"]["models"].as_array();
+    models
+        .into_iter()
+        .flatten()
+        .filter(|model| model["value"] != "default" && model["overflow"] != true)
+        .filter_map(|model| {
+            let levels = model["supportedEffortLevels"].as_array();
+            Some(Choice {
+                name: format!("claude:{}", model["value"].as_str()?),
+                title: model["displayName"].as_str()?.into(),
+                efforts: known_levels(levels.into_iter().flatten()),
+            })
+        })
+        .collect()
+}
+
+/// Levels Varuna does not know, such as one that never stops, are left out.
+fn known_levels<'a>(levels: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    levels
+        .filter_map(Value::as_str)
+        .filter(|level| effort::LEVELS.contains(level))
+        .map(Into::into)
+        .collect()
+}
+
+/// The JSON of `codex debug models`.
 fn codex(list: &str) -> Vec<Choice> {
     let list: Value = serde_json::from_str(list).unwrap_or_default();
     let models = list["models"].as_array().into_iter().flatten();
@@ -81,13 +107,7 @@ fn codex(list: &str) -> Vec<Choice> {
             Some(Choice {
                 name: format!("codex:{}", model["slug"].as_str()?),
                 title: model["display_name"].as_str()?.into(),
-                efforts: levels
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|level| level["effort"].as_str())
-                    .filter(|level| effort::LEVELS.contains(level))
-                    .map(Into::into)
-                    .collect(),
+                efforts: known_levels(levels.into_iter().flatten().map(|level| &level["effort"])),
             })
         })
         .collect()
@@ -127,6 +147,8 @@ fn agy(list: &str) -> Vec<Choice> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn choice(name: &str, title: &str, efforts: &[&str]) -> Choice {
@@ -147,6 +169,25 @@ mod tests {
                 choice("agy:gemini-pro", "Pro (Carbon)", &[]),
             ]
         );
+    }
+
+    #[test]
+    fn claude_lists_what_its_own_menu_shows_first() {
+        let answer = json!({"type": "control_response", "response": {"response": {"models": [
+            {"value": "default", "displayName": "Default", "supportedEffortLevels": ["low"]},
+            {"value": "nova", "displayName": "Nova 9", "supportedEffortLevels": ["low", "high", "forever"]},
+            {"value": "tiny", "displayName": "Tiny 1"},
+            {"value": "nova-8", "displayName": "Nova 8", "overflow": true},
+        ]}}});
+        let list = format!("{}\n{answer}\n", json!({"type": "system"}));
+        assert_eq!(
+            claude(&list),
+            [
+                choice("claude:nova", "Nova 9", &["low", "high"]),
+                choice("claude:tiny", "Tiny 1", &[]),
+            ]
+        );
+        assert_eq!(claude("not json"), []);
     }
 
     #[test]

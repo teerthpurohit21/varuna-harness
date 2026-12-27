@@ -1627,3 +1627,23 @@ account.rs`).
   is killed could leave a lock in the user's repository.
 - Test a sign-in with `env -u CLAUDE_CONFIG_DIR`: a shell started from Claude
   Code has that set, the owner's does not.
+
+## 2026-12-27 - All built-in skills start by themselves, and no Claude model is typed in
+
+**Did:** The owner expected the built-in skills to start by default. Before, only
+`frontend`, `backend` and `code-review` did, and only on the first message of a
+chat. Now every message is looked at, all six can start, and each goes to an
+agent's conversation once (`Engine::skills_for`, words in `engine/prompt.rs`).
+`yama` and `shani` were reworded so that they fit any project and stay quiet on
+small changes. Picking another Claude account loads that account's skills. The
+four Claude model names in the code are gone: Claude's program is asked.
+**Gotchas:**
+- Which skills a conversation has is saved in the `delegation` event (`skills`).
+  A resumed chat reads it from there. A lost conversation gets all of them again.
+- Match only the user's own words. The text of a typed skill mentions everything
+  and would start every other skill (`prompt::typed_skill`).
+- Claude has no command that lists its models. It tells them to a program that
+  connects to it (`greet_claude`): the `initialize` request of its SDK, about
+  0.7 s, nothing sent to a model. If that changes, the menu shows only `claude`.
+- Models with a key still come from the table in `backends/model/catalog.rs`,
+  because their prices are not offered by any vendor's API.

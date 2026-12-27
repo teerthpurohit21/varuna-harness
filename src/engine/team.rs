@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::consent::Consent;
 use super::delegate::skill_texts;
 use super::worker::ModelWorker;
-use super::{Engine, Stop, TurnOutcome, describe, synthetic};
+use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::{self, split};
 use crate::config::{Config, Mode};
 use crate::mcp::server;
@@ -249,7 +249,7 @@ impl TeamTool {
                     installed().join(", ")
                 )));
             }
-            let rules = skill_texts(&task).join("\n\n");
+            let rules = skill_texts(prompt::skills_for(&task)).join("\n\n");
             jobs.push(Job {
                 agent,
                 task,
@@ -539,7 +539,9 @@ impl Engine {
         let chat = self.chat_since(None);
         for job in &mut jobs {
             let parts = job.context.take().into_iter().chain(chat.clone());
-            let parts: Vec<String> = parts.chain(skill_texts(&job.task)).collect();
+            let skills = prompt::skills_for(&job.task);
+            self.show_skills(&job.agent, &skills);
+            let parts: Vec<String> = parts.chain(skill_texts(skills)).collect();
             job.context = (!parts.is_empty()).then(|| parts.join("\n\n"));
         }
         self.push_user(input, "user")?;

@@ -1,8 +1,8 @@
 //! System prompt assembly. Fixed order, most stable first, so the provider's cache survives.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::extend::skills::SkillSet;
+use crate::extend::skills::{Dirs, SkillSet};
 use crate::workspace::Workspace;
 
 const MAX_INSTRUCTIONS_BYTES: usize = 40_000;
@@ -66,16 +66,10 @@ impl Prompt {
     }
 }
 
-/// The active Claude config dir: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-fn claude_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-}
-
 fn instructions(workspace: &Workspace) -> Option<String> {
     let mut files = Vec::new();
-    files.extend(claude_dir().map(|dir| dir.join("CLAUDE.md")));
+    let claude = Dirs::from_env().active_claude();
+    files.extend(claude.map(|dir| dir.join("CLAUDE.md")));
     // AGENTS.md usually points at CLAUDE.md or repeats it, so the first one present wins.
     files.extend(
         ["VARUNA.md", "CLAUDE.md", "AGENTS.md"]
@@ -134,80 +128,160 @@ pub fn cut(text: &str, max: usize) -> String {
     format!("{}\n[cut: {} more bytes]", &text[..end], text.len() - end)
 }
 
-/// Built-in skills worth attaching to a delegated task. Vendor agents cannot see Varuna's skill tool.
-pub fn skills_for(objective: &str) -> Vec<&'static str> {
-    const FRONTEND: &[&str] = &[
-        "ui",
-        "ux",
+/// The words that call each built-in skill.
+const CALLS: &[(&str, &[&str])] = &[
+    (
         "frontend",
-        "css",
-        "tailwind",
-        "react",
-        "component",
-        "page",
-        "button",
-        "layout",
-        "design",
-        "landing",
-        "dashboard",
-        "modal",
-        "responsive",
-        "animation",
-        "website",
-    ];
-    const BACKEND: &[&str] = &[
-        "api",
+        &[
+            "ui",
+            "ux",
+            "frontend",
+            "css",
+            "tailwind",
+            "react",
+            "component",
+            "page",
+            "button",
+            "layout",
+            "design",
+            "landing",
+            "dashboard",
+            "modal",
+            "responsive",
+            "animation",
+            "website",
+        ],
+    ),
+    (
         "backend",
-        "endpoint",
-        "database",
-        "migration",
-        "sql",
-        "queue",
-        "worker",
-        "webhook",
-        "server",
-        "scraper",
-        "cron",
-        "auth",
-        "integration",
-    ];
-    const REVIEW: &[&str] = &[
-        "review",
-        "reviewing",
-        "audit",
-        "bug",
-        "debug",
-        "debugging",
-        "diagnose",
-        "investigate",
-        "crash",
-        "crashes",
-        "crashing",
-        "regression",
-        "failing",
-        "broken",
-        "flaky",
-    ];
-    let lower = objective.to_lowercase();
+        &[
+            "api",
+            "backend",
+            "endpoint",
+            "database",
+            "migration",
+            "sql",
+            "queue",
+            "worker",
+            "webhook",
+            "server",
+            "scraper",
+            "cron",
+            "auth",
+            "integration",
+        ],
+    ),
+    (
+        "code-review",
+        &[
+            "review",
+            "reviewing",
+            "audit",
+            "bug",
+            "debug",
+            "debugging",
+            "diagnose",
+            "investigate",
+            "crash",
+            "crashes",
+            "crashing",
+            "regression",
+            "failing",
+            "broken",
+            "flaky",
+        ],
+    ),
+    (
+        "harness-lessons",
+        &[
+            "harness",
+            "agent",
+            "subagent",
+            "agentic",
+            "swarm",
+            "orchestrator",
+            "orchestration",
+            "mcp",
+            "llm",
+        ],
+    ),
+    (
+        "yama",
+        &[
+            "test",
+            "testing",
+            "tested",
+            "qa",
+            "coverage",
+            "regression",
+            "verify",
+            "e2e",
+            "fixture",
+            "flaky",
+        ],
+    ),
+    (
+        "shani",
+        &[
+            "security",
+            "secure",
+            "securely",
+            "insecure",
+            "vulnerability",
+            "vulnerabilities",
+            "vulnerable",
+            "exploit",
+            "threat",
+            "injection",
+            "xss",
+            "csrf",
+            "secret",
+            "password",
+            "credential",
+            "permission",
+            "encryption",
+        ],
+    ),
+];
+
+/// Built-in skills that fit what the user asks. Vendor agents cannot see Varuna's skill tool, so these
+/// are sent along.
+pub fn skills_for(message: &str) -> Vec<&'static str> {
+    // The text of a typed skill mentions everything, and would call every other one.
+    let (typed, task) = typed_skill(message);
+    let lower = task.to_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-    let has = |list: &[&str]| {
-        list.iter().any(|w| {
+    let called = |by: &[&str]| {
+        by.iter().any(|w| {
             words
                 .iter()
                 .any(|x| x == w || x.strip_suffix('s') == Some(w))
         })
     };
-    let mut out = Vec::new();
-    if has(FRONTEND) {
-        out.push("frontend");
-    }
-    if has(BACKEND) {
-        out.push("backend");
-    }
-    if has(REVIEW) {
-        out.push("code-review");
-    }
-    out
+    CALLS
+        .iter()
+        .filter(|(name, by)| typed != Some(name) && called(by))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+const TYPED: (&str, &str) = (
+    "Use this skill for the task.\n\n<skill name=\"",
+    "\n</skill>\n\nTask: ",
+);
+
+/// What `/frontend make it simpler` becomes.
+pub fn with_skill(name: &str, body: &str, task: &str) -> String {
+    format!("{}{name}\">\n{body}{}{task}", TYPED.0, TYPED.1)
+}
+
+/// The skill the user typed, if any, and their own words.
+pub fn typed_skill(message: &str) -> (Option<&str>, &str) {
+    let parts = message.strip_prefix(TYPED.0).and_then(|rest| {
+        let (name, rest) = rest.split_once('"')?;
+        Some((name, rest.rsplit_once(TYPED.1)?.1))
+    });
+    parts.map_or((None, message), |(name, task)| (Some(name), task))
 }
 
 #[cfg(test)]
@@ -225,13 +299,37 @@ mod tests {
             ["frontend", "backend"]
         );
         assert_eq!(skills_for("Review the last commit"), ["code-review"]);
-        assert_eq!(skills_for("debug the flaky parser test"), ["code-review"]);
+        assert_eq!(
+            skills_for("debug the flaky parser test"),
+            ["code-review", "yama"]
+        );
+        assert_eq!(skills_for("write tests for the cart"), ["yama"]);
+        assert_eq!(skills_for("is the cart tested?"), ["yama"]);
+        assert_eq!(skills_for("is this secret stored securely?"), ["shani"]);
+        assert_eq!(
+            skills_for("give the harness a new subagent"),
+            ["harness-lessons"]
+        );
         assert_eq!(
             skills_for("find the bug in the API"),
             ["backend", "code-review"]
         );
         assert!(skills_for("build a guide for the capital city").is_empty());
         assert!(skills_for("fix the preview of reviewed names").is_empty());
+    }
+
+    #[test]
+    fn a_typed_skill_is_not_added_again_and_its_text_calls_no_others() {
+        let body = "Review every API page, test it, and keep secrets out of agents.";
+        let text = with_skill("frontend", body, "make the settings page simpler");
+        assert_eq!(
+            typed_skill(&text),
+            (Some("frontend"), "make the settings page simpler")
+        );
+        assert!(skills_for(&text).is_empty());
+        let text = with_skill("frontend", body, "simplify the page and its tests");
+        assert_eq!(skills_for(&text), ["yama"]);
+        assert_eq!(typed_skill("fix the page"), (None, "fix the page"));
     }
 
     #[test]

@@ -7,12 +7,14 @@ pub(crate) mod process;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -228,7 +230,26 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
 /// Asks a vendor's program about itself. `None` when it is missing, fails or is slow.
 /// Runs outside the project, whose own settings and hooks it would otherwise load.
 pub async fn ask(id: &str, args: &[&str]) -> Option<String> {
-    ask_with(vendor(id), args, ASK_LIMIT).await
+    ask_with(vendor(id), args, "", ASK_LIMIT).await
+}
+
+/// What claude tells a program that connects to it, its models included. It has no command for that.
+/// Nothing is said to a model, so nothing is used up.
+pub async fn greet_claude() -> Option<String> {
+    let hello = r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#;
+    let args = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        // No hooks or plugins for a question.
+        "--setting-sources",
+        "",
+    ];
+    ask_with(vendor("claude"), &args, hello, ASK_LIMIT).await
 }
 
 /// A vendor's program, without the user's API keys and with the account they picked.
@@ -239,13 +260,27 @@ pub fn vendor(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-async fn ask_with(mut command: Command, args: &[&str], limit: Duration) -> Option<String> {
-    let output = command
-        .args(args)
-        .current_dir(std::env::temp_dir())
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+async fn ask_with(
+    mut command: Command,
+    args: &[&str],
+    input: &str,
+    limit: Duration,
+) -> Option<String> {
+    let output = async {
+        let mut child = command
+            .args(args)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // One that does not read may have closed it already. Its answer counts all the same.
+            let _ = stdin.write_all(input.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    };
     let output = tokio::time::timeout(limit, output).await.ok()?.ok()?;
     (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
