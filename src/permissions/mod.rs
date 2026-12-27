@@ -10,7 +10,7 @@ use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
-use shell::{Segment, basename, is_assignment, unwrap};
+use shell::{Segment, is_assignment, program, unwrap};
 
 pub mod checkpoint;
 mod shell;
@@ -356,7 +356,8 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
     let (mut in_wide, mut in_state) = (false, is_protected(&ws.relative(base)));
     for (segment, places) in shell::places(&segments, base) {
         let words = unwrap(&segment.words);
-        let program = words.first().map(|w| basename(w)).unwrap_or_default();
+        let program = words.first().map(|w| program(w)).unwrap_or_default();
+        let program = program.as_str();
         let args = words.get(1..).unwrap_or_default();
         let targets = || args.iter().filter(|a| !a.starts_with('-'));
         let short = |letter: char| {
@@ -696,7 +697,8 @@ fn covers_word(pattern: &str, path: &Path, ws: &Workspace) -> bool {
 /// Whether the pattern names something below `path`, which goes when `path` does.
 /// shortcut: `**/x` names no place, so `rm -r dir` passes it; walk the directory if that matters.
 fn reaches_below(pattern: &str, path: &Path, ws: &Workspace) -> bool {
-    let pattern = fold(pattern.strip_prefix("./").unwrap_or(pattern), FOLD_CASE);
+    let pattern = shell::native(pattern.strip_prefix("./").unwrap_or(pattern));
+    let pattern = fold(&pattern, FOLD_CASE);
     let place: PathBuf = Path::new(&pattern)
         .components()
         .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '{']))
@@ -766,7 +768,14 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
             && pattern.is_none_or(|p| {
                 wildcard(p, command.trim())
                     || segments.iter().any(|s| {
-                        wildcard(p, &s.words.join(" ")) || wildcard(p, &unwrap(&s.words).join(" "))
+                        let words = unwrap(&s.words);
+                        let mut plain = words.to_vec();
+                        if let Some(first) = plain.first_mut() {
+                            *first = program(first);
+                        }
+                        [&s.words, words, &plain]
+                            .iter()
+                            .any(|words| wildcard(p, &words.join(" ")))
                     })
             });
     }

@@ -516,6 +516,27 @@ fn paths_of_git_bash_are_read_as_windows_paths() {
     );
 }
 
+#[test]
+fn a_rule_about_a_program_covers_its_other_names() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &["bash"], &["bash(rm *)"], &[]);
+    let mut same = vec!["rm x", "/bin/rm x", "sudo /usr/bin/rm x"];
+    if FOLD_CASE {
+        same.extend(["RM x", "rm -rf x && /bin/Rm y"]);
+    }
+    if cfg!(windows) {
+        same.extend([
+            "rm.exe x",
+            "RM.EXE x",
+            r"'C:\Program Files\Git\usr\bin\rm.exe' x",
+        ]);
+    }
+    for bad in same {
+        assert!(denied(&exec(&p, &f.ws, bad)), "{bad} must be denied");
+    }
+    assert!(!denied(&exec(&p, &f.ws, "rmdir x")));
+}
+
 #[cfg(windows)]
 #[test]
 fn a_rule_covers_every_way_windows_and_git_bash_name_a_file() {
@@ -535,11 +556,21 @@ fn a_rule_covers_every_way_windows_and_git_bash_name_a_file() {
         "cat PRIVATE/X".into(),
         "rm -rf /c".into(),
         "rm.exe -rf C:/".into(),
+        "RM -rf /c".into(),
         "rm -rf /c/Users".into(),
         "rm -rf 'C:\\Windows'".into(),
         "echo x > .git./config".into(),
     ] {
         assert!(denied(&exec(&p, &f.ws, &bad)), "{bad} must be denied");
     }
-    assert!(!denied(&exec(&p, &f.ws, &format!("cat {bash}/src/a"))));
+    let good = format!("cat {bash}/src/a");
+    assert!(!denied(&exec(&p, &f.ws, &good)));
+    for root in [native.clone(), native.replace('/', r"\"), bash.clone()] {
+        let rule = format!("read({root}/private/**)");
+        let p = policy(Mode::Ask, &["bash"], &[&rule], &[]);
+        for bad in [format!("cat {bash}/private/x"), "cat private/x".into()] {
+            assert!(denied(&exec(&p, &f.ws, &bad)), "{rule}: {bad}");
+        }
+        assert!(!denied(&exec(&p, &f.ws, &good)), "{rule}");
+    }
 }

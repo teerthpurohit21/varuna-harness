@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use super::{FOLD_CASE, fold};
+
 #[derive(Debug, Default)]
 pub(super) struct Segment {
     pub words: Vec<String>,
@@ -207,11 +209,18 @@ pub(super) fn parse(command: &str) -> Parsed {
 }
 
 pub(super) fn basename(word: &str) -> &str {
-    if cfg!(windows) {
-        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        return name.strip_suffix(".exe").unwrap_or(name);
+    let slashes: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    word.rsplit(slashes).next().unwrap_or(word)
+}
+
+/// The program that a word starts: `rm` for `/bin/rm`, and where the system reads them so, for `RM`
+/// and `rm.exe`.
+pub(super) fn program(word: &str) -> String {
+    let name = fold(basename(word), FOLD_CASE);
+    match name.strip_suffix(".exe") {
+        Some(short) if cfg!(windows) => short.into(),
+        _ => name,
     }
-    word.rsplit('/').next().unwrap_or(word)
 }
 
 /// The file a word of a command names, for a command that runs in `base`.
@@ -264,7 +273,7 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
     let mut rest = words;
     let mut wrapped = false;
     while let Some(first) = rest.first() {
-        let wrapper = WRAPPERS.contains(&basename(first));
+        let wrapper = WRAPPERS.contains(&program(first).as_str());
         let argument =
             wrapped && (first.starts_with('-') || first.starts_with(|c: char| c.is_ascii_digit()));
         if !(wrapper || argument || is_assignment(first)) {
@@ -284,7 +293,7 @@ pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) 
     let mut inner = parsed.nested;
     for segment in &parsed.segments {
         let words = unwrap(&segment.words);
-        match words.first().map(|w| basename(w)) {
+        match words.first().map(|w| program(w)).as_deref() {
             Some("sh" | "bash" | "zsh" | "dash") => {
                 let flag = words
                     .iter()
@@ -318,7 +327,8 @@ pub(super) struct Written {
 
 pub(super) fn written(segment: &Segment) -> Written {
     let words = unwrap(&segment.words);
-    let program = words.first().map(|w| basename(w)).unwrap_or_default();
+    let program = words.first().map(|w| program(w)).unwrap_or_default();
+    let program = program.as_str();
     let args = words.get(1..).unwrap_or_default();
     let mut out = Written::default();
     let mut into = None;
@@ -371,7 +381,7 @@ pub(super) fn written(segment: &Segment) -> Written {
         }
         _ => acts = false,
     }
-    let piped = segment.words.iter().any(|w| basename(w) == "xargs");
+    let piped = segment.words.iter().any(|w| self::program(w) == "xargs");
     out.unseen = (acts && (segment.glob || piped)) || segment.writes.iter().any(|w| has_glob(w));
     out.paths.extend(segment.writes.iter().map(PathBuf::from));
     // Not files: `/dev/null`, `/dev/stdout`.
