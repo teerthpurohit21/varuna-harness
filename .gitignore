@@ -25,3 +25,6 @@ target/
 
 # Local Git worktrees
 .worktrees/
+
+# Packages made for npm
+dist/

@@ -1,0 +1,99 @@
+# A tag such as `v0.2.1` builds, tests and publishes to npm. Started by hand, it does all but publish.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  program:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: one file that runs on every Linux, however old.
+          - runner: ubuntu-latest
+            builds: x86_64-unknown-linux-musl=linux-x64
+          - runner: ubuntu-24.04-arm
+            builds: aarch64-unknown-linux-musl=linux-arm64
+          - runner: macos-latest
+            builds: aarch64-apple-darwin=darwin-arm64 x86_64-apple-darwin=darwin-x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      BUILDS: ${{ matrix.builds }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      # No cache here: what is published is built from nothing but the source.
+      - name: Build
+        run: |
+          for build in $BUILDS; do
+            target=${build%=*} system=${build#*=}
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            mkdir -p "dist/$system"
+            cp "target/$target/release/varuna" "dist/$system/"
+            file "dist/$system/varuna"
+            "dist/$system/varuna" --version
+          done
+      - name: Test
+        run: |
+          first=${BUILDS%% *}
+          cargo test --locked --target "${first%=*}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program-${{ matrix.runner }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  pack:
+    needs: program
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: program-*
+          path: dist
+          merge-multiple: true
+      - run: node npm/pack.mjs
+      - name: Install it and start it
+        run: |
+          made="$PWD/dist/npm" version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          cd "$(mktemp -d)" && npm init -y > /dev/null
+          npm install "varuna-linux-x64@file:$(echo "$made"/*-"$version"-linux-x64.tgz)" "$made"/*-"$version".tgz
+          [ "$(node_modules/.bin/varuna --version)" = "varuna $version" ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusts this workflow, so there is no password to keep
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
+          path: dist/npm
+      - run: node npm/publish.mjs dist/npm

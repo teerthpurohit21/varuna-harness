@@ -1647,3 +1647,24 @@ four Claude model names in the code are gone: Claude's program is asked.
   0.7 s, nothing sent to a model. If that changes, the menu shows only `claude`.
 - Models with a key still come from the table in `backends/model/catalog.rs`,
   because their prices are not offered by any vendor's API.
+
+## 2026-12-27 - Ready for npm, not published
+
+**Did:** The owner asked for an easy, modern installation. `npm/` makes the npm
+packages the way Codex does it: one name, one ready-made program per system
+(`varuna@0.2.0-linux-x64`) and a small starter that picks it. `release.yml`
+builds, tests and packs; it publishes only for a tag. The steps for the owner are
+in `docs/releasing.md`. `.env.example` now names what Varuna reads; it still
+described the Python version.
+**Open, for the owner:** the licence (MIT is proposed in `LICENSE`), the npm
+account, the name if npm refuses `varuna`, and whether the repository becomes
+public. Nothing was published.
+**Gotchas:**
+- Never publish a locally built program: it holds the home folder's name and needs
+  this computer's glibc. The workflow builds with musl.
+- No install script: npm 12 does not run them by default. No `curl | sh` and no
+  Homebrew yet: both download from GitHub, and that is private.
+- `npm trust` expires after two days without a publish.
+- `repository` in `Cargo.toml` must be the exact GitHub address, or npm refuses the
+  workflow.
+- `npx --no varuna --version` prints npm's version. Use `npx --no -- varuna`.

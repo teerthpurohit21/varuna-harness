@@ -18,6 +18,9 @@ cargo install --path . --root ~/.local   # needs Rust 1.91 or newer; puts it in 
 varuna doctor                            # what is installed, signed in and ready
 ```
 
+From the first release on, `npm install -g varuna` does it without Rust. It is
+not published yet; [`docs/releasing.md`](docs/releasing.md) has the steps.
+
 Nothing else is required if `claude`, `codex` or `agy` is installed and signed
 in. Otherwise `varuna login` shows the four ways in: a Claude account, an
 OpenAI account, an Antigravity account, or an API key. Ollama needs none.
@@ -206,5 +209,5 @@ Provider keys stay in the environment or the OS keyring, never in the
 repository.
 
 Attributions for adapted design in [`THIRD_PARTY.md`](THIRD_PARTY.md).
-Licence is not yet chosen — an open item, since it interacts with the
-personal-use scope above.
+The licence is proposed, not settled: [MIT](LICENSE). It is final with the first
+release, and it interacts with the personal-use scope above.

@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 description = "Model-agnostic control plane for coding agents"
 license = "MIT"
+repository = "https://github.com/teerthpurohit21/varuna"
 
 [lib]
 path = "src/lib.rs"
