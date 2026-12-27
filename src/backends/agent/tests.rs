@@ -237,6 +237,12 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
         "{claude}"
     );
     assert!(!claude.contains("Bash("), "{claude}");
+    let asking = line("claude", DelegateAccess::Ask, Some(offered(0)));
+    assert!(asking.contains("--permission-prompt-tool\nmcp__varuna__approve"));
+    assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
+    // The others cannot ask, so there it means no more than reading.
+    assert!(line("codex", DelegateAccess::Ask, None).contains("read-only"));
+    assert!(line("agy", DelegateAccess::Ask, None).contains("plan"));
     let claude = line("claude", WorkspaceWrite, Some(offered(0)));
     assert!(
         claude.contains("Bash(") && claude.contains(",mcp__varuna__agent"),
@@ -281,6 +287,7 @@ fn flags_never_bypass_permissions() {
                     ("codex", DelegateAccess::WorkspaceWrite) => "--sandbox workspace-write",
                     (_, DelegateAccess::ReadOnly) => "--mode plan",
                     (_, DelegateAccess::WorkspaceWrite) => "--mode accept-edits",
+                    (_, DelegateAccess::Ask) => unreachable!("not in this list"),
                 };
                 assert!(line.contains(expected), "{line}");
                 assert!(line.contains("--model=m"), "{line}");
@@ -383,6 +390,9 @@ async fn sign_in_failure_is_a_credential_error_and_other_failures_are_not() {
     )
     .await;
     assert!(matches!(result, Err(Error::Credential(m)) if m.contains("claude auth login")));
+    let ran_out = r#"echo '{"type":"result","result":"Failed to authenticate: this login reached its time limit and cannot be renewed.","is_error":true}'; exit 1"#;
+    let (_dir, result) = run_fake(ran_out, |_| {}).await;
+    assert!(matches!(result, Err(Error::Credential(_))), "{result:?}");
     let (_dir, result) = run_fake("echo boom >&2; exit 3", |_| {}).await;
     let result = result.unwrap();
     assert_eq!(
@@ -587,4 +597,25 @@ fn an_effort_becomes_each_programs_own_flag() {
         codex.contains(r#"-c model_reasoning_effort="max""#) && !codex.contains("--model"),
         "{codex}"
     );
+}
+
+#[test]
+fn an_edit_by_claude_comes_with_its_diff() {
+    let diff = |report: serde_json::Value| {
+        let content = json!([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]);
+        let line =
+            json!({"type": "user", "message": {"content": content}, "tool_use_result": report});
+        let (_, events) = replay("claude", &line.to_string());
+        let diff = events.into_iter().find_map(|event| match event {
+            LiveEvent::ToolEnd { result } => Some(result.diff),
+            _ => None,
+        });
+        diff.unwrap()
+    };
+    let hunk = json!({"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-hi", "+hello"]});
+    let edited = diff(json!({"structuredPatch": [hunk]}));
+    assert_eq!(edited.as_deref(), Some("@@ -1,1 +1,1 @@\n-hi\n+hello"));
+    let created = json!({"type": "create", "structuredPatch": [], "content": "a\nb\n"});
+    assert_eq!(diff(created).as_deref(), Some("+a\n+b"));
+    assert_eq!(diff(json!("Error: no")), None);
 }

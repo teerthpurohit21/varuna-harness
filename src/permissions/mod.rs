@@ -140,7 +140,7 @@ impl Policy {
             }
         }
         if let Some(rule) = hit(&self.rules.ask) {
-            return Decision::Ask(format!("{what} matches the ask rule `{rule}`"));
+            return Decision::Ask(format!("{what}, which matches the ask rule `{rule}`"));
         }
         // Project config can grant permissions, so editing it is never silent.
         if let Subject::Write(path) = subject {
@@ -149,7 +149,7 @@ impl Policy {
                 name,
                 Some(crate::config::SHARED_FILE | crate::config::LOCAL_FILE)
             ) {
-                return Decision::Ask(format!("{what} changes Varuna's own configuration"));
+                return Decision::Ask(format!("{what}, which changes Varuna's own configuration"));
             }
         }
         let allow: Vec<&String> = self.rules.allow.iter().chain(&self.session_allow).collect();
@@ -161,7 +161,7 @@ impl Policy {
                 .any(|p| names_exactly(p, command))
         {
             return Decision::Ask(format!(
-                "{what} cannot be checked against the deny rule `{rule}`"
+                "{what}, which cannot be checked against the deny rule `{rule}`"
             ));
         }
         let allowed = match subject {
@@ -217,11 +217,14 @@ impl Policy {
 fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
     match subject {
         Subject::Read(path) => format!("{tool}: read {}", ws.relative(path).display()),
-        Subject::Write(path) => format!("{tool}: write {}", ws.relative(path).display()),
+        Subject::Write(path) => {
+            let verb = if tool == "edit" { "edit" } else { "write" };
+            format!("{tool}: {verb} {}", ws.relative(path).display())
+        }
         Subject::Exec(command) => format!("{tool}: run `{command}`"),
         Subject::Network(url) => format!("{tool}: fetch {url}"),
         Subject::Internal => tool.to_string(),
-        Subject::External(name) => format!("{tool}: external tool {name}"),
+        Subject::External(name) => format!("{tool}: use {name}"),
     }
 }
 

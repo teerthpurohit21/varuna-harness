@@ -7,6 +7,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
+use crate::backends::agent::account;
 use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
@@ -331,6 +332,9 @@ pub async fn main() -> ExitCode {
         report(info);
     }));
     let cli = Cli::parse();
+    if account::named_outside().is_none() {
+        account::choose(config::remembered_claude().map(account::Home::At));
+    }
     match dispatch(cli).await {
         Ok(code) => code,
         Err(error) => {

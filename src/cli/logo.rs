@@ -1,30 +1,55 @@
-//! Varuna, god of the waters, with his noose of light. Two pixels to a character.
+//! Varuna, god of the waters, as a small friend with a crown. Two pixels to a character.
 
 use std::fmt::Write;
 use std::time::Duration;
 
 use super::text;
 
-const PICTURE: &str = include_str!("logo.txt");
-/// The middle of the noose, in pixels.
-const CENTRE: (f32, f32) = (17.5, 13.5);
+const FACE: [&str; 14] = [
+    "....Y..YY..Y....",
+    "....YYYccYYY....",
+    "..kkOOOOOOOOkk..",
+    ".kKbbbbbbbbbbKk.",
+    ".kbbbbbbbbbbbbk.",
+    ".kbewbbbbbbewbk.",
+    ".kbeebbbbbbeebk.",
+    ".kbeebmbbmbeebk.",
+    ".kppbbbmmbbbppk.",
+    "kKKbbbbbbbbbbKKk",
+    "kk.ssvBBBBvss.kk",
+    ".svvvvsvvsvvvvs.",
+    "svvuuvvvvvvuuvvs",
+    ".uuvvuuuuuuvvuu.",
+];
+/// The first row that is water, which stays in place while the face comes up.
+const SHORE: usize = 10;
 
-const NAME: [&str; 6] = [
-    "#...# .###. ####. #...# #...# .###.",
-    "#...# #...# #...# #...# ##..# #...#",
-    "#...# ##### ####. #...# #.#.# #####",
-    ".#.#. #...# #..#. #...# #..## #...#",
-    "..#.. #...# #...# .###. #...# #...#",
-    "",
+/// This row of the eyes stays when they are closed.
+const LID: usize = 7;
+
+/// Beside what is going on while someone works.
+const SMALL: [&str; 6] = [
+    "..Y.YY.Y..",
+    "..YYccYY..",
+    ".kbbbbbbk.",
+    ".kebbbbek.",
+    ".kpbmmbpk.",
+    "svvsvvsvvs",
+];
+pub const SMALL_WIDTH: usize = 10;
+
+const NAME: [&str; 4] = [
+    "#...#..###..#.##..#...#.####...###.",
+    "#...#.#..##.##....#...#.#...#.#..##",
+    ".#.#..#..##.#.....#..##.#...#.#..##",
+    "..#....##.#.#......##.#.#...#..##.#",
 ];
 /// Foam at the top, deep water below.
-const WATER: [Rgb; 6] = [
-    (228, 243, 255),
-    (176, 224, 255),
-    (92, 170, 252),
-    (60, 140, 232),
-    (46, 124, 222),
-    (46, 124, 222),
+const WATER: [Rgb; 4] = [
+    (232, 246, 255),
+    (160, 214, 255),
+    (104, 180, 255),
+    (70, 150, 240),
 ];
 
 type Rgb = (u8, u8, u8);
@@ -65,109 +90,145 @@ impl Colours {
     }
 }
 
-/// How long the light takes to run round the noose.
-const INTRO: Duration = Duration::from_millis(700);
-const GAP: usize = 4;
+/// Up out of the water, and one blink.
+const INTRO: Duration = Duration::from_millis(900);
+const RISEN: f32 = 0.6;
+const BLINK: std::ops::Range<f32> = 0.8..0.95;
+const GAP: usize = 3;
+const MARGIN: &str = "  ";
 
 /// One picture of the opening, or `None` when it has finished moving.
 pub fn moving(time: Duration, size: (usize, usize), facts: &[String]) -> Option<Vec<String>> {
     let still = time >= INTRO || Colours::detect() == Colours::Few || !fits(size);
     (!still).then(|| {
-        let lit = time.as_secs_f32() / INTRO.as_secs_f32();
-        opening(Colours::detect(), size, facts, lit)
+        let passed = time.as_secs_f32() / INTRO.as_secs_f32();
+        opening(Colours::detect(), size, facts, passed)
     })
 }
 
-/// The picture with the name and a few facts beside it, or without it in a small window.
-pub fn opening(colours: Colours, size: (usize, usize), facts: &[String], lit: f32) -> Vec<String> {
+/// The face with the name and a few facts beside it, or without it in a small window.
+pub fn opening(
+    colours: Colours,
+    size: (usize, usize),
+    facts: &[String],
+    passed: f32,
+) -> Vec<String> {
     let mut side = if colours == Colours::Few {
-        vec!["VARUNA".to_owned()]
+        vec!["varuna".to_owned()]
     } else {
-        name(colours)
+        halves(colours, &NAME.map(|row| row.to_owned()), |c, y| {
+            (c == '#').then_some(WATER[y])
+        })
     };
     side.push(String::new());
     side.extend(facts.iter().cloned());
-    if colours == Colours::Few || !fits(size) {
-        return side.iter().map(|line| text::cut(line, size.0)).collect();
-    }
-    let picture = picture(colours, lit);
-    let above = picture.len().saturating_sub(side.len()) / 2;
-    let beside = |row: usize| row.checked_sub(above).and_then(|at| side.get(at));
-    let rows = picture.iter().enumerate();
-    rows.map(|(row, line)| match beside(row) {
-        Some(text) => {
-            let room = size.0.saturating_sub(text::width(line) + GAP);
-            format!("{line}{}{}", " ".repeat(GAP), text::cut(text, room))
+    let face = if colours == Colours::Few || !fits(size) {
+        Vec::new()
+    } else {
+        face(colours, passed)
+    };
+    let mut lines = vec![String::new()];
+    for row in 0..face.len().max(side.len()) {
+        let mut line = MARGIN.to_owned();
+        if !face.is_empty() {
+            let blank = " ".repeat(FACE[0].len());
+            line += face.get(row).unwrap_or(&blank);
+            line += &" ".repeat(GAP);
         }
-        None => line.clone(),
-    })
-    .collect()
+        let room = size.0.saturating_sub(text::width(&line) + 1);
+        // One lower than the crown, so the name is beside the face.
+        let at = row.checked_sub(usize::from(face.len() > side.len()));
+        line += &text::cut(at.and_then(|at| side.get(at)).map_or("", |s| s), room);
+        lines.push(line);
+    }
+    lines
 }
 
 fn fits((columns, rows): (usize, usize)) -> bool {
-    columns >= 36 + GAP + 35 && rows >= 21
+    columns > MARGIN.len() + FACE[0].len() + GAP + NAME[0].len() && rows >= 16
 }
 
-/// `lit` from 0 to 1: how far the light has run round the noose. The eyes open at the end.
-fn picture(colours: Colours, lit: f32) -> Vec<String> {
-    let rows: Vec<Vec<Option<Rgb>>> = PICTURE
-        .lines()
-        .enumerate()
-        .map(|(y, line)| {
-            line.chars()
-                .enumerate()
-                .map(|(x, c)| colour(c, x as f32, y as f32, lit))
-                .collect()
+/// `passed` from 0 to 1: the face comes up out of the water, then blinks.
+fn face(colours: Colours, passed: f32) -> Vec<String> {
+    let hidden = (1.0 - passed / RISEN).max(0.0) * SHORE as f32;
+    let hidden = (hidden.round() as usize).min(SHORE);
+    let closed = BLINK.contains(&passed);
+    let rows: Vec<String> = (0..FACE.len())
+        .map(|y| match y.checked_sub(SHORE) {
+            Some(_) if hidden > 0 => FACE[y].replace(['k', 'B'], "v"),
+            Some(_) => FACE[y].to_owned(),
+            None => match y.checked_sub(hidden) {
+                Some(y) => blink(FACE[y], closed && y != LID),
+                None => ".".repeat(FACE[0].len()),
+            },
         })
         .collect();
-    halves(colours, &rows)
+    halves(colours, &rows, colour)
 }
 
-fn name(colours: Colours) -> Vec<String> {
-    let rows: Vec<Vec<Option<Rgb>>> = NAME
+fn blink(row: &str, closed: bool) -> String {
+    match closed {
+        true => row.replace(['e', 'w'], "b"),
+        false => row.to_owned(),
+    }
+}
+
+/// The small one, on moving water. It blinks now and then.
+pub fn small(colours: Colours, time: Duration) -> Vec<String> {
+    let beat = usize::try_from(time.as_millis() / 250).unwrap_or(0);
+    let closed = beat % 14 == 13;
+    let rows: Vec<String> = SMALL
         .iter()
-        .zip(WATER)
-        .map(|(line, water)| line.chars().map(|c| (c == '#').then_some(water)).collect())
+        .enumerate()
+        .map(|(y, row)| {
+            if y + 1 < SMALL.len() {
+                return blink(row, closed);
+            }
+            let wave = row.chars().cycle().skip(beat % row.len());
+            wave.take(row.len()).collect()
+        })
         .collect();
-    halves(colours, &rows)
+    halves(colours, &rows, colour)
 }
 
-fn colour(pixel: char, x: f32, y: f32, lit: f32) -> Option<Rgb> {
-    let turn = (x - CENTRE.0).atan2(CENTRE.1 - y) / std::f32::consts::TAU;
-    let dark = turn.rem_euclid(1.0) >= lit;
+fn colour(pixel: char, _: usize) -> Option<Rgb> {
     Some(match pixel {
-        'k' => (18, 22, 52),
-        'h' => (40, 56, 116),
-        'm' => (12, 16, 42),
-        'o' => (134, 78, 36),
-        'O' => (204, 138, 66),
-        'Y' => (250, 206, 132),
-        'c' => (130, 244, 255),
-        'b' => (92, 170, 252),
-        'B' => (46, 124, 222),
-        'd' => (28, 86, 172),
-        'D' => (18, 56, 122),
-        'v' => (60, 140, 232),
-        'u' => (24, 82, 170),
-        's' => (228, 243, 255),
-        'r' if dark => (40, 44, 60),
-        'r' => (255, 234, 190),
-        'w' | 'g' if lit < 1.0 => (18, 56, 122),
+        'k' => (46, 70, 140),
+        'K' => (66, 96, 178),
+        'Y' => (255, 205, 96),
+        'O' => (226, 150, 62),
+        'c' => (120, 240, 255),
+        'b' => (118, 190, 255),
+        'B' => (84, 158, 244),
+        'e' => (22, 30, 66),
         'w' => (255, 255, 255),
-        'g' => (176, 224, 255),
+        'p' => (255, 160, 186),
+        'm' => (38, 72, 150),
+        's' => (232, 246, 255),
+        'v' => (70, 150, 240),
+        'u' => (44, 112, 212),
         _ => return None,
     })
 }
 
-fn halves(colours: Colours, rows: &[Vec<Option<Rgb>>]) -> Vec<String> {
-    rows.chunks(2)
+fn halves(
+    colours: Colours,
+    rows: &[String],
+    colour: impl Fn(char, usize) -> Option<Rgb>,
+) -> Vec<String> {
+    let pixels: Vec<Vec<Option<Rgb>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(y, row)| row.chars().map(|c| colour(c, y)).collect())
+        .collect();
+    pixels
+        .chunks(2)
         .map(|pair| {
-            let width = pair[0].len().max(pair[1].len());
-            let at = |row: usize, x: usize| pair[row].get(x).copied().flatten();
             let mut line = String::new();
-            for x in 0..width {
+            for x in 0..pair[0].len() {
+                let low = pair.get(1).and_then(|row| row.get(x)).copied().flatten();
                 // Writing to a String cannot fail.
-                let _ = match (at(0, x), at(1, x)) {
+                let _ = match (pair[0][x], low) {
                     (None, None) => write!(line, "\x1b[0m "),
                     (Some(top), None) => write!(line, "\x1b[0;38;{}m▀", colours.code(top)),
                     (None, Some(low)) => write!(line, "\x1b[0;38;{}m▄", colours.code(low)),
@@ -189,30 +250,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_line_of_the_picture_has_the_same_width() {
-        assert!(PICTURE.lines().all(|line| line.len() == 36));
-        assert_eq!(PICTURE.lines().count(), 32);
+    fn every_row_of_a_picture_has_the_same_width() {
+        assert!(FACE.iter().all(|row| row.len() == FACE[0].len()));
+        assert!(SMALL.iter().all(|row| row.len() == SMALL_WIDTH));
+        assert!(NAME.iter().all(|row| row.len() == NAME[0].len()));
     }
 
     #[test]
-    fn the_noose_lights_up_and_then_the_eyes_open() {
-        let white = "255;255;255";
-        assert!(!picture(Colours::True, 0.99).concat().contains(white));
-        assert!(picture(Colours::True, 1.0).concat().contains(white));
-        assert!(!picture(Colours::True, 0.0).concat().contains("255;234;190"));
+    fn the_face_comes_up_out_of_the_water_and_blinks_once() {
+        let (crown, eye) = ("255;205;96", "255;255;255");
+        let shown = |passed| face(Colours::True, passed).concat();
+        assert!(!shown(0.0).contains(crown));
+        assert!(shown(0.5).contains(crown));
+        assert!(!shown(0.85).contains(eye));
+        assert!(shown(1.0).contains(eye));
+        assert_eq!(
+            face(Colours::True, 0.0).len(),
+            face(Colours::True, 1.0).len()
+        );
     }
 
     #[test]
-    fn the_facts_stand_beside_the_picture_only_where_there_is_room() {
+    fn the_small_one_rides_on_moving_water() {
+        let at = |ms| small(Colours::True, Duration::from_millis(ms));
+        assert_eq!(at(0).len(), 3);
+        assert_ne!(at(0)[2], at(250)[2]);
+        assert_eq!(at(0)[0], at(250)[0]);
+        assert!(at(0).iter().all(|line| text::width(line) == SMALL_WIDTH));
+    }
+
+    #[test]
+    fn the_facts_stand_beside_the_face_only_where_there_is_room() {
         let facts = ["~/code/shop on main".to_string()];
         let wide = opening(Colours::True, (80, 24), &facts, 1.0);
-        assert_eq!(wide.len(), 16);
-        assert!(wide.iter().all(|line| text::width(line) <= 80));
+        assert_eq!(wide.len(), 1 + FACE.len() / 2);
+        assert!(wide.iter().all(|line| text::width(line) < 80));
         assert!(wide.iter().any(|line| line.contains("~/code/shop")));
-        for size in [(60, 24), (80, 15)] {
+        for size in [(50, 24), (80, 12)] {
             let narrow = opening(Colours::True, size, &facts, 1.0);
             assert_eq!(narrow.len(), 5);
-            assert_eq!(narrow[4], facts[0]);
+            assert_eq!(narrow[4], format!("  {}", facts[0]));
         }
     }
 

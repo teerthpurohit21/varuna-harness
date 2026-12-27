@@ -207,7 +207,7 @@ async fn a_long_script_leaves_room_for_the_question() {
         "{live}"
     );
     assert!(
-        live.contains("in this chat: exactly this") && live.lines().count() < 6,
+        live.contains("in this chat: exactly this") && live.lines().count() <= QUESTION,
         "{live}"
     );
     answer.abort();
@@ -298,9 +298,58 @@ async fn text_pasted_before_a_question_was_seen_does_not_answer_it() {
 async fn a_wider_rule_is_spelled_out() {
     let (chat, _keys) = chat();
     let long = "x".repeat(200);
-    assert_eq!(chat.short(&format!("bash({long})")), "exactly this");
-    let wide = format!("web({long})");
-    assert_eq!(chat.short(&wide), wide);
+    let always = |rule: &str| chat.always(rule);
+    assert!(always(&format!("bash({long})")).ends_with("exactly this"));
+    assert!(always(&format!("bash({long}*)")).ends_with(&format!("{long}*")));
+    assert!(always(&format!("fetch({long})")).ends_with(&long));
+    assert!(always("Read").ends_with("every use of Read"));
+    assert_eq!(always("agent(claude) agent(codex)"), "always in this chat");
+}
+
+#[tokio::test]
+async fn a_question_says_who_wants_what_below_everything_said_before_it() {
+    let (mut chat, _keys) = chat();
+    chat.take(&LiveEvent::Routing {
+        role: crate::protocol::Role::Edit,
+        backend: "claude:opus".into(),
+        trigger: "default".into(),
+    });
+    chat.take(&LiveEvent::Text {
+        text: "I will change it.".into(),
+    });
+    let call = ToolCall {
+        id: "1".into(),
+        name: "edit".into(),
+        arguments: json!({"path": "a.rs", "old": "x", "new": "y"}),
+    };
+    let approver = chat.approver();
+    let answer = tokio::spawn(async move {
+        let approval = approver.approve(&call, "edit: edit a.rs", "edit(a.rs)");
+        approval.await
+    });
+    let question = chat.asked.recv().await.unwrap();
+    chat.asked(question);
+    let card = "● I will change it.\n\n▌ claude wants to edit a.rs\n▌   a.rs\n▌   - x\n▌   + y\n";
+    assert_eq!(chat.above, card);
+    assert!(seen(&chat).contains("a always in this chat: a.rs"));
+    answer.abort();
+}
+
+#[tokio::test]
+async fn the_box_reaches_the_edge_and_never_past_it() {
+    for (columns, rows) in [(20, 10), (60, 24), (200, 50)] {
+        let (mut chat, _keys) = chat();
+        chat.screen = Screen::off(columns, rows);
+        chat.status = vec!["claude".into(), "subscription".into()];
+        for typed in ["", "short", &"long ".repeat(80)] {
+            chat.input.set(typed);
+            let (lines, cursor) = chat.picture();
+            assert!(lines.iter().all(|line| text::width(line) < columns));
+            let top = lines.iter().find(|line| line.starts_with('╭')).unwrap();
+            assert_eq!(text::width(top), columns - 1);
+            assert!(cursor.unwrap().1 < columns - 2);
+        }
+    }
 }
 
 #[tokio::test]

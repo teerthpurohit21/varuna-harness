@@ -11,6 +11,7 @@ use super::tests::{assert_ledger_closed, call, say, start, test_config};
 use super::*;
 use crate::config::ProviderConfig;
 use crate::permissions::Approval;
+use crate::tools::Subject;
 use crate::vcs::git::tests::repo;
 
 /// Every model writes `<its name>.txt` on its first step and then says so.
@@ -150,10 +151,14 @@ async fn a_model_can_start_others() {
 
 /// Speaks to the tool the way a leading agent does, through the socket.
 async fn ask_lead(lead: &team::LeadServer, tasks: Value) -> Value {
+    call_lead(lead, "agent", json!({"tasks": tasks})).await
+}
+
+async fn call_lead(lead: &team::LeadServer, tool: &str, arguments: Value) -> Value {
     let socket = lead.offered.args.last().unwrap();
     let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "agent", "arguments": {"tasks": tasks}}});
+        "params": {"name": tool, "arguments": arguments}});
     stream
         .write_all(format!("{request}\n").as_bytes())
         .await
@@ -175,8 +180,8 @@ async fn a_leading_agent_starts_others_and_it_is_on_the_record() {
     assert_eq!(read(dir.path(), "one.txt"), "one");
     assert_eq!(lead.offered.running.load(Relaxed), 0);
 
-    let done = lead.done.recv().await.unwrap();
-    engine.note_team(done).unwrap();
+    let note = lead.notes.recv().await.unwrap();
+    engine.note(note).unwrap();
     assert_eq!(billed(&engine), ["local/one"]);
     assert_ledger_closed(&engine);
     let socket = lead.offered.args.last().unwrap().clone();
@@ -287,4 +292,123 @@ async fn agents_only_read_until_the_plan_is_approved() {
     let stop = CancellationToken::new();
     let access = engine.gate().access(&["codex".into()], &stop).await;
     assert_eq!(access.unwrap().0, DelegateAccess::ReadOnly);
+}
+
+/// Speaks to the tool the way Claude's own program does before a change.
+async fn may(lead: &team::LeadServer, tool: &str, input: Value) -> Value {
+    let arguments = json!({"tool_name": tool, "input": input, "tool_use_id": "toolu_1"});
+    let result = call_lead(lead, "approve", arguments).await;
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_that_can_ask_is_not_asked_about_before_it_starts() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let stop = CancellationToken::new();
+    let access = async |engine: &Engine, asks| {
+        let gate = engine.gate();
+        gate.lead_access("claude", asks, &stop).await.unwrap().0
+    };
+    assert_eq!(access(&engine, true).await, DelegateAccess::Ask);
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(access(&engine, false).await, DelegateAccess::WorkspaceWrite);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    engine.set_mode(Mode::Plan);
+    assert_eq!(access(&engine, true).await, DelegateAccess::ReadOnly);
+    engine.set_mode(Mode::AcceptEdits);
+    assert_eq!(access(&engine, true).await, DelegateAccess::WorkspaceWrite);
+    engine.set_mode(Mode::Ask);
+    engine.policy.plan_pending = true;
+    assert_eq!(access(&engine, true).await, DelegateAccess::ReadOnly);
+}
+
+#[tokio::test]
+async fn an_agents_changes_go_through_the_same_rules_and_the_same_question() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let rule = Approval::Session("bash(cargo test*)".into());
+    engine.approver = Arc::new(Answer(rule, asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask).unwrap();
+
+    let input = json!({"command": "cargo test"});
+    let answer = may(&lead, "Bash", input.clone()).await;
+    assert_eq!(answer, json!({"behavior": "allow", "updatedInput": input}));
+    // Allowed for the rest of the chat, and looking around never needed a question.
+    may(&lead, "Bash", json!({"command": "cargo test --lib"})).await;
+    may(&lead, "Bash", json!({"command": "git status"})).await;
+    assert_eq!(*asked.lock().unwrap(), ["bash: run `cargo test`"]);
+
+    let file = dir.path().canonicalize().unwrap().join("a.txt");
+    may(
+        &lead,
+        "Edit",
+        json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+    )
+    .await;
+    assert_eq!(asked.lock().unwrap()[1], "edit: edit a.txt");
+
+    for (tool, input) in [
+        ("Bash", json!({"command": "rm -rf /"})),
+        ("Write", json!({"file_path": "/etc/outside", "content": ""})),
+        ("Write", json!({"file_path": ".env", "content": ""})),
+        ("Read", json!({"file_path": "/home/me/.ssh/id_rsa"})),
+    ] {
+        assert_eq!(may(&lead, tool, input).await["behavior"], "deny", "{tool}");
+    }
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        2,
+        "nobody was asked about those"
+    );
+    may(&lead, "Read", json!({"file_path": "/usr/include/stdio.h"})).await;
+    assert_eq!(asked.lock().unwrap()[2], "Read: use Read");
+    assert_eq!(lead.offered.running.load(Relaxed), 0);
+
+    for note in lead.close().await {
+        engine.note(note).unwrap();
+    }
+    let events = engine.session.events().iter();
+    let decisions = events.filter(|e| e.kind == "permission");
+    let decisions: Vec<&str> = decisions
+        .filter_map(|e| e.payload["decision"].as_str())
+        .collect();
+    assert_eq!(decisions[..2], ["approved_session", "approved_session"]);
+    let command = [Subject::Exec("cargo test".into())];
+    let now = engine.policy.decide("bash", &command, &engine.workspace);
+    assert_eq!(
+        now,
+        crate::permissions::Decision::Allow,
+        "the engine learned it too"
+    );
+}
+
+#[tokio::test]
+async fn a_no_reaches_the_agent_with_its_reason() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let no = Approval::Deny("The user said no: use tabs".into());
+    engine.approver = Arc::new(Answer(no, Arc::default()));
+    let lead = engine.serve_lead(DelegateAccess::Ask).unwrap();
+    let answer = may(&lead, "Bash", json!({"command": "make"})).await;
+    let no = json!({"behavior": "deny", "message": "The user said no: use tabs"});
+    assert_eq!(answer, no);
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn only_an_agent_that_asks_gets_the_tool_for_it() {
+    let dir = repo().await;
+    let engine = chat(dir.path(), test_config(), vec![]).await;
+    let lead = engine.serve_lead(DelegateAccess::WorkspaceWrite).unwrap();
+    let result = call_lead(&lead, "approve", json!({})).await;
+    assert_eq!(result, Value::Null);
+    lead.close().await;
 }

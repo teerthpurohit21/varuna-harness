@@ -9,10 +9,12 @@ use super::Context;
 use super::chat::Chat;
 use super::commands::{blocking, probe};
 use super::menu::{Item, Menu};
+use super::ui::plain;
 use crate::auth::{self, Secret};
+use crate::backends::agent::account::{self, Account, Home, State};
 use crate::backends::choices::{self, Choice};
 use crate::backends::{self, agent, effort};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::protocol::LiveSink;
 use crate::{Error, Result};
 
@@ -138,7 +140,7 @@ pub(super) async fn login(
     way: Option<&str>,
 ) -> Result<Option<String>> {
     match way {
-        Some("claude") => return vendor(chat, "claude").await,
+        Some("claude") => return claude_account(chat).await,
         Some("openai") => return openai(chat).await,
         Some("codex") => return vendor(chat, "codex").await,
         Some("antigravity" | "agy") => return vendor(chat, "agy").await,
@@ -171,7 +173,7 @@ pub(super) async fn login(
             return Ok(None);
         };
         let done = match at {
-            0 => vendor(chat, "claude").await?,
+            0 => claude_account(chat).await?,
             1 => openai(chat).await?,
             2 => vendor(chat, "agy").await?,
             _ => key(chat, config).await?,
@@ -181,6 +183,68 @@ pub(super) async fn login(
             return Ok(done);
         }
     }
+}
+
+/// Sign in again with the program that just said it cannot work. `None` when the user went back.
+pub(super) async fn again(chat: &mut Chat, id: &str) -> Result<Option<String>> {
+    match id {
+        "claude" => claude_account(chat).await,
+        _ => sign_in(chat, id).await,
+    }
+}
+
+/// Which Claude account. Work and private ones are the user's to tell apart, so none is picked for them.
+pub(super) async fn claude_account(chat: &mut Chat) -> Result<Option<String>> {
+    if !backends::agent("claude").is_some_and(|a| a.available()) {
+        return vendor(chat, "claude").await;
+    }
+    let accounts = chat.wait(async { Ok(account::all().await) }).await?;
+    if accounts.len() < 2 {
+        return vendor(chat, "claude").await;
+    }
+    let now = account::current();
+    let mut items: Vec<Item> = accounts.iter().map(|a| account_item(a, &now)).collect();
+    items.push(Item::new(
+        "sign in again",
+        format!("as someone else, in {}", now.name()),
+    ));
+    let title = "which Claude account?   enter picks   esc goes back";
+    let Some(at) = chat.pick(title, Menu::new(items, 0)).await else {
+        return Ok(None);
+    };
+    let picked = accounts.get(at);
+    let before = account::chosen();
+    if let Some(picked) = picked {
+        account::choose(Some(picked.home.clone()));
+    }
+    if picked.is_none_or(|picked| picked.state != State::Ready)
+        && let Err(error) = sign_in(chat, "claude").await
+    {
+        account::choose(before);
+        return Err(error);
+    }
+    config::remember_claude(match &account::current() {
+        Home::Default => None,
+        Home::At(dir) => Some(dir),
+    })?;
+    chat.hint(&format!("claude uses {}", account::current().name()));
+    Ok(Some("claude".into()))
+}
+
+fn account_item(account: &Account, now: &Home) -> Item {
+    let plan = match account.plan.as_str() {
+        "" => String::new(),
+        plan => format!("{plan} plan"),
+    };
+    let state = match account.state {
+        State::Ready if account.home == *now => "in use",
+        State::Ready => "",
+        State::RanOut => "its sign-in ran out, enter signs in again",
+        State::SignedOut => "not signed in, enter signs in",
+    };
+    let note = [plan.as_str(), state].map(plain);
+    let note: Vec<String> = note.into_iter().filter(|part| !part.is_empty()).collect();
+    Item::new(plain(&account.home.name()), note.join(", "))
 }
 
 async fn openai(chat: &mut Chat) -> Result<Option<String>> {
@@ -223,6 +287,10 @@ async fn vendor(chat: &mut Chat, id: &str) -> Result<Option<String>> {
             None => return Ok(None),
         }
     }
+    sign_in(chat, id).await
+}
+
+async fn sign_in(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     let Some((program, args)) = agent::sign_in(id).and_then(|all| {
         let (program, args) = all.split_first()?;
         Some((*program, args.to_vec()))
@@ -232,11 +300,8 @@ async fn vendor(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     chat.say(&chat.paint.dim(&format!("\n  {program} {}", args.join(" "))));
     let ended = chat
         .lend(async {
-            let mut command = tokio::process::Command::new(program);
-            // Like every question to these programs: without the keys, and outside the project, whose
-            // own settings and hooks they would load.
-            agent::process::scrub_env(&mut command);
-            command
+            // Outside the project, whose own settings and hooks it would load.
+            agent::vendor(program)
                 .args(args)
                 .current_dir(std::env::temp_dir())
                 .kill_on_drop(true)

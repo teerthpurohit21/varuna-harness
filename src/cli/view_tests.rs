@@ -11,7 +11,7 @@ struct Turn {
 
 impl Turn {
     fn new() -> Self {
-        let mut view = View::new(Paint::none(), 60, Path::new("/work"));
+        let mut view = View::new(Paint::none(), (60, 24), Path::new("/work"));
         let now = Instant::now();
         view.begin(now);
         Self {
@@ -105,7 +105,7 @@ fn many_quiet_steps_are_one_line_and_changes_have_their_own() {
     turn.say("Done.");
     assert_eq!(
         turn.end(),
-        "Looking.\n\n  read 2 files, 1 search\n  ± src/a.rs  +2 -1\n    @@ -1 +1,2 @@\n    -old\n    +new\n    +more\n\nDone.\n"
+        "● Looking.\n\n  read 2 files, 1 search\n  ± src/a.rs  +2 -1\n    @@ -1 +1,2 @@\n    -old\n    +new\n    +more\n\n● Done.\n"
     );
 }
 
@@ -187,7 +187,7 @@ fn an_address_is_never_broken_over_lines() {
 #[test]
 fn checks_share_a_line_and_say_what_was_not_checked() {
     let mut turn = Turn::new();
-    turn.view.resize(80);
+    turn.view.resize((80, 24));
     turn.send(&verified(Rung::Syntax, Status::Passed))
         .send(&verified(Rung::Lint, Status::Skipped))
         .send(&verified(Rung::Diagnostics, Status::Unavailable))
@@ -270,16 +270,16 @@ fn a_paragraph_is_live_until_its_line_ends() {
     let mut turn = Turn::new();
     turn.say("Half a **line");
     assert_eq!(turn.out, "");
-    assert_eq!(turn.view.live(turn.now)[0], "Half a **line");
+    assert_eq!(turn.view.live(turn.now)[0], "● Half a **line");
     turn.say("**\n");
-    assert_eq!(turn.out, "Half a line\n");
+    assert_eq!(turn.out, "● Half a line\n");
 }
 
 #[test]
 fn no_live_line_is_wider_than_the_window() {
     for width in [20, 40, 80] {
         let mut turn = Turn::new();
-        turn.view.resize(width);
+        turn.view.resize((width, 24));
         let long = "cargo test --workspace --all-features -- --nocapture some_very_long_name";
         turn.start("bash", json!({"command": long}));
         turn.send(&from("anthropic/claude-opus-5-6", LiveEvent::TurnEnd));
@@ -299,6 +299,46 @@ fn thinking_is_shown_only_when_asked_for() {
     turn.view.details = true;
     turn.send(&think);
     assert_eq!(turn.end(), "    hmm\n");
+}
+
+#[test]
+fn a_reply_is_marked_where_it_begins_and_lines_up_below() {
+    let mut turn = Turn::new();
+    turn.view.resize((20, 24));
+    turn.say("one two three four five\n\nnew thought\n");
+    let shown = "● one two three four\n  five\n\n  new thought\n";
+    assert_eq!(turn.end(), shown);
+}
+
+#[test]
+fn every_answer_of_a_team_stands_under_its_agents_name() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "claude + codex".into(),
+        trigger: "named_by_user".into(),
+    });
+    turn.say("## claude\nfixed\n\n## codex\ntested\n\n## Notes\nnone\n");
+    let shown = "● claude\n  fixed\n\n● codex\n  tested\n\n  Notes\n  none\n";
+    assert_eq!(turn.end(), shown);
+}
+
+#[test]
+fn a_change_that_was_just_read_in_the_question_is_not_shown_again() {
+    let diff = "@@ -1 +1 @@\n-old\n+new";
+    let shown = |asked: bool| {
+        let mut turn = Turn::new();
+        turn.start("Edit", json!({"file_path": "/work/a.rs"}));
+        if asked {
+            turn.view.answered("1", turn.now);
+        }
+        turn.send(&LiveEvent::ToolEnd {
+            result: result(Outcome::Success, "", Some(diff)),
+        });
+        turn.end().to_owned()
+    };
+    assert!(shown(false).contains("+new"));
+    assert_eq!(shown(true), "  ± a.rs  +1 -1\n");
 }
 
 #[test]
@@ -345,7 +385,7 @@ fn the_time_a_question_waited_is_not_the_commands_time() {
     let mut turn = Turn::new();
     turn.start("bash", json!({"command": "x"}));
     turn.now += Duration::from_secs(90);
-    turn.view.allowed("1", turn.now);
+    turn.view.answered("1", turn.now);
     turn.now += Duration::from_secs(2);
     turn.send(&LiveEvent::ToolEnd {
         result: result(Outcome::Success, "", None),

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::logo::{self, Colours, SMALL_WIDTH};
 use super::markdown::Markdown;
 use super::text;
 use super::ui::{Paint, helpers, plain};
@@ -22,12 +23,33 @@ const MAX_OUTPUT: usize = 2_000;
 /// Output without line breaks is shown in pieces of this size.
 const MAX_LINE: usize = 16 << 10;
 const STARTING: &str = "starting";
+/// Everything in the chat keeps this much room on the left, for the marks.
+pub const MARGIN: usize = 2;
+/// The picture beside the work needs a window at least this large.
+const ROOM: (usize, usize) = (50, 18);
+const BUSY: [&str; 8] = [
+    "rippling",
+    "flowing",
+    "bubbling",
+    "drifting",
+    "making waves",
+    "swirling",
+    "splashing",
+    "diving deep",
+];
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub struct View {
     paint: Paint,
+    colours: Colours,
     width: usize,
+    rows: usize,
     root: PathBuf,
+    /// Who the words come from.
+    speaker: String,
+    /// The next words begin a new part of the reply, which gets the speaker's mark.
+    fresh: bool,
+    turns: usize,
     /// Show thinking, whole tool output and what helpers do.
     pub details: bool,
     markdown: Markdown,
@@ -76,6 +98,8 @@ struct Running {
     open: String,
     /// Lines of output already in the scrollback.
     shown: usize,
+    /// The user was asked about it, so what it does is in the scrollback.
+    asked: bool,
 }
 
 impl Track {
@@ -132,11 +156,16 @@ impl Kind {
 }
 
 impl View {
-    pub fn new(paint: Paint, width: usize, root: &Path) -> Self {
+    pub fn new(paint: Paint, (width, rows): (usize, usize), root: &Path) -> Self {
         Self {
             paint,
+            colours: paint.colours(),
             width,
+            rows,
             root: root.into(),
+            speaker: String::new(),
+            fresh: true,
+            turns: 0,
             details: false,
             markdown: Markdown::default(),
             open: String::new(),
@@ -153,8 +182,9 @@ impl View {
         }
     }
 
-    pub fn resize(&mut self, width: usize) {
+    pub fn resize(&mut self, (width, rows): (usize, usize)) {
         self.width = width;
+        self.rows = rows;
     }
 
     pub fn begin(&mut self, now: Instant) {
@@ -164,6 +194,8 @@ impl View {
         self.markdown = Markdown::default();
         self.after = After::Words;
         self.spoke = false;
+        self.fresh = true;
+        self.turns += 1;
     }
 
     /// How many agents work at the same time.
@@ -188,13 +220,24 @@ impl View {
         lines.collect()
     }
 
-    /// The user has allowed this call, and only now does it start.
-    pub fn allowed(&mut self, call_id: &str, now: Instant) {
+    /// The user has answered the question about this call, and only now does it start.
+    pub fn answered(&mut self, call_id: &str, now: Instant) {
         let tracks = self.team.iter_mut().map(|(_, track)| track);
         let calls = tracks.chain([&mut self.lead]).flat_map(|t| &mut t.running);
-        calls
-            .filter(|running| running.call.id == call_id)
-            .for_each(|running| running.since = now);
+        let calls = calls.filter(|running| running.call.id == call_id);
+        calls.for_each(|running| {
+            running.since = now;
+            running.asked = true;
+        });
+        // The question stood between what came before and what follows.
+        self.after = After::Work;
+        self.spaced = false;
+        self.fresh = true;
+    }
+
+    /// Who is being answered for, such as `claude`.
+    pub fn speaker(&self) -> &str {
+        self.speaker.split(':').next().unwrap_or_default()
     }
 
     /// A finished reply that did not arrive piece by piece.
@@ -206,11 +249,14 @@ impl View {
         out
     }
 
-    /// Close whatever is still open. Returns the last lines of the turn.
+    /// Write out whatever is still open, before something else is shown.
+    pub fn pause(&mut self) -> String {
+        self.close_thought() + &self.close_words() + &self.close_work()
+    }
+
+    /// Returns the last lines of the turn.
     pub fn end(&mut self) -> String {
-        let mut out = self.close_thought();
-        out += &self.close_words();
-        out += &self.close_work();
+        let out = self.pause();
         self.started = None;
         self.lead = Track::default();
         self.team.clear();
@@ -287,7 +333,10 @@ impl View {
             LiveEvent::Routing {
                 backend, trigger, ..
             } => match trigger.as_str() {
-                "default" => String::new(),
+                "default" => {
+                    self.speaker = plain(backend);
+                    String::new()
+                }
                 "named_by_user" => {
                     backend.split(" + ").for_each(|name| self.join(name, now));
                     String::new()
@@ -349,14 +398,19 @@ impl View {
             }
             // A copy, because the line will be read again once it is whole.
             let mut markdown = Markdown::default();
+            let inner = width - width.min(MARGIN);
             // Only the end is shown, and working through a whole long line for each picture is slow.
             let mut from = self.open.len().saturating_sub(MAX_OPEN * width * 4);
             while !self.open.is_char_boundary(from) {
                 from += 1;
             }
-            let open = markdown.line(&self.open[from..], paint, width);
+            let open = markdown.line(&self.open[from..], paint, inner);
             let skip = open.len().saturating_sub(MAX_OPEN);
-            lines.extend(open.into_iter().skip(skip));
+            let open = open.iter().enumerate().skip(skip);
+            lines.extend(open.map(|(n, line)| {
+                let mark = self.mark(self.fresh && n == 0);
+                format!("{mark}{line}")
+            }));
         }
         let Some(started) = self.started else {
             return lines;
@@ -378,7 +432,7 @@ impl View {
             let name = if track.done.is_some() {
                 paint.dim(&name)
             } else {
-                paint.accent(&name)
+                paint.agent(&name, &name)
             };
             lines.push(format!(
                 "  {name}  {}  {}",
@@ -386,29 +440,44 @@ impl View {
                 paint.dim(&time)
             ));
         }
-        let turn = (now - started).as_millis() / 100;
-        let mark = SPINNER[usize::try_from(turn).unwrap_or(0) % SPINNER.len()];
-        let mut doing = self.doing(&self.lead);
-        if doing.is_empty() {
-            doing = "working".into();
-        }
-        let quiet = self.counts();
-        let extra = if quiet.is_empty() {
-            String::new()
-        } else {
-            format!("  {quiet}")
-        };
-        let clock = clock(now - started);
-        let hint = "esc to stop";
-        let room = width.saturating_sub(clock.len() + hint.len() + 8 + text::width(&extra));
-        lines.push(format!(
-            "{} {}{}  {}",
-            paint.accent(mark),
-            text::cut(&doing, room),
-            paint.dim(&extra),
-            paint.dim(&format!("{clock}  {hint}"))
-        ));
+        lines.extend(self.busy(now - started, width));
         lines.iter().map(|l| text::cut(l, width)).collect()
+    }
+
+    /// What is going on, beside the small picture where there is room for it.
+    fn busy(&self, time: Duration, width: usize) -> Vec<String> {
+        let paint = self.paint;
+        let verb = paint.accent(&format!("{}…", BUSY[self.turns % BUSY.len()]));
+        let clock = paint.dim(&format!("{}   esc stops", clock(time)));
+        let parts = [self.doing(&self.lead), self.counts()];
+        let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        let doing = parts.join(" · ");
+        if self.colours == Colours::Few || width < ROOM.0 || self.rows < ROOM.1 {
+            let at = usize::try_from(time.as_millis() / 100).unwrap_or(0);
+            let mark = paint.accent(SPINNER[at % SPINNER.len()]);
+            let used = text::width(&verb) + text::width(&clock) + 8;
+            let doing = text::cut(&doing, width.saturating_sub(used));
+            return vec![format!("{mark} {verb}  {}  {clock}", paint.dim(&doing))];
+        }
+        let room = width.saturating_sub(SMALL_WIDTH + MARGIN + 3);
+        let beside = [
+            String::new(),
+            format!("{verb}  {clock}"),
+            paint.dim(&text::cut(&doing, room)),
+        ];
+        let picture = logo::small(self.colours, time);
+        let lines = picture.iter().zip(beside);
+        lines
+            .map(|(picture, text)| format!("{}{picture}  {text}", " ".repeat(MARGIN)))
+            .collect()
+    }
+
+    /// The left edge of a line of the reply.
+    fn mark(&self, first: bool) -> String {
+        match first {
+            true => format!("{} ", self.paint.agent(&self.speaker, "●")),
+            false => " ".repeat(MARGIN),
+        }
     }
 
     fn doing(&self, track: &Track) -> String {
@@ -444,6 +513,7 @@ impl View {
             last: String::new(),
             open: String::new(),
             shown: 0,
+            asked: false,
         });
     }
 
@@ -461,7 +531,8 @@ impl View {
                 Kind::Team => return String::new(),
                 Kind::Change => {
                     let mut out = self.work(&format!("± {what}{}", totals(paint, result)));
-                    if let Some(diff) = &result.diff {
+                    // The user has just read it in the question.
+                    if let Some(diff) = result.diff.as_ref().filter(|_| !running.asked) {
                         let most = if self.details { usize::MAX } else { MAX_DIFF };
                         out += &self.diff(diff, most);
                     }
@@ -588,7 +659,7 @@ impl View {
             track.done = None;
         }
         let paint = self.paint;
-        let told = |line: String| format!("{}  {line}", paint.accent(&name));
+        let told = |line: String| format!("{}  {line}", paint.agent(&name, &name));
         match event {
             LiveEvent::Text { .. } => track.doing = "writing".into(),
             LiveEvent::Thinking { .. } => track.doing = "thinking".into(),
@@ -710,6 +781,7 @@ impl View {
         };
         self.after = After::Work;
         self.spaced = false;
+        self.fresh = true;
         let room = self.width.saturating_sub(2);
         let mut out = gap.to_owned();
         for line in line.lines() {
@@ -728,6 +800,17 @@ impl View {
         if line.is_empty() && self.spaced {
             return String::new();
         }
+        // The answers of a team come one after the other, each under its agent's name.
+        let named = line.strip_prefix("## ");
+        if let Some(name) = named.filter(|name| self.team.iter().any(|(n, _)| same(n, name))) {
+            let gap = if self.spaced { "" } else { "\n" };
+            self.speaker = plain(name);
+            self.spaced = false;
+            self.fresh = false;
+            self.after = After::Words;
+            let name = self.paint.agent(&self.speaker, &self.speaker);
+            return format!("{gap}{}{name}\n", self.mark(true));
+        }
         let gap = if self.after == After::Work && !self.spaced && !line.is_empty() {
             "\n"
         } else {
@@ -735,9 +818,17 @@ impl View {
         };
         self.after = After::Words;
         self.spaced = line.is_empty();
-        let lines = self.markdown.line(line, self.paint, self.width);
-        let lines: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        format!("{gap}{lines}")
+        if line.is_empty() {
+            return "\n".into();
+        }
+        let room = self.width.saturating_sub(MARGIN);
+        let lines = self.markdown.line(line, self.paint, room);
+        let mut out = gap.to_owned();
+        for line in lines {
+            let first = std::mem::take(&mut self.fresh);
+            out += &format!("{}{line}\n", self.mark(first));
+        }
+        out
     }
 
     fn dim_lines(&mut self, lines: &str, most: usize) -> String {
@@ -754,6 +845,7 @@ impl View {
         if !out.is_empty() {
             self.after = After::Work;
             self.spaced = false;
+            self.fresh = true;
         }
         out
     }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::team::{Done, LeadServer};
+use super::team::{LeadServer, Note};
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
@@ -15,6 +15,8 @@ use crate::verify::{Status, verdict};
 use crate::{BackendErrorKind, Error, Result, backends};
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// What claude says when it is to go on with a conversation it does not have.
+const LOST: &str = "No conversation found";
 
 /// Without it an agent takes its missing write access for a fault and looks for a way around it.
 const PLAN_ONLY: &str = "The user wants a plan, not a change, and you can only read. Look at the code, then answer with a short numbered plan: what changes in which file, and how it will be checked. Do not try to edit and do not ask other agents to.";
@@ -40,9 +42,12 @@ impl Engine {
         if self.policy.mode == crate::config::Mode::Plan || self.policy.plan_pending {
             inputs.push(PLAN_ONLY.into());
         }
+        // For when the vendor has lost its side of the conversation.
+        let whole: Vec<String> = self.chat_since(None).into_iter().collect();
         self.push_user(input, "user")?;
         self.route(Role::Edit, name, "default")?;
-        let (access, asked) = self.gate().access(&[name.to_owned()], cancel).await?;
+        let gate = self.gate();
+        let (mut access, asked) = gate.lead_access(name, agent.asks(), cancel).await?;
         if let Some(asked) = asked {
             self.session.append("permission", asked)?;
         }
@@ -50,7 +55,18 @@ impl Engine {
         let mut objective = input.to_string();
         let mut failures = 0;
         loop {
-            if access == DelegateAccess::WorkspaceWrite {
+            // Without it the agent works alone, which is no reason to fail.
+            let mut lead = self
+                .serve_lead(access)
+                .inspect_err(|e| {
+                    self.live
+                        .notice(format!("{id} cannot ask you or start other agents: {e}"))
+                })
+                .ok();
+            if access == DelegateAccess::Ask && lead.is_none() {
+                access = DelegateAccess::ReadOnly;
+            }
+            if access != DelegateAccess::ReadOnly {
                 self.ensure_checkpoint(input).await?;
             }
             let call = ToolCall {
@@ -59,14 +75,6 @@ impl Engine {
                 arguments: json!({"agent": name, "objective": objective, "access": access}),
             };
             self.session.emit_call(&call)?;
-            // Without it the agent works alone, which is no reason to fail.
-            let mut lead = self
-                .serve_lead(access)
-                .inspect_err(|e| {
-                    self.live
-                        .notice(format!("{id} cannot start other agents: {e}"))
-                })
-                .ok();
             let (sender, mut session_ids) = tokio::sync::mpsc::unbounded_channel();
             let task = Delegation {
                 objective: objective.clone(),
@@ -89,13 +97,13 @@ impl Engine {
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
-                    Some(done) = helped(&mut lead) => self.note_team(done)?,
+                    Some(note) = noted(&mut lead) => self.note(note)?,
                 }
             };
             drop(run);
             if let Some(lead) = lead {
-                for done in lead.close().await {
-                    self.note_team(done)?;
+                for note in lead.close().await {
+                    self.note(note)?;
                 }
             }
             let result = match result {
@@ -114,6 +122,15 @@ impl Engine {
                 outcome(result.status),
                 result.summary.clone(),
             ))?;
+            // Another account, or cleaned up by the vendor. Everything is told again, once.
+            if result.status == DelegateStatus::Failed
+                && result.summary.contains(LOST)
+                && self.agent_sessions.remove(id).is_some()
+            {
+                inputs.clone_from(&whole);
+                inputs.extend(skill_texts(input));
+                continue;
+            }
             self.session.append("delegation", json!({
                 "agent": id, "status": result.status, "session_ref": result.session_ref, "trace": result.trace_path,
             }))?;
@@ -134,8 +151,8 @@ impl Engine {
                         DelegateStatus::TimedOut => text.lines().next().unwrap_or_default(),
                         _ => &text,
                     };
-                    self.live.send(LiveEvent::Text {
-                        text: format!("\n\n{why}\n"),
+                    self.live.send(LiveEvent::Error {
+                        message: why.to_owned(),
                     });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
@@ -176,8 +193,8 @@ impl Engine {
     }
 }
 
-async fn helped(lead: &mut Option<LeadServer>) -> Option<Done> {
-    lead.as_mut()?.done.recv().await
+async fn noted(lead: &mut Option<LeadServer>) -> Option<Note> {
+    lead.as_mut()?.notes.recv().await
 }
 
 pub(crate) fn installed(id: &str) -> Result<Arc<dyn AgentBackend>> {

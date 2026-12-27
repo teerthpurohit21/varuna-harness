@@ -11,6 +11,7 @@ use super::commands::{self, first_words, short, signed_in};
 use super::menu::{Item, Menu};
 use super::ui::{Format, plain, visible, yes_or_no};
 use super::{Context, OUTDATED, choose, logo, text};
+use crate::backends::agent::account;
 use crate::config::{self, Mode};
 use crate::engine::router::Target;
 use crate::engine::{Engine, Stop, TurnOutcome, installed, plan};
@@ -42,13 +43,14 @@ const HELP: &[(&str, &str)] = &[
     ("/help", "this list, and the keys"),
     ("/exit", "leave, like ctrl-d"),
 ];
-const KEYS: &str = "  @claude <task> @codex <task>   several agents at once; also @claude:opus:high
-  a message without a name goes to the model under the box
-
-  shift-tab   asks first, edits freely, or plan only
-  esc         stop
-  ctrl-o      thinking and whole outputs
-  alt-enter   new line
+const KEYS: &[(&str, &str)] = &[
+    ("shift-tab", "asks first, edits freely, or plan only"),
+    ("esc", "stop"),
+    ("ctrl-o", "thinking and whole outputs"),
+    ("alt-enter", "new line"),
+];
+const TEAM_HELP: &str = "
+  @claude fix X @codex test Y   gives work to several at once, also @claude:opus:high
 
   claude, codex and agy are agents: they do a whole task alone and Varuna checks the result.
   openai/... and ollama/... are models: Varuna runs every step and checks every edit.";
@@ -111,6 +113,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     let mut files = Some(tokio::task::spawn_blocking(move || files(&root)));
 
     while !chat.leaving {
+        chat.mode = session.engine.policy.mode;
         chat.status = status(&session.engine);
         let message = match chat.waiting() {
             Some(message) => message,
@@ -172,8 +175,8 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
         return Ok(None);
     }
     let agents = agents.await.unwrap_or_default();
-    if !agents.is_empty() {
-        facts[1] = agents_fact(chat, &agents);
+    if let Some(last) = facts.last_mut() {
+        *last = agents_fact(chat, &agents);
     }
     let card = logo::opening(logo::Colours::detect(), size, &facts, 1.0);
     chat.say(&card.join("\n"));
@@ -223,7 +226,7 @@ async fn ask_trust(chat: &mut Chat, cx: &mut Context) -> Result<bool> {
         false => String::new(),
     };
     let title = format!(
-        "{again}Trust {root}? Claude, Codex and Antigravity only work in a folder you trust. The folder's own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent."
+        "Do you trust {root}?\n{again}Claude, Codex and Antigravity only work in a folder you trust. Its own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent."
     );
     let choices = "y yes   n no, only API and local models work here   esc leaves";
     loop {
@@ -233,8 +236,6 @@ async fn ask_trust(chat: &mut Chat, cx: &mut Context) -> Result<bool> {
         let Some(yes) = yes_or_no(&answer) else {
             continue;
         };
-        let told = if yes { "trusted" } else { "not trusted" };
-        chat.say(&chat.paint.dim(&format!("  this folder is {told}")));
         if yes {
             trust::set_trusted(&cx.workspace, true)?;
             *cx = Context::load(cx.global.clone())?;
@@ -267,6 +268,17 @@ async fn settle(
     if agents.iter().any(|(other, ready)| *other == id && *ready) {
         return Ok(true);
     }
+    let known = agents.iter().any(|(known, _)| *known == id);
+    if known && id == "claude" && account::all().await.len() > 1 {
+        let line = "\n  claude's sign-in is gone or ran out, but you have more than one account.";
+        chat.say(&chat.paint.yellow(line));
+        match choose::claude_account(chat).await {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) if chat.leaving => return Ok(false),
+            Ok(None) => {}
+            Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
+        }
+    }
     let ready = agents.iter().find(|(_, ready)| *ready);
     if let (Some((other, _)), None) = (ready, &cx.config.model) {
         let level = backends::effort::split(&now).1;
@@ -274,7 +286,7 @@ async fn settle(
         engine.router.set_main(Target::Agent(other));
         return Ok(true);
     }
-    let how = match agents.iter().any(|(known, _)| *known == id) {
+    let how = match known {
         true => "signed in",
         false => "installed",
     };
@@ -293,33 +305,38 @@ async fn settle(
     Ok(!chat.leaving)
 }
 
+/// Who is here, each with a light in its colour: on when it can start working.
 fn agents_fact(chat: &Chat, agents: &[(String, bool)]) -> String {
+    let paint = chat.paint;
     let names = agents.iter().map(|(id, ready)| match ready {
-        true => id.clone(),
-        false => format!("{id} {}", chat.paint.yellow("(signed out)")),
+        true => format!("{} {id}", paint.agent(id, "●")),
+        false => paint.dim(&format!("○ {id} signed out")),
     });
-    let names: Vec<String> = names.collect();
-    format!("{} {}", chat.paint.dim("agents"), names.join(", "))
+    names.collect::<Vec<_>>().join("  ")
 }
 
+/// Where we are, and who is here. The last one is written again once the agents have answered.
 async fn facts(chat: &Chat, cx: &Context) -> Vec<String> {
     let root = cx.workspace.root();
-    let place = match git::current_branch(root).await {
-        Ok(branch) => format!("{} on {branch}", home(root)),
-        Err(_) => home(root),
-    };
+    let mut facts = vec![plain(&shorter(&home(root), chat.columns() / 2))];
+    if let Ok(branch) = git::current_branch(root).await {
+        facts.push(chat.paint.dim(&format!("on {}", plain(&branch))));
+    }
     let agents = backends::agents().into_iter().filter(|a| a.available());
     let agents: Vec<(String, bool)> = agents.map(|a| (a.id().into(), true)).collect();
-    let dim = |text: &str| chat.paint.dim(text);
-    let mut facts = vec![plain(&place)];
-    if !agents.is_empty() {
-        facts.push(agents_fact(chat, &agents));
-    }
-    facts.push(String::new());
-    facts.push(dim("@claude fix X @codex test Y"));
-    facts.push(dim("  gives work to several at once"));
-    facts.push(dim("/ lists the commands"));
+    facts.push(agents_fact(chat, &agents));
     facts
+}
+
+/// A long path without its middle, because its end says the most.
+fn shorter(path: &str, room: usize) -> String {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let mut short = path.to_owned();
+    while text::width(&short) > room && parts.len() > 2 {
+        parts.remove(1);
+        short = format!("{}/…/{}", parts[0], parts[1..].join("/"));
+    }
+    short
 }
 
 /// Where an earlier session stopped.
@@ -359,10 +376,18 @@ impl Session {
         let rest = rest.trim();
         match name {
             "help" => {
+                let paint = chat.paint;
+                chat.say("");
                 for (command, what) in HELP {
-                    chat.say(&format!("  {command:<10} {}", chat.paint.dim(what)));
+                    let command = paint.accent(&format!("{command:<10}"));
+                    chat.say(&format!("  {command} {}", paint.dim(what)));
                 }
-                chat.say(&chat.paint.dim(&format!("\n{KEYS}")));
+                chat.say("");
+                for (key, what) in KEYS {
+                    let key = paint.accent(&format!("{key:<10}"));
+                    chat.say(&format!("  {key} {}", paint.dim(what)));
+                }
+                chat.say(&paint.dim(TEAM_HELP));
             }
             "model" => {
                 let now = self.engine.router.main().label().to_owned();
@@ -514,6 +539,14 @@ impl Session {
             Err(error) => {
                 chat.give_back(line);
                 // The engine has already shown it as an event.
+                if let (true, Target::Agent(name)) = (signed_out(&error), self.engine.router.main())
+                {
+                    let id = backends::split(name).0.to_owned();
+                    if choose::again(chat, &id).await?.is_some() {
+                        chat.release();
+                        return Ok(false);
+                    }
+                }
                 if let Some(hint) = way_out(&error) {
                     chat.say(&chat.paint.yellow(hint));
                 }
@@ -523,7 +556,8 @@ impl Session {
         if outcome.stop != Stop::Done {
             chat.hold();
         }
-        if !chat.view.spoke() {
+        // Why an agent failed is on screen already.
+        if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
             let shown = chat.view.reply(&outcome.text);
             chat.say(&shown);
         }
@@ -542,7 +576,7 @@ impl Session {
     /// Also for the line under the box, which else changes only between messages.
     fn set_mode(&mut self, chat: &mut Chat, mode: Mode) {
         self.engine.set_mode(mode);
-        chat.status = status(&self.engine);
+        chat.mode = mode;
     }
 
     async fn plan(&mut self, chat: &mut Chat, task: &str) -> Result<()> {
@@ -844,15 +878,20 @@ fn set_elsewhere(cx: &Context) -> Option<String> {
     })
 }
 
-fn way_out(error: &Error) -> Option<&'static str> {
-    let sign_in = match error {
-        Error::Trust(_) => return Some("  /new asks about this folder again"),
+fn signed_out(error: &Error) -> bool {
+    match error {
         Error::Credential(_) => true,
         Error::Backend { kind, .. } => *kind == BackendErrorKind::Auth,
         _ => false,
-    };
+    }
+}
+
+fn way_out(error: &Error) -> Option<&'static str> {
+    if matches!(error, Error::Trust(_)) {
+        return Some("  /new asks about this folder again");
+    }
     let said = error.to_string().contains("/login");
-    (sign_in && !said).then_some("  /login signs in, then send the message again")
+    (signed_out(error) && !said).then_some("  /login signs in, then send the message again")
 }
 
 /// One line on what the turn did, or nothing when it only talked.
@@ -890,7 +929,8 @@ fn ending(chat: &Chat, cx: &Context, outcome: &TurnOutcome) -> Option<String> {
         Stop::NoProgress => {
             paint.yellow("stopped, it was going round in circles. Say what to do differently")
         }
-        Stop::AgentFailed => paint.red("not finished, see above"),
+        // The reason stands right above.
+        Stop::AgentFailed => String::new(),
         Stop::Cancelled => paint.yellow("stopped"),
     });
     if !changed.is_empty() {
@@ -901,22 +941,30 @@ fn ending(chat: &Chat, cx: &Context, outcome: &TurnOutcome) -> Option<String> {
 }
 
 fn echo(chat: &Chat, message: &str) -> String {
-    let room = chat.columns().saturating_sub(2);
+    let room = chat.columns().saturating_sub(4);
     let message = plain(message);
-    let rows = message.lines().flat_map(|line| text::wrap(line, room, 0));
-    let rows: Vec<String> = rows.map(|row| chat.paint.bold(&row)).collect();
-    format!("\n{} {}\n", chat.paint.accent("›"), rows.join("\n  "))
+    let rows: Vec<String> = message
+        .lines()
+        .flat_map(|line| text::wrap(line, room, 0))
+        .collect();
+    let wide = rows.iter().map(|row| text::width(row)).max().unwrap_or(0);
+    let mut out = String::new();
+    for (n, row) in rows.iter().enumerate() {
+        let sign = if n == 0 { "❯" } else { " " };
+        let row = format!("{sign} {} ", text::pad(row, wide));
+        out += &format!("\n{}", chat.paint.bubble(&row));
+    }
+    out + "\n"
 }
 
 /// The most important first: what is dropped in a narrow window is dropped from the end.
 fn status(engine: &Engine) -> Vec<String> {
-    let mode = match engine.policy.mode {
-        Mode::Plan => "plan only",
-        Mode::Ask => "asks first",
-        Mode::AcceptEdits => "edits freely",
-    };
     let main = engine.router.main();
-    let mut facts = vec![mode.to_owned(), main.label().to_owned()];
+    let mut facts = vec![main.label().to_owned()];
+    let home = account::current();
+    if main.label().starts_with("claude") && home != account::Home::Default {
+        facts.push(plain(&home.name()));
+    }
     let spent = engine.session.total_cost_usd();
     let paid = !spent.trim_matches(['0', '.', '+']).is_empty();
     // Who pays for a model is known from its last reply: one provider can have a plan and a key.
@@ -1016,6 +1064,15 @@ mod tests {
         let (question, answer) = last_exchange(&events);
         assert_eq!(question.as_deref(), Some("second"));
         assert_eq!(answer.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        let path = "~/Desktop/Personal Projects/shop/api";
+        assert_eq!(shorter(path, 60), path);
+        assert_eq!(shorter(path, 30), "~/…/Personal Projects/shop/api");
+        assert_eq!(shorter(path, 12), "~/…/shop/api");
+        assert_eq!(shorter("~/a-very-long-name", 5), "~/a-very-long-name");
     }
 
     #[test]

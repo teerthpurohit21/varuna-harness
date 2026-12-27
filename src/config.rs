@@ -215,6 +215,24 @@ pub fn remember_model(name: &str) -> Result<()> {
     Ok(())
 }
 
+const CLAUDE_FILE: &str = "claude-account";
+
+/// Start Claude with this folder's account next time too. `None` is its default folder.
+pub fn remember_claude(home: Option<&Path>) -> Result<()> {
+    let dir = user_data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let home = home.unwrap_or(Path::new(""));
+    std::fs::write(dir.join(CLAUDE_FILE), home.as_os_str().as_encoded_bytes())?;
+    Ok(())
+}
+
+/// The folder picked last, unless nothing was picked or it is gone.
+pub fn remembered_claude() -> Option<PathBuf> {
+    let home = std::fs::read_to_string(user_data_dir().join(CLAUDE_FILE)).ok()?;
+    let home = PathBuf::from(home.trim());
+    home.is_dir().then_some(home)
+}
+
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
 const ENV_FIELDS: [&str; 8] = [
     "model",

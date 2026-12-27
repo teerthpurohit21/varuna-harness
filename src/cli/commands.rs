@@ -435,7 +435,8 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
             })
         );
     } else {
-        if !spoke {
+        // Why an agent failed is on screen already.
+        if !spoke && outcome.stop != Stop::AgentFailed {
             println!("{}", plain(&outcome.text));
         }
         eprintln!("{}", summary(&outcome, &cx));

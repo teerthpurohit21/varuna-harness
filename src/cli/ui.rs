@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use super::logo::Colours;
 use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall};
 use crate::verify::Status;
@@ -266,11 +267,9 @@ pub fn preview(call: &ToolCall) -> Option<String> {
             mark("+", get("new")?)
         ),
         "write" => format!("  {}\n{}", get("path")?, mark("+", get("content")?)),
-        // Varuna's own question. A model's call has tasks, and all of it is shown.
+        // Varuna's own question, which names them. A model's call has tasks, and all of it is shown.
         "agent" if call.arguments["agents"].is_array() && call.arguments.get("tasks").is_none() => {
-            let names = call.arguments["agents"].as_array().into_iter().flatten();
-            let names: Vec<&str> = names.filter_map(Value::as_str).collect();
-            format!("  {}", names.join(", "))
+            return None;
         }
         _ => format!("  {}", call.arguments),
     };
@@ -316,6 +315,8 @@ pub fn plain(text: &str) -> String {
     out
 }
 
+const KEY_NAMES: [&str; 4] = ["enter", "shift-tab", "ctrl-o", "/login"];
+
 #[derive(Clone, Copy)]
 pub struct Paint(bool);
 
@@ -327,6 +328,15 @@ impl Paint {
     #[cfg(test)]
     pub fn none() -> Self {
         Self(false)
+    }
+
+    /// What pictures can be drawn with.
+    pub fn colours(self) -> Colours {
+        if self.0 {
+            Colours::detect()
+        } else {
+            Colours::Few
+        }
     }
 
     fn wrap(self, code: &str, text: &str) -> String {
@@ -343,14 +353,43 @@ impl Paint {
     pub fn bold(self, text: &str) -> String {
         self.wrap("1", text)
     }
+    /// Coral.
     pub fn red(self, text: &str) -> String {
-        self.wrap("31", text)
+        self.wrap("38;5;203", text)
     }
+    /// Sea green.
     pub fn green(self, text: &str) -> String {
-        self.wrap("32", text)
+        self.wrap("38;5;72", text)
     }
+    /// The gold of the crown.
     pub fn yellow(self, text: &str) -> String {
-        self.wrap("33", text)
+        self.wrap("38;5;179", text)
+    }
+    /// The user's own words. Both colours are set, so it can be read on a light window too.
+    pub fn bubble(self, text: &str) -> String {
+        self.wrap("48;5;237;38;5;255", text)
+    }
+    pub fn violet(self, text: &str) -> String {
+        self.wrap("38;5;140", text)
+    }
+    /// Every vendor keeps one colour, so it is clear at a glance who speaks.
+    pub fn agent(self, name: &str, text: &str) -> String {
+        match name.split([':', '-', '/']).next() {
+            Some("claude") => self.wrap("38;5;173", text),
+            Some("codex") => self.green(text),
+            Some("agy") => self.violet(text),
+            _ => self.accent(text),
+        }
+    }
+    /// `y yes   n no`: the keys stand out, what they do does not.
+    pub fn keys(self, choices: &str) -> String {
+        let parts = choices.split("   ").map(|part| match part.split_once(' ') {
+            Some((key, what)) if key.len() < 4 || KEY_NAMES.contains(&key) => {
+                format!("{} {}", self.accent(key), self.dim(what))
+            }
+            _ => self.dim(part),
+        });
+        parts.collect::<Vec<_>>().join("   ")
     }
     /// Water blue. The one colour that means "this is Varuna, or this is where you are".
     pub fn accent(self, text: &str) -> String {

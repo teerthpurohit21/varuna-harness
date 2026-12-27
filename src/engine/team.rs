@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use super::consent::Consent;
 use super::delegate::skill_texts;
 use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, synthetic};
@@ -85,13 +86,24 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    /// Vendor agents cannot stop and ask, so the question comes once, before they start, and for
-    /// all of them together. The second value is the question and its answer, for the record.
-    pub async fn access(
+    /// For the agent that leads a turn. One that can ask before each change is not asked about here,
+    /// or saying hello would need a permission.
+    pub async fn lead_access(
         &self,
-        names: &[String],
+        name: &str,
+        asks: bool,
         cancel: &CancellationToken,
     ) -> Result<(DelegateAccess, Option<Value>)> {
+        let names = [name.to_owned()];
+        let unsure = !self.unsure(&names)?.is_empty();
+        if asks && unsure && self.mode == Mode::Ask && !self.plan_pending {
+            return Ok((DelegateAccess::Ask, None));
+        }
+        self.access(&names, cancel).await
+    }
+
+    /// The agents that neither a rule nor the user has allowed. A denied one is an error.
+    fn unsure<'a>(&self, names: &'a [String]) -> Result<Vec<&'a str>> {
         let mut unsure: Vec<&str> = Vec::new();
         for name in names {
             let (id, _) = split(name);
@@ -104,6 +116,17 @@ impl Gate {
                 _ => {}
             }
         }
+        Ok(unsure)
+    }
+
+    /// The other agents cannot stop and ask, so the question comes once, before they start, and for
+    /// all of them together. The second value is the question and its answer, for the record.
+    pub async fn access(
+        &self,
+        names: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<(DelegateAccess, Option<Value>)> {
+        let unsure = self.unsure(names)?;
         if self.plan_pending {
             self.live
                 .notice("No plan is approved yet, so agents can only read.");
@@ -124,10 +147,7 @@ impl Gate {
         };
         let who = unsure.join(" and ");
         let verb = if unsure.len() == 1 { "wants" } else { "want" };
-        let reason = format!(
-            "{who} {verb} to edit files and run build commands in {}",
-            self.workspace.root().display()
-        );
+        let reason = format!("{who} {verb} to edit files and run build commands here");
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),
             approval = self.approver.approve(&call, &reason, &rule) => approval,
@@ -155,11 +175,34 @@ impl Gate {
     }
 }
 
-/// A team its lead agent started, to be written to the session by the engine that owns it.
-pub(super) struct Done {
-    call: ToolCall,
-    result: ToolResult,
-    permission: Option<Value>,
+/// What happened in a lead agent's tools, to be written to the session by the engine that owns it.
+pub(super) enum Note {
+    Team {
+        call: ToolCall,
+        result: Box<ToolResult>,
+        permission: Option<Value>,
+    },
+    Permission {
+        record: Value,
+        /// A rule the user allowed for the rest of the chat.
+        allowed: Option<String>,
+    },
+}
+
+/// One more call is being worked on, until this is dropped.
+pub(super) struct Running<'a>(&'a AtomicUsize);
+
+impl<'a> Running<'a> {
+    pub fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 /// What the tool needs when a vendor agent calls it, past the engine's own pipeline.
@@ -168,7 +211,7 @@ struct Lead {
     /// Helpers get no more than their lead has.
     ceiling: DelegateAccess,
     running: Arc<AtomicUsize>,
-    done: UnboundedSender<Done>,
+    notes: UnboundedSender<Note>,
 }
 
 /// Lets a model or a leading agent hand out tasks, all at the same time.
@@ -226,7 +269,7 @@ impl TeamTool {
             .collect();
         let mut permission = None;
         let mut access = lead.ceiling;
-        if access == DelegateAccess::WorkspaceWrite && !writers.is_empty() {
+        if access != DelegateAccess::ReadOnly && !writers.is_empty() {
             (access, permission) = lead.gate.access(&writers, &ctx.cancel).await?;
         }
         for job in &mut jobs {
@@ -246,9 +289,9 @@ impl TeamTool {
             Err(error) => synthetic(&call.id, Outcome::Error, error.to_string()),
         };
         // The engine is gone only when the turn is over, and then nobody waits for this.
-        let _ = lead.done.send(Done {
+        let _ = lead.notes.send(Note::Team {
             call,
-            result,
+            result: Box::new(result),
             permission,
         });
         output
@@ -340,15 +383,7 @@ impl Tool for TeamTool {
         let Some(lead) = &self.lead else {
             return self.start(self.jobs(&args)?, ctx).await;
         };
-        /// Counts down however the call ends.
-        struct Running<'a>(&'a AtomicUsize);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        lead.running.fetch_add(1, Relaxed);
-        let _running = Running(&lead.running);
+        let _running = Running::new(&lead.running);
         self.lead_run(lead, args, ctx).await
     }
 }
@@ -356,7 +391,7 @@ impl Tool for TeamTool {
 /// Offers the team tool to the agent that leads a turn, on a socket only this user can reach.
 pub(super) struct LeadServer {
     pub offered: OfferedTools,
-    pub done: UnboundedReceiver<Done>,
+    pub notes: UnboundedReceiver<Note>,
     stop: CancellationToken,
     task: JoinHandle<()>,
     _dir: tempfile::TempDir,
@@ -364,7 +399,7 @@ pub(super) struct LeadServer {
 
 impl LeadServer {
     /// Waits for calls that are still being stopped, so no helper outlives its lead.
-    pub async fn close(mut self) -> Vec<Done> {
+    pub async fn close(mut self) -> Vec<Note> {
         self.stop.cancel();
         if tokio::time::timeout(CLOSE_LIMIT, &mut self.task)
             .await
@@ -373,8 +408,8 @@ impl LeadServer {
             self.task.abort();
         }
         let mut left = Vec::new();
-        while let Ok(done) = self.done.try_recv() {
-            left.push(done);
+        while let Ok(note) = self.notes.try_recv() {
+            left.push(note);
         }
         left
     }
@@ -399,20 +434,28 @@ impl Engine {
         }
     }
 
-    pub(super) fn serve_lead(&self, ceiling: DelegateAccess) -> Result<LeadServer> {
+    pub(super) fn serve_lead(&self, access: DelegateAccess) -> Result<LeadServer> {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("tools.sock");
         let listener = UnixListener::bind(&socket)?;
         let running = Arc::new(AtomicUsize::new(0));
-        let (sender, done) = unbounded_channel();
+        let (sender, notes) = unbounded_channel();
         let mut registry = Registry::default();
+        if access == DelegateAccess::Ask {
+            registry.register(Arc::new(Consent {
+                policy: Mutex::new(self.policy.clone()),
+                approver: Arc::clone(&self.approver),
+                running: Arc::clone(&running),
+                notes: sender.clone(),
+            }));
+        }
         registry.register(Arc::new(TeamTool {
             config: self.config.clone(),
             lead: Some(Lead {
                 gate: self.gate(),
-                ceiling,
+                ceiling: access,
                 running: Arc::clone(&running),
-                done: sender,
+                notes: sender,
             }),
         }));
         let stop = CancellationToken::new();
@@ -439,21 +482,36 @@ impl Engine {
                 args: vec!["mcp".into(), "connect".into(), socket.display().to_string()],
                 running,
             },
-            done,
+            notes,
             stop,
             task,
             _dir: dir,
         })
     }
 
-    /// Write what a lead agent's helpers did to the ledger.
-    pub(super) fn note_team(&mut self, done: Done) -> Result<()> {
-        if let Some(permission) = done.permission {
-            self.session.append("permission", permission)?;
+    /// Write what happened in a lead agent's tools to the ledger.
+    pub(super) fn note(&mut self, note: Note) -> Result<()> {
+        match note {
+            Note::Team {
+                call,
+                result,
+                permission,
+            } => {
+                if let Some(permission) = permission {
+                    self.session.append("permission", permission)?;
+                }
+                self.session.emit_call(&call)?;
+                self.session.record_result(&result)?;
+                self.bill_runs(&result.data)
+            }
+            Note::Permission { record, allowed } => {
+                if let Some(rule) = allowed {
+                    self.policy.allow_for_session(rule);
+                }
+                self.session.append("permission", record)?;
+                Ok(())
+            }
         }
-        self.session.emit_call(&done.call)?;
-        self.session.record_result(&done.result)?;
-        self.bill_runs(&done.result.data)
     }
 
     pub(super) fn bill_runs(&mut self, data: &Value) -> Result<()> {

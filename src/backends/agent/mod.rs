@@ -1,5 +1,6 @@
 //! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
 
+pub mod account;
 mod parse;
 pub(crate) mod process;
 
@@ -38,6 +39,7 @@ struct Cli {
     id: &'static str,
     family: &'static str,
     login: &'static str,
+    asks: bool,
     args: fn(&Delegation) -> Vec<OsString>,
     /// Otherwise the prompt is the last argument.
     stdin_prompt: bool,
@@ -49,6 +51,7 @@ static CLIS: [Cli; 3] = [
         id: "claude",
         family: "anthropic",
         login: "`claude auth login`",
+        asks: true,
         args: claude_args,
         stdin_prompt: true,
         parse: parse::claude,
@@ -57,6 +60,7 @@ static CLIS: [Cli; 3] = [
         id: "codex",
         family: "openai",
         login: "`codex login`",
+        asks: false,
         args: codex_args,
         stdin_prompt: true,
         parse: parse::codex,
@@ -65,6 +69,7 @@ static CLIS: [Cli; 3] = [
         id: "agy",
         family: "google",
         login: "`agy login`",
+        asks: false,
         args: agy_args,
         stdin_prompt: false,
         parse: parse::agy,
@@ -93,6 +98,10 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
             ]
             .map(String::from),
         ),
+        DelegateAccess::Ask => {
+            args.extend(["--permission-mode", "default"].map(String::from));
+            args.extend(["--permission-prompt-tool", "mcp__varuna__approve"].map(String::from));
+        }
         DelegateAccess::WorkspaceWrite => {
             args.extend(["--permission-mode", "acceptEdits"].map(String::from));
         }
@@ -119,7 +128,7 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
 
 fn codex_args(task: &Delegation) -> Vec<OsString> {
     let sandbox = match task.access {
-        DelegateAccess::ReadOnly => "read-only",
+        DelegateAccess::ReadOnly | DelegateAccess::Ask => "read-only",
         DelegateAccess::WorkspaceWrite => "workspace-write",
     };
     let mut args: Vec<OsString> = vec![
@@ -157,7 +166,7 @@ fn codex_args(task: &Delegation) -> Vec<OsString> {
 
 fn agy_args(task: &Delegation) -> Vec<OsString> {
     let mode = match task.access {
-        DelegateAccess::ReadOnly => "plan",
+        DelegateAccess::ReadOnly | DelegateAccess::Ask => "plan",
         DelegateAccess::WorkspaceWrite => "accept-edits",
     };
     let mut args: Vec<String> = ["--output-format", "stream-json", "--mode", mode]
@@ -186,7 +195,7 @@ fn prompt(cli: &Cli, task: &Delegation) -> String {
         ));
     }
     // agy's plan mode otherwise writes a plan file and waits for an approval nobody can give.
-    if cli.id == "agy" && task.access == DelegateAccess::ReadOnly {
+    if cli.id == "agy" && task.access != DelegateAccess::WorkspaceWrite {
         prompt.push_str("\n\nPut the complete answer in your reply. Do not write a plan file or ask for approval.");
     }
     if cli.id == "agy" && task.access == DelegateAccess::WorkspaceWrite {
@@ -219,15 +228,25 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
 /// Asks a vendor's program about itself. `None` when it is missing, fails or is slow.
 /// Runs outside the project, whose own settings and hooks it would otherwise load.
 pub async fn ask(id: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(id);
+    ask_with(vendor(id), args, ASK_LIMIT).await
+}
+
+/// A vendor's program, without the user's API keys and with the account they picked.
+pub fn vendor(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
     process::scrub_env(&mut command);
+    account::apply(&mut command);
+    command
+}
+
+async fn ask_with(mut command: Command, args: &[&str], limit: Duration) -> Option<String> {
     let output = command
         .args(args)
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(ASK_LIMIT, output).await.ok()?.ok()?;
+    let output = tokio::time::timeout(limit, output).await.ok()?.ok()?;
     (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -241,8 +260,7 @@ pub fn sign_in(id: &str) -> Option<Vec<&'static str>> {
 pub async fn signed_in(id: &str) -> bool {
     match id {
         "claude" => ask(id, &["auth", "status"]).await.is_some_and(|text| {
-            let status: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            status["loggedIn"] == true
+            account::read(&text, chrono::Utc::now()).0 == account::State::Ready
         }),
         "codex" => ask(id, &["login", "status"]).await.is_some(),
         "agy" => ask(id, &["login", "--status"]).await.is_some(),
@@ -329,6 +347,10 @@ fn is_auth_failure(text: &str) -> bool {
     let text = text.to_lowercase();
     [
         "not logged in",
+        "failed to authenticate",
+        "claude auth login",
+        "codex login",
+        "agy login",
         "please run /login",
         "not signed in",
         "please sign in",
@@ -358,6 +380,10 @@ impl AgentBackend for CliAgent {
         on_path(&self.program)
     }
 
+    fn asks(&self) -> bool {
+        self.cli.asks
+    }
+
     /// The caller must have checked project trust for `task.workdir`: the CLI loads that
     /// project's hooks and MCP servers without asking.
     async fn run(
@@ -375,11 +401,10 @@ impl AgentBackend for CliAgent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut command = Command::new(&self.program);
+        let mut command = vendor(&self.program);
         command
             .args((self.cli.args)(&task))
             .current_dir(&task.workdir);
-        process::scrub_env(&mut command);
         let prompt = prompt(self.cli, &task);
         let input = if self.cli.stdin_prompt {
             Some(prompt.into_bytes())
@@ -462,7 +487,7 @@ impl AgentBackend for CliAgent {
             };
             if parsed.auth_failed || is_auth_failure(&why) {
                 return Err(Error::Credential(format!(
-                    "{id} is not signed in. Run {} and retry.",
+                    "{id} is not signed in, or its sign-in ran out. {} fixes that.",
                     self.cli.login
                 )));
             }

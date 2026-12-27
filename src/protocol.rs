@@ -175,6 +175,8 @@ pub trait ModelBackend: Send + Sync {
 #[serde(rename_all = "snake_case")]
 pub enum DelegateAccess {
     ReadOnly,
+    /// It asks before each change, through `OfferedTools`. Only for an agent that `asks`.
+    Ask,
     WorkspaceWrite,
 }
 
@@ -244,6 +246,10 @@ pub trait AgentBackend: Send + Sync {
     fn family(&self) -> &str;
     /// Binary found on PATH.
     fn available(&self) -> bool;
+    /// Whether it can stop before a change and wait for the answer.
+    fn asks(&self) -> bool {
+        false
+    }
     /// Cancelling kills and reaps the whole process group before returning.
     async fn run(
         &self,

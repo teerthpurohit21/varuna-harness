@@ -21,8 +21,9 @@ use super::screen::Screen;
 use super::ui::{
     Asking, Paint, Prompter, Question, approval, chosen, plain, preview, visible, yes_or_no,
 };
-use super::view::View;
+use super::view::{MARGIN, View};
 use super::{stop_signal, text};
+use crate::config::Mode;
 use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
@@ -49,6 +50,9 @@ const MAX_COMMANDS: usize = 14;
 /// Rows of a permission question itself, below what it is about.
 const QUESTION: usize = 8;
 const MAX_BOX: usize = 8;
+const KEYS: &str = "shift-tab mode   / commands   @ agents";
+/// What the frame of the box and the sign in it take from a row.
+const FRAME_WIDTH: usize = 6;
 
 type Keys = BoxStream<'static, std::io::Result<Event>>;
 
@@ -68,6 +72,8 @@ pub struct Chat {
     queue: VecDeque<String>,
     /// The turn before them was stopped or failed, so they wait for the user as well.
     held: bool,
+    /// What agents may do now.
+    pub mode: Mode,
     /// Facts under the input box, the most important first.
     pub status: Vec<String>,
     hint: Option<(String, Instant)>,
@@ -143,7 +149,7 @@ impl Chat {
         let (live, events) = unbounded_channel();
         let (asking, asked) = unbounded_channel();
         Self {
-            view: View::new(paint, screen.size().0, root),
+            view: View::new(paint, screen.size(), root),
             screen,
             keys: Some(keys),
             paint,
@@ -154,6 +160,7 @@ impl Chat {
             names: Vec::new(),
             queue: VecDeque::new(),
             held: false,
+            mode: Mode::Ask,
             status: Vec::new(),
             hint: None,
             last_key: Instant::now(),
@@ -212,10 +219,20 @@ impl Chat {
         format!(" It is {rows} rows long, scroll up to read all of it.")
     }
 
-    /// A question, with its lines broken between words.
-    fn words(&mut self, text: &str) {
-        for line in plain(text).lines() {
-            self.say(&self.paint.yellow(line));
+    /// Lines that belong together, with a bar down their left side.
+    pub fn card(&mut self, bar: &str, lines: &[String]) {
+        let room = self.columns().saturating_sub(MARGIN);
+        for line in lines {
+            let bare = plain(line);
+            let indent = bare.len() - bare.trim_start().len();
+            // Not torn inside a word: that would break an address or a path.
+            let rows = if line.split(' ').all(|word| text::width(word) < room) {
+                text::wrap(line, room, indent)
+            } else {
+                vec![line.clone()]
+            };
+            rows.iter()
+                .for_each(|row| self.above += &format!("{bar} {row}\n"));
         }
     }
 
@@ -235,6 +252,11 @@ impl Chat {
     pub fn give_back(&mut self, message: &str) {
         self.queue.push_front(message.into());
         self.held = true;
+    }
+
+    /// Go on with what was held, because its trouble is gone.
+    pub fn release(&mut self) {
+        self.held = false;
     }
 
     /// Whatever is waiting was written for after a finished turn, and this one is not.
@@ -483,34 +505,30 @@ impl Chat {
 
     fn asked(&mut self, asking: Asking) {
         let paint = self.paint;
+        let bar = paint.yellow("▌");
         self.popup = None;
+        // Whatever was said or done before it stays above it.
+        self.above += &self.view.pause();
+        self.say("");
         let (title, choices, to) = match asking {
             Asking::Approval(question) => {
                 // In full and in the scrollback, however long it is: this is what gets approved.
-                let command = question.call.arguments["command"].as_str();
-                let command = format!("run `{}`", command.unwrap_or_default());
-                self.say("");
-                self.words(&visible(
-                    &question.reason.replace(&command, "run this command"),
-                ));
                 let preview = preview(&question.call).unwrap_or_default();
                 let change = matches!(question.call.name.as_str(), "edit" | "write");
-                for line in preview.lines() {
-                    self.say(&match line.get(..4) {
-                        Some("  - ") if change => paint.red(line),
-                        Some("  + ") if change => paint.green(line),
-                        _ => paint.dim(line),
-                    });
-                }
+                let mut lines = vec![paint.bold(&self.wish(&question))];
+                lines.extend(preview.lines().map(|line| match line.get(..4) {
+                    Some("  - ") if change => paint.red(line),
+                    Some("  + ") if change => paint.green(line),
+                    _ => paint.dim(line),
+                }));
+                self.card(&bar, &lines);
                 // The rule holds the command alone.
                 let anywhere = match question.call.arguments["cwd"] {
                     Value::String(_) => ", in any folder",
                     _ => "",
                 };
-                let choices = format!(
-                    "y once   a from now on in this chat: {}{anywhere}   n no   or type why not",
-                    self.short(&question.rule)
-                );
+                let always = format!("{}{anywhere}", self.always(&question.rule));
+                let choices = format!("y yes   a {always}   n no, or say what to do instead");
                 let title = format!("Allow this?{}", self.too_tall());
                 (title, choices, To::Approver(question))
             }
@@ -519,17 +537,18 @@ impl Chat {
                 options,
                 answer,
             } => {
-                self.say("");
-                self.words(&text);
+                let mut lines: Vec<String> = plain(&text).lines().map(|l| paint.bold(l)).collect();
                 for (number, option) in options.iter().enumerate() {
-                    self.say(&format!("  {}. {}", number + 1, plain(option)));
+                    let number = paint.accent(&(number + 1).to_string());
+                    lines.push(format!("  {number} {}", plain(option)));
                 }
+                self.card(&bar, &lines);
                 let choices = if options.is_empty() {
                     "type your answer"
                 } else {
                     "a number, or your own answer"
                 };
-                (String::new(), choices.into(), To::Model(options, answer))
+                (choices.into(), String::new(), To::Model(options, answer))
             }
         };
         self.screen.bell();
@@ -581,7 +600,7 @@ impl Chat {
 
     fn resized(&mut self) {
         self.screen.resized();
-        self.view.resize(self.columns());
+        self.view.resize(self.screen.size());
     }
 
     /// `quiet` is how long no key had been pressed before this one.
@@ -657,8 +676,9 @@ impl Chat {
             To::Approver(question) => self.reply(question, &line),
             To::Model(options, answer) => {
                 if let Some(reply) = chosen(&line, &options) {
-                    let shown = format!("  {} {}", self.paint.accent("›"), plain(&reply));
-                    self.say(&shown);
+                    let bar = self.paint.green("▌");
+                    self.card(&bar, &[self.paint.green(&plain(&reply))]);
+                    self.view.answered("", Instant::now());
                     let _ = answer.send(reply);
                 }
             }
@@ -671,30 +691,54 @@ impl Chat {
     fn reply(&mut self, question: Question, line: &str) {
         let paint = self.paint;
         let approval = approval(line, &question.rule);
-        let told = match &approval {
-            Approval::Once => paint.green("allowed once"),
+        let (bar, told) = match &approval {
+            Approval::Once => (paint.green("▌"), paint.green("yes")),
             Approval::Session(rule) => {
-                paint.green(&format!("allowed in this chat: {}", self.short(rule)))
+                let told = format!("yes, {}", self.always(rule));
+                (paint.green("▌"), paint.green(&told))
             }
             Approval::Deny(_) if yes_or_no(line).is_none() => {
-                paint.yellow(&format!("not allowed: {}", plain(line)))
+                let why = format!("no: {}", plain(line));
+                (paint.red("▌"), paint.red(&why))
             }
-            Approval::Deny(_) => paint.yellow("not allowed"),
+            Approval::Deny(_) => (paint.red("▌"), paint.red("no")),
         };
-        self.say(&format!("  {told}"));
-        self.view.allowed(&question.call.id, Instant::now());
+        self.card(&bar, &[told]);
+        self.view.answered(&question.call.id, Instant::now());
         let _ = question.answer.send(approval);
     }
 
-    /// A rule for one long command only repeats what is already on screen. Any other rule allows more
-    /// than what is on screen, so it is spelled out.
-    fn short(&self, rule: &str) -> String {
+    /// The question as a sentence: `claude wants to run this command`.
+    fn wish(&self, question: &Question) -> String {
+        let call = &question.call;
+        let command = call.arguments["command"].as_str();
+        let command = format!("run `{}`", command.unwrap_or_default());
+        let reason = question.reason.replace(&command, "run this command");
+        let who = match self.view.speaker() {
+            "" => "varuna",
+            name => name,
+        };
+        // Anything else is a sentence already.
+        visible(&match reason.strip_prefix(&format!("{}: ", call.name)) {
+            Some(what) => format!("{who} wants to {what}"),
+            None => reason,
+        })
+    }
+
+    /// What a rule allows from now on. One for a single long command only repeats what is already on
+    /// screen. Any other allows more than what is on screen, so it is spelled out.
+    fn always(&self, rule: &str) -> String {
         let rule = visible(rule);
         let exact = rule.starts_with("bash(") && (!rule.ends_with("*)") || rule.ends_with("\\*)"));
-        if exact && (rule.contains('\n') || text::width(&rule) > self.columns()) {
-            return "exactly this".into();
-        }
-        rule
+        let what = match rule.strip_suffix(')').and_then(|rule| rule.split_once('(')) {
+            Some(("agent", _)) => return "always in this chat".into(),
+            _ if exact && (rule.contains('\n') || text::width(&rule) > self.columns()) => {
+                "exactly this"
+            }
+            Some((_, what)) => what,
+            None => return format!("always in this chat: every use of {rule}"),
+        };
+        format!("always in this chat: {what}")
     }
 
     /// Whether this is what the user was last told, a moment ago.
@@ -846,6 +890,7 @@ impl Chat {
             lines.push(paint.dim(&format!("  {when}: {line}")));
         }
         lines.push(String::new());
+        let margin = " ".repeat(MARGIN);
         let room = self.rows().saturating_sub(6).max(1);
         let most = MAX_MENU.min(room);
         let mut cursor = None;
@@ -853,95 +898,140 @@ impl Chat {
             Seat::Typing => {
                 let empty = match (self.input.text().is_empty(), self.busy) {
                     (false, _) => "",
-                    (true, true) => "type ahead, it is sent when this is done",
+                    (true, true) => "write the next message, it is sent when this is done",
                     (true, false) if self.held => "enter sends what is held, up takes it back",
-                    (true, false) => "what should be done?  @ names an agent, / lists commands",
+                    (true, false) => "what shall we make?",
                 };
-                cursor = Some(self.type_box(&mut lines, &self.input, "›", empty));
+                cursor = Some(self.type_box(&mut lines, &self.input, empty));
                 match &self.popup {
                     Some(popup) => lines.extend(popup.rows(paint, MAX_COMMANDS.min(room))),
                     None => lines.push(self.status_line()),
                 }
             }
             Seat::Asked(asked) => {
-                if !asked.title.is_empty() {
-                    let title = text::wrap(&asked.title, columns, 2);
-                    lines.extend(title.iter().map(|line| paint.yellow(line)));
+                let room = columns.saturating_sub(MARGIN);
+                for (n, line) in asked.title.lines().enumerate() {
+                    let rows = text::wrap(line, room, 0);
+                    lines.extend(rows.iter().map(|row| match n {
+                        0 => format!("{margin}{}", paint.bold(&paint.yellow(row))),
+                        _ => format!("{margin}{}", paint.dim(row)),
+                    }));
                 }
-                let choices = text::wrap(&asked.choices, columns, 2);
-                lines.extend(choices.iter().map(|line| paint.dim(line)));
-                if asked.hidden {
+                if !asked.choices.is_empty() {
+                    let choices = text::wrap(&paint.keys(&asked.choices), room, 0);
+                    lines.extend(choices.iter().map(|line| format!("{margin}{line}")));
+                }
+                cursor = Some(if asked.hidden {
                     // The length would help someone looking over the shoulder.
-                    let empty = asked.input.text().is_empty();
-                    let shown = if empty {
-                        ""
-                    } else {
-                        "••••••••"
+                    let shown = match asked.input.text() {
+                        "" => "",
+                        _ => "••••••••",
                     };
-                    lines.push(format!("{} {shown}", paint.accent("›")));
-                    cursor = Some((lines.len() - 1, 2 + text::width(shown)));
+                    let at = (0, text::width(shown));
+                    self.boxed(&mut lines, &[shown.to_owned()], at)
                 } else {
-                    cursor = Some(self.type_box(&mut lines, &asked.input, "›", ""));
-                }
+                    self.type_box(&mut lines, &asked.input, "")
+                });
             }
             Seat::Picking(title, menu) => {
-                lines.push(match menu.filter() {
-                    "" => paint.dim(title),
-                    typed => format!("{} {typed}", paint.dim("search:")),
-                });
+                let (title, hints) = title.split_once("   ").unwrap_or((title, ""));
+                lines.push(format!(
+                    "{margin}{}   {}",
+                    paint.bold(title),
+                    match menu.filter() {
+                        "" => paint.keys(hints),
+                        typed => format!("{} {typed}", paint.dim("search:")),
+                    }
+                ));
                 lines.extend(menu.rows(paint, most));
             }
         }
         (lines, cursor)
     }
 
-    fn type_box(
-        &self,
-        lines: &mut Vec<String>,
-        input: &Input,
-        sign: &str,
-        empty: &str,
-    ) -> (usize, usize) {
-        let paint = self.paint;
-        let indent = text::width(sign) + 1;
-        let (rows, (row, column)) = input.rows(self.columns().saturating_sub(indent + 1).max(4));
+    fn type_box(&self, lines: &mut Vec<String>, input: &Input, empty: &str) -> (usize, usize) {
+        let room = self.columns().saturating_sub(FRAME_WIDTH + 1).max(4);
+        let (rows, (row, column)) = input.rows(room);
         let from = (row + 1).saturating_sub(MAX_BOX);
-        let top = lines.len();
-        for (n, text) in rows.iter().enumerate().skip(from).take(MAX_BOX) {
-            let start = if n == 0 {
-                format!("{} ", paint.accent(sign))
-            } else {
-                " ".repeat(indent)
-            };
-            lines.push(format!("{start}{text}"));
+        let mut shown: Vec<String> = rows.into_iter().skip(from).take(MAX_BOX).collect();
+        if input.text().is_empty() {
+            shown = vec![self.paint.dim(&text::cut(empty, room))];
         }
-        if !empty.is_empty()
-            && input.text().is_empty()
-            && let Some(line) = lines.last_mut()
-        {
-            *line += &paint.dim(empty);
-        }
-        (top + row - from, indent + column)
+        self.boxed(lines, &shown, (row - from, column))
     }
 
-    /// As many facts as fit, whole.
-    fn status_line(&self) -> String {
-        if let Some((hint, _)) = &self.hint {
-            return format!("  {}", self.paint.yellow(hint));
+    /// Lines in a frame, whose colour says what agents may do. Returns where the cursor goes.
+    fn boxed(
+        &self,
+        lines: &mut Vec<String>,
+        rows: &[String],
+        cursor: (usize, usize),
+    ) -> (usize, usize) {
+        // The screen keeps the last column free.
+        let room = self.columns().saturating_sub(FRAME_WIDTH + 1).max(4);
+        let paint = self.paint;
+        let frame = |text: &str| match self.seat {
+            Seat::Asked(_) => paint.yellow(text),
+            _ => self.mode.tint(paint, text),
+        };
+        let edge = "─".repeat(room + FRAME_WIDTH - 2);
+        lines.push(frame(&format!("╭{edge}╮")));
+        let top = lines.len();
+        for (n, row) in rows.iter().enumerate() {
+            let sign = if n == 0 { "❯" } else { " " };
+            lines.push(format!(
+                "{} {} {} {}",
+                frame("│"),
+                frame(sign),
+                text::pad(row, room),
+                frame("│")
+            ));
         }
-        let mut line = String::new();
+        lines.push(frame(&format!("╰{edge}╯")));
+        (top + cursor.0, 4 + cursor.1)
+    }
+
+    /// As many facts as fit, whole, and on the right the keys worth knowing.
+    fn status_line(&self) -> String {
+        let paint = self.paint;
+        if let Some((hint, _)) = &self.hint {
+            return format!("  {}", paint.yellow(hint));
+        }
+        let mut facts = self.mode.name().to_owned();
+        let mut used = MARGIN + 2 + text::width(&facts);
         for fact in &self.status {
-            let next = if line.is_empty() {
-                format!("  {fact}")
-            } else {
-                format!("{line}  ·  {fact}")
-            };
-            if text::width(&next) >= self.columns() {
+            let more = text::width(fact) + 3;
+            if used + more >= self.columns() {
                 break;
             }
-            line = next;
+            facts += &format!(" · {fact}");
+            used += more;
         }
-        self.paint.dim(&line)
+        let mut line = format!("  {} {}", self.mode.tint(paint, "●"), paint.dim(&facts));
+        // One less for the free column, one to line up with the frame.
+        let room = self.columns().saturating_sub(used + 2);
+        if let Some(gap) = room.checked_sub(text::width(KEYS)).filter(|gap| *gap > 2) {
+            line += &format!("{}{}", " ".repeat(gap), paint.keys(KEYS));
+        }
+        line
+    }
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Plan => "plan only",
+            Self::Ask => "asks first",
+            Self::AcceptEdits => "edits freely",
+        }
+    }
+
+    fn tint(self, paint: Paint, text: &str) -> String {
+        match self {
+            Self::Plan => paint.violet(text),
+            Self::Ask => paint.accent(text),
+            Self::AcceptEdits => paint.green(text),
+        }
     }
 }
 

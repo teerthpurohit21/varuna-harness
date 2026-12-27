@@ -22,6 +22,7 @@ use crate::verify::{Evidence, Ladder, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
+mod consent;
 pub mod context;
 mod delegate;
 mod graph_tool;

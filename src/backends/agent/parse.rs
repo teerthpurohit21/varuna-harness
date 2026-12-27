@@ -7,6 +7,7 @@ use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage}
 
 const MAX_SUMMARY: usize = 32 << 10;
 const MAX_TOOL_OUTPUT: usize = 8 << 10;
+const MAX_DIFF: usize = 64 << 10;
 
 #[derive(Debug, Default)]
 pub(super) struct Parsed {
@@ -72,7 +73,25 @@ fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
     live.send(LiveEvent::ToolStart { call });
 }
 
-fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
+/// The change as Claude reports it beside a tool's result: hunks for an edit, all of a new file.
+fn claude_diff(report: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    for hunk in report["structuredPatch"].as_array()? {
+        lines.push(format!(
+            "@@ -{},{} +{},{} @@",
+            hunk["oldStart"], hunk["oldLines"], hunk["newStart"], hunk["newLines"]
+        ));
+        let changed = hunk["lines"].as_array().into_iter().flatten();
+        lines.extend(changed.filter_map(|line| Some(line.as_str()?.to_owned())));
+    }
+    if lines.is_empty() && report["type"] == "create" {
+        let content = text(report, "content").lines();
+        lines.extend(content.map(|line| format!("+{line}")));
+    }
+    (!lines.is_empty()).then(|| clip(&lines.join("\n"), MAX_DIFF))
+}
+
+fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<String>) {
     let result = ToolResult {
         call_id: id.into(),
         outcome: if failed {
@@ -81,7 +100,7 @@ fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
             Outcome::Success
         },
         content: clip(content, MAX_TOOL_OUTPUT),
-        diff: None,
+        diff,
         data: Value::Null,
     };
     live.send(LiveEvent::ToolEnd { result });
@@ -125,7 +144,8 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                             _ => String::new(),
                         };
                         let failed = block["is_error"].as_bool() == Some(true);
-                        end(live, text(block, "tool_use_id"), failed, &content);
+                        let diff = claude_diff(&event["tool_use_result"]);
+                        end(live, text(block, "tool_use_id"), failed, &content, diff);
                     }
                     _ => {}
                 }
@@ -147,7 +167,12 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                     clip(what, 200)
                 ));
             }
-            let message = text(event, "result");
+            let errors = event["errors"].as_array().into_iter().flatten();
+            let errors: Vec<&str> = errors.filter_map(Value::as_str).collect();
+            let message = match text(event, "result") {
+                "" => &errors.join("\n"),
+                message => message,
+            };
             parsed.set_summary(message);
             if event["is_error"].as_bool() == Some(true)
                 || text(event, "subtype").starts_with("error")
@@ -195,7 +220,7 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         }
         ("item.completed", "command_execution") => {
             let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
-            end(live, id, failed, text(item, "aggregated_output"));
+            end(live, id, failed, text(item, "aggregated_output"), None);
         }
         ("item.completed", "mcp_tool_call") => {
             end(
@@ -203,6 +228,7 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                 id,
                 text(item, "status") == "failed",
                 &item["result"].to_string(),
+                None,
             );
         }
         ("item.completed", "file_change") => {
@@ -210,7 +236,7 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             for (n, change) in changes.enumerate() {
                 let id = format!("{id}_{n}");
                 start(live, &id, "edit", change.clone());
-                end(live, &id, text(item, "status") == "failed", "");
+                end(live, &id, text(item, "status") == "failed", "", None);
             }
         }
         ("item.completed", "agent_message") => {
@@ -269,10 +295,10 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                         text(step, "tool_name"),
                         renamed(&step["tool_info"]["parameters"]),
                     ),
-                    "DONE" => end(live, &id, false, ""),
+                    "DONE" => end(live, &id, false, "", None),
                     _ => {
                         let error = &step["tool_info"]["error"];
-                        end(live, &id, true, text(error, "message"));
+                        end(live, &id, true, text(error, "message"), None);
                     }
                 }
             }

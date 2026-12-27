@@ -62,7 +62,8 @@ impl AgentBackend for ModelWorker {
         backends::model(&self.spec, &self.config).await?;
         let mut config = self.config.clone();
         config.mode = match task.access {
-            DelegateAccess::ReadOnly => Mode::Plan,
+            // It works for another agent, where nobody can be asked.
+            DelegateAccess::ReadOnly | DelegateAccess::Ask => Mode::Plan,
             DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
         };
         let mut engine = Engine::new(Options {
