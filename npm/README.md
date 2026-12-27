@@ -8,12 +8,12 @@ changes things, checks the result itself, can undo it, and can put several
 agents on one goal at once.
 
 ```bash
-npm install -g varuna     # or: bun add -g varuna, pnpm add -g varuna
+npm install -g varuna-harness     # or: bun add -g, pnpm add -g
 cd your-project
 varuna
 ```
 
-To try it without installing: `npx varuna`.
+To try it without installing: `npx varuna-harness`.
 
 `varuna doctor` shows what is installed, signed in and ready. If `claude`,
 `codex` or `agy` is signed in, nothing else is needed. Otherwise `varuna login`

@@ -1681,3 +1681,17 @@ skipped on a Mac or passes there without checking anything.
   folder that does not exist and run the tests.
 - macOS has no `setsid` command and no session in `ps`. Tests use `PRINT_SESSION` and
   `SLEEP_IN_OWN_SESSION` from `extend/mod.rs`, which need `python3`.
+
+## 2026-12-27 - Public as varuna-harness
+
+**Did:** At the owner's request the code is public as
+`teerthpurohit21/varuna-harness`, with the MIT licence, and that is its name on npm
+too. The command is still `varuna`. The history was copied with the private email
+addresses of its authors replaced, so every commit has a new number. The old
+repository is `teerthpurohit21/varuna-archive`, private.
+**Gotchas:**
+- Commit numbers in older entries here belong to the archive.
+- Never push a branch from before today to `origin`: it carries the old history and
+  its addresses. The remote for those is `archive`.
+- This clone commits with GitHub's no-reply address (`git config user.email`).
+- The files with history, plans and memory are public. Write them for strangers.

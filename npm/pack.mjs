@@ -6,8 +6,8 @@ import { dirname, join } from "node:path";
 
 const SYSTEMS = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
 const OUT = "dist/npm";
-// The one place for the name on npm. The command stays `varuna`, and npm/README.md names both.
-const NAME = "varuna";
+// The name on npm. npm/README.md and npm/varuna.mjs mention it too. The command is `varuna`.
+const NAME = "varuna-harness";
 
 const run = (program, ...args) => execFileSync(program, args, { encoding: "utf8", maxBuffer: 1 << 28 });
 const crates = JSON.parse(run("cargo", "metadata", "--format-version=1", "--locked")).packages;

@@ -9,7 +9,7 @@ try {
   program = createRequire(import.meta.url).resolve(`varuna-${system}/varuna`);
 } catch {
   console.error(
-    `varuna: the program for ${system} is missing. Install again, without leaving out optional packages: npm install -g varuna`,
+    `varuna: the program for ${system} is missing. Install again, without leaving out optional packages: npm install -g varuna-harness`,
   );
   process.exit(1);
 }
