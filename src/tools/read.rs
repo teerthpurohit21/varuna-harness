@@ -66,7 +66,7 @@ impl Tool for Read {
         let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
         let offset = int_arg(&args, "offset", 1, 1, u64::MAX)? as usize;
         let limit = int_arg(&args, "limit", 2000, 1, 2000)? as usize;
-        let shown = ctx.workspace.relative(&path);
+        let shown = &ctx.workspace.relative(&path);
         let bytes = load(&path, shown)?;
         let text = match std::str::from_utf8(&bytes) {
             Ok(text) if !bytes.contains(&0) => text.strip_prefix('\u{feff}').unwrap_or(text),

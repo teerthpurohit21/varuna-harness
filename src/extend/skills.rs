@@ -11,7 +11,7 @@ use crate::backends::agent::account;
 use crate::config::Config;
 use crate::protocol::ToolSpec;
 use crate::tools::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, real_path};
 use crate::{Error, Result};
 
 use super::{builtin, floor, frontmatter, read_small};
@@ -427,8 +427,8 @@ impl SkillTool {
             ))
         };
         // Canonicalize both sides: skill directories are often symlinks.
-        let root = dir.canonicalize().map_err(|_| missing())?;
-        let path = root.join(file).canonicalize().map_err(|_| missing())?;
+        let root = real_path(dir).map_err(|_| missing())?;
+        let path = real_path(root.join(file)).map_err(|_| missing())?;
         if !path.starts_with(&root) {
             return Err(Error::tool(format!(
                 "{file} is outside the skill directory. Use a path inside it."
@@ -684,12 +684,12 @@ mod tests {
         put(home.path(), "real/s/reference/x.md", "ref text");
         put(home.path(), "real/outside.txt", "outside");
         std::fs::create_dir_all(home.path().join(".claude/skills")).unwrap();
-        std::os::unix::fs::symlink(
+        crate::workspace::symlink(
             home.path().join("real/s"),
             home.path().join(".claude/skills/s"),
         )
         .unwrap();
-        std::os::unix::fs::symlink("../outside.txt", home.path().join("real/s/link")).unwrap();
+        crate::workspace::symlink("../outside.txt", home.path().join("real/s/link")).unwrap();
         let dirs = Dirs {
             home: Some(home.path().into()),
             ..Dirs::default()

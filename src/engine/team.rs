@@ -8,7 +8,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-use tokio::net::UnixListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +18,7 @@ use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::{self, split};
 use crate::config::{Config, Mode};
-use crate::mcp::server;
+use crate::mcp::{local, server};
 use crate::permissions::{Approval, Approver, Decision, Policy};
 use crate::protocol::*;
 use crate::swarm::{self, Job, TeamReport};
@@ -388,13 +387,12 @@ impl Tool for TeamTool {
     }
 }
 
-/// Offers the team tool to the agent that leads a turn, on a socket only this user can reach.
+/// Offers the team tool to the agent that leads a turn, on a connection only this user can use.
 pub(super) struct LeadServer {
     pub offered: OfferedTools,
     pub notes: UnboundedReceiver<Note>,
     stop: CancellationToken,
     task: JoinHandle<()>,
-    _dir: tempfile::TempDir,
 }
 
 impl LeadServer {
@@ -435,9 +433,8 @@ impl Engine {
     }
 
     pub(super) fn serve_lead(&self, access: DelegateAccess) -> Result<LeadServer> {
-        let dir = tempfile::tempdir()?;
-        let socket = dir.path().join("tools.sock");
-        let listener = UnixListener::bind(&socket)?;
+        let mut listener = local::Listener::open()?;
+        let address = listener.address().display().to_string();
         let running = Arc::new(AtomicUsize::new(0));
         let (sender, notes) = unbounded_channel();
         let mut registry = Registry::default();
@@ -466,8 +463,8 @@ impl Engine {
             loop {
                 tokio::select! {
                     () = ends.cancelled() => break,
-                    Ok((stream, _)) = listener.accept() => {
-                        let (from, to) = stream.into_split();
+                    Ok(stream) = listener.accept() => {
+                        let (from, to) = tokio::io::split(stream);
                         // `lead_run` decides and asks, because the answer depends on the tasks.
                         let gate: server::Gate = Arc::new(|_, _| None);
                         open.spawn(server::serve(BufReader::new(from), to, registry.clone(), ctx.clone(), gate));
@@ -479,13 +476,12 @@ impl Engine {
         Ok(LeadServer {
             offered: OfferedTools {
                 command: std::env::current_exe()?,
-                args: vec!["mcp".into(), "connect".into(), socket.display().to_string()],
+                args: vec!["mcp".into(), "connect".into(), address],
                 running,
             },
             notes,
             stop,
             task,
-            _dir: dir,
         })
     }
 

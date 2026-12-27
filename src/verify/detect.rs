@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::Rung;
 use super::run::Job;
+use crate::backends::agent::process::find;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -171,7 +172,7 @@ pub(super) fn jobs(
                     let wants_mypy = dir.join("mypy.ini").is_file()
                         || std::fs::read_to_string(dir.join("pyproject.toml"))
                             .is_ok_and(|t| t.contains("[tool.mypy"));
-                    let has = |name: &str| local(name).is_some() || on_path(name);
+                    let has = |name: &str| local(name).is_some() || find(Path::new(name)).is_some();
                     if wants_mypy || (!has("pyright") && has("mypy")) {
                         vec![argv("mypy", &["."])]
                     } else {
@@ -204,11 +205,6 @@ fn is_python_test(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".py"))
         .is_some_and(|n| n.starts_with("test_") || n.ends_with("_test"))
-}
-
-fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(name).is_file()))
 }
 
 fn node(root: &Path, dir: &Path, rung: Rung) -> Option<Vec<String>> {

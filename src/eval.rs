@@ -216,9 +216,7 @@ pub async fn run(
         true => vec![Router::new(config.clone()).await?.main().label().to_owned()],
         false => args.models,
     };
-    let base = args
-        .suite
-        .canonicalize()?
+    let base = crate::workspace::real_path(&args.suite)?
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
@@ -616,8 +614,12 @@ async fn prepare(case: &Case, base: &Path) -> Result<TempDir> {
 
 fn write_file(workspace: &Workspace, name: &str, text: &str) -> Result<()> {
     let path = workspace.resolve(name)?;
-    let first = workspace.relative(&path).components().next();
-    if first.is_none_or(|c| [".git", STATE_DIR].iter().any(|own| c.as_os_str() == *own)) {
+    let shown = workspace.relative(&path);
+    if shown
+        .components()
+        .next()
+        .is_none_or(|c| [".git", STATE_DIR].iter().any(|own| c.as_os_str() == *own))
+    {
         return Err(Error::Config(format!("'{name}' is not a usable file path")));
     }
     if let Some(parent) = path.parent() {
@@ -644,7 +646,7 @@ fn copy_tree(repo: &Path, from: &Path, to: &Path) -> Result<()> {
             std::fs::copy(&path, &copy)?;
         } else if kind.is_symlink() {
             // A link that leads out would let a run touch files it does not own.
-            let inside = path.canonicalize().is_ok_and(|t| t.starts_with(repo));
+            let inside = crate::workspace::real_path(&path).is_ok_and(|t| t.starts_with(repo));
             let target = std::fs::read_link(&path)?;
             if !inside || target.is_absolute() {
                 return Err(refuse(&path, "the link leads outside it"));
@@ -943,7 +945,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "x").unwrap();
         }
-        std::os::unix::fs::symlink("src/a.rs", repo.join("link")).unwrap();
+        crate::workspace::symlink("src/a.rs", repo.join("link")).unwrap();
         let case = Case {
             id: "c".into(),
             prompt: "p".into(),
@@ -960,7 +962,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(root.join("link")).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(repo.join("src/a.rs")).unwrap(), "x");
 
-        std::os::unix::fs::symlink("../..", repo.join("out")).unwrap();
+        crate::workspace::symlink("../..", repo.join("out")).unwrap();
         let error = prepare(&case, base.path()).await.unwrap_err();
         assert!(error.to_string().contains("leads outside"), "{error}");
     }

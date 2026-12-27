@@ -7,12 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{int_arg, opt_str, spec, str_arg};
-use crate::backends::agent::process::{Group, detach};
+use crate::backends::agent::process::{self, Group, detach};
 use crate::protocol::{LiveEvent, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -109,9 +108,9 @@ impl Tool for Bash {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut process = Command::new("bash");
+        let mut process =
+            process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
         process
-            .args(["-c", command])
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -126,7 +125,7 @@ impl Tool for Bash {
         let mut child = process
             .spawn()
             .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
-        let group = Group(child.id());
+        let group = Group::of(&child);
 
         let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(64);
         let mut pumps = tokio::task::JoinSet::new();
@@ -175,10 +174,7 @@ impl Tool for Bash {
             return Err(Error::Cancelled);
         }
 
-        #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-        #[cfg(not(unix))]
-        let signal: Option<i32> = None;
+        let signal = process::signal(status);
         let exit_code = status.code();
         let mut content =
             super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;

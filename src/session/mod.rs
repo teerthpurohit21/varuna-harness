@@ -558,10 +558,15 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
 
 /// Open options for files only the user may read.
 fn private() -> OpenOptions {
-    let mut options = OpenOptions::new();
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
+    {
+        let mut options = OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+    }
+    // On Windows a user's folder is closed to others already.
+    #[cfg(windows)]
+    OpenOptions::new()
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {

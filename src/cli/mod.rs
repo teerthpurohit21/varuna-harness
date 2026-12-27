@@ -311,6 +311,7 @@ pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
 }
 
 pub async fn main() -> ExitCode {
+    crate::backends::agent::process::guard();
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // `varuna skills | head` closes the pipe early, which is not a crash.

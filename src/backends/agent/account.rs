@@ -101,7 +101,7 @@ pub async fn all() -> Vec<Account> {
         homes.push(now.clone());
     }
     let asked = homes.into_iter().map(|home| async move {
-        let mut command = Command::new("claude");
+        let mut command = super::process::program("claude");
         super::process::scrub_env(&mut command);
         home.apply(&mut command);
         let said = ask_with(command, &["auth", "status"], "", ASK_LIMIT).await;

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const SYSTEMS = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
+const SYSTEMS = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "win32-x64"];
 const OUT = "dist/npm";
 // The name on npm. npm/README.md and npm/varuna.mjs mention it too. The command is `varuna`.
 const NAME = "varuna-harness";
@@ -47,8 +47,9 @@ const notices = licenses();
 for (const system of systems) {
   const dir = join(OUT, system);
   mkdirSync(join(dir, "licenses"), { recursive: true });
-  cpSync(`dist/${system}/varuna`, join(dir, "varuna"));
-  chmodSync(join(dir, "varuna"), 0o755); // Lost on the way through GitHub.
+  const program = system.startsWith("win32") ? "varuna.exe" : "varuna";
+  cpSync(`dist/${system}/${program}`, join(dir, program));
+  chmodSync(join(dir, program), 0o755); // Lost on the way through GitHub.
   cpSync("THIRD_PARTY.md", join(dir, "THIRD_PARTY.md"));
   cpSync("licenses", join(dir, "licenses"), { recursive: true });
   writeFileSync(join(dir, "licenses/rust-crates.txt"), notices);

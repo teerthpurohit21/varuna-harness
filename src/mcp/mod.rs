@@ -1,6 +1,7 @@
 //! Model Context Protocol, both directions.
 
 pub mod client;
+pub(crate) mod local;
 pub mod server;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};

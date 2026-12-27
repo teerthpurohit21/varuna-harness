@@ -1186,7 +1186,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_is_answered_and_the_same_call_goes_on() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::workspace::real_path(dir.path()).unwrap();
         let replies = vec![write("a.txt"), say("Made it.")];
         let mut editor = Editor::start(replies).await;
         let session = editor.session(dir.path()).await;

@@ -234,7 +234,7 @@ fn save_output(text: &str, workspace: &Workspace, secrets: &[String]) -> Result<
     let dir = workspace.state_dir().join("outputs");
     std::fs::create_dir_all(&dir)?;
     // Old files are deleted below, so a symlink must not lead somewhere else.
-    if dir.canonicalize()? != dir {
+    if crate::workspace::real_path(&dir)? != dir {
         return Err(Error::tool("The outputs directory is a symlink."));
     }
     std::fs::write(dir.join(".gitignore"), "*\n")?;
@@ -369,7 +369,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn output_that_cannot_be_saved_is_still_shown() {
         let dir = tempfile::tempdir().unwrap();
@@ -378,7 +377,7 @@ mod tests {
         let ws = Workspace::at(dir.path()).unwrap();
         std::fs::create_dir(ws.state_dir()).unwrap();
         // Old files are deleted from this directory, so it must be ours.
-        std::os::unix::fs::symlink(outside.path(), ws.state_dir().join("outputs")).unwrap();
+        crate::workspace::symlink(outside.path(), ws.state_dir().join("outputs")).unwrap();
         let shown = bounded("a".repeat(500), 200, &ws).await;
         assert!(shown.starts_with("aaa") && shown.contains("omitted") && shown.len() <= 200);
         assert!(!shown.contains("outputs/"));

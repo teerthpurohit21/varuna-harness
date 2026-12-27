@@ -1,18 +1,27 @@
 //! One way to run a child: own session, bounded pipes, nothing left behind.
 
-use std::path::Path;
+#[cfg(unix)]
+#[path = "process/unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "process/windows.rs"]
+mod os;
+
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
+
+pub(crate) use os::{Group, at_work_in, find, guard, kill_all, program, shell, signal};
+#[cfg(all(unix, test))]
+pub(super) use os::{below, parse_ps, working_in};
 
 /// Longest stdout line kept; longer ones are dropped whole.
 const MAX_LINE: usize = 8 << 20;
 const MAX_STDERR: usize = 8 << 10;
-const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -70,172 +79,7 @@ pub(crate) fn detach(command: &mut Command) {
     }
     // It names the user's terminal, where a password prompt would draw over the chat.
     command.env_remove("GPG_TTY");
-    // SAFETY: setsid is async-signal-safe and touches only the new child.
-    unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-}
-
-/// A child started after `detach`. Dropping it kills everything the child left running.
-// shortcut: a process that left the session and whose own parent has exited cannot be traced;
-// mark children through their environment if that ever happens in practice.
-pub(crate) struct Group(pub Option<u32>);
-
-impl Group {
-    fn pid(&self) -> Option<i32> {
-        self.0
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|pid| *pid > 1)
-    }
-
-    fn signal(&self, signal: i32) {
-        if let Some(pid) = self.pid() {
-            // SAFETY: kill(2) takes plain integers; a gone group only yields ESRCH.
-            unsafe { libc::kill(-pid, signal) };
-        }
-    }
-
-    /// Collected before a kill: once the parent dies its detached children cannot be traced.
-    fn strays(&self) -> Vec<i32> {
-        self.pid()
-            .map(|pid| below(pid, &processes()))
-            .unwrap_or_default()
-    }
-
-    /// The group, and descendants that left it.
-    pub(crate) fn kill(&self) {
-        let strays = self.strays();
-        self.signal(libc::SIGKILL);
-        kill_each(&strays);
-    }
-
-    /// TERM, a grace period so the child can stop its own helpers, then KILL.
-    async fn stop(&self, child: &mut Child) {
-        let strays = self.strays();
-        self.signal(libc::SIGTERM);
-        let _ = timeout(GRACE, child.wait()).await;
-        self.signal(libc::SIGKILL);
-        kill_each(&strays);
-        let _ = child.kill().await;
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-/// For an exit that runs no destructors: nothing Varuna started may go on without it.
-pub(crate) fn kill_all() {
-    let own = i32::try_from(std::process::id()).unwrap_or(0);
-    if own > 1 {
-        let children = below(own, &processes());
-        for child in &children {
-            // SAFETY: as in `Group::signal`. Only a child that leads a group has one with its number,
-            // and the group still holds helpers whose own parent has already ended.
-            unsafe { libc::kill(-child, libc::SIGKILL) };
-        }
-        kill_each(&children);
-    }
-}
-
-fn kill_each(pids: &[i32]) {
-    for pid in pids {
-        // SAFETY: as in `Group::signal`.
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
-    }
-}
-
-/// A process without a terminal, so not the user's shell, whose working directory is in `dir`.
-/// A Varuna that was killed outright leaves its agents running there.
-pub(crate) fn at_work_in(dir: &Path) -> Option<i32> {
-    let dir = dir.canonicalize().ok()?;
-    let Ok(processes) = std::fs::read_dir("/proc") else {
-        // macOS has no /proc.
-        let folders = printed_by("lsof", &["-n", "-a", "-d", "cwd", "-Fpn"]);
-        return working_in(&dir, &folders).into_iter().find(|pid| {
-            let terminal = printed_by("ps", &["-o", "tty=", "-p", &pid.to_string()]);
-            terminal.trim_start().starts_with('?')
-        });
-    };
-    processes.flatten().find_map(|entry| {
-        let pid = entry.file_name().to_str()?.parse().ok()?;
-        let cwd = std::fs::read_link(entry.path().join("cwd")).ok()?;
-        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-        let terminal = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
-        (cwd.starts_with(&dir) && terminal == "0").then_some(pid)
-    })
-}
-
-/// The processes whose working directory is in `dir`, from the output of `lsof -d cwd -Fpn`.
-pub(super) fn working_in(dir: &Path, lsof: &str) -> Vec<i32> {
-    let mut pid: Option<i32> = None;
-    let mut found = Vec::new();
-    for line in lsof.lines() {
-        match line.split_at_checked(1) {
-            Some(("p", id)) => pid = id.parse().ok(),
-            Some(("n", folder)) if Path::new(folder).starts_with(dir) => found.extend(pid),
-            _ => {}
-        }
-    }
-    found
-}
-
-/// Empty when the program cannot run. `lsof` fails too when it could not see everything.
-fn printed_by(program: &str, args: &[&str]) -> String {
-    std::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
-}
-
-/// `(pid, parent)` of every process.
-fn processes() -> Vec<(i32, i32)> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        // macOS has no /proc.
-        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid"]));
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-            Some((pid, parent.parse().ok()?))
-        })
-        .collect()
-}
-
-pub(super) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
-    text.lines()
-        .filter_map(|line| {
-            let mut ids = line.split_whitespace().map(str::parse);
-            Some((ids.next()?.ok()?, ids.next()?.ok()?))
-        })
-        .collect()
-}
-
-/// Every process below `root`, including those that started their own group.
-pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
-    let mut found = vec![root];
-    let mut next = 0;
-    while next < found.len() {
-        let parent = found[next];
-        found.extend(
-            table
-                .iter()
-                .filter(|(_, p)| *p == parent)
-                .map(|(pid, _)| *pid),
-        );
-        next += 1;
-    }
-    found.split_off(1)
+    os::own_session(command);
 }
 
 /// Run to completion, cancellation, timeout or `idle` time without output. The child is reaped and its group killed on return.
@@ -271,7 +115,7 @@ pub(crate) async fn run_unless_busy(
         .kill_on_drop(true);
     detach(&mut command);
     let mut child = command.spawn()?;
-    let mut group = Group(child.id());
+    let group = Group::of(&child);
 
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         // A child that never reads must not block the output loop.
@@ -354,11 +198,10 @@ pub(crate) async fn run_unless_busy(
         end
     };
     if end == End::Exited {
-        group.signal(libc::SIGKILL);
+        group.finish();
     } else {
         group.stop(&mut child).await;
     }
-    group.0 = None;
     let status = child.wait().await?;
     let stderr = match timeout(Duration::from_secs(1), &mut errors).await {
         Ok(tail) => String::from_utf8_lossy(&tail.unwrap_or_default()).into_owned(),

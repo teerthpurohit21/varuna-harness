@@ -9,8 +9,8 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join(".env"), "A=1").unwrap();
-    std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("src/innocent")).unwrap();
-    std::os::unix::fs::symlink("/etc", dir.path().join("etc-link")).unwrap();
+    crate::workspace::symlink(dir.path().join(".env"), dir.path().join("src/innocent")).unwrap();
+    crate::workspace::symlink("/etc", dir.path().join("etc-link")).unwrap();
     let ws = Workspace::at(dir.path()).unwrap();
     Fixture { _dir: dir, ws }
 }
@@ -364,7 +364,7 @@ fn a_session_approval_never_beats_a_deny_rule() {
 fn an_edit_rule_also_binds_the_shell() {
     let f = fixture();
     std::fs::create_dir_all(f.ws.root().join("src/gen")).unwrap();
-    std::os::unix::fs::symlink("gen", f.ws.root().join("src/alias")).unwrap();
+    crate::workspace::symlink("gen", f.ws.root().join("src/alias")).unwrap();
     let p = policy(
         Mode::AcceptEdits,
         &["bash"],
@@ -458,7 +458,7 @@ fn a_read_rule_follows_cd_dots_and_symlinks_in_the_shell() {
     let f = fixture();
     let root = f.ws.root();
     std::fs::create_dir_all(root.join("private")).unwrap();
-    std::os::unix::fs::symlink("private", root.join("public")).unwrap();
+    crate::workspace::symlink("private", root.join("public")).unwrap();
     std::fs::create_dir_all(root.join("home/.aws")).unwrap();
     std::fs::write(root.join("home/.aws/credentials"), "x").unwrap();
     let p = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
@@ -494,4 +494,52 @@ fn approving_an_unclear_command_for_the_session_settles_it() {
             "{rule} must not cover more"
         );
     }
+}
+
+#[test]
+fn paths_of_git_bash_are_read_as_windows_paths() {
+    for (word, path) in [
+        ("/c/work/a", "C:/work/a"),
+        ("/d", "D:/"),
+        ("/cygdrive/c/a", "C:/a"),
+        ("/proc/cygdrive/c/a", "C:/a"),
+        ("/etc/passwd", "/etc/passwd"),
+        ("c/work", "c/work"),
+        ("C:/work", "C:/work"),
+    ] {
+        assert_eq!(shell::from_git_bash(word), path);
+    }
+    let kept = std::env::temp_dir().join("x");
+    assert_eq!(
+        Path::new(shell::from_git_bash("/tmp/x").as_ref()),
+        kept.as_path()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_rule_covers_every_way_windows_and_git_bash_name_a_file() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.root().join("private")).unwrap();
+    std::fs::write(f.ws.root().join("private/x"), "x").unwrap();
+    let native = f.ws.root().to_string_lossy().replace('\\', "/");
+    let (drive, rest) = native.split_once(':').unwrap();
+    let bash = format!("/{}{rest}", drive.to_lowercase());
+    let p = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    for bad in [
+        format!("cat {native}/private/x"),
+        format!("cat {bash}/private/x"),
+        format!("cat /cygdrive{bash}/private/x"),
+        format!("cd {bash} && cat private/x"),
+        r"cat 'private\x'".into(),
+        "cat PRIVATE/X".into(),
+        "rm -rf /c".into(),
+        "rm.exe -rf C:/".into(),
+        "rm -rf /c/Users".into(),
+        "rm -rf 'C:\\Windows'".into(),
+        "echo x > .git./config".into(),
+    ] {
+        assert!(denied(&exec(&p, &f.ws, &bad)), "{bad} must be denied");
+    }
+    assert!(!denied(&exec(&p, &f.ws, &format!("cat {bash}/src/a"))));
 }

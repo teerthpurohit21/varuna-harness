@@ -1,35 +1,32 @@
-# plan.md: Varuna in Rust, MVP (approved 2026-12-26)
+# plan.md: Varuna on Windows (approved 2026-12-28)
 
-**State file.** Teerth directed this on 2026-12-26: rewrite everything in Rust,
-close every ticket with a swarm of agents, and reach an MVP that can be tested.
-It replaces the VAR-5 plan, which shipped in PR #2 and stays in git history.
+**State file.** Teerth approved this on 2026-12-28. It replaces the plan for the
+Rust MVP, which shipped as 0.2.0 and stays in git history.
 
 ## Outcome
 
-One `varuna` binary that is usable today. With an API key it runs its own loop.
-Without one it delegates whole tasks to the agents already signed in on the
-machine (`claude`, `codex`, `agy`), alone or as a swarm.
+`npm install -g varuna-harness` works on Windows 10 and 11 (Intel/AMD) as it does on
+Linux and Mac, and is released as 0.3.0. Git for Windows is required there.
 
-## How the work is split
+## Steps
 
-Shared types are frozen in `src/protocol.rs`, `src/error.rs`, `src/workspace.rs`
-and the public signatures of every `mod.rs`. Each group fills in its own files.
-
-| Group | Tickets | Files |
+| # | What | Where |
 |---|---|---|
-| A | VAR-5 | `config.rs`, `redaction.rs`, `session/` |
-| B | VAR-11 | `auth/` |
-| C | VAR-16, VAR-15 (normalizer) | `backends/model/` |
-| D | VAR-8, VAR-9, VAR-10 | `tools/`, `permissions/` |
-| E | VAR-12, VAR-13, VAR-14, Shani | `verify/`, `graph/`, `agents/` |
-| F | VAR-17, VAR-18, VAR-19 (subagents) | `backends/agent/`, `vcs/`, `swarm/` |
-| G | VAR-19 (MCP, hooks, skills) | `extend/`, `mcp/` |
-| H | learnings | `assets/skills/` |
-| Integrator | VAR-6, VAR-7, VAR-15, VAR-19 (review, escalation), VAR-20 | `engine/`, `cli/` |
+| 1 | Stop an agent with everything it started, through a job object | `backends/agent/process/` |
+| 2 | The team tools reach the lead agent through a named pipe | `engine/team.rs`, `mcp/server.rs` |
+| 3 | Find `claude.cmd`, `npx.cmd` and the like, and start what they start | `backends/agent/process/` |
+| 4 | Commands, hooks and configured checks run in Git Bash | `tools/bash.rs`, `extend/`, `verify/`, `swarm/` |
+| 5 | Paths, permission rules and typed secrets behave the same | what the tests show |
+| 6 | All tests run on GitHub's Windows machine for every change | `.github/workflows/ci.yml` |
+| 7 | A `win32-x64` program in the npm package | `npm/`, `release.yml` |
 
 ## Done means
 
-- `cargo test` and `cargo clippy --all-targets -- -D warnings` pass.
-- A real task completes through the REPL and through `varuna run`.
-- A real two-agent swarm merges verified work into an integration branch.
-- The Python package is gone and local `main` holds the result.
+- The whole test suite passes on Linux, Mac and Windows. A test that is left out on
+  Windows says why.
+- The packed npm package installs and starts on GitHub's Windows machine.
+- Publishing 0.3.0 is a separate step, and the owner's to start.
+
+## Not now
+
+Windows on ARM, PowerShell or `cmd` instead of Git Bash, and `winget`.

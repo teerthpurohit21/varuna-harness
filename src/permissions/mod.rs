@@ -8,7 +8,7 @@ use globset::GlobBuilder;
 use crate::config::{Mode, PermissionConfig};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
-use crate::workspace::{STATE_DIR, Workspace};
+use crate::workspace::{STATE_DIR, Workspace, real_path};
 
 use shell::{Segment, basename, is_assignment, unwrap};
 
@@ -285,24 +285,35 @@ pub(crate) fn is_secret(path: &Path) -> bool {
 /// Git and Varuna state, which only their own tools may change.
 fn is_protected(path: &Path) -> bool {
     path.components().any(|c| {
-        let part = c.as_os_str();
+        let part = c.as_os_str().to_string_lossy();
+        // Windows finds `.git` under `.git.` too.
+        let part = if cfg!(windows) {
+            part.trim_end_matches(['.', ' '])
+        } else {
+            &part
+        };
         part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(STATE_DIR)
     })
 }
 
 /// A shell word as a path: `--file=x`, `@x` and `rev:x` name `x`.
 fn word_paths(word: &str) -> impl Iterator<Item = &str> {
+    // `C:/x` stays whole. It is also taken apart, in case it was `rev:/x`.
+    let whole = word
+        .split('=')
+        .filter(|p| cfg!(windows) && p.as_bytes().get(1) == Some(&b':'));
     word.split(['=', ':'])
+        .chain(whole)
         .map(|p| p.trim_start_matches('@'))
         .filter(|p| !p.is_empty())
 }
 
 fn builtin_deny(subject: &Subject, base: &Path, ws: &Workspace) -> Option<String> {
     match subject {
-        Subject::Read(path) | Subject::Write(path) if is_secret(ws.relative(path)) => {
+        Subject::Read(path) | Subject::Write(path) if is_secret(&ws.relative(path)) => {
             Some(format!("{} holds secrets", ws.relative(path).display()))
         }
-        Subject::Write(path) if is_protected(ws.relative(path)) => Some(format!(
+        Subject::Write(path) if is_protected(&ws.relative(path)) => Some(format!(
             "{} is Git or Varuna state",
             ws.relative(path).display()
         )),
@@ -320,15 +331,19 @@ fn is_wide_target(target: &str, base: &Path, ws: &Workspace) -> bool {
     if ["", "~", "$HOME", "${HOME}", ".", ".."].contains(&t) {
         return true;
     }
-    if t.starts_with('/') && Path::new(t).components().count() <= 2 {
+    let named = shell::native(t);
+    let mut parts = Path::new(named.as_ref()).components().peekable();
+    let absolute = matches!(
+        parts.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    );
+    if absolute && parts.filter(|c| matches!(c, Component::Normal(_))).count() <= 1 {
         return true;
     }
-    if dirs::home_dir().is_some_and(|home| home == Path::new(t)) {
+    if dirs::home_dir().is_some_and(|home| home == Path::new(named.as_ref())) {
         return true;
     }
-    base.join(t)
-        .canonicalize()
-        .is_ok_and(|p| ws.root().starts_with(p))
+    real_path(shell::place(base, t)).is_ok_and(|p| ws.root().starts_with(p))
 }
 
 fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
@@ -338,7 +353,7 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
     let mut segments = Vec::new();
     shell::all_segments(command, 0, &mut segments);
     // Where an earlier `cd` in the same command left us.
-    let (mut in_wide, mut in_state) = (false, is_protected(ws.relative(base)));
+    let (mut in_wide, mut in_state) = (false, is_protected(&ws.relative(base)));
     for (segment, places) in shell::places(&segments, base) {
         let words = unwrap(&segment.words);
         let program = words.first().map(|w| basename(w)).unwrap_or_default();
@@ -430,7 +445,7 @@ fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> 
     let secret = |path: &str| {
         is_secret(Path::new(path))
             // A symlink with an innocent name.
-            || base.join(path).canonicalize().is_ok_and(|p| is_secret(&p))
+            || real_path(shell::place(base, path)).is_ok_and(|p| is_secret(&p))
     };
     let mut words: Vec<&String> = unwrap(&segment.words).iter().skip(1).collect();
     match program {
@@ -582,8 +597,8 @@ fn stays_inside(arg: &str, base: &Path, ws: &Workspace) -> bool {
     };
     !value.starts_with('~')
         && ws
-            .resolve(base.join(value))
-            .is_ok_and(|p| !is_secret(ws.relative(&p)))
+            .resolve(shell::place(base, value))
+            .is_ok_and(|p| !is_secret(&ws.relative(&p)))
 }
 
 fn split_rule(rule: &str) -> (&str, Option<&str>) {
@@ -647,12 +662,13 @@ fn glob_matches(pattern: &str, shown: &str, restrict: bool, fold_case: bool) -> 
 
 fn path_matches(pattern: &str, path: &Path, ws: &Workspace, restrict: bool) -> bool {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    let shown = if pattern.starts_with('/') {
-        path
+    let pattern = shell::native(pattern);
+    let shown = if Path::new(pattern.as_ref()).is_absolute() {
+        path.into()
     } else {
         ws.relative(path)
     };
-    glob_matches(pattern, &shown.to_string_lossy(), restrict, FOLD_CASE)
+    glob_matches(&pattern, &shown.to_string_lossy(), restrict, FOLD_CASE)
 }
 
 /// Whether a deny or ask pattern covers this path or, for a directory, what is inside it.
@@ -699,10 +715,13 @@ fn writes(pattern: Option<&str>, segments: &[Segment], base: &Path, ws: &Workspa
             let written = shell::written(segment);
             written.paths.iter().any(|path| {
                 pattern.is_none_or(|pattern| {
-                    places.iter().map(|place| place.join(path)).any(|path| {
-                        covers_word(pattern, &path, ws)
-                            || (written.whole && reaches_below(pattern, &path, ws))
-                    })
+                    places
+                        .iter()
+                        .map(|place| shell::place(place, &path.to_string_lossy()))
+                        .any(|path| {
+                            covers_word(pattern, &path, ws)
+                                || (written.whole && reaches_below(pattern, &path, ws))
+                        })
                 })
             })
         })
@@ -735,7 +754,7 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
                 return shell::places(&segments, base).iter().any(|(s, places)| {
                     let mut words = s.words.iter().flat_map(|w| word_paths(w));
                     words.any(|word| {
-                        let mut paths = places.iter().map(|place| place.join(word));
+                        let mut paths = places.iter().map(|place| shell::place(place, word));
                         paths.any(|path| covers_word(pattern, &path, ws))
                     })
                 });

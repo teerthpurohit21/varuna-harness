@@ -1,5 +1,6 @@
 //! Just enough shell parsing to judge a command. When in doubt it says `opaque`, which means Ask.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -206,7 +207,45 @@ pub(super) fn parse(command: &str) -> Parsed {
 }
 
 pub(super) fn basename(word: &str) -> &str {
+    if cfg!(windows) {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        return name.strip_suffix(".exe").unwrap_or(name);
+    }
     word.rsplit('/').next().unwrap_or(word)
+}
+
+/// The file a word of a command names, for a command that runs in `base`.
+pub(super) fn place(base: &Path, word: &str) -> PathBuf {
+    base.join(native(word).as_ref())
+}
+
+/// A path from a command or a rule, as this system writes it.
+pub(super) fn native(word: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        from_git_bash(word)
+    } else {
+        word.into()
+    }
+}
+
+/// Git's shell calls `C:/a` also `/c/a`, and the folder for temporary files `/tmp`.
+pub(super) fn from_git_bash(word: &str) -> Cow<'_, str> {
+    let drives = ["/proc/cygdrive/", "/cygdrive/", "/"];
+    let Some(rest) = drives.iter().find_map(|start| word.strip_prefix(start)) else {
+        return word.into();
+    };
+    let (first, after) = rest.split_once('/').unwrap_or((rest, ""));
+    if first.len() == 1 && first.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        format!("{}:/{after}", first.to_uppercase()).into()
+    } else if first == "tmp" && word.starts_with("/tmp") {
+        std::env::temp_dir()
+            .join(after)
+            .to_string_lossy()
+            .into_owned()
+            .into()
+    } else {
+        word.into()
+    }
 }
 
 pub(super) fn is_assignment(word: &str) -> bool {
@@ -355,8 +394,8 @@ pub(super) fn places<'a>(segments: &'a [Segment], base: &Path) -> Vec<(&'a Segme
             && let Some(dir) = words[1..].iter().find(|w| !w.starts_with('-'))
         {
             // Where a subshell ends is not tracked, so the directory it left stays possible too.
-            let moved = places.last().map(|last| last.join(dir));
-            places.push(base.join(dir));
+            let moved = places.last().map(|last| place(last, dir));
+            places.push(place(base, dir));
             places.extend(moved);
         }
     }

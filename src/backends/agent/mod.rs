@@ -254,7 +254,7 @@ pub async fn greet_claude() -> Option<String> {
 
 /// A vendor's program, without the user's API keys and with the account they picked.
 pub fn vendor(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(program);
+    let mut command = process::program(program);
     process::scrub_env(&mut command);
     account::apply(&mut command);
     command
@@ -301,29 +301,6 @@ pub async fn signed_in(id: &str) -> bool {
         "agy" => ask(id, &["login", "--status"]).await.is_some(),
         _ => false,
     }
-}
-
-/// Looked up on every call so a CLI installed mid-session is found.
-fn on_path(program: &Path) -> bool {
-    let executable = |path: &Path| {
-        let Ok(meta) = path.metadata() else {
-            return false;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.is_file() && meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            meta.is_file()
-        }
-    };
-    if program.components().count() > 1 {
-        return executable(program);
-    }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
 }
 
 /// `.varuna/traces/` under the git common dir, so a trace never shows up as a change.
@@ -412,7 +389,7 @@ impl AgentBackend for CliAgent {
     }
 
     fn available(&self) -> bool {
-        on_path(&self.program)
+        process::find(&self.program).is_some()
     }
 
     fn asks(&self) -> bool {

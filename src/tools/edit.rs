@@ -29,14 +29,13 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::tool("Path has no parent directory."))?;
     std::fs::create_dir_all(dir)?;
-    let mut builder = tempfile::Builder::new();
+    // tempfile defaults to 0600; a new source file should follow the umask.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // tempfile defaults to 0600; a new source file should follow the umask.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut file = builder.tempfile_in(dir)?;
+    let mut file = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(dir)?;
+    #[cfg(windows)]
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(content)?;
     if let Ok(meta) = std::fs::metadata(path) {
         file.as_file().set_permissions(meta.permissions())?;
@@ -206,7 +205,7 @@ impl Tool for Edit {
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
-        let shown = ctx.workspace.relative(&path);
+        let shown = &ctx.workspace.relative(&path);
         let (mut old, mut new) = (
             str_arg(&args, "old")?.to_string(),
             str_arg(&args, "new")?.to_string(),
@@ -298,7 +297,7 @@ impl Tool for Write {
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
-        let shown = ctx.workspace.relative(&path);
+        let shown = &ctx.workspace.relative(&path);
         let mut content = str_arg(&args, "content")?.to_string();
         let exists = path.symlink_metadata().is_ok();
         let before = if exists {

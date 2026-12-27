@@ -92,8 +92,11 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Ctrl-C must not reach it halfway through a write.
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command.spawn().map_err(|e| {
         Error::tool(format!(
             "Cannot run git ({e}). Install git to use checkpoints."

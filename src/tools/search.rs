@@ -289,7 +289,7 @@ impl Tool for Grep {
             let (mut matches, mut size, mut full) = (0, 0, false);
             'files: for (path, symlink) in files {
                 check(&cancel)?;
-                let shown = workspace.relative(&path);
+                let shown = &workspace.relative(&path);
                 let below = path.strip_prefix(&start).unwrap_or(shown);
                 let wanted = |f: &GlobSet| f.is_match(shown) || f.is_match(below);
                 if is_secret(shown) || !filter.as_ref().is_none_or(wanted) {
@@ -476,7 +476,7 @@ mod tests {
         let big = std::fs::File::create(dir.path().join("big.txt")).unwrap();
         big.set_len(MAX_GREP_FILE + 1).unwrap();
         for name in ["link.txt", "other.txt"] {
-            std::os::unix::fs::symlink("a.txt", dir.path().join(name)).unwrap();
+            crate::workspace::symlink("a.txt", dir.path().join(name)).unwrap();
         }
         let out = text(&Grep, json!({"pattern": "needle"}), &ctx).await;
         assert_eq!(

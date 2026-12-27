@@ -14,7 +14,8 @@ use crate::config::Config;
 use crate::protocol::{ToolCall, ToolResult};
 use crate::workspace::Workspace;
 
-use super::{KillGroup, child_command, clip, read_small};
+use super::{KillGroup, clip, read_small, third_party};
+use crate::backends::agent::process;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PIPE: usize = 64 * 1024;
@@ -236,15 +237,15 @@ impl Hooks {
         // Only the program name: the rest of a command line may carry a token.
         let program = entry.command.split_whitespace().next().unwrap_or("?");
 
-        let spawned = child_command("/bin/sh")
-            .arg("-c")
-            .arg(&entry.command)
-            .current_dir(&self.root)
-            .env("CLAUDE_PROJECT_DIR", &self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        let spawned = process::shell("/bin/sh", &entry.command).and_then(|command| {
+            third_party(command)
+                .current_dir(&self.root)
+                .env("CLAUDE_PROJECT_DIR", &self.root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -252,7 +253,7 @@ impl Hooks {
                 return Reply::default();
             }
         };
-        let group = KillGroup(child.id());
+        let group = KillGroup::of(&child);
         let stdin = child.stdin.take();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let stdout = child.stdout.take();

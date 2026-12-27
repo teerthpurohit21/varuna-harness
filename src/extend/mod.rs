@@ -9,12 +9,15 @@ use std::io::Read;
 use std::path::Path;
 
 pub(crate) use crate::backends::agent::process::Group as KillGroup;
-use crate::backends::agent::process::detach;
+use crate::backends::agent::process::{self, detach};
 
 /// A third-party child (hook, MCP server): own session, and no inherited secrets.
 /// A server that needs a token names it in its `env`, which is applied after this.
 pub(crate) fn child_command(program: &str) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
+    third_party(process::program(program))
+}
+
+fn third_party(mut command: tokio::process::Command) -> tokio::process::Command {
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_uppercase();
         if ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]

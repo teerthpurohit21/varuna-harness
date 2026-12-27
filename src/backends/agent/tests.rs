@@ -499,6 +499,7 @@ fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn descendants_are_found_from_ps_output() {
     let macos = "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
@@ -508,6 +509,7 @@ fn descendants_are_found_from_ps_output() {
     assert!(process::below(900, &table).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn programs_at_work_in_a_folder_are_found_from_lsof_output() {
     let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";

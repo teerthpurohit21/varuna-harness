@@ -1,13 +1,11 @@
 //! The swarm scheduler. Agents run concurrently; merges happen one at a time.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -65,15 +63,9 @@ impl Checks {
 }
 
 async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationToken) -> Evidence {
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(format!("{{ {script}\n}} 2>&1"))
-        .current_dir(dir);
-    process::scrub_env(&mut command);
     let started = Instant::now();
     let mut output = String::new();
-    let finished = process::run(command, None, limit, None, cancel, |line| {
+    let mut keep = |line: &[u8]| {
         output.push_str(&String::from_utf8_lossy(line));
         output.push('\n');
         if output.len() > 16 << 10 {
@@ -83,8 +75,15 @@ async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationT
             }
             output.drain(..cut);
         }
-    })
-    .await;
+    };
+    let finished = match process::shell("sh", &format!("{{ {script}\n}} 2>&1")) {
+        Ok(mut command) => {
+            command.current_dir(dir);
+            process::scrub_env(&mut command);
+            process::run(command, None, limit, None, cancel, &mut keep).await
+        }
+        Err(e) => Err(e),
+    };
     let mut evidence = Evidence {
         rung: Rung::Test,
         status: Status::Unavailable,
@@ -99,7 +98,7 @@ async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationT
         Err(e) => evidence.output = format!("could not start the shell: {e}"),
         Ok(done) => {
             evidence.exit_code = done.status.code();
-            evidence.signal = done.status.signal();
+            evidence.signal = process::signal(done.status);
             evidence.status = match done.end {
                 End::Cancelled => Status::Inconclusive,
                 End::TimedOut | End::Stalled => Status::TimedOut,

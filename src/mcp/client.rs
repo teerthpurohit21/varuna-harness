@@ -379,7 +379,7 @@ impl Conn {
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("could not start: {e}. Check the server's `command`."))?;
-                let group = KillGroup(child.id());
+                let group = KillGroup::of(&child);
                 let (Some(stdin), Some(stdout), Some(mut errors)) =
                     (child.stdin.take(), child.stdout.take(), child.stderr.take())
                 else {

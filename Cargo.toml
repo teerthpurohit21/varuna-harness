@@ -51,6 +51,9 @@ unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 vt100 = "0.18.1"
 wiremock = "0.6"
