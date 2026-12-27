@@ -1544,3 +1544,13 @@ an endless flood of output. Vendor sign-ins were only tried with stand-ins.
   case. One `collect` over characters there made Esc take 16 seconds.
 - A permission question must show every argument that changes what is allowed
   (`cwd`, `replace_all`, all tasks), and spell characters that cannot be seen.
+
+## 2026-12-27 - The repo moved to a new GitHub account
+
+**Did:** `origin` is now `teerthpurohit21/varuna` (private). The owner can no
+longer reach `TeerthPurohit/varuna`, so its pull requests and issues stayed
+there. Every branch it had was pushed to the new repo from the local copy.
+**Gotcha:** links to the old repo in earlier entries are dead. Several GitHub
+accounts are signed in on the owner's machine and another one is active, so
+this clone's own git config picks `teerthpurohit21` for `git push`. `gh` itself
+still uses the active account.
