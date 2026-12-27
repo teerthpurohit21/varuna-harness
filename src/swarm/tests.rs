@@ -10,6 +10,7 @@ use super::*;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation};
 use crate::session::SessionStore;
 use crate::vcs::git::{self, tests::repo};
+use crate::workspace::slashed;
 
 type Script = Box<dyn Fn(&Delegation, usize) -> DelegateStatus + Send + Sync>;
 
@@ -1223,7 +1224,8 @@ async fn answers_name_the_users_files_and_not_the_copies() {
             let mut result = Fake::new(|_, _| DelegateStatus::Completed)
                 .run(task.clone(), live, cancel)
                 .await?;
-            result.summary = format!("see {}", task.workdir.join("a.txt").display());
+            let file = task.workdir.join("a.txt");
+            result.summary = format!("see {} or {}", file.display(), slashed(&file));
             Ok(result)
         }
     }
@@ -1239,7 +1241,8 @@ async fn answers_name_the_users_files_and_not_the_copies() {
     )
     .await
     .unwrap();
-    let expected = format!("see {}/a.txt", workspace.root().display());
+    let file = workspace.root().join("a.txt");
+    let expected = format!("see {} or {}", file.display(), slashed(&file));
     assert!(report.text().contains(&expected), "{}", report.text());
 }
 

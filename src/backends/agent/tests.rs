@@ -197,6 +197,10 @@ async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
             "refused: Write",
         ),
     ] {
+        // It gets its prompt as an argument, and the `.cmd` file that stands in for it takes no line ends.
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let agent = CliAgent {
             cli: CLIS.iter().find(|c| c.id == id).unwrap(),

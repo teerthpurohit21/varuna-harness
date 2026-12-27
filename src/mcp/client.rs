@@ -1197,6 +1197,7 @@ for line in sys.stdin:
         let error = call.run(hang, &ctx).await.unwrap_err().to_string();
         assert!(error.contains("timeout"), "{error}");
         eventually(|| read(dir.path(), "cancelled").contains("requestId")).await;
+        eventually(|| read(dir.path(), "pid").ends_with('\n')).await;
         let pid = read(dir.path(), "pid");
         assert!(!process_gone(&pid));
         drop((call, hub));
