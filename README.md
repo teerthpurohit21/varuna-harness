@@ -15,12 +15,11 @@ Windows is not supported yet.
 ## Install
 
 ```bash
-cargo install --path . --root ~/.local   # needs Rust 1.91 or newer; puts it in ~/.local/bin
-varuna doctor                            # what is installed, signed in and ready
+npm install -g varuna-harness   # or: bun add -g, pnpm add -g
+varuna doctor                   # what is installed, signed in and ready
 ```
 
-From the first release on, `npm install -g varuna-harness` does it without Rust.
-It is not published yet; [`docs/releasing.md`](docs/releasing.md) has the steps.
+From the source, with Rust 1.91 or newer: `cargo install --path . --root ~/.local`.
 
 Nothing else is required if `claude`, `codex` or `agy` is installed and signed
 in. Otherwise `varuna login` shows the four ways in: a Claude account, an

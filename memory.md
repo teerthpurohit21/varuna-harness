@@ -1695,3 +1695,24 @@ repository is `teerthpurohit21/varuna-archive`, private.
   its addresses. The remote for those is `archive`.
 - This clone commits with GitHub's no-reply address (`git config user.email`).
 - The files with history, plans and memory are public. Write them for strangers.
+
+## 2026-12-28 - 0.2.0 is on npm
+
+**Did:** The owner approved the first publish. `npm install -g varuna-harness` and
+`npx varuna-harness` were tried from npm on Linux x64, and all five packages on npm
+have the same bytes as the ones that were packed. The programs come from the
+archive's release run, which passed; that code differs from `main` only in the
+repository address. The Mac programs were started only by GitHub's machine.
+**Open:** `npm trust` (step 3 in `docs/releasing.md`) on the day of the second
+release. The release run in the public repository failed only because GitHub had no
+free Mac. There is no Windows program yet.
+**Gotchas:**
+- npm says "published" at once, but it took about 15 minutes until all five could be
+  installed, one by one. Until then the installation fails or misses the program.
+- npm's cache repeats a "not found" for five minutes. Add `?x=1` to the address of a
+  file to look past it.
+- Publishing needs a terminal: without one, npm fails with `EOTP` instead of opening
+  the browser. `script -qec "node npm/publish.mjs dist/npm" log` gives it one. One
+  approval covered all five.
+- npm shows an empty `0.0.0-stage` that it made itself. `latest` is 0.2.0.
+- Do not compile in `/tmp` here: it is memory, and small.

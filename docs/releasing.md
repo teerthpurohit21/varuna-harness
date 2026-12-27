@@ -25,6 +25,7 @@ your home folder, and it needs a Linux as new as yours.
    ```
 
    npm only lets a workflow publish a package that exists, so this first time is by hand.
+   Done for 0.2.0 on 2026-12-28.
 3. Let the workflow publish from now on. Do this on the day of the second release:
    npm forgets the permission when it is not used within two days.
 
@@ -42,6 +43,9 @@ your home folder, and it needs a Linux as new as yours.
 
 The workflow stops when the tag and the version differ or a test fails. If it
 fails while publishing, run it again: what is on npm already is left out.
+
+npm says "published" some minutes before anyone can install it. Check with
+`npm view varuna-harness versions`.
 
 ## Mistakes
 
