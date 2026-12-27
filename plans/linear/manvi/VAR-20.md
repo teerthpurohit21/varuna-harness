@@ -28,7 +28,10 @@ reproducible trajectories without claiming unmeasured benchmark success.
    latency, verify, permission, routing, recovery, and escalation data.
 5. Include horizon, infrastructure/inconclusive outcome, reset/rollback, time to
    first verified increment, and critical-subtask evidence fields.
-6. Run only fixture episodes here; leaderboard claims remain Phase-9 evidence.
+6. Preserve structured `change-review` and `narada-research` artifacts as
+   optional replayable evaluation inputs, with coverage/uncertainty fields
+   distinct from verification outcomes.
+7. Run only fixture episodes here; leaderboard claims remain Phase-9 evidence.
 
 ## Acceptance checks
 
@@ -37,6 +40,9 @@ reproducible trajectories without claiming unmeasured benchmark success.
 - SDK and ACP smoke examples run through the real entry paths.
 - Evaluation runner emits reproducible valid JSONL without claiming benchmark results.
 - Packaging contains no secret and no orphaned process/resource.
+- Evaluation exports distinguish deterministic verification from review coverage,
+  security-finding state, research evidence, and inconclusive/deferred work;
+  none is silently promoted to a pass.
 
 ## Evidence gate
 

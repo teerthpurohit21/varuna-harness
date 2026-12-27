@@ -919,6 +919,22 @@ means preflight only, not browser/token lifecycle. When JSONL and SQLite
 disagree, JSONL wins; never add a write path that makes the projection a second
 authority.
 
+## 2026-09-12 — Correct active W1 scope to VAR-5 only
+
+**Did:** Created the issue-aligned VAR-5 branch before further edits, replaced
+the combined VAR-5/VAR-6 root plan with a VAR-5-only draft, updated the derived
+VAR-5 task view for JSONL-canonical storage and explicit preflight commands,
+and appended a specification correction without rewriting prior log history.
+
+**Why:** The user clarified that this implementation is Teerth's work only;
+Manvi's VAR-6 deliverables must remain separate even though VAR-5 exposes a
+minimal auth CLI seam for acceptance testing.
+
+**Gotchas:** `main` already pointed at commit `08b277a` containing the earlier
+combined draft before this correction branch was created. Do not rewrite or
+remove that main history. The active `plan.md` is still awaiting explicit user
+approval, so Python source writes remain gated.
+
 ## 2026-09-14 - Portable complete developer environment
 
 **Did:** Replaced user-specific Graphify executable paths in the Claude and
@@ -1104,6 +1120,28 @@ raw tool output and arbitrary error text are rejected, pending the central
 redaction and durable blob paths. `events render` is a fixture/JSONL viewer,
 not a session replay validator. Live JSONL production and Rich terminal
 styling still need integration in later W1 slices.
+
+## 2026-09-17 — Integrate evidence-backed security, review, and research skills
+
+**Did:** Extended the local Shani skill with explicit guidance/full-audit modes,
+coverage states, independent validation, and sandbox prerequisites. Added
+`change-review` for deterministic review inventory, current-anchor validation,
+and evidence-only cross-review; added `narada-research` for provenance,
+immutable evidence snapshots, explicit uncertainty, and bounded decisions.
+Annotated VAR-19, the approved Narada plan, and VAR-20 as their owning future
+workstreams. Ran all local skill/plan contract checks, `uv run pytest -q` (2
+passed), Ruff check/format, and `graphify update .`.
+
+**Why:** Cloudflare Security Audit, Alibaba OpenCodeReview, and alphaXiv
+OpenResearch provide useful evidence disciplines, but Varuna must retain its own
+provider-neutral tool, permission, redaction, ledger, and independent-review
+boundaries rather than importing third-party runtimes.
+
+**Gotchas:** No upstream installer, CLI, service, credential format, telemetry,
+network authority, or runtime dependency was added. Full security audits and
+dynamic checks still require ordinary explicit authorisation and an
+OS-enforced local sandbox. A zero-finding review or unverified research result
+is coverage evidence, never a security or verification pass.
 
 ## 2026-09-30 - VAR-6 startup measurement
 
@@ -1554,3 +1592,12 @@ there. Every branch it had was pushed to the new repo from the local copy.
 accounts are signed in on the owner's machine and another one is active, so
 this clone's own git config picks `teerthpurohit21` for `git push`. `gh` itself
 still uses the active account.
+
+## 2026-12-27 - September's evidence skills merged into main
+
+**Did:** Merged `feature/evidence-skills-integration` (5 commits that had never
+left this machine): `change-review`, `narada-research` and the longer `shani`
+in `.agents/skills/`, plus their plan notes.
+**Gotcha:** `plan.md` and `VAR-5.md` kept main's text; the branch's versions
+describe the removed Python build. `change-review` overlaps with the built-in
+`code-review` skill in `assets/skills/`.

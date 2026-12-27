@@ -964,3 +964,28 @@ history, a closed tool-call ledger, and optional rebuildable SQLite queries.
 **Supersedes:** the SQLite-as-canonical storage portions of `Varuna v0` and the
 VAR-5 derived work slice. Existing append-only-event, ledger, credential,
 streaming, and provider-neutrality requirements remain in force.
+
+---
+
+## VAR-5-only W1 durable foundations correction — 2026-09-12
+
+**Goal:** Limit the active W1 implementation plan to Teerth's VAR-5 durable
+session, configuration, ledger, credential, and authentication-preflight
+foundations. Manvi's VAR-6 CLI shell and deterministic renderer deliverables
+remain separate work and are not part of this task.
+
+**Success criteria:**
+
+- VAR-5 owns configuration, redaction, credential storage/selection,
+  provider-neutral auth preflight/probes, canonical JSONL sessions, ledger and
+  cost closure, recovery, and optional rebuildable SQLite queries.
+- CLI changes are limited to the narrow registration and commands required to
+  exercise VAR-5 authentication acceptance checks; general shell, `init`, help
+  UX, fixture renderers, and startup-performance work remain VAR-6.
+- The accepted JSONL-source-of-truth and SQLite-projection decision remains
+  unchanged.
+
+**Supersedes:** `W1 durable foundations and CLI shell — 2026-09-12` only with
+respect to combining VAR-5 and VAR-6 into one active implementation task. Its
+JSONL/SQLite, ledger, configuration, credential, redaction, and OAuth-preflight
+requirements remain applicable to VAR-5.

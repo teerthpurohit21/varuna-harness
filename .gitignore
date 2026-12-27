@@ -22,3 +22,6 @@ graphify-out/
 
 # Rust
 target/
+
+# Local Git worktrees
+.worktrees/

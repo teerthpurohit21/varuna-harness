@@ -31,9 +31,18 @@ authority, project trust, lifecycle ownership, and measurable escalation.
    provider-neutral step evidence and cost delta.
 6. Integrate Shani's redacted `SecurityPlan`/`SecurityReport` boundary for
    authorized high-risk review.
-7. Prove cancellation and cleanup reach quiescence.
+7. Require the `change-review` deterministic inventory, bundle coverage,
+   current-anchor validation, structured findings, and evidence-only
+   different-family handoff for cross-review; use Shani guidance/full-audit
+   mode only within an authorised high-risk scope.
+8. Prove cancellation and cleanup reach quiescence.
 
 ## Acceptance checks
+
+- Cross-review records every in-scope bundle as checked, deferred, excluded, or
+  unexamined and validates each reported anchor against current source.
+- An authorised full Shani audit records coverage and independent validation; a
+  zero-finding or incomplete result does not claim the surface secure.
 
 - Trusted MCP tools are lazily listed and invoked through policy and ledger.
 - Untrusted executable config is denied before launch.
