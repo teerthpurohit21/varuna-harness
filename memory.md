@@ -1668,3 +1668,16 @@ public. Nothing was published.
 - `repository` in `Cargo.toml` must be the exact GitHub address, or npm refuses the
   workflow.
 - `npx --no varuna --version` prints npm's version. Use `npx --no -- varuna`.
+
+## 2026-12-27 - First run on a Mac
+
+**Did:** The release workflow ran the tests on a Mac for the first time: 523
+passed, 4 failed. One was a real gap: after a crash, Varuna could not see an agent
+that still worked in a swarm's folder. It now asks `lsof` when there is no `/proc`
+(`at_work_in`). The test helpers work on both systems, so no process test is
+skipped on a Mac or passes there without checking anything.
+**Gotchas:**
+- To imitate a Mac on Linux, change `"/proc"` in `backends/agent/process.rs` to a
+  folder that does not exist and run the tests.
+- macOS has no `setsid` command and no session in `ps`. Tests use `PRINT_SESSION` and
+  `SLEEP_IN_OWN_SESSION` from `extend/mod.rs`, which need `python3`.

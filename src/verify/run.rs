@@ -252,6 +252,7 @@ fn trim(text: &str, status: Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION};
 
     fn job(dir: &std::path::Path, script: &str) -> Job {
         Job {
@@ -263,13 +264,16 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_check_has_its_own_session_and_leaves_no_strays() {
         let dir = tempfile::tempdir().unwrap();
-        let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid $TERM; setsid sleep 30 & echo $!; wait";
-        let limit = Duration::from_millis(500);
-        let evidence = run(&job(dir.path(), script), limit, &CancellationToken::new()).await;
+        let script = dir.path().join("check.sh");
+        let text = format!("{PRINT_SESSION}; echo $TERM; {SLEEP_IN_OWN_SESSION} & wait");
+        std::fs::write(&script, text).unwrap();
+        let job = job(dir.path(), "exec sh check.sh");
+        // Long enough for python to start.
+        let limit = Duration::from_secs(2);
+        let evidence = run(&job, limit, &CancellationToken::new()).await;
         assert_eq!(evidence.status, Status::TimedOut);
         let words: Vec<_> = evidence.output.split_whitespace().skip(4).collect();
         let [pid, session, "dumb", stray] = words[..] else {

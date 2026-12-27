@@ -419,36 +419,30 @@ async fn sign_in_failure_is_a_credential_error_and_other_failures_are_not() {
     assert_eq!(result.summary, "boom");
 }
 
-/// Gone, or a zombie waiting for init.
-fn dead(pid: &str) -> bool {
-    std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
-        stat.rsplit_once(')')
-            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-    })
-}
-
 fn assert_dies(pid: &str) {
     // SIGKILL delivery is asynchronous for processes we do not parent.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !dead(pid) {
+    while !crate::extend::process_gone(pid) {
         assert!(
             std::time::Instant::now() < deadline,
             "process {pid} survived"
         );
-        std::thread::yield_now();
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancel_and_timeout_kill_grandchildren() {
     // The second grandchild leaves the process group, as vendor tool shells do.
-    let script = r#"sleep 30 & echo $! > a.pid
-setsid sleep 30 & echo $! > b.pid
-echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"up"}}}'
-wait"#;
+    let script = format!(
+        r#"sleep 30 & echo $! > a.pid
+{} > b.pid &
+while [ ! -s b.pid ]; do sleep 0.02; done
+echo '{{"type":"stream_event","event":{{"delta":{{"type":"text_delta","text":"up"}}}}}}'
+wait"#,
+        crate::extend::SLEEP_IN_OWN_SESSION
+    );
     let dir = tempfile::tempdir().unwrap();
-    let agent = fake(dir.path(), script);
+    let agent = fake(dir.path(), &script);
     let (tx, mut rx) = unbounded_channel();
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
@@ -474,11 +468,10 @@ wait"#;
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn children_run_in_a_new_session_without_the_terminal() {
-    let script = "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid > session";
-    let (dir, _) = run_fake(script, |_| {}).await;
+    let script = format!("{} > session", crate::extend::PRINT_SESSION);
+    let (dir, _) = run_fake(&script, |_| {}).await;
     let text = std::fs::read_to_string(dir.path().join("session")).unwrap();
     let (pid, session) = text.trim().split_once(' ').unwrap();
     assert_eq!(
@@ -515,6 +508,15 @@ fn descendants_are_found_from_ps_output() {
     assert!(process::below(900, &table).is_empty());
 }
 
+#[test]
+fn programs_at_work_in_a_folder_are_found_from_lsof_output() {
+    let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";
+    assert_eq!(
+        process::working_in(Path::new("/work/a b"), macos),
+        [501, 503]
+    );
+}
+
 #[tokio::test]
 async fn one_enormous_line_does_not_lose_the_result() {
     let script = "head -c 9000000 /dev/zero | tr '\\0' x\necho\necho '{\"type\":\"result\",\"result\":\"done\",\"is_error\":false}'";
@@ -522,7 +524,6 @@ async fn one_enormous_line_does_not_lose_the_result() {
     assert_eq!(result.unwrap().summary, "done");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_lingering_grandchild_does_not_hang_the_run() {
     let script = r#"sleep 30 & echo $! > a.pid
@@ -532,7 +533,6 @@ echo '{"type":"result","result":"done","is_error":false}'"#;
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn silence_ends_a_run_but_steady_output_does_not() {
     let dir = tempfile::tempdir().unwrap();

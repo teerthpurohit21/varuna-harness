@@ -1,5 +1,6 @@
 //! One way to run a child: own session, bounded pipes, nothing left behind.
 
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -151,31 +152,54 @@ fn kill_each(pids: &[i32]) {
 
 /// A process without a terminal, so not the user's shell, whose working directory is in `dir`.
 /// A Varuna that was killed outright leaves its agents running there.
-// shortcut: Linux only, always `None` without /proc; use `lsof -d cwd` when macOS needs it.
-pub(crate) fn at_work_in(dir: &std::path::Path) -> Option<i32> {
+pub(crate) fn at_work_in(dir: &Path) -> Option<i32> {
     let dir = dir.canonicalize().ok()?;
-    std::fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let cwd = std::fs::read_link(entry.path().join("cwd")).ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let terminal = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
-            (cwd.starts_with(&dir) && terminal == "0").then_some(pid)
-        })
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        // macOS has no /proc.
+        let folders = printed_by("lsof", &["-n", "-a", "-d", "cwd", "-Fpn"]);
+        return working_in(&dir, &folders).into_iter().find(|pid| {
+            let terminal = printed_by("ps", &["-o", "tty=", "-p", &pid.to_string()]);
+            terminal.trim_start().starts_with('?')
+        });
+    };
+    processes.flatten().find_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let cwd = std::fs::read_link(entry.path().join("cwd")).ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        let terminal = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
+        (cwd.starts_with(&dir) && terminal == "0").then_some(pid)
+    })
+}
+
+/// The processes whose working directory is in `dir`, from the output of `lsof -d cwd -Fpn`.
+pub(super) fn working_in(dir: &Path, lsof: &str) -> Vec<i32> {
+    let mut pid: Option<i32> = None;
+    let mut found = Vec::new();
+    for line in lsof.lines() {
+        match line.split_at_checked(1) {
+            Some(("p", id)) => pid = id.parse().ok(),
+            Some(("n", folder)) if Path::new(folder).starts_with(dir) => found.extend(pid),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Empty when the program cannot run. `lsof` fails too when it could not see everything.
+fn printed_by(program: &str, args: &[&str]) -> String {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// `(pid, parent)` of every process.
 fn processes() -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         // macOS has no /proc.
-        return std::process::Command::new("ps")
-            .args(["-axo", "pid,ppid"])
-            .stdin(Stdio::null())
-            .output()
-            .map(|out| parse_ps(&String::from_utf8_lossy(&out.stdout)))
-            .unwrap_or_default();
+        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid"]));
     };
     entries
         .flatten()

@@ -204,6 +204,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION, process_gone};
     use crate::protocol::LiveSink;
     use crate::tools::test_ctx;
 
@@ -211,25 +212,10 @@ mod tests {
         Bash.run(json!({"command": command}), ctx).await.unwrap()
     }
 
-    /// Dead means gone, or a zombie waiting for init.
     fn assert_dead(pid: &str) {
         let end = Instant::now() + Duration::from_secs(5);
-        loop {
-            match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-                Err(_) => return,
-                Ok(stat)
-                    if stat
-                        .rsplit(')')
-                        .next()
-                        .unwrap()
-                        .trim_start()
-                        .starts_with('Z') =>
-                {
-                    return;
-                }
-                Ok(_) => assert!(Instant::now() < end, "process {pid} survived"),
-            }
-            std::thread::yield_now();
+        while !process_gone(pid) {
+            assert!(Instant::now() < end, "process {pid} survived");
         }
     }
 
@@ -287,11 +273,7 @@ mod tests {
     async fn a_command_gets_its_own_session_and_no_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        let out = run(
-            &ctx,
-            "read -r _ _ _ _ _ sid _ < /proc/$$/stat; echo $$ $sid",
-        )
-        .await;
+        let out = run(&ctx, PRINT_SESSION).await;
         let mut ids = out.content.split_whitespace();
         assert_eq!(ids.next(), ids.next());
     }
@@ -300,7 +282,7 @@ mod tests {
     async fn timeout_kills_a_child_that_left_the_group() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        let args = json!({"command": "setsid sleep 30 & echo $!; wait", "timeout_secs": 1});
+        let args = json!({"command": format!("{SLEEP_IN_OWN_SESSION} & wait"), "timeout_secs": 2});
         let out = Bash.run(args, &ctx).await.unwrap();
         assert!(out.data["timed_out"] == true);
         assert_dead(out.content.lines().next().unwrap());
@@ -336,15 +318,19 @@ mod tests {
             let cancel = ctx.cancel.clone();
             let task = tokio::spawn(async move {
                 Bash.run(
-                    json!({"command": "sleep 30 & a=$! setsid sh -c 'echo $a $$; exec sleep 30' & wait"}),
+                    json!({"command": format!("sleep 30 & echo $!; {SLEEP_IN_OWN_SESSION} & wait")}),
                     &ctx,
                 )
                 .await
             });
             // Output streams before the command ends, which is also the sync point.
-            let Some(LiveEvent::ToolOutput { chunk, .. }) = events.recv().await else {
-                panic!("no streamed output")
-            };
+            let mut pids = String::new();
+            while pids.lines().count() < 2 {
+                let Some(LiveEvent::ToolOutput { chunk, .. }) = events.recv().await else {
+                    panic!("no streamed output")
+                };
+                pids.push_str(&chunk);
+            }
             if drop_future {
                 task.abort();
                 assert!(task.await.unwrap_err().is_cancelled());
@@ -352,7 +338,7 @@ mod tests {
                 cancel.cancel();
                 assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
             }
-            chunk.split_whitespace().for_each(assert_dead);
+            pids.lines().for_each(assert_dead);
         }
     }
 
