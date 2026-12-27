@@ -61,7 +61,7 @@ pub(crate) async fn eventually(mut done: impl FnMut() -> bool) {
 }
 
 /// Gone, or a zombie waiting for init. `ps` answers on macOS too.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) fn process_gone(pid: &str) -> bool {
     let pid: u32 = pid.trim().parse().expect("a process id");
     let ps = std::process::Command::new("ps")
@@ -72,14 +72,26 @@ pub(crate) fn process_gone(pid: &str) -> bool {
     state.trim().is_empty() || state.trim_start().starts_with('Z')
 }
 
+/// For the ids that Git's shell gives to what it starts. Windows itself knows them by others.
+#[cfg(all(windows, test))]
+pub(crate) fn process_gone(pid: &str) -> bool {
+    let pid: u32 = pid.trim().parse().expect("a process id");
+    let mut kill = crate::backends::agent::process::shell("sh", &format!("kill -0 {pid}")).unwrap();
+    !kill.as_std_mut().output().unwrap().status.success()
+}
+
 /// Shell text that prints the shell's process id and its session. macOS has no command for it.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) const PRINT_SESSION: &str = "echo $$ $(python3 -c 'import os; print(os.getsid(0))')";
 
 /// Shell text for a helper that leaves its parent's group, and prints its process id once it has.
 /// macOS has no `setsid` command.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) const SLEEP_IN_OWN_SESSION: &str = r#"python3 -c 'import os; os.setsid(); print(os.getpid(), flush=True); os.execvp("sleep", ["sleep", "30"])'"#;
+
+/// Windows has no groups to leave, only the job.
+#[cfg(all(windows, test))]
+pub(crate) const SLEEP_IN_OWN_SESSION: &str = "sh -c 'echo $$; exec sleep 30'";
 
 /// The largest char boundary not past `at`.
 pub(crate) fn floor(text: &str, at: usize) -> usize {
@@ -146,7 +158,7 @@ fn loose(yaml: &str) -> Option<serde_yaml_ng::Value> {
     Some(serde_yaml_ng::Value::Mapping(map))
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     #[tokio::test]
     async fn a_hook_has_its_own_session() {

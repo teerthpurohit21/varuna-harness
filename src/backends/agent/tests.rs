@@ -340,13 +340,24 @@ fn session_variables_are_scrubbed_but_sign_in_is_kept() {
 fn fake(dir: &Path, script: &str) -> CliAgent {
     let program = dir.join("fake-claude");
     // Written by a child so no writable descriptor can leak into a concurrently spawned process.
-    let status = std::process::Command::new("sh")
-        .args(["-c", r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#, "sh"])
-        .arg(format!("#!/bin/sh\n{script}"))
-        .arg(&program)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(format!("#!/bin/sh\n{script}"))
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(windows)]
+    {
+        let shell = process::shell("sh", "").unwrap();
+        let shell = Path::new(shell.as_std().get_program());
+        let starter = format!("@\"{}\" \"%~dpn0\" %*\r\n", shell.display());
+        std::fs::write(program.with_extension("cmd"), starter).unwrap();
+        std::fs::write(&program, script).unwrap();
+    }
     CliAgent {
         cli: &CLIS[0],
         program,
@@ -468,6 +479,7 @@ wait"#,
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn children_run_in_a_new_session_without_the_terminal() {
     let script = format!("{} > session", crate::extend::PRINT_SESSION);

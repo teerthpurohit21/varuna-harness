@@ -133,8 +133,7 @@ impl SessionStore {
             create_private_dir(&recovery)?;
             let name = format!("{id}-{}.tail", uuid::Uuid::new_v4().simple());
             write_durable(&recovery.join(&name), &self.redact_bytes(tail))?;
-            session.file.set_len(history.len() as u64)?;
-            session.file.sync_all()?;
+            shorten(&session.path, history.len() as u64)?;
             session.append(RECOVERED, json!({ "rejected_tail": name }))?;
         }
         for call_id in session.pending_calls() {
@@ -253,9 +252,11 @@ impl SessionStore {
     }
 
     fn lock(&self, id: &str) -> Result<FileLock> {
+        // Windows does not lock a file that is open for appending only.
         let file = private()
-            .append(true)
+            .write(true)
             .create(true)
+            .truncate(false)
             .open(self.root.join("sessions").join(format!("{id}.lock")))?;
         match file.try_lock() {
             Ok(()) => Ok(FileLock(file)),
@@ -340,7 +341,7 @@ impl Session {
             }
         });
         if let Err(error) = written {
-            self.broken = self.file.set_len(before).is_err();
+            self.broken = shorten(&self.path, before).is_err();
             return Err(error.into());
         }
         self.events.push(event.clone());
@@ -585,6 +586,13 @@ fn write_durable(path: &Path, content: &[u8]) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     sync_dir(dir)
+}
+
+/// Through a handle of its own: on Windows, one that appends cannot do it.
+fn shorten(path: &Path, bytes: u64) -> std::io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(bytes)?;
+    file.sync_all()
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {

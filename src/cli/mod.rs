@@ -22,6 +22,7 @@ mod chat;
 mod choose;
 mod commands;
 mod input;
+mod keys;
 mod logo;
 mod markdown;
 mod menu;

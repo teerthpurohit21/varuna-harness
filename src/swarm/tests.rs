@@ -594,13 +594,17 @@ async fn a_crashed_swarm_continues_where_it_stopped() {
     drop(swarm);
 
     // An agent that outlived a killed Varuna would write to the same files.
-    let mut orphan = crate::extend::child_command("sleep");
-    orphan.arg("30").current_dir(b.worktree.as_ref().unwrap());
-    let mut orphan = orphan.spawn().unwrap();
-    let refused = interrupted(&id, &workspace).unwrap_err().to_string();
-    let pid = orphan.id().unwrap();
-    assert!(refused.contains(&format!("process {pid} ")), "{refused}");
-    orphan.kill().await.unwrap();
+    // On Windows none does.
+    #[cfg(unix)]
+    {
+        let mut orphan = crate::extend::child_command("sleep");
+        orphan.arg("30").current_dir(b.worktree.as_ref().unwrap());
+        let mut orphan = orphan.spawn().unwrap();
+        let refused = interrupted(&id, &workspace).unwrap_err().to_string();
+        let pid = orphan.id().unwrap();
+        assert!(refused.contains(&format!("process {pid} ")), "{refused}");
+        orphan.kill().await.unwrap();
+    }
 
     let agent = Arc::new(Fake::new(writes));
     let report = carry_on(dir, vec![agent.clone()]).await;

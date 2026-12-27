@@ -262,7 +262,7 @@ fn trim(text: &str, status: Status) -> String {
     kept
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
     use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION};

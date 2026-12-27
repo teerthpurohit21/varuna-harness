@@ -663,11 +663,8 @@ pub(crate) mod tests {
         assert!(!is_repo(Path::new("/")).await);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn programs_named_in_the_repository_do_not_run() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = repo().await;
         let dir = dir.path();
         let hooks = tempfile::tempdir().unwrap();
@@ -675,7 +672,7 @@ pub(crate) mod tests {
         // Notes its own name, then behaves like a filter.
         let script = format!(
             "#!/bin/sh\necho \"$0\" >> '{}'\ncat \"$1\" 2>/dev/null\nexit 0\n",
-            ran.display()
+            slashed(&ran)
         );
         for name in [
             "pre-commit",
@@ -688,12 +685,16 @@ pub(crate) mod tests {
         ] {
             let path = hooks.path().join(name);
             std::fs::write(&path, &script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            {
+                let runnable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(&path, runnable).unwrap();
+            }
         }
-        let program = |name: &str| hooks.path().join(name).display().to_string();
+        let program = |name: &str| slashed(&hooks.path().join(name));
         commit(dir, ".gitattributes", "*.txt diff=evil\n").await;
         for (key, value) in [
-            ("core.hooksPath", hooks.path().display().to_string()),
+            ("core.hooksPath", slashed(hooks.path())),
             ("core.fsmonitor", program("monitor")),
             ("diff.external", program("external")),
             ("diff.evil.textconv", program("textconv")),

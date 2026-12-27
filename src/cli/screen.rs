@@ -3,10 +3,7 @@
 
 use std::io::Write;
 
-use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
+use crossterm::event::{DisableBracketedPaste, PopKeyboardEnhancementFlags};
 use crossterm::{execute, terminal};
 
 use super::text;
@@ -114,10 +111,14 @@ impl Screen {
         keep_line_ends();
         self.active = true;
         self.size = size();
+        // On Windows the marks around a paste would arrive as typed keys, see `keys`.
+        #[cfg(unix)]
         let _ = execute!(
             std::io::stdout(),
-            EnableBracketedPaste,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            crossterm::event::EnableBracketedPaste,
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
         );
         Ok(())
     }
@@ -139,11 +140,12 @@ pub fn restore() {
     if !is_open() {
         return;
     }
+    // The last one is an error on Windows, and nothing after an error is done.
     let _ = execute!(
         std::io::stdout(),
-        PopKeyboardEnhancementFlags,
+        crossterm::cursor::Show,
         DisableBracketedPaste,
-        crossterm::cursor::Show
+        PopKeyboardEnhancementFlags
     );
     let _ = terminal::disable_raw_mode();
 }

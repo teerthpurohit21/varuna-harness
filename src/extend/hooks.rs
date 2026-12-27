@@ -218,7 +218,9 @@ impl Hooks {
             && input.get("file_path").is_none()
             && let Some(path) = input["path"].as_str()
         {
-            input["file_path"] = json!(self.root.join(path));
+            // In one way of writing: Windows takes both kinds of slash.
+            let path: PathBuf = self.root.join(path).components().collect();
+            input["file_path"] = json!(path);
         }
         names.extend(claude.map(str::to_string));
         names.push(call.name.clone());
@@ -451,7 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdin_matcher_env_and_context() {
-        let script = r#"input=$(cat); case "$input" in *'"tool_name":"Edit"'*'"file_path":"'"$CLAUDE_PROJECT_DIR"'/a.rs"'*) echo '{"hookSpecificOutput":{"additionalContext":"seen"}}';; *) exit 2;; esac"#;
+        let script = r#"input=$(cat); [ -d "$CLAUDE_PROJECT_DIR/.claude" ] || exit 3; dir=$(printf %s "$CLAUDE_PROJECT_DIR" | sed 's/\\/&&/g'); case "$input" in *'"tool_name":"Edit"'*'"file_path":"'"$dir"[/\\]*'a.rs"'*) echo '{"hookSpecificOutput":{"additionalContext":"seen"}}';; *) exit 2;; esac"#;
         let (_dir, hooks) = hooks(pre("Edit|Write", script), true);
         let edit = call("edit", json!({"path": "a.rs"}));
         assert_eq!(hooks.pre_tool("s", &edit).await, HookVerdict::Abstain);

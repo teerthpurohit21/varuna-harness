@@ -7,15 +7,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::input::{Input, Typed};
+use super::keys::{Keys, keys};
 use super::menu::{Answer, Item, Menu};
 use super::screen::Screen;
 use super::ui::{
@@ -60,8 +60,6 @@ const MIN_RULE: usize = 3;
 const BETWEEN: &str = " · ";
 /// In percent. From here on the conversation is soon made shorter.
 const NEARLY_FULL: usize = 80;
-
-type Keys = BoxStream<'static, std::io::Result<Event>>;
 
 pub struct Chat {
     screen: Screen,
@@ -144,7 +142,7 @@ impl Chat {
         let history = crate::config::user_data_dir().join("history.txt");
         let screen = Screen::open()?;
         let input = Input::with_history(history);
-        let keys = EventStream::new().boxed();
+        let keys = keys();
         Ok(Self::on(
             screen,
             keys,
@@ -413,7 +411,7 @@ impl Chat {
         self.screen.pause();
         let result = self.beside(work).await;
         self.screen.resume()?;
-        self.keys = Some(EventStream::new().boxed());
+        self.keys = Some(keys());
         self.resized();
         result
     }

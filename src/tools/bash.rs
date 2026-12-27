@@ -200,7 +200,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION, process_gone};
+    use crate::extend::{SLEEP_IN_OWN_SESSION, process_gone};
     use crate::protocol::LiveSink;
     use crate::tools::test_ctx;
 
@@ -225,7 +225,10 @@ mod tests {
         );
         assert!(failed.content.contains("out") && failed.content.contains("err"));
         let killed = run(&ctx, "kill -TERM $$").await;
-        assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
+        assert!(killed.is_error);
+        if cfg!(unix) {
+            assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
+        }
         let slow = Bash
             .run(json!({"command": "sleep 30", "timeout_secs": 1}), &ctx)
             .await
@@ -265,11 +268,12 @@ mod tests {
         assert_dead(out.content.lines().next().unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_gets_its_own_session_and_no_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        let out = run(&ctx, PRINT_SESSION).await;
+        let out = run(&ctx, crate::extend::PRINT_SESSION).await;
         let mut ids = out.content.split_whitespace();
         assert_eq!(ids.next(), ids.next());
     }

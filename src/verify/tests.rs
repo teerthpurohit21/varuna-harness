@@ -44,10 +44,12 @@ async fn statuses_never_turn_into_a_false_pass() {
         Status::Unavailable
     );
     let killed = test_status("kill -TERM $$", 30).await;
-    assert_eq!(
-        (killed.status, killed.signal),
+    let expected = if cfg!(windows) {
+        (Status::Failed, None)
+    } else {
         (Status::Signalled, Some(15))
-    );
+    };
+    assert_eq!((killed.status, killed.signal), expected);
     let slow = test_status("sleep 30", 1).await;
     assert_eq!(slow.status, Status::TimedOut);
     assert!(slow.duration_ms < 10_000);

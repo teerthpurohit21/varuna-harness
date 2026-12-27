@@ -1079,8 +1079,7 @@ for line in sys.stdin:
         text = m["params"]["arguments"].get("text", "")
         reply(i, {"content": [{"type": "text", "text": text + " " + os.environ.get("GREETING", "")}], "isError": text == "fail"})
     elif method == "tools/call":
-        child = subprocess.Popen(["sleep", "30"])
-        open("pid", "w").write(str(child.pid))
+        subprocess.Popen(["sh", "-c", "echo $$ > pid; exec sleep 30"])
     elif method == "notifications/cancelled":
         open("cancelled", "a").write(line)
 "#;
@@ -1168,7 +1167,8 @@ for line in sys.stdin:
         assert!(!out.is_error);
         let failed = json!({"server": "fake", "tool": "echo", "arguments": {"text": "fail"}});
         assert!(call.run(failed, &ctx).await.unwrap().is_error);
-        assert_eq!(read(dir.path(), "starts"), "start\n", "one shared process");
+        let starts = read(dir.path(), "starts");
+        assert_eq!(starts.trim_end(), "start", "one shared process");
 
         let replies = read(dir.path(), "replies");
         assert!(replies.contains(r#""id":"s1","result":{}"#), "{replies}");
