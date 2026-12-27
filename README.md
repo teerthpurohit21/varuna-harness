@@ -10,7 +10,7 @@ result itself, can undo it, and can put several agents on one goal at once.
 
 **Status: early, usable.** One Rust binary, tested on Linux. On macOS only the
 automatic tests have run.
-Windows is not supported yet.
+On Windows it needs [Git for Windows](https://git-scm.com), whose bash runs the commands.
 
 ## Install
 

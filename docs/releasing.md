@@ -6,7 +6,7 @@ One name holds everything. `varuna-harness@0.2.0` is a small starter. It asks np
 program of the user's system, such as `varuna-harness@0.2.0-linux-x64`. Nothing runs
 during the installation, because npm blocks that by default. The programs are
 built by `.github/workflows/release.yml` for Linux and Mac, on Intel/AMD and ARM.
-Windows is not supported yet, except inside WSL.
+Windows on ARM has no program of its own yet.
 
 **Never publish a program built on your own computer.** It contains the name of
 your home folder, and it needs a Linux as new as yours.
