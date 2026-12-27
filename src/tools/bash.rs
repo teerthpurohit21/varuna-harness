@@ -268,6 +268,7 @@ mod tests {
         assert_dead(out.content.lines().next().unwrap());
     }
 
+    // Windows has no sessions: its children get no console at all.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_gets_its_own_session_and_no_terminal() {

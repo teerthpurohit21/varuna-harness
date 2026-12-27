@@ -326,6 +326,7 @@ fn secrets_never_reach_any_file() {
     }
 }
 
+// Windows closes the user's folder to others by itself.
 #[cfg(unix)]
 #[test]
 fn state_is_private_to_the_user() {

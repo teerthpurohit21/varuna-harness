@@ -262,6 +262,7 @@ fn trim(text: &str, status: Status) -> String {
     kept
 }
 
+// Windows has no sessions: its children get no console at all.
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;

@@ -158,6 +158,7 @@ fn loose(yaml: &str) -> Option<serde_yaml_ng::Value> {
     Some(serde_yaml_ng::Value::Mapping(map))
 }
 
+// Windows has no sessions: its children get no console at all.
 #[cfg(all(unix, test))]
 mod tests {
     #[tokio::test]

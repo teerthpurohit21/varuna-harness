@@ -1079,7 +1079,7 @@ for line in sys.stdin:
         text = m["params"]["arguments"].get("text", "")
         reply(i, {"content": [{"type": "text", "text": text + " " + os.environ.get("GREETING", "")}], "isError": text == "fail"})
     elif method == "tools/call":
-        subprocess.Popen(["sh", "-c", "echo $$ > pid; exec sleep 30"])
+        subprocess.Popen(["sh", "-c", "echo $$ > pid; exec sleep 30"], stdin=subprocess.DEVNULL)
     elif method == "notifications/cancelled":
         open("cancelled", "a").write(line)
 "#;

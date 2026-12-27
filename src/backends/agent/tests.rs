@@ -483,6 +483,7 @@ wait"#,
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
 
+// Windows has no sessions: its children get no console at all.
 #[cfg(unix)]
 #[tokio::test]
 async fn children_run_in_a_new_session_without_the_terminal() {
@@ -515,6 +516,7 @@ fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
     }
 }
 
+// Windows has jobs for this and for the next one.
 #[cfg(unix)]
 #[test]
 fn descendants_are_found_from_ps_output() {

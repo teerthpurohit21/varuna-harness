@@ -929,6 +929,7 @@ pub(crate) mod tests {
         }
     }
 
+    // On Windows a link in the repo of a case is refused, see `copy_tree`.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_repo_is_copied_without_state_builds_or_links_that_lead_out() {
