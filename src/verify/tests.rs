@@ -83,10 +83,15 @@ async fn cancel_is_not_a_pass() {
     let cancel = CancellationToken::new();
     let started = dir.path().join("started");
     let canceller = async {
-        while !started.exists() {
-            tokio::task::yield_now().await;
-        }
+        let start = async {
+            while !started.exists() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        let in_time = tokio::time::timeout(limit, start).await;
         cancel.cancel();
+        in_time.expect("the check starts");
     };
     let (evidence, ()) = tokio::join!(ladder.tests(&[], &cancel), canceller);
     assert_eq!(evidence[0].status, Status::Inconclusive);

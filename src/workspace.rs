@@ -103,14 +103,34 @@ impl Workspace {
         is_wide(&self.root, home.as_deref())
     }
 
-    /// Path relative to the root, for display. With `/` on Windows too: models put it into commands.
+    /// Path relative to the root, for display.
     pub fn relative<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
         let shown = path.strip_prefix(&self.root).unwrap_or(path);
         if cfg!(windows) {
-            PathBuf::from(shown.to_string_lossy().replace('\\', "/")).into()
+            PathBuf::from(slashed(shown)).into()
         } else {
             shown.into()
         }
+    }
+}
+
+/// A path as text, with `/` on Windows too: git writes it so, and models put it into commands.
+pub(crate) fn slashed(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// Text in which files of the project are named from its folder.
+pub(crate) fn without_root(text: &str, root: &Path) -> String {
+    let short = text.replace(&format!("{}/", slashed(root)), "");
+    if cfg!(windows) {
+        short.replace(&format!("{}\\", root.display()), "")
+    } else {
+        short
     }
 }
 

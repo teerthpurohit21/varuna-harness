@@ -1028,8 +1028,10 @@ pub(crate) mod tests {
         let (records, ()) = tokio::join!(
             setup.bench.run_all(&models, 3, 1, &mut out, &cancel),
             async {
-                setup.fake.hung.notified().await;
+                let limit = std::time::Duration::from_secs(20);
+                let in_time = tokio::time::timeout(limit, setup.fake.hung.notified()).await;
                 cancel.cancel();
+                in_time.expect("the second run starts");
             }
         );
         assert_eq!(records.unwrap().len(), 1);

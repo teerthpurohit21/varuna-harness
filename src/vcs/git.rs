@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backends::agent::process::{self, End};
 use crate::permissions::is_secret;
+use crate::workspace::slashed;
 use crate::{Error, Result};
 
 const MAX_OUTPUT: usize = 16 << 20;
@@ -241,7 +242,7 @@ pub async fn snapshot(dir: &Path) -> Result<String> {
             let meta = top.join(file).symlink_metadata();
             is_secret(file) || meta.is_ok_and(|m| m.is_file() && m.len() > MAX_SNAPSHOT_FILE)
         })
-        .map(|file| format!(":(exclude,top,literal){}", file.display()))
+        .map(|file| format!(":(exclude,top,literal){}", slashed(file)))
         .collect();
     let mut add = vec!["add", "-A", "--", ":/"];
     add.extend(left_out.iter().map(String::as_str));

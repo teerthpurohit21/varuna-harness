@@ -471,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_files_are_counted() {
-        let (dir, ctx) = tree(&[("a.txt", "needle\n"), ("nul", "needle\0")]);
+        let (dir, ctx) = tree(&[("a.txt", "needle\n"), ("zero", "needle\0")]);
         std::fs::write(dir.path().join("latin1.txt"), b"needle \xe9\n").unwrap();
         let big = std::fs::File::create(dir.path().join("big.txt")).unwrap();
         big.set_len(MAX_GREP_FILE + 1).unwrap();

@@ -13,6 +13,7 @@ use super::text;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::verify::{Evidence, Rung, Status};
+use crate::workspace::without_root;
 
 const MAX_DIFF: usize = 16;
 const MAX_FAILURE: usize = 10;
@@ -1006,7 +1007,7 @@ impl View {
             _ => String::new(),
         });
         let line = plain(main.lines().next().unwrap_or_default());
-        let line = line.replace(&format!("{}/", self.root.display()), "");
+        let line = without_root(&line, &self.root);
         // Agents that work at the same time each have a copy of the project.
         let line = match line.strip_prefix(".varuna/worktrees/") {
             Some(copy) => copy.splitn(3, '/').nth(2).unwrap_or(copy).to_owned(),

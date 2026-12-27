@@ -291,7 +291,6 @@ async fn a_conflict_keeps_the_branch_and_blocks_dependants() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_check_is_retried_once_with_the_evidence() {
     let dir = repo().await;
@@ -331,7 +330,6 @@ async fn a_failed_check_is_retried_once_with_the_evidence() {
     assert!(report.tasks[0].branch.is_some() && report.tasks[0].evidence.len() == 2);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_check_that_fails_only_after_merging_is_undone() {
     let dir = repo().await;

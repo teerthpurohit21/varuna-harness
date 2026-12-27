@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::workspace::{STATE_DIR, Workspace};
+use crate::workspace::{STATE_DIR, Workspace, slashed};
 use crate::{Error, Result};
 
 mod extract;
@@ -133,9 +133,11 @@ impl Graph {
             if meta.len() > MAX_FILE_BYTES {
                 continue;
             }
-            let Some(name) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
+            let relative = path.strip_prefix(&self.root).ok();
+            let Some(name) = relative.filter(|p| p.to_str().is_some()).map(slashed) else {
                 continue;
             };
+            let name = name.as_str();
             let mtime = meta
                 .modified()
                 .ok()
@@ -410,7 +412,7 @@ impl Graph {
     pub fn dependents(&self, path: &Path) -> Vec<PathBuf> {
         let relative = path.strip_prefix(&self.root).unwrap_or(path);
         let relative = relative.strip_prefix(".").unwrap_or(relative);
-        let Some(found) = relative.to_str().and_then(|p| self.dependents.get(p)) else {
+        let Some(found) = self.dependents.get(&slashed(relative)) else {
             return Vec::new();
         };
         let shared = |other: &Path| {

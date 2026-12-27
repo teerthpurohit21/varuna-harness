@@ -21,6 +21,7 @@ use crate::permissions::trust;
 use crate::session::Event;
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::Status;
+use crate::workspace::slashed;
 use crate::{BackendErrorKind, Error, Result, backends, extend, swarm};
 
 const HELP: &[(&str, &str)] = &[
@@ -1039,7 +1040,7 @@ fn cost(engine: &Engine) -> String {
 fn home(path: &Path) -> String {
     let short = dirs::home_dir().and_then(|home| {
         let rest = path.strip_prefix(home).ok()?;
-        Some(format!("~/{}", rest.display()))
+        Some(format!("~/{}", slashed(rest)))
     });
     short.unwrap_or_else(|| path.display().to_string())
 }
@@ -1097,7 +1098,7 @@ fn files(root: &Path) -> Vec<Item> {
     let found = ignore::WalkBuilder::new(root).build().flatten();
     found
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| Some(entry.path().strip_prefix(root).ok()?.display().to_string()))
+        .filter_map(|entry| Some(slashed(entry.path().strip_prefix(root).ok()?)))
         .take(MAX_FILES)
         .map(|path| Item::new(format!("@{}", plain(&path)), FILE))
         .collect()

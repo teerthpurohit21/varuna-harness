@@ -13,7 +13,7 @@ use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::Ladder;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, without_root};
 use crate::{Error, Result, backends};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -468,7 +468,10 @@ fn finished(reviewer: &str, result: DelegationResult) -> Result<String> {
 
 /// Every `path:line` in the report that does not point into the change, with the reason.
 fn unconfirmed(report: &str, workspace: &Workspace, files: &[FileDiff]) -> Vec<String> {
-    let report = report.replace(&format!("{}/", workspace.root().display()), "");
+    let mut report = without_root(report, workspace.root());
+    if cfg!(windows) {
+        report = report.replace('\\', "/");
+    }
     let mut out = Vec::new();
     for word in report.split(|c: char| c.is_whitespace() || "`'\"()<>[]{},;*|".contains(c)) {
         let Some((path, place)) = word.split_once(':') else {
