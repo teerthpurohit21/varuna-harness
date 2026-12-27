@@ -1735,6 +1735,8 @@ tree.
 - `canonicalize` gives `\\?\C:\...`, which git does not read. Use `workspace::real_path`,
   and `slashed` for a path that a model, git or a command reads.
 - Git Bash writes `C:\a` as `/c/a`. Rules read both, see `permissions/shell.rs::native`.
+- A rule about `rm` is compared with the program's own name (`shell.rs::program`), so it
+  also covers `/bin/rm`, and where the system reads them so, `RM` and `rm.exe`.
 - Two processes that share a standard input wait for each other there. Give a helper
   none.
 - GitHub deletes the log of a cancelled job. The test step has a time limit instead.
