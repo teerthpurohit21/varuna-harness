@@ -604,9 +604,223 @@ fn an_edit_by_claude_comes_with_its_diff() {
         diff.unwrap()
     };
     let hunk = json!({"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-hi", "+hello"]});
-    let edited = diff(json!({"structuredPatch": [hunk]}));
-    assert_eq!(edited.as_deref(), Some("@@ -1,1 +1,1 @@\n-hi\n+hello"));
-    let created = json!({"type": "create", "structuredPatch": [], "content": "a\nb\n"});
-    assert_eq!(diff(created).as_deref(), Some("+a\n+b"));
+    let edited = diff(json!({"filePath": "/w/x.rs", "structuredPatch": [hunk]}));
+    let head = "--- a//w/x.rs\n+++ b//w/x.rs\n";
+    assert_eq!(edited, Some(format!("{head}@@ -1,1 +1,1 @@\n-hi\n+hello")));
+    let created = json!({"type": "create", "filePath": "/w/x.rs", "structuredPatch": [], "content": "a\nb\n"});
+    assert_eq!(
+        diff(created),
+        Some(format!("{head}@@ -0,0 +1,2 @@\n+a\n+b"))
+    );
     assert_eq!(diff(json!("Error: no")), None);
+}
+
+/// A stand-in for `id` whose script ends by printing these lines.
+fn printing(id: &str, dir: &Path, output: &str) -> CliAgent {
+    CliAgent {
+        cli: CLIS.iter().find(|c| c.id == id).unwrap(),
+        ..fake(dir, &format!("cat <<'END'\n{output}\nEND"))
+    }
+}
+
+/// The rules in `--disallowedTools`. None of the ones here has a comma inside.
+fn refused(deny: &[&str], access: DelegateAccess) -> (Vec<String>, String) {
+    let args = claude_args(&Delegation {
+        deny: deny.iter().map(|rule| rule.to_string()).collect(),
+        tools: Some(offered(0)),
+        ..task(Path::new("/w"), access)
+    });
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    let rules = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--disallowedTools="));
+    let rules = rules.unwrap_or_default().split(',').map(String::from);
+    (rules.collect(), args.join("\n"))
+}
+
+#[test]
+fn claude_gets_the_users_deny_rules_in_its_own_words() {
+    use DelegateAccess::{Ask, ReadOnly, WorkspaceWrite};
+    for (ours, its) in [
+        ("edit(migrations/**)", &["Edit(//w/migrations/**)"][..]),
+        ("write(./a.sql)", &["Edit(//w/a.sql)"]),
+        ("read(/etc/**)", &["Read(//etc/**)"]),
+        ("read(~/notes/**)", &["Read(~/notes/**)"]),
+        ("bash(make*)", &["Bash(make*)"]),
+        ("bash", &["Bash"]),
+        ("edit", &["Edit", "Write", "NotebookEdit", "MultiEdit"]),
+        ("fetch(*.evil.com)", &["WebFetch(domain:*.evil.com)"]),
+        ("fetch", &["WebFetch"]),
+        ("mcp__github__*", &["mcp__github__*"]),
+        ("edit(app/(auth)/**)", &[r"Edit(//w/app/\(auth\)/**)"]),
+        // Read as letters to choose from, and as the name of a folder.
+        (
+            "edit(app/[id])",
+            &["Edit(//w/app/[id])", r"Edit(//w/app/\[id\])"],
+        ),
+        (
+            "read(k/*.{pub,{a,b}})",
+            &["Read(//w/k/*.pub)", "Read(//w/k/*.a)", "Read(//w/k/*.b)"],
+        ),
+    ] {
+        for access in [ReadOnly, Ask, WorkspaceWrite] {
+            let (rules, line) = refused(&[ours], access);
+            for rule in its {
+                assert!(rules.iter().any(|r| r == rule), "{ours}: {rule}\n{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_may_not_read_files_that_hold_secrets() {
+    let (rules, _) = refused(&[], DelegateAccess::WorkspaceWrite);
+    for file in [
+        ".env",
+        ".env.production",
+        "id_ed25519",
+        "*.pem",
+        ".aws/credentials",
+    ] {
+        for rule in [format!("Read(**/{file})"), format!("Read(//**/{file})")] {
+            assert!(rules.contains(&rule), "{rule}: {rules:?}");
+        }
+    }
+    // Nothing else, or everyday files such as `.env.example` would be refused as well.
+    for rule in &rules {
+        let file = rule.trim_start_matches("Read(").trim_start_matches("//");
+        let file = file.trim_end_matches(')').replace('*', "x");
+        assert!(crate::permissions::is_secret(Path::new(&file)), "{rule}");
+    }
+}
+
+#[test]
+fn a_deny_on_every_mcp_server_spares_the_tool_that_asks_the_user() {
+    for rule in ["mcp__*", "mcp_call"] {
+        let (rules, line) = refused(&[rule], DelegateAccess::Ask);
+        assert!(line.contains("--strict-mcp-config"), "{line}");
+        assert!(!rules.iter().any(|r| r.starts_with("mcp")), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn deny_rules_that_an_agent_cannot_be_told_are_named_when_it_starts() {
+    let claude = r#"{"type":"result","result":"done"}"#;
+    let codex = include_str!("fixtures/codex.jsonl");
+    let ours = [
+        "bash(make*)",
+        "edit(migrations/**)",
+        "agent(agy)",
+        "fetch(https://x.y/z*)",
+    ];
+    let run = |id: &'static str, output: &'static str, resume: Option<&'static str>| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let task = Delegation {
+            deny: ours.map(String::from).into(),
+            resume: resume.map(String::from),
+            ..task(dir.path(), DelegateAccess::WorkspaceWrite)
+        };
+        let agent = printing(id, dir.path(), output);
+        let run = agent.run(task, LiveSink::new(tx), CancellationToken::new());
+        run.await.unwrap();
+        let events = std::iter::from_fn(|| rx.try_recv().ok());
+        let notices = events.filter_map(|event| match event {
+            LiveEvent::Notice { text } => Some(text),
+            _ => None,
+        });
+        notices.collect::<Vec<_>>()
+    };
+    let told = run("codex", codex, None).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("bash(make*)") && told[0].contains("fetch("),
+        "{told:?}"
+    );
+    // Edits are checked afterwards, and other agents are started by Varuna alone.
+    assert!(
+        !told[0].contains("edit(") && !told[0].contains("agent("),
+        "{told:?}"
+    );
+    assert!(
+        run("codex", codex, Some("thread-1")).await.is_empty(),
+        "said before"
+    );
+    let told = run("claude", claude, None).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("fetch(") && !told[0].contains("bash("),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_without_its_last_event_has_failed_and_keeps_what_was_said() {
+    for (id, output) in [
+        (
+            "codex",
+            "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"I will look first.\"}}",
+        ),
+        (
+            "agy",
+            r#"{"event":"step_update","step_update":{"text_delta":"I will look first."}}"#,
+        ),
+    ] {
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = printing(id, dir.path(), output);
+        let task = task(dir.path(), DelegateAccess::WorkspaceWrite);
+        let run = agent.run(task, LiveSink::null(), CancellationToken::new());
+        let result = run.await.unwrap();
+        assert_eq!(result.status, DelegateStatus::Failed, "{id}");
+        let (why, said) = result.summary.split_once('\n').unwrap();
+        assert!(why.contains("before it was done"), "{id}: {why}");
+        assert!(said.contains("I will look first."), "{id}: {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_run_of_every_vendor_is_complete() {
+    for (id, output) in [
+        ("claude", include_str!("fixtures/claude.jsonl")),
+        ("codex", include_str!("fixtures/codex.jsonl")),
+        ("agy", include_str!("fixtures/agy.jsonl")),
+    ] {
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = printing(id, dir.path(), output);
+        let task = task(dir.path(), DelegateAccess::WorkspaceWrite);
+        let run = agent.run(task, LiveSink::null(), CancellationToken::new());
+        assert_eq!(run.await.unwrap().status, DelegateStatus::Completed, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_too_long_for_agy_is_refused_and_never_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = printing("agy", dir.path(), include_str!("fixtures/agy.jsonl"));
+    let mut task = task(dir.path(), DelegateAccess::ReadOnly);
+    // As much as it says it takes still fits, with what is added around it.
+    task.inputs = vec!["x".repeat(agent.prompt_limit() - task.objective.len())];
+    let run = |task| agent.run(task, LiveSink::null(), CancellationToken::new());
+    if cfg!(unix) {
+        let fits = run(task.clone()).await.unwrap();
+        assert_eq!(fits.status, DelegateStatus::Completed);
+    }
+    task.inputs.push("x".repeat(10 << 10));
+    let error = run(task).await.unwrap_err().to_string();
+    assert!(error.contains("too long for agy"), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_was_killed_says_so() {
+    let (_dir, result) = run_fake("kill -9 $$", |_| {}).await;
+    let result = result.unwrap();
+    assert_eq!(result.status, DelegateStatus::Failed);
+    assert!(result.summary.contains("signal: 9"), "{}", result.summary);
 }

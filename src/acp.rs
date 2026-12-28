@@ -809,12 +809,14 @@ impl View {
     }
 
     fn card(&self, call: &ToolCall) -> Value {
-        let kind = match call.name.as_str() {
+        // Wrapped agents write the same names with capitals.
+        let name = call.name.to_ascii_lowercase();
+        let kind = match name.as_str() {
             "read" | "ls" => "read",
             "glob" | "grep" | "graph" => "search",
             "edit" | "write" => "edit",
             "bash" => "execute",
-            "fetch" => "fetch",
+            "fetch" | "webfetch" => "fetch",
             "todo" => "think",
             _ => "other",
         };
@@ -825,8 +827,9 @@ impl View {
             "kind": kind,
             "rawInput": call.arguments,
         });
-        if ["read", "edit", "write"].contains(&call.name.as_str())
-            && let Some(path) = call.arguments["path"].as_str()
+        let path = ["path", "file_path"].iter();
+        if ["read", "edit", "write"].contains(&name.as_str())
+            && let Some(path) = path.filter_map(|key| call.arguments[*key].as_str()).next()
         {
             card["locations"] = json!([{"path": self.root.join(path)}]);
         }
@@ -859,6 +862,7 @@ fn title(call: &ToolCall) -> String {
     let main = [
         "command",
         "path",
+        "file_path",
         "pattern",
         "question",
         "url",
@@ -1412,5 +1416,35 @@ mod tests {
         assert_eq!(send("two"), "one two");
         let long = send(&"é".repeat(LIVE_OUTPUT));
         assert!(long.len() <= LIVE_OUTPUT && long.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn an_edit_by_a_wrapped_agent_names_its_file() {
+        let root = if cfg!(windows) { "C:/work" } else { "/work" };
+        let mut view = View::new(Path::new(root));
+        let file = format!("{root}/src/a.rs");
+        let place = json!(Path::new(root).join(&file));
+        let start = ToolCall {
+            id: "t".into(),
+            name: "Edit".into(),
+            arguments: json!({"file_path": file, "old_string": "hi", "new_string": "hello"}),
+        };
+        let card = view.show(LiveEvent::ToolStart { call: start }).unwrap();
+        assert_eq!(card["kind"], "edit");
+        assert_eq!(card["locations"][0]["path"], place);
+        assert!(card["title"].as_str().unwrap().contains("src/a.rs"));
+
+        let result = ToolResult {
+            call_id: "t".into(),
+            outcome: Outcome::Success,
+            content: "ok".into(),
+            diff: Some(format!(
+                "--- a/{file}\n+++ b/{file}\n@@ -7,1 +7,1 @@\n-hi\n+hello"
+            )),
+            data: Value::Null,
+        };
+        let card = view.show(LiveEvent::ToolEnd { result }).unwrap();
+        assert_eq!(card["content"][0]["path"], place);
+        assert_eq!(card["locations"][0], json!({"path": place, "line": 7}));
     }
 }

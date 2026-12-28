@@ -18,7 +18,9 @@ const SOCKET: &str = "tools.sock";
 #[cfg(unix)]
 impl Listener {
     pub fn open() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        let dir = tempfile::Builder::new().permissions(private).tempdir()?;
         let listener = tokio::net::UnixListener::bind(dir.path().join(SOCKET))?;
         Ok(Self { listener, dir })
     }
@@ -108,5 +110,14 @@ mod tests {
             drop(client);
             assert_eq!(server.read(&mut heard).await.unwrap(), 0, "the end is seen");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_may_look_into_the_folder_of_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = Listener::open().unwrap();
+        let folder = listener.address().parent().unwrap().metadata().unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
     }
 }

@@ -16,6 +16,8 @@ pub(super) struct Parsed {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub auth_failed: bool,
+    /// The event that ends a run has come. Without it the run was cut off.
+    pub finished: bool,
     /// The model of the last request and how many tokens it carried.
     carried: Option<(String, u64)>,
     /// Actions the vendor refused during the run.
@@ -99,6 +101,7 @@ fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
 
 /// The change as Claude reports it beside a tool's result: hunks for an edit, all of a new file.
 fn claude_diff(report: &Value) -> Option<String> {
+    let file = text(report, "filePath");
     let mut lines = Vec::new();
     for hunk in report["structuredPatch"].as_array()? {
         lines.push(format!(
@@ -108,11 +111,13 @@ fn claude_diff(report: &Value) -> Option<String> {
         let changed = hunk["lines"].as_array().into_iter().flatten();
         lines.extend(changed.filter_map(|line| Some(line.as_str()?.to_owned())));
     }
-    if lines.is_empty() && report["type"] == "create" {
-        let content = text(report, "content").lines();
-        lines.extend(content.map(|line| format!("+{line}")));
+    let content = text(report, "content");
+    if lines.is_empty() && report["type"] == "create" && !content.is_empty() {
+        lines.push(format!("@@ -0,0 +1,{} @@", content.lines().count()));
+        lines.extend(content.lines().map(|line| format!("+{line}")));
     }
-    (!lines.is_empty()).then(|| clip(&lines.join("\n"), MAX_DIFF))
+    let head = format!("--- a/{file}\n+++ b/{file}\n");
+    (!lines.is_empty()).then(|| clip(&(head + &lines.join("\n")), MAX_DIFF))
 }
 
 fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<String>) {
@@ -183,6 +188,7 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             }
         }
         "result" => {
+            parsed.finished = true;
             let denials = &event["permission_denials"];
             parsed.denied = names(denials, "tool_name");
             for denial in denials.as_array().into_iter().flatten() {
@@ -278,6 +284,7 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             });
         }
         ("turn.completed", _) => {
+            parsed.finished = true;
             // A transient "error" event is not fatal when the turn then completes.
             parsed.error = None;
             let usage = &event["usage"];
@@ -330,6 +337,7 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             }
         }
         "result" => {
+            parsed.finished = true;
             let result = &event["result"];
             parsed.denied = names(&result["denied_actions"], "display_name");
             // Text before a refusal is not an answer.

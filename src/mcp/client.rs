@@ -518,12 +518,17 @@ impl Conn {
             self.handshake = Some(version.to_string());
         }
         let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        match &self.transport {
-            Transport::Stdio { stdin, .. } => write_line(stdin, &ready)
-                .await
-                .map_err(|_| Failure::Broken("the server closed its input".into())),
-            Transport::Http { .. } => self.post(&ready, &[]).await.map(drop),
-        }
+        let told = async {
+            match &self.transport {
+                Transport::Stdio { stdin, .. } => write_line(stdin, &ready)
+                    .await
+                    .map_err(|_| Failure::Broken("the server closed its input".into())),
+                Transport::Http { .. } => self.post(&ready, &[]).await.map(drop),
+            }
+        };
+        tokio::time::timeout(self.timeout, told)
+            .await
+            .unwrap_or(Err(Failure::Timeout))
     }
 
     fn explain(&self, failure: &Failure) -> String {
@@ -1531,5 +1536,29 @@ for line in sys.stdin:
             warnings(&ws, false).is_empty(),
             "an untrusted file is not read"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_falls_silent_during_the_handshake_is_given_up() {
+        let server = MockServer::start().await;
+        for (name, reply) in [
+            ("server/discover", ResponseTemplate::new(404)),
+            (
+                "notifications/initialized",
+                ResponseTemplate::new(202).set_delay(Duration::from_secs(60)),
+            ),
+        ] {
+            method(name).respond_with(reply).mount(&server).await;
+        }
+        let version = json!({"protocolVersion": HANDSHAKE_PROTOCOL});
+        method("initialize")
+            .respond_with(answers(version))
+            .mount(&server)
+            .await;
+        let mut config = at(&server);
+        config.timeout_secs = Some(1);
+        let done = tokio::time::timeout(Duration::from_secs(20), run(config)).await;
+        let error = done.expect("it must not wait for ever").unwrap_err();
+        assert!(error.contains("`timeout_secs`"), "{error}");
     }
 }

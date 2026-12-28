@@ -24,6 +24,8 @@ const MAX_LINE: usize = 8 << 20;
 const MAX_STDERR: usize = 8 << 10;
 /// How long the pipes may stay open once the child has ended. Something it started may hold them.
 const DRAIN: Duration = Duration::from_millis(500);
+/// How often a child is asked whether it waits for us.
+const TICK: Duration = Duration::from_millis(250);
 /// Names, separated by commas, that children may see although they look like secrets.
 const PASS_ENV: &str = "VARUNA_PASS_ENV";
 
@@ -46,7 +48,7 @@ pub(crate) struct Limits<'a> {
     pub total: Duration,
     /// The longest silence on stdout.
     pub idle: Option<Duration>,
-    /// A child may be silent because it waits for us. This says so.
+    /// The child waits for us. It may be silent then, and the time does not count.
     pub busy: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -180,6 +182,7 @@ pub(crate) async fn stream(
     let mut deadline = Instant::now() + limits.total;
     let quiet_until = |now: Instant| now + limits.idle.unwrap_or(limits.total);
     let mut stalled_at = quiet_until(Instant::now());
+    let mut tick = tokio::time::interval(TICK);
     let mut exited = false;
     let end = loop {
         if exited && out.is_none() && err.is_none() {
@@ -187,7 +190,16 @@ pub(crate) async fn stream(
         }
         tokio::select! {
             () = cancel.cancelled() => break End::Cancelled,
-            () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
+            _ = tick.tick(), if !exited && (limits.busy)() => deadline += TICK,
+            () = sleep_until(deadline) => {
+                if exited {
+                    break End::Exited;
+                }
+                if !(limits.busy)() {
+                    break End::TimedOut;
+                }
+                deadline = Instant::now() + TICK;
+            }
             () = sleep_until(stalled_at), if limits.idle.is_some() && !exited && out.is_some() => {
                 if !(limits.busy)() {
                     break End::Stalled;
@@ -500,5 +512,25 @@ mod tests {
         let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";
         let found = os::working_in(std::path::Path::new("/work/a b"), macos);
         assert_eq!(found, [501, 503]);
+    }
+
+    #[tokio::test]
+    async fn time_spent_waiting_for_us_does_not_count() {
+        let started = Instant::now();
+        let run = async |script: &str, busy: &(dyn Fn() -> bool + Sync)| {
+            let limits = Limits {
+                busy,
+                ..Limits::total(Duration::from_millis(100))
+            };
+            let never = CancellationToken::new();
+            let command = shell("sh", script).unwrap();
+            let done = stream(command, None, limits, &never, |_, _| {}).await;
+            done.unwrap().0
+        };
+        assert_eq!(run("sleep 0.6", &|| true).await, End::Exited);
+        let a_while = Duration::from_secs(1);
+        let busy = || started.elapsed() < a_while;
+        assert_eq!(run("sleep 30", &busy).await, End::TimedOut);
+        assert!(started.elapsed() > a_while);
     }
 }
