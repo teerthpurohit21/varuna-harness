@@ -186,6 +186,9 @@ mod tests {
 
     #[test]
     fn untrusted_by_default_saved_per_canonical_dir_and_revocable() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let data = tempfile::tempdir().unwrap();
         let data = data.path().join("not/yet");
         let project = tempfile::tempdir().unwrap();
@@ -281,6 +284,9 @@ mod tests {
         std::fs::remove_file(project.path().join(".mcp.json")).unwrap();
         assert!(!trusted_in(data.path(), &ws));
 
+        if !crate::workspace::can_link() {
+            return;
+        }
         set_in(data.path(), &ws, true).unwrap();
         crate::workspace::symlink("../src", project.path().join(".codex/hooks")).unwrap();
         assert!(!trusted_in(data.path(), &ws), "a folder that is a link");

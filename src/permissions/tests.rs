@@ -9,8 +9,11 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join(".env"), "A=1").unwrap();
-    crate::workspace::symlink(dir.path().join(".env"), dir.path().join("src/innocent")).unwrap();
-    crate::workspace::symlink("/etc", dir.path().join("etc-link")).unwrap();
+    if crate::workspace::can_link() {
+        crate::workspace::symlink(dir.path().join(".env"), dir.path().join("src/innocent"))
+            .unwrap();
+        crate::workspace::symlink("/etc", dir.path().join("etc-link")).unwrap();
+    }
     let ws = Workspace::at(dir.path()).unwrap();
     Fixture { _dir: dir, ws }
 }
@@ -81,7 +84,6 @@ fn only_harmless_commands_run_by_default() {
         "cat ~/x",
         "cat /etc/passwd",
         "cat ../x",
-        "cat etc-link/passwd",
         "grep -f/etc/passwd x",
         "grep -r x .",
         "rg --hidden x",
@@ -106,6 +108,9 @@ fn only_harmless_commands_run_by_default() {
             "{ask}: {:?}",
             exec(&p, &f.ws, ask)
         );
+    }
+    if crate::workspace::can_link() {
+        assert!(asks(&exec(&p, &f.ws, "cat etc-link/passwd")));
     }
 }
 
@@ -140,7 +145,6 @@ fn builtin_denies_hold_in_every_mode_and_under_allow_all() {
         "git push --delete origin x",
         "cat .env",
         "cat ./.env.local",
-        "cat src/innocent",
         "cat < .env",
         "head -c9 server.pem",
         "cp ~/.ssh/id_rsa x",
@@ -160,6 +164,9 @@ fn builtin_denies_hold_in_every_mode_and_under_allow_all() {
         "find / -delete",
     ] {
         assert!(denied(&exec(&p, &f.ws, bad)), "{bad}");
+    }
+    if crate::workspace::can_link() {
+        assert!(denied(&exec(&p, &f.ws, "cat src/innocent")));
     }
     if let Some(command) = home {
         assert!(denied(&exec(&p, &f.ws, &command)));
@@ -276,7 +283,9 @@ fn a_cwd_moves_path_resolution() {
         let cwd = Subject::Read(f.ws.root().join("src"));
         p.decide("bash", &[Subject::Exec(command.into()), cwd], &f.ws)
     };
-    assert!(denied(&at("cat innocent")));
+    if crate::workspace::can_link() {
+        assert!(denied(&at("cat innocent")));
+    }
     assert!(denied(&at("rm -rf ..")));
     assert_eq!(at("ls .."), Decision::Allow);
     assert!(asks(&at("ls ../..")));
@@ -362,6 +371,9 @@ fn a_session_approval_never_beats_a_deny_rule() {
 
 #[test]
 fn an_edit_rule_also_binds_the_shell() {
+    if !crate::workspace::can_link() {
+        return;
+    }
     let f = fixture();
     std::fs::create_dir_all(f.ws.root().join("src/gen")).unwrap();
     crate::workspace::symlink("gen", f.ws.root().join("src/alias")).unwrap();
@@ -455,6 +467,9 @@ fn an_edit_rule_also_binds_the_shell() {
 
 #[test]
 fn a_read_rule_follows_cd_dots_and_symlinks_in_the_shell() {
+    if !crate::workspace::can_link() {
+        return;
+    }
     let f = fixture();
     let root = f.ws.root();
     std::fs::create_dir_all(root.join("private")).unwrap();
@@ -755,7 +770,6 @@ fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
         "grep --dir=recurse K d",
         "grep -d recurse K d",
         "grep -drecurse K d",
-        "grep -R K src",
         "grep -r K",
         "sudo grep -r K d",
         "cd d && grep -r K",
@@ -771,6 +785,11 @@ fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
         for p in [&ask, &open] {
             let decision = exec(p, &f.ws, command);
             assert!(asks(&decision), "{command}: {decision:?}");
+        }
+    }
+    if crate::workspace::can_link() {
+        for p in [&ask, &open] {
+            assert!(asks(&exec(p, &f.ws, "grep -R K src")));
         }
     }
     let why = exec(&ask, &f.ws, "grep -rn K d");
@@ -1387,7 +1406,6 @@ fn a_wide_allow_rule_does_not_open_secret_or_denied_files() {
         "head src/[!a-z]/k*",
         "cat < .en?",
         "cat < .en? < src/a.r?",
-        "cat src/inno*",
         "grep -r a pri*",
         "cd src && cat ../.en?",
         "cat ~/.ss?/id_rsa",
@@ -1403,6 +1421,10 @@ fn a_wide_allow_rule_does_not_open_secret_or_denied_files() {
     ] {
         let decision = exec(&rule, &f.ws, command);
         assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    if crate::workspace::can_link() {
+        let decision = exec(&rule, &f.ws, "cat src/inno*");
+        assert!(!matches!(decision, Decision::Allow));
     }
     for fine in [
         "cat src/*.rs",
@@ -1464,6 +1486,9 @@ fn a_search_that_only_seems_to_leave_a_file_out_is_seen() {
 
 #[test]
 fn config_behind_a_link_is_still_config() {
+    if !crate::workspace::can_link() {
+        return;
+    }
     let f = fixture();
     let root = f.ws.root();
     std::fs::create_dir_all(root.join("cfg/hooks")).unwrap();
