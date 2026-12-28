@@ -426,14 +426,7 @@ impl Bench {
                 broken = broken.or(Some(error));
                 continue;
             }
-            eprintln!(
-                "{:<14} {} on {} ({:.1}s) {}",
-                label(record.outcome),
-                record.case,
-                record.model,
-                record.latency_ms as f64 / 1000.0,
-                clip(record.reason.lines().next().unwrap_or_default(), 160),
-            );
+            eprintln!("{}", progress(&record));
             records.push(record);
         }
         broken.map_or(Ok(records), |e| Err(e.into()))
@@ -794,6 +787,18 @@ fn copy_tree(repo: &Path, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+fn progress(record: &Record) -> String {
+    let reason = record.reason.lines().next().unwrap_or_default();
+    format!(
+        "{:<14} {} on {} ({:.1}s) {}",
+        label(record.outcome),
+        record.case,
+        record.model,
+        record.latency_ms as f64 / 1000.0,
+        clip(&cli::ui::plain(reason), 160),
+    )
+}
+
 fn label(outcome: RunOutcome) -> &'static str {
     match outcome {
         RunOutcome::Passed => "passed",
@@ -1119,6 +1124,16 @@ pub(crate) mod tests {
         // The run directory is gone; the session is not.
         let session = PathBuf::from(line["session"].as_str().unwrap());
         assert!(session.starts_with(setup.dir.path()) && session.is_file());
+    }
+
+    #[tokio::test]
+    async fn a_reason_cannot_steer_the_terminal() {
+        let setup = setup(FIX, fix());
+        let (mut records, _) = run(&setup, 1).await;
+        records[0].reason = "exit 1: \x1b]0;owned\x07 \x1b[2Jbad".into();
+        let shown = progress(&records[0]);
+        assert!(!shown.contains(['\x1b', '\x07']), "{shown:?}");
+        assert!(shown.ends_with("bad"), "{shown:?}");
     }
 
     #[tokio::test]
