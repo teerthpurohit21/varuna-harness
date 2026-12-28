@@ -1,6 +1,6 @@
 //! One function per command.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::ui::{Format, Paint, Ui, plain, visible};
+use super::ui::{Format, Paint, Ui, can_ask, confirm, plain, visible};
 use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl};
 use crate::agents::shani;
 use crate::auth::Secret;
@@ -72,8 +72,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             saved
                 .describe()
                 .iter()
-                .for_each(|line| eprintln!("  {}", plain(line)));
-            if dry_run || (!yes && !confirm("Continue this swarm?")?) {
+                .for_each(|line| eprintln!("  {}", visible(line)));
+            if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
                 return Ok(ExitCode::SUCCESS);
             }
             let report = watch_swarm(&cx, |live, cancel| {
@@ -110,8 +110,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            print!("{}", plan_text(&plan));
-            if !yes && !confirm("Start these agents?")? {
+            eprint!("{}", plan_text(&plan));
+            if !yes && !confirm("Start these agents?").await? {
                 return Ok(ExitCode::SUCCESS);
             }
             return show_swarm(&cx, &run_swarm(&cx, plan).await?);
@@ -390,19 +390,6 @@ pub(super) fn first_words(text: &str, max: usize) -> String {
     }
 }
 
-/// Defaults to no. Without a terminal the answer is no.
-fn confirm(question: &str) -> Result<bool> {
-    if !std::io::stdin().is_terminal() {
-        eprintln!("{question} Cannot ask here; pass --yes to go ahead.");
-        return Ok(false);
-    }
-    print!("{question} [y/N] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
-}
-
 async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let mut prompt = prompt.join(" ");
     if prompt == "-" || prompt.is_empty() {
@@ -415,8 +402,10 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         std::io::stdin().read_to_string(&mut prompt)?;
     }
     let ui = Ui::start(cx.global.output_format);
-    let can_ask = std::io::stdin().is_terminal() && cx.global.output_format == Format::Text;
-    let approver: Arc<dyn Approver> = if can_ask { ui.approver() } else { deny_all() };
+    let approver: Arc<dyn Approver> = match cx.global.output_format {
+        Format::Text if can_ask() => ui.approver(),
+        _ => deny_all(),
+    };
     let mut engine = cx.engine(ui.live.clone(), approver).await?;
     let (cancel, _guard) = cancel_on_ctrl_c();
     let outcome = engine.turn(&prompt, &cancel).await;

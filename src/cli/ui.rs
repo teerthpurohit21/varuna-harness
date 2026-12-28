@@ -10,10 +10,11 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::logo::Colours;
-use super::text;
+use super::{stop_signal, text};
 use crate::permissions::{Approval, Approver};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall};
 use crate::verify::Status;
+use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
@@ -133,26 +134,58 @@ impl Approver for Prompter {
     }
 }
 
-fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
-    let paint = Paint::detect();
-    println!("\n{} {}", paint.yellow("Question:"), plain(text));
-    for (number, option) in options.iter().enumerate() {
-        println!("  {}. {}", number + 1, plain(option));
+/// Whether the user can see a question and answer it. The output may go to a file meanwhile.
+pub fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Yes or no, outside the chat. Anything but a clear yes is a no.
+pub async fn confirm(question: &str) -> Result<bool> {
+    if !can_ask() {
+        return Err(Error::Permission(format!(
+            "\"{question}\" cannot be asked without a terminal, so nothing was started. Pass --yes to go ahead"
+        )));
     }
-    print!(
-        "  {}",
-        if options.is_empty() {
-            "> "
-        } else {
-            "a number, or your own answer: "
-        }
-    );
-    let _ = std::io::stdout().flush();
+    let question = format!("{question} [y/N] ");
+    let (answer, wait) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let line = read_answer(&question, &answer);
+        let _ = answer.send(line.as_deref().and_then(yes_or_no) == Some(true));
+    });
+    tokio::select! {
+        yes = wait => Ok(yes.unwrap_or(false)),
+        _ = stop_signal() => Err(Error::Cancelled),
+    }
+}
+
+/// Ask on the terminal and read one line. Not on stdout, which may be a file. `None` when the input ended
+/// or nobody waits for the answer any more.
+fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String> {
+    forget_typed();
+    eprint!("{question}");
     let mut line = String::new();
-    if !wait_for_line(&answer) || std::io::stdin().read_line(&mut line).is_err() {
-        println!();
-        return;
+    if !wait_for_line(answer) || !matches!(std::io::stdin().read_line(&mut line), Ok(1..)) {
+        eprintln!();
+        return None;
     }
+    Some(line)
+}
+
+fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
+    let mut question = format!(
+        "\n{} {}\n",
+        Paint::on_stderr().yellow("Question:"),
+        plain(text)
+    );
+    for (number, option) in options.iter().enumerate() {
+        question += &format!("  {}. {}\n", number + 1, plain(option));
+    }
+    question += if options.is_empty() {
+        "  > "
+    } else {
+        "  a number, or your own answer: "
+    };
+    let line = read_answer(&question, &answer).unwrap_or_default();
     if let Some(reply) = chosen(line.trim(), options) {
         let _ = answer.send(reply);
     }
@@ -175,24 +208,18 @@ fn ask(question: Question) {
         rule,
         answer,
     } = question;
-    let paint = Paint::detect();
-    println!("\n{} {}", paint.yellow("Allow?"), plain(&reason));
+    let paint = Paint::on_stderr();
+    let mut text = format!("\n{} {}\n", paint.yellow("Allow?"), plain(&reason));
     if let Some(preview) = preview(&call) {
-        println!("{}", paint.dim(&preview));
+        text += &format!("{}\n", paint.dim(&preview));
     }
-    print!(
+    text += &format!(
         "  [y] once   [a] always this session: {}   [n] no, or type why: ",
         plain(&rule)
     );
-    let _ = std::io::stdout().flush();
-    if !wait_for_line(&answer) {
-        println!();
-        return;
-    }
-    let mut line = String::new();
-    let reply = match std::io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => Approval::Deny("No answer.".into()),
-        Ok(_) => approval(&line, &rule),
+    let reply = match read_answer(&text, &answer) {
+        Some(line) => approval(&line, &rule),
+        None => Approval::Deny("No answer.".into()),
     };
     let _ = answer.send(reply);
 }
@@ -218,13 +245,26 @@ pub fn approval(line: &str, rule: &str) -> Approval {
     }
 }
 
-/// Wait for typed input, or give up when the turn was cancelled. Drops anything typed before the question,
-/// so a stray earlier "y" cannot approve something the user has not seen.
+/// Drop what was typed so far, so a stray earlier "y" cannot approve something the user has not seen.
+fn forget_typed() {
+    #[cfg(unix)]
+    // SAFETY: a plain call on fd 0, which stays open for the process lifetime.
+    unsafe {
+        libc::tcflush(0, libc::TCIFLUSH)
+    };
+    #[cfg(windows)]
+    // SAFETY: the same for the standard input's handle.
+    unsafe {
+        windows_sys::Win32::System::Console::FlushConsoleInputBuffer(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin()),
+        )
+    };
+}
+
+/// Wait for typed input, or give up when the turn was cancelled.
 #[cfg(unix)]
 fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
     const POLL_MS: i32 = 100;
-    // SAFETY: fd 0 is valid for the process lifetime and `poll` gets one initialised entry.
-    unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     loop {
         if answer.is_closed() {
             return false;
@@ -234,6 +274,7 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `poll` gets one initialised entry.
         if unsafe { libc::poll(&mut fd, 1, POLL_MS) } > 0 {
             return true;
         }
@@ -243,15 +284,14 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
 #[cfg(windows)]
 fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
     use windows_sys::Win32::System::Console::{
-        FlushConsoleInputBuffer, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
+        INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
     };
     const POLL: std::time::Duration = std::time::Duration::from_millis(100);
     let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
-    // SAFETY: the standard input stays open for the process lifetime. So for the calls below, which
-    // also get one record to fill and a count.
-    unsafe { FlushConsoleInputBuffer(console) };
     while !answer.is_closed() {
         let (mut record, mut count) = (INPUT_RECORD::default(), 0);
+        // SAFETY: the standard input stays open for the process lifetime, and the calls get one record to
+        // fill and a count.
         if unsafe { PeekConsoleInputW(console, &mut record, 1, &mut count) } == 0 {
             // Not a console.
             return true;
@@ -351,7 +391,15 @@ pub struct Paint(bool);
 
 impl Paint {
     pub fn detect() -> Self {
-        let wanted = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        Self::on(std::io::stdout().is_terminal())
+    }
+
+    pub fn on_stderr() -> Self {
+        Self::on(std::io::stderr().is_terminal())
+    }
+
+    fn on(terminal: bool) -> Self {
+        let wanted = terminal && std::env::var_os("NO_COLOR").is_none();
         // Asking also turns colours on: a Windows console starts with them off.
         #[cfg(windows)]
         let wanted = wanted && crossterm::ansi_support::supports_ansi();
