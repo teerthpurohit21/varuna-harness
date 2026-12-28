@@ -34,9 +34,6 @@ impl ModelBackend for Fake {
         Capabilities {
             context_window: self.window,
             max_output: 1_000,
-            parallel_calls: true,
-            prompt_cache: false,
-            vision: false,
             local: true,
         }
     }
@@ -716,9 +713,6 @@ async fn cancelling_stops_a_summary_too() {
             Capabilities {
                 context_window: 8_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }
@@ -803,9 +797,6 @@ async fn the_user_hears_who_pays_for_the_answer() {
             Capabilities {
                 context_window: 100_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }
@@ -993,9 +984,6 @@ async fn an_interrupted_reply_is_kept_and_marked() {
             Capabilities {
                 context_window: 100_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }
@@ -1130,9 +1118,6 @@ async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
             Capabilities {
                 context_window: 1_000_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: false,
             }
         }

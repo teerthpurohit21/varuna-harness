@@ -1035,7 +1035,6 @@ async fn ollama_answers_with_no_credential_anywhere() {
     // `auth::resolve` would panic here, so this also proves it is not asked.
     let backend = build("ollama/qwen3:8b", &config).await.unwrap();
     assert_eq!(backend.capabilities().context_window, 16_000);
-    assert!(backend.capabilities().vision);
     let events: Vec<_> = backend
         .stream(hello())
         .await

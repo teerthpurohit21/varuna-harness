@@ -131,9 +131,6 @@ pub enum BackendEvent {
 pub struct Capabilities {
     pub context_window: u32,
     pub max_output: u32,
-    pub parallel_calls: bool,
-    pub prompt_cache: bool,
-    pub vision: bool,
     /// Runs on this machine: needs no credential and costs nothing.
     pub local: bool,
 }

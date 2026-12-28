@@ -771,9 +771,6 @@ pub(crate) mod tests {
             Capabilities {
                 context_window: 100_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }

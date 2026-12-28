@@ -701,9 +701,6 @@ mod tests {
         let caps = Capabilities {
             context_window: 100_000,
             max_output: 64_000,
-            parallel_calls: true,
-            prompt_cache: false,
-            vision: false,
             local: false,
         };
         assert_eq!(room_for_reply(&caps, 10_000), 64_000);

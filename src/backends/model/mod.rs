@@ -12,6 +12,8 @@ use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
 use crate::{Error, Result};
 
 mod anthropic;
+// Its `vision` column has no reader.
+#[allow(dead_code)]
 mod catalog;
 mod http;
 mod normalize;
@@ -188,20 +190,17 @@ fn capabilities(
 ) -> Capabilities {
     let local = catalog::on_this_machine(provider, model);
     let remote = PROVIDERS.iter().any(|(id, ..)| *id == provider);
-    let (window, output, vision) = match (catalog::find(provider, model), installed) {
-        (Some(known), _) => (known.context_window, known.max_output, known.vision),
-        (None, Some(found)) => (found.context_window, found.context_window / 4, found.vision),
+    let (window, output) = match (catalog::find(provider, model), installed) {
+        (Some(known), _) => (known.context_window, known.max_output),
+        (None, Some(found)) => (found.context_window, found.context_window / 4),
         // Low enough for any model still served; `[providers.<id>]` raises it.
-        (None, None) if remote => (128_000, 32_000, false),
-        (None, None) => (32_768, 8192, false),
+        (None, None) if remote => (128_000, 32_000),
+        (None, None) => (32_768, 8192),
     };
     let context_window = settings.context_window.unwrap_or(window);
     Capabilities {
         context_window,
         max_output: settings.max_output.unwrap_or(output).min(context_window),
-        parallel_calls: true,
-        prompt_cache: remote,
-        vision,
         local,
     }
 }
