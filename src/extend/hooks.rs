@@ -203,6 +203,7 @@ impl Hooks {
             "read" => Some("Read"),
             "glob" => Some("Glob"),
             "grep" => Some("Grep"),
+            "fetch" => Some("WebFetch"),
             _ => None,
         };
         let mut names = Vec::new();
@@ -220,6 +221,11 @@ impl Hooks {
             // In one way of writing: Windows takes both kinds of slash.
             let path: PathBuf = self.root.join(path).components().collect();
             input["file_path"] = json!(path);
+        }
+        for (ours, its) in [("old", "old_string"), ("new", "new_string")] {
+            if claude == Some("Edit") && input.get(its).is_none() && input.get(ours).is_some() {
+                input[its] = input[ours].clone();
+            }
         }
         names.extend(claude.map(str::to_string));
         names.push(call.name.clone());
@@ -482,5 +488,38 @@ mod tests {
         let hooks = Hooks::load(&ws, &Config::default(), true);
         assert_eq!(hooks.entries.len(), 1);
         assert_eq!(hooks.take_warnings(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_guard_written_for_claude_sees_our_calls_as_claudes() {
+        let edit = json!({"path": "a", "old": "x", "new": "SECRET"});
+        for (matcher, said, name, arguments) in [
+            ("Edit", r#""new_string":"SECRET""#, "edit", edit.clone()),
+            ("Edit", r#""old_string":"x""#, "edit", edit),
+            (
+                "Write",
+                r#""content":"SECRET""#,
+                "write",
+                json!({"path": "a", "content": "SECRET"}),
+            ),
+            (
+                "WebFetch",
+                r#""tool_name":"WebFetch""#,
+                "fetch",
+                json!({"url": "http://x"}),
+            ),
+        ] {
+            let guard = format!(r#"case "$(cat)" in *'{said}'*) exit 2;; esac"#);
+            let (_dir, hooks) = hooks(pre(matcher, &guard), true);
+            let verdict = hooks.pre_tool("s", &call(name, arguments)).await;
+            assert!(matches!(verdict, HookVerdict::Deny(_)), "{matcher}: {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_counts_although_a_helper_of_the_hook_lives_on() {
+        let helper = crate::extend::SLEEP_IN_OWN_SESSION;
+        let command = format!("{helper} & sleep 0.5; echo no >&2; exit 2");
+        assert_eq!(verdict(&command).await.0, HookVerdict::Deny("no".into()));
     }
 }
