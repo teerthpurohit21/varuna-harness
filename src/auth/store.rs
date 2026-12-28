@@ -33,21 +33,33 @@ pub(super) trait SecretBackend: Send + Sync {
 
 struct Keyring;
 
+/// The keychain, the Credential Manager or the Secret Service. All three name an entry by service and
+/// user, as `keyring` 3 did, so what older versions of Varuna saved is still found.
+fn os_store() -> keyring_core::Result<Arc<keyring_core::CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    return Ok(apple_native_keyring_store::keychain::Store::new()?);
+    #[cfg(windows)]
+    return Ok(windows_native_keyring_store::Store::new()?);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Ok(zbus_secret_service_keyring_store::Store::new()?)
+}
+
 impl Keyring {
     /// On its own thread: the crate blocks on a private tokio runtime, which panics inside ours,
     /// and an unlock prompt nobody answers would block for ever.
     fn run<T: Send + 'static>(
         id: &str,
-        call: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
+        call: impl FnOnce(keyring_core::Entry) -> keyring_core::Result<T> + Send + 'static,
     ) -> Result<Option<T>> {
         let id = id.to_owned();
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new().spawn(move || {
-            let _ = send.send(keyring::Entry::new(SERVICE, &id).and_then(call));
+            let entry = os_store().and_then(|store| store.build(SERVICE, &id, None));
+            let _ = send.send(entry.and_then(call));
         })?;
         match receive.recv_timeout(KEYRING_TIMEOUT) {
             Ok(Ok(value)) => Ok(Some(value)),
-            Ok(Err(keyring::Error::NoEntry)) => Ok(None),
+            Ok(Err(keyring_core::Error::NoEntry)) => Ok(None),
             Ok(Err(error)) => Err(Error::Credential(format!("the OS keyring failed: {error}"))),
             Err(_) => Err(Error::Credential(
                 "the OS keyring did not answer; unlock it".into(),

@@ -24,12 +24,12 @@ dirs = "6"
 futures = "0.3"
 globset = "0.4"
 ignore = "0.4"
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
+keyring-core = "1"
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 ring = "0.17"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -51,7 +51,16 @@ unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1", features = ["v4"] }
 
+# Where logins are kept, one store per system. `keyring` puts them together but still brings a zbus with
+# RUSTSEC-2026-0724.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2", default-features = false, features = ["crypto-rust", "rt-tokio"] }
+
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
