@@ -413,7 +413,7 @@ fn is_wide_target(target: &str, base: &Path, ws: &Workspace) -> bool {
     while let Some(shorter) = ["/*", "/.", "/"].iter().find_map(|end| t.strip_suffix(end)) {
         t = shorter;
     }
-    if ["", "~", "$HOME", "${HOME}", ".", ".."].contains(&t) {
+    if ["", "~", "$HOME", "${HOME}", "$PWD", "${PWD}", ".", ".."].contains(&t) {
         return true;
     }
     let named = shell::native(t);
@@ -429,6 +429,41 @@ fn is_wide_target(target: &str, base: &Path, ws: &Workspace) -> bool {
         return true;
     }
     real_path(shell::place(base, t)).is_ok_and(|p| ws.root().starts_with(p))
+}
+
+/// A `find` that deletes what it finds in a place as wide as that. In the workspace itself it may,
+/// when it looks for something: `find . -name '*.pyc' -delete`.
+fn find_deletes_widely(args: &[String], base: &Path, ws: &Workspace) -> bool {
+    let removes = |word: &String| ["rm", "shred", "unlink"].contains(&program(word).as_str());
+    let deletes = args
+        .iter()
+        .enumerate()
+        .any(|(i, word)| match word.as_str() {
+            "-delete" => true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                unwrap(&args[i + 1..]).first().is_some_and(removes)
+            }
+            _ => false,
+        });
+    let looks_for = |word: &String| {
+        [
+            "-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-size", "-empty", "-user",
+        ]
+        .contains(&word.as_str())
+            || [
+                "-newer", "-mtime", "-mmin", "-ctime", "-cmin", "-atime", "-amin",
+            ]
+            .iter()
+            .any(|flag| word.starts_with(flag))
+    };
+    let picks = args.iter().any(looks_for);
+    let own = |place: &str| real_path(shell::place(base, place)).is_ok_and(|p| p == ws.root());
+    let places = args
+        .iter()
+        .skip_while(|a| ["-H", "-L", "-P"].contains(&a.as_str()))
+        .take_while(|a| !a.starts_with(['-', '(', '!']));
+    let mut wide = places.filter(|place| is_wide_target(place, base, ws));
+    deletes && wide.any(|place| !(picks && own(place)))
 }
 
 fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
@@ -474,7 +509,7 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
                     .any(|a| a.starts_with("-i") || a.starts_with("--in-place")))
             || [
                 "rm", "mv", "cp", "tee", "touch", "mkdir", "rmdir", "chmod", "chown", "ln",
-                "truncate", "dd", "rsync", "install", "shred",
+                "truncate", "dd", "rsync", "install", "shred", "unlink",
             ]
             .contains(&program);
         if mutates
@@ -504,6 +539,11 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
                     .is_some_and(|t| t == "/" || t == "~" || t == "$HOME")
                 {
                     return Some("`find` that deletes or runs commands over root or home".into());
+                }
+                if find_deletes_widely(args, base, ws) {
+                    return Some(
+                        "`find` that deletes in a root, home or workspace directory".into(),
+                    );
                 }
             }
             "git" => {
@@ -566,9 +606,10 @@ fn git_deny(args: &[String]) -> Option<String> {
     let sub = rest.first()?.as_str();
     let args = &rest[1..];
     let destroys = |a: &String| {
+        // git takes shortened flags too.
         ["--force", "--mirror", "--delete", "--prune"]
             .iter()
-            .any(|f| a.starts_with(f))
+            .any(|f| a.starts_with(f) || (a.len() > 2 && f.starts_with(a.as_str())))
             || (a.starts_with('-') && !a.starts_with("--") && a.contains(['f', 'd']))
             || a.starts_with(['+', ':'])
     };

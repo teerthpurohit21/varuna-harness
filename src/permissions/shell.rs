@@ -300,22 +300,76 @@ pub(super) fn is_assignment(word: &str) -> bool {
 
 /// The words with `sudo`, `env X=1`, `timeout 5`, `then` and the like removed.
 pub(super) fn unwrap(words: &[String]) -> &[String] {
-    const WRAPPERS: &[&str] = &[
-        "sudo", "doas", "env", "nohup", "time", "nice", "ionice", "stdbuf", "setsid", "timeout",
-        "command", "builtin", "exec", "xargs", "then", "do", "else", "elif", "if", "while",
-        "until", "!",
+    /// With the short flags that take a value.
+    const WRAPPERS: &[(&str, &str)] = &[
+        ("sudo", "aCcDghpRrTtUu"),
+        ("doas", "aCu"),
+        ("env", "CPu"),
+        ("nohup", ""),
+        ("time", "fo"),
+        ("nice", "n"),
+        ("ionice", "cnPpu"),
+        ("stdbuf", "eio"),
+        ("setsid", ""),
+        ("timeout", "ks"),
+        ("command", ""),
+        ("builtin", ""),
+        ("exec", "a"),
+        ("xargs", "adEILnPs"),
+        ("then", ""),
+        ("do", ""),
+        ("else", ""),
+        ("elif", ""),
+        ("if", ""),
+        ("while", ""),
+        ("until", ""),
+        ("!", ""),
+    ];
+    const LONG: &[&str] = &[
+        "--user",
+        "--group",
+        "--host",
+        "--prompt",
+        "--chdir",
+        "--chroot",
+        "--role",
+        "--type",
+        "--unset",
+        "--signal",
+        "--kill-after",
+        "--adjustment",
+        "--class",
+        "--classdata",
+        "--format",
+        "--output",
+        "--input",
+        "--error",
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-chars",
+        "--max-lines",
+        "--max-procs",
     ];
     let mut rest = words;
-    let mut wrapped = false;
+    let mut within = None;
     while let Some(first) = rest.first() {
-        let wrapper = WRAPPERS.contains(&program(first).as_str());
-        let argument =
-            wrapped && (first.starts_with('-') || first.starts_with(|c: char| c.is_ascii_digit()));
-        if !(wrapper || argument || is_assignment(first)) {
+        let mut skip = 1;
+        if let Some((_, takes)) = WRAPPERS.iter().find(|(name, _)| *name == program(first)) {
+            within = Some(takes);
+        } else if let Some(takes) = within
+            && let Some(flag) = first.strip_prefix('-')
+        {
+            // `-u root`, but not `-uroot`.
+            let last = flag.find(|c| takes.contains(c)).map(|at| at + 1) == Some(flag.len());
+            let long = flag.starts_with('-');
+            skip += usize::from(LONG.contains(&first.as_str()) || (last && !long));
+        } else if !is_assignment(first)
+            && !(within.is_some() && first.starts_with(|c: char| c.is_ascii_digit()))
+        {
             break;
         }
-        wrapped |= wrapper;
-        rest = &rest[1..];
+        rest = rest.get(skip..).unwrap_or_default();
     }
     rest
 }
@@ -383,7 +437,8 @@ pub(super) fn written(segment: &Segment) -> Written {
     let flag = |flags: &[&str]| args.iter().any(|a| flags.iter().any(|f| a.starts_with(f)));
     let mut acts = true;
     match program {
-        "tee" | "touch" | "truncate" | "rmdir" | "mkdir" | "chmod" | "chown" | "shred" => {
+        "tee" | "touch" | "truncate" | "rmdir" | "mkdir" | "chmod" | "chown" | "shred"
+        | "unlink" => {
             out.paths.extend(operands.iter().map(PathBuf::from));
         }
         "rm" => {

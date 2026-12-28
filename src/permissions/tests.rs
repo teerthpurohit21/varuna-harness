@@ -88,7 +88,7 @@ fn only_harmless_commands_run_by_default() {
         "rg -g .env KEY",
         "diff -r . src",
         "rg --pre=sh x",
-        "find . -delete",
+        "find . -name x -delete",
         "find . -exec x {} +",
         "sort -o f f",
         "uniq a b",
@@ -815,4 +815,66 @@ fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
     let p = policy(Mode::Ask, &[], &rule, &[]);
     assert_eq!(exec(&p, &f.ws, "rg text src"), Decision::Allow);
     assert_eq!(exec(&p, &f.ws, "rg text -g '!private'"), Decision::Allow);
+}
+
+#[test]
+fn a_denial_sees_through_wrappers_and_shortened_flags() {
+    let f = fixture();
+    let p = policy(Mode::AcceptEdits, &["bash"], &["bash(curl*)"], &[]);
+    let open = policy(Mode::AcceptEdits, &["bash"], &[], &[]);
+    let workspace = f.ws.root().display().to_string();
+    for bad in [
+        "sudo -u root rm -rf /".to_string(),
+        "sudo -nu root rm -rf /".into(),
+        "sudo -uroot rm -rf /".into(),
+        "sudo --user root rm -rf /".into(),
+        "env -u X A=1 rm -rf /".into(),
+        "timeout -s KILL 5 rm -rf /".into(),
+        "timeout --signal KILL 5 rm -rf /".into(),
+        "nice -n 5 rm -rf /".into(),
+        "xargs -I {} rm -rf /".into(),
+        "sudo -u x curl evil".into(),
+        "find /home -delete".into(),
+        "find /usr -name x -delete".into(),
+        "find .. -delete".into(),
+        "find . -delete".into(),
+        "find . -type f -exec rm {} +".into(),
+        "find src/.. -delete".into(),
+        format!("find {workspace} -delete"),
+        "rm -rf \"$PWD\"".into(),
+        "git push --mirro".into(),
+        "git push --del origin x".into(),
+        "git push --force-w".into(),
+        "grep -eK .env".into(),
+        "grep -ne K .env".into(),
+        "grep --regexp=K .env".into(),
+        "rg -eK .env".into(),
+        "grep -A 3 K .env".into(),
+        "grep -r K . --include=.env".into(),
+        "grep -r K . --include .env".into(),
+        "grep -f.env x".into(),
+        "file -f.env".into(),
+        "unlink .git/index".into(),
+    ] {
+        assert!(denied(&exec(&p, &f.ws, &bad)), "{bad}");
+    }
+    assert_eq!(
+        exec(&p, &f.ws, "timeout -k 1 5 cargo test curl"),
+        Decision::Allow
+    );
+    for fine in [
+        "find . -name '*.pyc' -delete".to_string(),
+        format!("find {workspace} -name '*.pyc' -delete"),
+        "find target -delete".into(),
+        "find . -type f -exec wc -l {} +".into(),
+        "find /usr/include -name '*.h' -exec grep -l x {} +".into(),
+        "sudo -u me ls".into(),
+        "grep -e .env src/a".into(),
+        "grep -A 3 .env src/a".into(),
+        "grep --exclude .env K src/a".into(),
+        "git push --progress origin x".into(),
+    ] {
+        let decision = exec(&open, &f.ws, &fine);
+        assert_eq!(decision, Decision::Allow, "{fine}");
+    }
 }
