@@ -517,7 +517,7 @@
 },
 "cohere":{
 "command-a-03-2025":{"window":256000,"output":8000,"price":[2500000,null,null,10000000]},
-"command-a-plus-05-2026":{"window":128000,"output":64000,"price":[0,null,null,0]},
+"command-a-plus-05-2026":{"window":128000,"output":64000},
 "command-a-reasoning-08-2025":{"window":256000,"output":32000,"price":[2500000,null,null,10000000]},
 "command-a-translate-08-2025":{"window":8000,"output":8000,"price":[2500000,null,null,10000000]},
 "command-r-08-2024":{"window":128000,"output":4000,"price":[150000,null,null,600000]},

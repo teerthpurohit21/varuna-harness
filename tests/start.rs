@@ -258,6 +258,144 @@ mod unix {
         }
     }
 
+    /// A provider that counts two bytes as a token, as it is for dense text, and answers only when the
+    /// request and the answer it asks for fit into `window`. It first reads two files, and then speaks.
+    fn strict_server(runtime: &tokio::runtime::Runtime, window: usize) -> MockServer {
+        let respond = move |request: &wiremock::Request| {
+            let body: Value = request.body_json().unwrap();
+            let prompt = request.body.len() / 2;
+            let answer = usize::try_from(body["max_tokens"].as_u64().unwrap()).unwrap();
+            if prompt + answer > window {
+                let message = format!(
+                    "This model's maximum context length is {window} tokens. However, you requested {} \
+                     tokens ({prompt} in the messages, {answer} in the completion). Please reduce the \
+                     length of the messages or completion.",
+                    prompt + answer
+                );
+                let error = json!({"error": {"message": message, "type": "invalid_request_error"}});
+                return ResponseTemplate::new(400).set_body_json(error);
+            }
+            let messages = body["messages"].as_array().unwrap();
+            let delta = if messages.iter().any(|message| message["role"] == "tool") {
+                json!({"content": "I read both."})
+            } else {
+                let read = |at: usize, path: &str| {
+                    let arguments = json!({"path": path}).to_string();
+                    json!({"index": at, "id": format!("call{at}"), "type": "function",
+                        "function": {"name": "read", "arguments": arguments}})
+                };
+                json!({"tool_calls": [read(0, "a.csv"), read(1, "b.csv")]})
+            };
+            let answer =
+                json!({"choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}]});
+            let body = format!("data: {answer}\n\ndata: [DONE]\n\n");
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        };
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            let post = Mock::given(method("POST")).and(path("/v1/chat/completions"));
+            post.respond_with(respond).mount(&server).await;
+            server
+        })
+    }
+
+    #[test]
+    fn dense_files_are_read_without_shortening_the_conversation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // The first lists its whole window as the limit of an answer. In the second there is no room
+        // for the answer that is asked for at first.
+        for (spec, window, tries) in [
+            ("mistral/mistral-medium-latest", 262_144, 2),
+            ("lan/m", 42_000, 3),
+        ] {
+            let server = strict_server(&runtime, window);
+            let place = Place::new();
+            let provider = spec.split('/').next().unwrap();
+            let config = format!(
+                "[providers.{provider}]\nbase_url = \"{}/v1\"\ncontext_window = {window}\n",
+                server.uri()
+            );
+            std::fs::write(place.0.path().join("home/config.toml"), config).unwrap();
+            let row = "7,3,1,9,4,2,8,6,5,0\n";
+            for file in ["a.csv", "b.csv"] {
+                place.write(file, &row.repeat(1_200));
+            }
+            let args = ["run", "x", "--model", spec, "--output-format", "json"];
+            let mut command = place.varuna(&args);
+            let out = command.env("MISTRAL_API_KEY", "k").output().unwrap();
+            let shown = said(&out.stdout);
+            let result: Value = serde_json::from_str(shown.lines().last().unwrap()).unwrap();
+            assert_eq!(result["text"], "I read both.", "{spec}: {shown}");
+            assert!(!shown.contains("making room"), "{spec}: {shown}");
+            let requests = runtime.block_on(server.received_requests()).unwrap();
+            let sizes: Vec<_> = requests.iter().map(|r| r.body.len() / 2).collect();
+            assert_eq!(requests.len(), tries, "{spec}: {sizes:?}");
+        }
+    }
+
+    /// A project whose only key happens to be in the environment.
+    fn with_a_stray_key(model: &Model) -> Place {
+        let place = Place::new();
+        let address = format!(
+            "[providers.groq]\nbase_url = \"{}/v1\"\n",
+            model.server.uri()
+        );
+        std::fs::write(place.0.path().join("home/config.toml"), address).unwrap();
+        place
+    }
+
+    #[test]
+    fn a_key_that_happens_to_be_set_is_named_when_it_is_used() {
+        let model = Model::saying(vec![json!({"content": "hi"})]);
+        let place = with_a_stray_key(&model);
+        let run = |args: &[&str]| {
+            let mut command = place.varuna(&[&["run", "x"], args].concat());
+            // Nobody listens there, so there is no local model.
+            command.env("OLLAMA_HOST", "127.0.0.1:9");
+            command.env("GROQ_API_KEY", "k").output().unwrap()
+        };
+        let out = run(&[]);
+        let errors = said(&out.stderr);
+        let line = errors.lines().find(|line| line.contains("GROQ_API_KEY"));
+        assert!(
+            line.is_some_and(|line| line.contains("groq/openai/gpt-oss-120b")),
+            "{errors}"
+        );
+        let out = run(&["--output-format", "json"]);
+        let shown = said(&out.stdout);
+        let events = shown
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        let mut routes = events.filter(|event: &Value| event["type"] == "routing");
+        let route = routes.next().unwrap();
+        assert_eq!(route["trigger"], "env:GROQ_API_KEY");
+        assert_eq!(route["backend"], "groq/openai/gpt-oss-120b");
+        // One that the user asked for needs no explanation.
+        let out = run(&["--model", "groq/openai/gpt-oss-120b"]);
+        assert!(!said(&out.stderr).contains("GROQ_API_KEY"));
+    }
+
+    #[test]
+    fn a_key_that_happens_to_be_set_does_not_come_before_an_installed_agent() {
+        let model = Model::saying(vec![json!({"content": "hi"})]);
+        let place = with_a_stray_key(&model).trusted();
+        let codex = place.0.path().join("bin/codex");
+        std::fs::write(&codex, "#!/bin/sh\necho used >> \"$HOME/codex\"\n").unwrap();
+        let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&codex, runs).unwrap();
+        let mut command = place.varuna(&["run", "x"]);
+        command.env("OLLAMA_HOST", "127.0.0.1:9");
+        let out = command.env("GROQ_API_KEY", "k").output().unwrap();
+        let asked = model._runtime.block_on(model.server.received_requests());
+        assert!(asked.unwrap().is_empty(), "{}", said(&out.stdout));
+        assert!(
+            place.0.path().join("home/codex").exists(),
+            "{}{}",
+            said(&out.stdout),
+            said(&out.stderr)
+        );
+    }
+
     fn call(name: &str, arguments: Value) -> Value {
         let function = json!({"name": name, "arguments": arguments.to_string()});
         json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": function}]})

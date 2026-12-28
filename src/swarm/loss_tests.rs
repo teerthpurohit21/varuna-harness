@@ -580,11 +580,13 @@ async fn a_killed_chat_turn_is_not_what_resume_takes() {
 }
 
 #[tokio::test]
-async fn a_part_that_spent_its_budget_is_not_started_again() {
-    let dir = repo().await;
-    let agent = Arc::new(Fake::new(|_, _| DelegateStatus::OverBudget));
-    let tasks = vec![task("a", "a.txt=A")];
-    let report = swarm(dir.path(), &agent, tasks, CancellationToken::new()).await;
-    assert_eq!(states(&report), [TaskState::AgentFailed]);
-    assert_eq!(agent.calls.lock().unwrap().len(), 1);
+async fn a_part_that_spent_its_budget_or_waited_in_vain_is_not_started_again() {
+    for status in [DelegateStatus::OverBudget, DelegateStatus::Unreachable] {
+        let dir = repo().await;
+        let agent = Arc::new(Fake::new(move |_, _| status));
+        let tasks = vec![task("a", "a.txt=A")];
+        let report = swarm(dir.path(), &agent, tasks, CancellationToken::new()).await;
+        assert_eq!(states(&report), [TaskState::AgentFailed]);
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "{status:?}");
+    }
 }

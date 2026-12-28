@@ -623,9 +623,13 @@ impl Swarm {
                 None
             }
             DelegateStatus::Cancelled => Some(failed(TaskState::Cancelled, "cancelled", false)),
-            DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
+            DelegateStatus::Failed
+            | DelegateStatus::TimedOut
+            | DelegateStatus::OverBudget
+            | DelegateStatus::Unreachable => {
                 let why = format!("agent {status:?}: {summary}");
-                let retry = status != DelegateStatus::OverBudget;
+                let final_ones = [DelegateStatus::OverBudget, DelegateStatus::Unreachable];
+                let retry = !final_ones.contains(&status);
                 Some(failed(TaskState::AgentFailed, why, retry))
             }
         })

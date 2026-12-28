@@ -99,6 +99,14 @@ struct Track {
     since: Option<Instant>,
     done: Option<Duration>,
     failed: bool,
+    /// Its model cannot be reached, and it will be asked again.
+    wait: Option<Wait>,
+}
+
+struct Wait {
+    reason: String,
+    until: Instant,
+    attempt: u32,
 }
 
 struct Running {
@@ -133,6 +141,17 @@ impl Track {
     fn end(&mut self, id: &str) -> Option<Running> {
         let at = self.running.iter().position(|r| r.call.id == id)?;
         Some(self.running.remove(at))
+    }
+
+    /// Whether the reason is new, and so has to be written down.
+    fn waits(&mut self, reason: &str, seconds: u64, attempt: u32, now: Instant) -> bool {
+        let known = self.wait.as_ref().is_some_and(|w| w.reason == reason);
+        self.wait = Some(Wait {
+            reason: reason.into(),
+            until: now.checked_add(Duration::from_secs(seconds)).unwrap_or(now),
+            attempt,
+        });
+        !known
     }
 }
 
@@ -305,6 +324,9 @@ impl View {
     /// The lines this event adds to the scrollback.
     pub fn event(&mut self, event: &LiveEvent, now: Instant) -> String {
         let paint = self.paint;
+        if !matches!(event, LiveEvent::Waiting { .. } | LiveEvent::Agent { .. }) {
+            self.lead.wait = None;
+        }
         match event {
             LiveEvent::Text { text } => {
                 let mut out = self.close_thought();
@@ -380,7 +402,8 @@ impl View {
             LiveEvent::Routing {
                 backend, trigger, ..
             } => match trigger.as_str() {
-                "default" => {
+                // The chat shows the model all the time, and `run` tells about the variable itself.
+                _ if trigger == "default" || trigger.starts_with("env:") => {
                     self.speaker = plain(backend);
                     String::new()
                 }
@@ -435,6 +458,14 @@ impl View {
                 self.context = Some((*used, *window));
                 String::new()
             }
+            LiveEvent::Waiting {
+                reason,
+                seconds,
+                attempt,
+            } => match self.lead.waits(reason, *seconds, *attempt, now) {
+                true => self.remark(&paint.yellow(&plain(reason))),
+                false => String::new(),
+            },
             LiveEvent::Usage { .. } | LiveEvent::TurnEnd => String::new(),
         }
     }
@@ -480,7 +511,7 @@ impl View {
             let doing = match track.done {
                 Some(_) if track.failed => "failed".into(),
                 Some(_) => "done".into(),
-                None => self.doing(track),
+                None => self.doing(track, now),
             };
             let time = track.done.or(track.since.map(|s| now - s));
             let time = clock(time.unwrap_or_default());
@@ -499,16 +530,17 @@ impl View {
                 paint.dim(&time)
             ));
         }
-        lines.extend(self.busy(now - started, width));
+        lines.extend(self.busy(started, now, width));
         lines.iter().map(|l| text::cut(l, width)).collect()
     }
 
     /// What is going on, beside the small picture where there is room for it.
-    fn busy(&self, time: Duration, width: usize) -> Vec<String> {
+    fn busy(&self, started: Instant, now: Instant, width: usize) -> Vec<String> {
         let paint = self.paint;
+        let time = now - started;
         let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
         let clock = paint.dim(&format!("{}   {} stops", clock(time), self.stop_key));
-        let parts = [self.doing(&self.lead), self.counts()];
+        let parts = [self.doing(&self.lead, now), self.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         let doing = parts.join(" · ");
         if self.colours == Colours::Few || width < ROOM.0 || self.rows < ROOM.1 {
@@ -539,7 +571,17 @@ impl View {
         }
     }
 
-    fn doing(&self, track: &Track) -> String {
+    fn doing(&self, track: &Track, now: Instant) -> String {
+        if let Some(wait) = &track.wait {
+            // Rounded up, as the seconds were when they were sent.
+            let left = wait.until.saturating_duration_since(now).as_millis();
+            let left = Duration::from_secs(u64::try_from(left.div_ceil(1_000)).unwrap_or(0));
+            let when = match left.is_zero() {
+                true => "now".into(),
+                false => format!("in {}", clock(left)),
+            };
+            return format!("trying again {when} · attempt {}", wait.attempt);
+        }
         let Some(running) = track.running.last() else {
             return track.doing.clone();
         };
@@ -791,9 +833,22 @@ impl View {
         if !matches!(event, LiveEvent::TurnEnd | LiveEvent::Usage { .. }) {
             track.done = None;
         }
+        if !matches!(event, LiveEvent::Waiting { .. }) {
+            track.wait = None;
+        }
         let paint = self.paint;
         let told = |line: String| format!("{}  {line}", paint.agent(&name, &name));
         match event {
+            LiveEvent::Waiting {
+                reason,
+                seconds,
+                attempt,
+            } => {
+                if track.waits(reason, *seconds, *attempt, now) {
+                    let line = told(paint.yellow(&plain(reason)));
+                    return self.work(&line);
+                }
+            }
             LiveEvent::Text { .. } => track.doing = "writing".into(),
             LiveEvent::Thinking { .. } => track.doing = "thinking".into(),
             LiveEvent::TurnEnd => {

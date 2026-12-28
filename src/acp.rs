@@ -24,6 +24,7 @@ use crate::cli::{
 };
 use crate::config::{self, McpServerConfig};
 use crate::engine::{Engine, Options, Stop};
+use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
 use crate::permissions::{Approval, Approver, trust};
@@ -702,6 +703,8 @@ struct View {
     output: HashMap<String, String>,
     /// Some reply text was streamed.
     spoke: bool,
+    /// Why the model is being waited for. A long wait asks many times and is told once.
+    waiting: Option<String>,
 }
 
 impl View {
@@ -710,11 +713,22 @@ impl View {
             root: root.to_path_buf(),
             output: HashMap::new(),
             spoke: false,
+            waiting: None,
         }
     }
 
     fn show(&mut self, event: LiveEvent) -> Option<Value> {
+        let waited = self.waiting.take();
         Some(match event {
+            LiveEvent::Waiting {
+                reason, seconds, ..
+            } => {
+                let known = waited.as_ref() == Some(&reason);
+                let next = format!("Trying again by itself, next in {seconds}s.");
+                let told = thought(&sentences(&reason, &next));
+                self.waiting = Some(reason);
+                return (!known).then_some(told);
+            }
             LiveEvent::Text { text } => {
                 self.spoke = true;
                 chunk("agent_message_chunk", &text)
@@ -745,10 +759,13 @@ impl View {
             // Changes of model and failed checks must be seen, and there is no update kind for them.
             LiveEvent::Routing {
                 backend, trigger, ..
-            } if trigger != "default" => thought(&format!(
-                "Now using {backend} ({})",
-                trigger.replace('_', " ")
-            )),
+            } if trigger != "default" => {
+                let why = match trigger.strip_prefix("env:") {
+                    Some(variable) => format!("because {variable} is set"),
+                    None => format!("({})", trigger.replace('_', " ")),
+                };
+                thought(&format!("Now using {backend} {why}"))
+            }
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
@@ -1416,6 +1433,30 @@ mod tests {
         assert_eq!(send("two"), "one two");
         let long = send(&"é".repeat(LIVE_OUTPUT));
         assert!(long.len() <= LIVE_OUTPUT && long.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn a_long_wait_is_said_once() {
+        let mut view = View::new(Path::new("/w"));
+        let mut wait = |reason: &str, attempt| {
+            let update = view.show(LiveEvent::Waiting {
+                reason: reason.into(),
+                seconds: 4,
+                attempt,
+            });
+            Some(update?["content"]["text"].as_str().unwrap().to_owned())
+        };
+        let told = wait("no network", 1).unwrap();
+        assert!(told.contains("no network") && told.contains("4s"), "{told}");
+        assert_eq!(wait("no network", 2), None);
+        assert!(wait("too busy", 3).unwrap().contains("too busy"));
+        let _ = view.show(LiveEvent::Text { text: "hi".into() });
+        let event = LiveEvent::Waiting {
+            reason: "too busy".into(),
+            seconds: 4,
+            attempt: 1,
+        };
+        assert!(view.show(event).is_some(), "a new wait");
     }
 
     #[test]

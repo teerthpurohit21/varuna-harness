@@ -645,6 +645,15 @@ impl Painter {
         if matches!(event, LiveEvent::Thinking { .. }) {
             return;
         }
+        if let LiveEvent::Routing {
+            backend, trigger, ..
+        } = event
+            && let Some(variable) = trigger.strip_prefix("env:")
+        {
+            self.pause();
+            let (model, variable) = (plain(backend), plain(variable));
+            eprintln!("Using {model}, because {variable} is set. Pick another with --model.");
+        }
         let mut lines = self.view.event(event, Instant::now());
         // The row of checks would wait for the last one, and nothing here says that they run.
         if matches!(event, LiveEvent::Verify { .. }) {

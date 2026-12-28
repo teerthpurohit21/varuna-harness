@@ -8,17 +8,15 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::patience::Patience;
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
 use crate::verify::{Evidence, Status, verdict};
 use crate::{BackendErrorKind, Error, Result, backends};
 
-/// Same-backend retries for a rate limit, a dropped connection or a garbled reply.
-const MAX_RETRIES: u32 = 4;
-const MAX_WAIT: Duration = Duration::from_secs(60);
-/// First wait before a retry; it doubles each time.
-const RETRY_STEP: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1_000 });
+/// Never ask for a shorter answer than this many tokens.
+const MIN_ANSWER: u32 = 1_024;
 /// Start freeing context at this share of the window.
 const FULL_PERCENT: usize = 80;
 /// Kept free for the reply. Some models allow far more output than any step needs.
@@ -61,7 +59,8 @@ impl Engine {
         // Reading a key can wait for the user to unlock the keyring.
         let ready = cancel.run_until_cancelled(self.router.for_role(role));
         let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
-        self.route(role, &spec, "default")?;
+        let trigger = self.router.trigger(&spec);
+        self.route(role, &spec, &trigger)?;
         let mut tier = Tier { spec, backend };
 
         let mut wrote = BTreeSet::new();
@@ -236,15 +235,20 @@ impl Engine {
         role: Role,
         cancel: &CancellationToken,
     ) -> Result<Option<(Reply, StopReason)>> {
-        let mut retries = 0;
+        let mut patience = self.patience();
         let mut compactions = 0;
         let mut tried = Vec::new();
+        let mut shorter = None;
         loop {
             if self.purse.is_empty() {
                 return Ok(None);
             }
             self.free_context(tier, false, cancel).await?;
-            let request = self.request(&tier.backend, role);
+            let mut request = self.request(&tier.backend, role);
+            request.max_tokens = shorter
+                .unwrap_or(request.max_tokens)
+                .min(request.max_tokens);
+            let answer = request.max_tokens;
             let mut reply = Reply::default();
             let live = self.live.clone();
             let error = match self.ask(tier, request, &live, cancel, &mut reply).await {
@@ -285,44 +289,95 @@ impl Engine {
                         .append("partial_reply", json!({"text": shown}))?;
                 }
             }
-            let Error::Backend {
-                kind, retry_after, ..
-            } = &error
-            else {
+            let Error::Backend { kind, .. } = &error else {
                 return Err(error);
             };
-            let (kind, retry_after) = (*kind, *retry_after);
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
                 BackendErrorKind::InvalidRequest => return Err(error),
+                // The answer that was asked for counts too, and our own count of the prompt can be too low.
+                BackendErrorKind::ContextOverflow if shorter.is_none() && answer > MIN_ANSWER => {
+                    shorter = Some((answer / 4).max(MIN_ANSWER));
+                    self.recovery("too long together with the answer; asking for a shorter one")?;
+                }
                 BackendErrorKind::ContextOverflow if compactions < 2 => {
                     compactions += 1;
+                    shorter = None;
                     self.recovery("the conversation is too long for the model; making room")?;
                     self.free_context(tier, true, cancel).await?;
                 }
-                BackendErrorKind::RateLimit | BackendErrorKind::Transport | BackendErrorKind::Timeout | BackendErrorKind::Malformed
-                    // A quota that resets much later is not worth waiting for.
-                    if retries < MAX_RETRIES && retry_after.is_none_or(|wait| wait <= MAX_WAIT) =>
-                {
-                    let wait = retry_after.unwrap_or(RETRY_STEP * (1 << retries));
-                    retries += 1;
-                    self.recovery(&format!("{error}; trying again in {}s", wait.as_secs()))?;
-                    tokio::select! {
-                        () = cancel.cancelled() => return Err(Error::Cancelled),
-                        () = tokio::time::sleep(wait) => {}
-                    }
-                }
                 _ => {
-                    tried.push(tier.spec.clone());
-                    let other = cancel.run_until_cancelled(self.router.fallback(&tried));
-                    let Some((spec, backend)) = other.await.ok_or(Error::Cancelled)? else { return Err(error) };
-                    self.recovery(&format!("{error}; switching provider"))?;
-                    self.route(role, &spec, "availability")?;
-                    *tier = Tier { spec, backend };
-                    retries = 0;
+                    self.wait_or_switch(error, tier, role, &mut patience, &mut tried, cancel)
+                        .await?;
                 }
             }
         }
+    }
+
+    fn patience(&self) -> Patience {
+        Patience::new(Duration::from_secs(
+            self.config.max_wait_secs.unwrap_or_default(),
+        ))
+    }
+
+    /// Once waiting takes long, another provider takes over if the user has set one up.
+    async fn wait_or_switch(
+        &mut self,
+        error: Error,
+        tier: &mut Tier,
+        role: Role,
+        patience: &mut Patience,
+        tried: &mut Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if let Error::Backend {
+            kind, retry_after, ..
+        } = &error
+            && patience.is_long(*kind, *retry_after)
+        {
+            let offline = *kind == BackendErrorKind::Offline;
+            tried.push(tier.spec.clone());
+            let other = self.router.fallback(tried, offline);
+            let other = cancel.run_until_cancelled(other).await;
+            if let Some((spec, backend)) = other.ok_or(Error::Cancelled)? {
+                self.recovery(&format!("{error}; switching provider"))?;
+                self.route(role, &spec, "availability")?;
+                *tier = Tier { spec, backend };
+                patience.switched();
+                return Ok(());
+            }
+        }
+        self.wait_out(error, patience, cancel).await
+    }
+
+    /// Returns when the same model may be asked again, or the error when waiting does not help. This is
+    /// no failed attempt: nothing is learned from it and no stronger model is called.
+    async fn wait_out(
+        &mut self,
+        error: Error,
+        patience: &mut Patience,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Error::Backend {
+            kind, retry_after, ..
+        } = &error
+        else {
+            return Err(error);
+        };
+        let Some(pause) = patience.pause(*kind, *retry_after) else {
+            return Err(patience.gave_up(error));
+        };
+        let reason = error.to_string();
+        let seconds = pause.as_secs_f64().ceil() as u64;
+        let action = format!("{reason}; trying again in {seconds}s");
+        self.session.append("recovery", json!({"action": action}))?;
+        self.live.send(LiveEvent::Waiting {
+            reason,
+            seconds,
+            attempt: patience.count(),
+        });
+        let slept = cancel.run_until_cancelled(tokio::time::sleep(pause)).await;
+        slept.ok_or(Error::Cancelled)
     }
 
     fn request(&self, backend: &Arc<dyn ModelBackend>, role: Role) -> Request {
@@ -505,9 +560,23 @@ impl Engine {
             // Room for models that reason before they write.
             max_tokens: tier.backend.capabilities().max_output.min(8_000),
         };
-        let mut reply = Reply::default();
         let quiet = LiveSink::null();
-        let stop = self.ask(&tier, request, &quiet, cancel, &mut reply).await?;
+        let mut patience = self.patience();
+        let (reply, stop) = loop {
+            let mut reply = Reply::default();
+            let asked = request.clone();
+            match self.ask(&tier, asked, &quiet, cancel, &mut reply).await {
+                Ok(stop) => break (reply, stop),
+                // What came is no summary, and another one would cost the same.
+                Err(
+                    error @ Error::Backend {
+                        kind: BackendErrorKind::Malformed,
+                        ..
+                    },
+                ) => return Err(error),
+                Err(error) => self.wait_out(error, &mut patience, cancel).await?,
+            }
+        };
         if stop != StopReason::EndTurn || reply.text.trim().is_empty() {
             return Err(Error::backend(
                 tier.backend.provider(),
@@ -635,6 +704,7 @@ impl Repeats {
 }
 
 fn room_for_reply(caps: &Capabilities, used: usize) -> u32 {
+    /// For what our own count leaves out.
     const MARGIN: u32 = 1_024;
     let used = u32::try_from(used).unwrap_or(u32::MAX);
     caps.max_output
@@ -643,7 +713,7 @@ fn room_for_reply(caps: &Capabilities, used: usize) -> u32 {
                 .saturating_sub(used)
                 .saturating_sub(MARGIN),
         )
-        .max(MARGIN)
+        .max(MIN_ANSWER)
 }
 
 #[cfg(test)]

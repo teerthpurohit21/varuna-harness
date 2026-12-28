@@ -47,7 +47,7 @@ impl Purse {
             && state.unpriced.insert(cost.backend.clone())
         {
             live.notice(format!(
-                "The price of {} is not known, so max_turn_usd cannot hold for it.",
+                "What {} costs is not known, so max_turn_usd cannot hold for it.",
                 cost.backend
             ));
         }

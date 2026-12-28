@@ -6,7 +6,11 @@ use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 
 use super::{Credential, Secret, fix};
-use crate::backends::model;
+use crate::backends::model::{
+    self,
+    failure::{CLOCK, blocked},
+};
+use crate::error::sentences;
 use crate::{BackendErrorKind, Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -143,6 +147,13 @@ pub(super) fn client(provider: &str) -> Result<reqwest::Client> {
 }
 
 pub(super) fn failed(provider: &str, error: reqwest::Error) -> Error {
+    if let Some((kind, what)) = blocked(&error) {
+        let next = match kind {
+            BackendErrorKind::Offline => "Check your network, and try again.",
+            _ => CLOCK,
+        };
+        return Error::backend(provider, kind, sentences(&what, next));
+    }
     let (kind, message) = if error.is_timeout() {
         (
             BackendErrorKind::Timeout,

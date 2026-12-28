@@ -45,6 +45,11 @@ pub trait Approver: Send + Sync {
     async fn question(&self, _text: &str, _options: &[String]) -> Option<String> {
         None
     }
+
+    /// Somebody sees what happens and can stop it.
+    fn attended(&self) -> bool {
+        true
+    }
 }
 
 /// For non-interactive runs: an unanswerable question means deny.
@@ -56,6 +61,10 @@ impl Approver for DenyAll {
         Approval::Deny(format!(
             "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
         ))
+    }
+
+    fn attended(&self) -> bool {
+        false
     }
 }
 

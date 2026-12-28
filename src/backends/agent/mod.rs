@@ -521,8 +521,12 @@ impl AgentBackend for CliAgent {
             } else {
                 ("ran longer than", task.timeout)
             };
+            let waiting = match parsed.waits {
+                0 => "",
+                _ => " while it waited for its provider",
+            };
             summary = format!(
-                "{id} {why} {} minutes and was stopped.\n\n{summary}",
+                "{id} {why} {} minutes and was stopped{waiting}.\n\n{summary}",
                 limit.as_secs() / 60
             );
         }
@@ -559,6 +563,12 @@ impl AgentBackend for CliAgent {
             summary = format!("{}\n\n{}", why.join("\n"), said.unwrap_or_default());
             summary.truncate(summary.trim_end().len());
         }
+        let status = match status {
+            DelegateStatus::Failed | DelegateStatus::TimedOut if parsed.waits > 0 => {
+                DelegateStatus::Unreachable
+            }
+            status => status,
+        };
         Ok(DelegationResult {
             agent: id.into(),
             status,

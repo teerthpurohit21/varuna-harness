@@ -511,3 +511,46 @@ fn a_notice_stands_below_what_was_said_before_it() {
     });
     assert_eq!(turn.end(), "● one\n  two\n\n  careful\n");
 }
+
+fn wait(reason: &str, seconds: u64, attempt: u32) -> LiveEvent {
+    LiveEvent::Waiting {
+        reason: reason.into(),
+        seconds,
+        attempt,
+    }
+}
+
+#[test]
+fn a_wait_counts_down_and_leaves_what_had_arrived() {
+    let mut turn = Turn::new();
+    turn.view.resize((80, 24));
+    turn.say("The first half");
+    turn.send(&wait("groq: no network", 12, 1));
+    assert_eq!(turn.out, "● The first half\n\n  groq: no network\n");
+    let live = |turn: &Turn, secs| {
+        let now = turn.now + Duration::from_secs(secs);
+        turn.view.live(now).join("\n")
+    };
+    assert!(live(&turn, 0).contains("trying again in 12s"));
+    assert!(live(&turn, 9).contains("trying again in 3s"));
+    assert!(live(&turn, 13).contains("trying again now"));
+
+    // The same reason is not written again for each try.
+    turn.send(&wait("groq: no network", 30, 2));
+    let now = live(&turn, 0);
+    assert!(now.contains("trying again in 30s · attempt 2"), "{now}");
+    turn.say("The whole answer\n");
+    assert!(!live(&turn, 0).contains("trying again"));
+    assert_eq!(turn.end().matches("no network").count(), 1);
+}
+
+#[test]
+fn the_wait_of_a_helper_is_on_its_own_line() {
+    let mut turn = Turn::new();
+    turn.send(&from("codex", wait("codex: no network", 0, 3)));
+    let live = turn.view.live(turn.now);
+    assert!(live[1].contains("codex  trying again now · attempt 3"));
+    turn.send(&from("codex", LiveEvent::Text { text: "a".into() }));
+    assert!(turn.view.live(turn.now)[1].contains("writing"));
+    assert_eq!(turn.end(), "  codex  codex: no network\n");
+}

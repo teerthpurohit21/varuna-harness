@@ -228,6 +228,14 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    /// Providers whose own price lists name models that cost nothing. Anywhere else a price of zero
+    /// only means that opencode's catalog does not know it. Read on 2026-12-29.
+    const FREE: [&str; 4] = ["gemini", "openrouter", "vercel-ai-gateway", "zai"];
+
+    fn costs_nothing(price: Prices) -> bool {
+        price.iter().flatten().all(|price| *price == 0)
+    }
+
     fn price(provider: &str, id: &str, usage: Usage) -> Option<String> {
         // A Saturday, so DeepSeek is off-peak.
         price_at(
@@ -331,9 +339,30 @@ mod tests {
         for provider in providers::ALL {
             let model = find(provider.id, provider.default);
             let model = model.unwrap_or_else(|| panic!("{}/{}", provider.id, provider.default));
-            assert!(model.price.is_some(), "{}", provider.id);
+            // Cohere names no price for its newest model.
+            let priced = provider.id != "cohere";
+            assert_eq!(model.price.is_some(), priced, "{}", provider.id);
             assert_eq!(ids(provider.id).next(), Some(provider.default));
         }
+    }
+
+    #[test]
+    fn a_price_of_nothing_is_told_only_where_the_maker_says_so() {
+        let mut free = 0;
+        for (provider, models) in CATALOG.iter() {
+            let nothing = |model: &&Model| model.price.is_some_and(costs_nothing);
+            let found = models.values().filter(nothing).count();
+            assert!(
+                found == 0 || FREE.contains(&provider.as_str()),
+                "{provider}"
+            );
+            free += found;
+        }
+        assert!(free > 0);
+        let some = usage(1_000, 0, 0, 1_000);
+        assert_eq!(price("cohere", "command-a-plus-05-2026", some), None);
+        let free = price("openrouter", "z-ai/glm-5.3:free", some);
+        assert_eq!(free.as_deref(), Some("0"));
     }
 
     #[test]
@@ -407,10 +436,11 @@ mod tests {
                         && entry["limits"]["output"] != 0
                     {
                         let api = (api != provider.api).then(|| api.clone());
-                        assert!(
-                            models.insert(id, reduced(entry, api)).is_none(),
-                            "{id} twice"
-                        );
+                        let mut model = reduced(entry, api);
+                        if !FREE.contains(&provider.id) {
+                            model.price = model.price.filter(|price| !costs_nothing(*price));
+                        }
+                        assert!(models.insert(id, model).is_none(), "{id} twice");
                     }
                 }
             }

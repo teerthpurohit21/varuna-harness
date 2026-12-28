@@ -98,8 +98,11 @@ pub struct Candidate {
 /// A provider's credentials in the order to try them.
 #[derive(Default)]
 pub struct Candidates {
-    /// The first one is read and usable.
+    /// The first one is read and usable, unless `unrenewed` is set.
     pub usable: Vec<Candidate>,
+    /// Why the first one, a login, could not be renewed just now, such as without a network. It keeps
+    /// its place, because a key costs money, and is renewed when it is used.
+    pub unrenewed: Option<Error>,
     /// Why a login that came before the first one is left out.
     pub lost_login: Option<String>,
 }

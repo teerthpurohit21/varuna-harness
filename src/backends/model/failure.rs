@@ -3,7 +3,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
 use opencode_ai::{AiError, AiErrorReason, ProviderProblem};
 use reqwest::Response;
@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::phrases;
 use crate::auth::Secret;
+use crate::error::{sentences, spell};
 use crate::redaction::MARKER;
 use crate::{BackendErrorKind, Error, Result};
 
@@ -20,6 +21,10 @@ const MAX_MESSAGE: usize = 500;
 /// In the codes OpenAI uses for a ChatGPT plan, such as `subscription_sharing_usage_limit_exceeded`.
 const PLAN: &str = "subscription_sharing";
 const LIMIT: &str = "limit_exceeded";
+const CERTIFICATE: &str = "the certificate of";
+/// What usually is behind a certificate that is not accepted.
+pub(crate) const CLOCK: &str = "Check this computer's clock, and whether a proxy or the login page of a \
+                                public network is in between.";
 
 pub(super) struct Failures {
     provider: String,
@@ -167,12 +172,14 @@ impl Detail {
         let plan_closed = self.tags.iter().any(|tag| {
             tag.starts_with(PLAN) && (tag.contains(LIMIT) || tag.contains("not_eligible"))
         });
+        let opens_again = plan_closed && self.retry_after.is_some();
         let bad_key = self.has(&["invalid_api_key"])
             || self
                 .message
                 .to_lowercase()
                 .contains("incorrect api key provided");
         match status {
+            _ if opens_again => RateLimit,
             _ if unpaid || plan_closed => Unavailable,
             _ if self.has(&["subscription_sharing_route_not_supported"]) => InvalidRequest,
             401 | 403 => Auth,
@@ -234,34 +241,37 @@ impl Failures {
     ) -> Error {
         use BackendErrorKind::*;
         let message = self.clean(message);
+        // A shorter wait is counted down on the screen.
+        let long = retry_after.filter(|wait| *wait > Duration::from_secs(60));
+        let opens = long.map(|wait| opens_again(wait, Local::now()));
+        let opens = opens.unwrap_or_default();
         let next = match kind {
             _ if message.contains("v1/responses") => {
                 "Varuna uses the Responses API for OpenAI itself, not behind a base_url: remove \
                  it, or use an older model or the same one through openrouter/openai/."
             }
             Auth => "Reconnect this account with `varuna auth`.",
-            RateLimit => "Wait and retry.",
+            _ if message.contains(PLAN) && message.contains(LIMIT) => &sentences(
+                &opens,
+                "See https://chatgpt.com/settings/usage, or use another provider.",
+            ),
+            RateLimit => &opens,
             ContextOverflow => "Compact the conversation and retry.",
-            Transport | Timeout => "Retry.",
+            // The engine asks again by itself.
+            Transport | Timeout => "",
+            Offline => "Check your network, and the address if you set one.",
             Malformed => {
                 "Retry. If it keeps happening, check the model and the provider's base_url."
             }
             InvalidRequest => "Check the model name and the provider's settings.",
-            _ if message.contains(PLAN) && message.contains(LIMIT) => {
-                "See https://chatgpt.com/settings/usage, or use another provider."
-            }
+            Unavailable if message.contains(CERTIFICATE) => CLOCK,
             Unavailable if self.local => "Start the local server (for Ollama: `ollama serve`).",
             Unavailable => "Check this account's credit and limits, or use another provider.",
-        };
-        let gap = if message.ends_with(['.', '!', '?', '…']) {
-            " "
-        } else {
-            ". "
         };
         Error::Backend {
             provider: self.provider.clone(),
             kind,
-            message: format!("{message}{gap}{next}"),
+            message: sentences(&message, next),
             retry_after,
         }
     }
@@ -275,25 +285,28 @@ impl Failures {
     }
 
     pub(super) fn transport(&self, error: reqwest::Error) -> Error {
-        let kind = match () {
-            () if error.is_timeout() => BackendErrorKind::Timeout,
-            () if error.is_builder() => BackendErrorKind::InvalidRequest,
-            () if error.is_connect() && self.local => BackendErrorKind::Unavailable,
-            () => BackendErrorKind::Transport,
-        };
-        let what = match () {
-            () if error.is_connect() => "could not connect",
-            () if error.is_timeout() => "stopped responding",
-            () if error.is_builder() => "the request could not be built",
-            () => "the connection broke",
+        let (kind, what) = match blocked(&error) {
+            Some(blocked) => blocked,
+            None if error.is_builder() => (
+                BackendErrorKind::InvalidRequest,
+                "the request could not be built".into(),
+            ),
+            None if error.is_connect() && self.local => {
+                (BackendErrorKind::Unavailable, "could not connect".into())
+            }
+            // Also one that timed out: no answer was lost, so it is worth more tries than a slow one.
+            None if error.is_connect() => (BackendErrorKind::Transport, "could not connect".into()),
+            None if error.is_timeout() => (BackendErrorKind::Timeout, "stopped responding".into()),
+            None => (BackendErrorKind::Transport, "the connection broke".into()),
         };
         // The outer text only repeats the URL; the cause is at the end of the chain.
         let error = error.without_url();
-        let mut cause: &dyn std::error::Error = &error;
-        while let Some(inner) = cause.source() {
-            cause = inner;
-        }
-        self.error(kind, &format!("{what}: {cause}"), None)
+        let cause = causes(&error).last().map(ToString::to_string);
+        self.error(
+            kind,
+            &format!("{what}: {}", cause.unwrap_or_default()),
+            None,
+        )
     }
 
     /// What `opencode-ai` could not build or read. The transport judges HTTP errors itself.
@@ -341,7 +354,7 @@ impl Failures {
                 message: body.trim().into(),
                 ..Detail::default()
             });
-        detail.retry_after = after.or(detail.retry_after);
+        detail.retry_after = after.max(detail.retry_after);
         let message = if detail.message.is_empty() {
             format!("HTTP {status}")
         } else {
@@ -400,6 +413,54 @@ fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
         let at = DateTime::parse_from_rfc2822(value).ok()?;
         Some((at.with_timezone(&Utc) - now).to_std().unwrap_or_default())
     })
+}
+
+/// A connection that this computer or its network does not let through, and what to say about it.
+pub(crate) fn blocked(error: &reqwest::Error) -> Option<(BackendErrorKind, String)> {
+    let host = error.url().and_then(reqwest::Url::host_str);
+    let host = host.unwrap_or("the server");
+    if no_way_out(error) {
+        let what = format!("no connection to {host}");
+        return Some((BackendErrorKind::Offline, what));
+    }
+    // Trying again gives the same certificate.
+    bad_certificate(error).then(|| {
+        let what = format!("{CERTIFICATE} {host} was not accepted");
+        (BackendErrorKind::Unavailable, what)
+    })
+}
+
+/// The name is not found, or no route leads there. As opencode has it in
+/// `packages/core/src/model-retry.ts`, a refused connection is not one of these: something answered.
+fn no_way_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{HostUnreachable, NetworkDown, NetworkUnreachable};
+    causes(error).any(|cause| {
+        let io = cause.downcast_ref::<std::io::Error>();
+        io.is_some_and(|io| [HostUnreachable, NetworkDown, NetworkUnreachable].contains(&io.kind()))
+            || cause.to_string().starts_with("dns error")
+    })
+}
+
+fn bad_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    causes(error).any(|cause| cause.to_string().starts_with("invalid peer certificate"))
+}
+
+/// The error and everything that caused it, the first cause last.
+fn causes<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(error), |error| error.source())
+}
+
+fn opens_again(wait: Duration, now: DateTime<Local>) -> String {
+    let at = chrono::Duration::from_std(wait).ok();
+    let at = at.and_then(|wait| now.checked_add_signed(wait));
+    let at = at.map(|at| match at.date_naive() == now.date_naive() {
+        true => at.format(", at %H:%M").to_string(),
+        false => at.format(", on %-d %b at %H:%M").to_string(),
+    });
+    let at = at.unwrap_or_default();
+    format!("It opens again in {}{at}.", spell(wait))
 }
 
 pub(super) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -584,6 +645,90 @@ mod tests {
             Detail::parse(&gemini).unwrap().retry_after,
             Some(Duration::from_secs(34))
         );
+    }
+
+    /// Asks under a name that is not found, without asking the network for it.
+    async fn nameless(provider: &str) -> Error {
+        struct NoNames;
+        impl reqwest::dns::Resolve for NoNames {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let error = std::io::Error::other("Temporary failure in name resolution");
+                Box::pin(async { Err(error.into()) })
+            }
+        }
+        let client = reqwest::Client::builder()
+            .dns_resolver(std::sync::Arc::new(NoNames))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let sent = client.get("http://api.example.com/v1/x?key=k").send().await;
+        Failures::new(provider, false).transport(sent.unwrap_err())
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_not_found_means_no_network() {
+        let error = nameless("groq").await;
+        assert!(
+            matches!(
+                &error,
+                Error::Backend {
+                    kind: BackendErrorKind::Offline,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "groq: no connection to api.example.com: Temporary failure in name resolution. \
+             Check your network, and the address if you set one."
+        );
+    }
+
+    #[test]
+    fn no_way_out_of_this_computer_is_told_from_a_server_that_is_down() {
+        use std::io::{Error as Io, ErrorKind};
+        #[derive(Debug, thiserror::Error)]
+        #[error("tcp connect error")]
+        struct Outer(#[source] Io);
+        for (kind, offline) in [
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::HostUnreachable, true),
+            (ErrorKind::NetworkDown, true),
+            (ErrorKind::ConnectionRefused, false),
+            (ErrorKind::ConnectionReset, false),
+            (ErrorKind::TimedOut, false),
+        ] {
+            assert_eq!(no_way_out(&Outer(kind.into())), offline, "{kind:?}");
+        }
+        let tls = Outer(Io::other("invalid peer certificate: UnknownIssuer"));
+        assert!(bad_certificate(&tls) && !no_way_out(&tls));
+        assert!(!bad_certificate(&Outer(ErrorKind::ConnectionReset.into())));
+    }
+
+    #[test]
+    fn a_limit_says_when_it_opens_again() {
+        use chrono::TimeZone;
+        let now = Local.with_ymd_and_hms(2026, 12, 29, 11, 10, 0).unwrap();
+        let opens = |secs| opens_again(Duration::from_secs(secs), now);
+        assert_eq!(opens(12_000), "It opens again in 3 h 20 min, at 14:30.");
+        assert_eq!(
+            opens(86_400),
+            "It opens again in 1 day, on 30 Dec at 11:10."
+        );
+        assert_eq!(
+            opens(600_000),
+            "It opens again in 6 days 22 h, on 5 Jan at 09:50."
+        );
+        assert!(opens(u64::MAX).starts_with("It opens again in "));
+
+        let limit = |secs| {
+            let after = Some(Duration::from_secs(secs));
+            let error = Failures::new("x", false).error(BackendErrorKind::RateLimit, "Full", after);
+            error.to_string()
+        };
+        assert_eq!(limit(20), "x: Full", "the countdown says the rest");
+        assert!(limit(12_000).starts_with("x: Full. It opens again in 3 h 20 min, "));
     }
 
     #[test]
