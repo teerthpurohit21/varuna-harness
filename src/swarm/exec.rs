@@ -21,7 +21,7 @@ use crate::protocol::{
 };
 use crate::redaction::redact_text;
 use crate::vcs::forge::untrusted;
-use crate::vcs::git::{self, MergeOutcome};
+use crate::vcs::git;
 use crate::verify::{self, Evidence, Ladder, Rung, Status};
 use crate::workspace::{STATE_DIR, Workspace, slashed};
 use crate::{Error, Result};
@@ -665,9 +665,8 @@ impl Swarm {
 
     async fn try_merge(&self, work: &mut Work) -> Result<Attempt> {
         let message = format!("merge swarm task {}", work.record.task.id);
-        if let MergeOutcome::Conflict(files) =
-            git::merge(&self.integration, &work.branch, &message).await?
-        {
+        let files = git::merge(&self.integration, &work.branch, &message).await?;
+        if !files.is_empty() {
             let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
             let why = format!(
                 "merge conflict in {}; merge {} by hand",
@@ -724,7 +723,7 @@ impl Swarm {
             commit_all(work).await?;
             // Give a retry the code it has to fit with.
             let message = "merge the integration branch before retrying";
-            if let MergeOutcome::Conflict(_) = git::merge(&work.worktree, &head, message).await? {
+            if !git::merge(&work.worktree, &head, message).await?.is_empty() {
                 return Ok(None);
             }
         }

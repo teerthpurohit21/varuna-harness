@@ -68,15 +68,6 @@ fn hardened<'a>(args: &[&'a str]) -> Vec<&'a str> {
     all
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub enum MergeOutcome {
-    /// New commit id.
-    Merged(String),
-    AlreadyUpToDate,
-    /// The merge was aborted and the tree is as it was; the branch is kept.
-    Conflict(Vec<PathBuf>),
-}
-
 /// Where a swarm keeps the copies its agents work in: `<workspace>/.varuna/worktrees/<swarm>/<task>`.
 pub(crate) const COPIES: &str = "worktrees";
 
@@ -527,72 +518,6 @@ pub async fn commit_paths(dir: &Path, paths: &[PathBuf], message: &str) -> Resul
     run(dir, &["rev-parse", "HEAD"]).await
 }
 
-/// Commit only the given `(old, new)` text replacements to one file, anchored on content.
-/// Other edits, in that file or elsewhere, stay uncommitted. `path` is relative to the repo root.
-pub async fn commit_hunks(
-    dir: &Path,
-    path: &Path,
-    hunks: &[(&str, &str)],
-    message: &str,
-) -> Result<String> {
-    let name = path_operand(path)?;
-    let root = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
-    let entry = run(&root, &["ls-tree", "HEAD", "--", name]).await?;
-    let mut fields = entry.split_whitespace();
-    let (Some(mode), Some(_), Some(old_blob)) = (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(Error::Other(format!(
-            "{name} is not committed yet; use commit_paths"
-        )));
-    };
-    let staged = run(&root, &["ls-files", "-s", "--", name]).await?;
-    if staged.split_whitespace().nth(1) != Some(old_blob) {
-        return Err(Error::Other(format!(
-            "{name} already has staged changes; commit or unstage them first"
-        )));
-    }
-    let mut content = checked(&root, &["cat-file", "blob", old_blob], &[], None).await?;
-    // Output is read by lines, which adds one newline.
-    content.pop();
-    for (old, new) in hunks {
-        if old.is_empty() || content.matches(old).count() != 1 {
-            return Err(Error::Other(format!(
-                "each hunk's old text must occur exactly once in {name}: {old:?}"
-            )));
-        }
-        content = content.replacen(old, new, 1);
-    }
-    let blob = checked(
-        &root,
-        &["hash-object", "-w", "--stdin"],
-        &[],
-        Some(content.into_bytes()),
-    )
-    .await?;
-    let info = format!("{mode},{},{name}", blob.trim());
-    let temp = tempfile::tempdir()?;
-    let index = temp.path().join("index");
-    let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    checked(&root, &["read-tree", "HEAD"], &env, None).await?;
-    checked(&root, &["update-index", "--cacheinfo", &info], &env, None).await?;
-    checked(
-        &root,
-        &["commit", &format!("--message={message}")],
-        &env,
-        None,
-    )
-    .await?;
-    run(&root, &["update-index", "--cacheinfo", &info]).await?;
-    run(&root, &["rev-parse", "HEAD"]).await
-}
-
-/// Create `branch` at HEAD and switch to it.
-pub async fn create_branch(dir: &Path, branch: &str) -> Result<()> {
-    run(dir, &["switch", "-c", operand(branch)?])
-        .await
-        .map(drop)
-}
-
 pub async fn worktree_add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
     let args = [
         "worktree",
@@ -618,45 +543,22 @@ pub async fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<()
     run(repo, &args).await.map(drop)
 }
 
-/// Run a merge or rebase; on failure report the conflicted files and abort.
-async fn combine(dir: &Path, args: &[&str], abort: &str) -> Result<MergeOutcome> {
-    let before = run(dir, &["rev-parse", "HEAD"]).await?;
-    match run(dir, &unattended(dir, args).await).await {
-        Ok(_) => {
-            let after = run(dir, &["rev-parse", "HEAD"]).await?;
-            Ok(if after == before {
-                MergeOutcome::AlreadyUpToDate
-            } else {
-                MergeOutcome::Merged(after)
-            })
-        }
-        Err(error) => {
-            let files = differing(dir, &["--diff-filter=U"]).await?;
-            // Fails harmlessly when the operation never started.
-            let _ = run(dir, &[abort, "--abort"]).await;
-            if files.is_empty() {
-                Err(error)
-            } else {
-                Ok(MergeOutcome::Conflict(files))
-            }
-        }
-    }
-}
-
-/// Merge `branch` into the branch checked out at `dir`.
-pub async fn merge(dir: &Path, branch: &str, message: &str) -> Result<MergeOutcome> {
+/// Merge `branch` into the branch checked out at `dir`. Returns the files in conflict; when there are any,
+/// or on an error, the merge was undone and the tree is as it was.
+pub async fn merge(dir: &Path, branch: &str, message: &str) -> Result<Vec<PathBuf>> {
     let message = format!("--message={message}");
-    combine(
-        dir,
-        &["merge", "--no-ff", &message, operand(branch)?],
-        "merge",
-    )
-    .await
-}
-
-/// Replay the current branch onto `onto`. A conflict leaves the branch exactly as it was.
-pub async fn rebase(dir: &Path, onto: &str) -> Result<MergeOutcome> {
-    combine(dir, &["rebase", operand(onto)?], "rebase").await
+    let args = ["merge", "--no-ff", &message, operand(branch)?];
+    let Err(error) = run(dir, &unattended(dir, &args).await).await else {
+        return Ok(Vec::new());
+    };
+    let files = differing(dir, &["--diff-filter=U"]).await?;
+    // Fails harmlessly when the merge never started.
+    let _ = run(dir, &["merge", "--abort"]).await;
+    if files.is_empty() {
+        Err(error)
+    } else {
+        Ok(files)
+    }
 }
 
 #[cfg(test)]
@@ -741,47 +643,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn commits_one_hunk_and_leaves_the_rest() {
-        let dir = repo().await;
-        let dir = dir.path();
-        create_branch(dir, "feature/x").await.unwrap();
-        write(
-            dir,
-            "base.txt",
-            "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\nEIGHT\n",
-        );
-        commit_hunks(dir, Path::new("base.txt"), &[("one\n", "ONE\n")], "hunk")
-            .await
-            .unwrap();
-        let committed = run(dir, &["show", "HEAD:base.txt"]).await.unwrap();
-        assert_eq!(committed, "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
-        assert!(diff(dir).await.unwrap().contains("+EIGHT"));
-        assert_eq!(run(dir, &["diff", "--cached"]).await.unwrap(), "");
-        assert!(
-            commit_hunks(dir, Path::new("base.txt"), &[("nope", "x")], "m")
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn conflicts_abort_and_list_the_files() {
         let dir = repo().await;
         let dir = dir.path();
-        create_branch(dir, "side").await.unwrap();
+        run(dir, &["switch", "-q", "-c", "side"]).await.unwrap();
         commit(dir, "base.txt", "side\n").await;
         run(dir, &["switch", "-q", "main"]).await.unwrap();
         let main = commit(dir, "base.txt", "main\n").await;
-        let expected = MergeOutcome::Conflict(vec!["base.txt".into()]);
-        assert_eq!(merge(dir, "side", "m").await.unwrap(), expected);
-        assert_eq!(rebase(dir, "side").await.unwrap(), expected);
+        let conflict = merge(dir, "side", "m").await.unwrap();
+        assert_eq!(conflict, [PathBuf::from("base.txt")]);
         assert_eq!(run(dir, &["rev-parse", "HEAD"]).await.unwrap(), main);
         assert_eq!(current_branch(dir).await.unwrap(), "main");
         assert!(changed_files(dir).await.unwrap().is_empty());
-        assert_eq!(
-            merge(dir, "main", "m").await.unwrap(),
-            MergeOutcome::AlreadyUpToDate
-        );
+        assert!(merge(dir, "main", "m").await.unwrap().is_empty());
         assert!(merge(dir, "missing", "m").await.is_err());
     }
 
@@ -791,7 +665,6 @@ pub(crate) mod tests {
         let dir = dir.path();
         assert!(merge(dir, "--strategy=ours", "m").await.is_err());
         assert!(commit_paths(dir, &["-a".into()], "m").await.is_err());
-        assert!(create_branch(dir, "-f").await.is_err());
         let tree = dir.join("wt");
         assert!(worktree_add(dir, &tree, "b", "--detach").await.is_err());
         worktree_add(dir, &tree, "b", "HEAD").await.unwrap();
@@ -863,7 +736,7 @@ pub(crate) mod tests {
         ] {
             run(dir, args).await.unwrap();
         }
-        create_branch(dir, "other").await.unwrap();
+        run(dir, &["switch", "-c", "other"]).await.unwrap();
         let log = std::fs::read_to_string(&ran).unwrap_or_default();
         assert_eq!(log, "", "these ran");
 
