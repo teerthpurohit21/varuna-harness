@@ -3,7 +3,14 @@ use crossterm::event::KeyCode::{BackTab, Char, Down, Enter, Esc, Left, Right, Ta
 use super::*;
 use crate::cli::line::Line;
 
+/// As it is once it was on screen, in a window with room for all of it.
 fn permission() -> Panel {
+    let mut panel = unread();
+    show(&mut panel, 60, 20);
+    panel
+}
+
+fn unread() -> Panel {
     let choices = vec![
         Choice::new("Allow once", "y yes"),
         Choice::new("Always allow", "a always"),
@@ -104,7 +111,10 @@ fn escape_leaves_the_line_and_the_question_stays() {
 
 #[test]
 fn nothing_is_picked_when_nothing_is_selected() {
-    let mut panel = permission().at(None);
+    let mut panel = unread();
+    assert_eq!(press(&mut panel, Enter), None, "it was never on screen");
+    let mut panel = unread().at(None);
+    show(&mut panel, 60, 20);
     assert_eq!(press(&mut panel, Enter), None);
     press(&mut panel, Right);
     assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(0)));
@@ -147,23 +157,190 @@ fn a_number_with_two_digits_can_be_typed() {
     assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(11)));
 }
 
+/// Yes and no, and no words of the user's own.
+fn yes_or_no() -> Panel {
+    let choices = vec![
+        Choice::new("Confirm", "y yes"),
+        Choice::new("Cancel", "n no"),
+    ];
+    let mut panel = Panel::new("△ Always allow?", choices).about(vec![Line::code("cargo *")]);
+    show(&mut panel, 60, 20);
+    panel
+}
+
+const SENTENCES: [&str; 6] = [
+    "no, not today",
+    "please look at the currency",
+    "yes but not now",
+    "wait, why?",
+    "ny",
+    "нет, any",
+];
+
+#[test]
+fn a_sentence_is_never_a_yes() {
+    for sentence in SENTENCES {
+        for pasted in [false, true] {
+            let mut panel = yes_or_no();
+            match pasted {
+                true => panel.paste(sentence),
+                false => write(&mut panel, sentence),
+            }
+            assert_eq!(
+                press(&mut panel, Enter),
+                Some(Reply::Picked(1)),
+                "{sentence}"
+            );
+            let mut panel = permission();
+            match pasted {
+                true => panel.paste(sentence),
+                false => write(&mut panel, sentence),
+            }
+            let said = Some(Reply::Said(sentence.into()));
+            assert_eq!(press(&mut panel, Enter), said, "{sentence}");
+        }
+    }
+}
+
+/// Where the line is for wishes, a refusal in words would start work.
+#[test]
+fn a_sentence_goes_into_a_line_only_where_that_says_no() {
+    for sentence in SENTENCES {
+        let choices = vec![
+            Choice::new("Send it", "y yes"),
+            Choice::new("No", "n no"),
+            Choice::new("Say what to fix", "s say").say("what should be fixed?"),
+        ];
+        let mut panel = Panel::new("Send this to claude to fix?", choices);
+        show(&mut panel, 60, 20);
+        write(&mut panel, sentence);
+        assert_eq!(
+            press(&mut panel, Enter),
+            Some(Reply::Picked(1)),
+            "{sentence}"
+        );
+    }
+    let mut panel = Panel::list("Which?", &["red".into(), "blue".into()]);
+    show(&mut panel, 60, 20);
+    write(&mut panel, "no, not these");
+    let said = Some(Reply::Said("no, not these".into()));
+    assert_eq!(press(&mut panel, Enter), said);
+}
+
+#[test]
+fn after_a_sentence_only_an_arrow_selects_something_else() {
+    let mut panel = yes_or_no();
+    write(&mut panel, "say yes");
+    assert_eq!(panel.at, Some(1));
+    for _ in 0..9 {
+        press(&mut panel, KeyCode::Backspace);
+    }
+    write(&mut panel, "y");
+    assert_eq!(panel.at, Some(1));
+    assert!(show(&mut panel, 60, 20)[4].contains("not an answer"));
+    press(&mut panel, Left);
+    assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(0)));
+    write(&mut panel, "no");
+    assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(1)));
+}
+
+#[test]
+fn a_sentence_selects_nothing_where_nothing_says_no() {
+    let mut panel = Panel::new(
+        "Which?",
+        vec![Choice::new("Red", "r"), Choice::new("Blue", "b")],
+    );
+    show(&mut panel, 60, 20);
+    write(&mut panel, "green or red");
+    assert_eq!(press(&mut panel, Enter), None);
+}
+
+fn script(steps: usize) -> Panel {
+    let mut panel = unread();
+    panel.body = Page::default();
+    panel.about(
+        (1..=steps)
+            .map(|n| Line::code(format!("$ step {n}")))
+            .collect(),
+    )
+}
+
 #[test]
 fn a_long_command_can_be_read_to_its_end() {
-    let script = (1..=40).map(|n| Line::code(format!("$ step {n}")));
-    let mut panel = permission().about(Vec::new());
-    panel.body = Page::default();
-    let mut panel = panel.about(script.collect());
+    let mut panel = script(40);
     let first = show(&mut panel, 60, 12);
     assert_eq!(first.len(), 12);
     assert!(first[1].contains("$ step 1 "), "{first:#?}");
-    assert!(first[8].contains("lines 1 to 7 of 40"), "{first:#?}");
+    assert!(first[8].contains("rows 1 to 7 of 40"), "{first:#?}");
     let drawn = panel.draw(Paint::none(), 60, 12);
     for _ in 0..40 {
         panel.scroll(1, Paint::none(), 60, drawn.body.len());
     }
     let last = show(&mut panel, 60, 12);
     assert!(last[7].contains("$ step 40 "), "{last:#?}");
-    assert!(last[8].contains("lines 34 to 40 of 40"), "{last:#?}");
+    assert!(last[8].contains("rows 34 to 40 of 40"), "{last:#?}");
+}
+
+#[test]
+fn one_long_line_counts_as_the_rows_it_takes() {
+    let mut panel = unread();
+    panel.body = Page::default();
+    let mut panel = panel.about(vec![Line::code("x".repeat(560))]);
+    let shown = show(&mut panel, 60, 8);
+    assert!(shown[4].contains("rows 1 to 3 of 10"), "{shown:#?}");
+}
+
+#[test]
+fn a_yes_is_selected_only_when_the_end_was_in_view() {
+    for (wide, most) in [(60, 12), (30, 4)] {
+        let mut panel = script(40);
+        let shown = show(&mut panel, wide, most).join("\n");
+        assert!(shown.contains("[Reject]"), "{shown}");
+        assert!(shown.contains(" of 40"), "{shown}");
+        let height = panel.draw(Paint::none(), wide, most).body.len();
+        panel.scroll(3, Paint::none(), wide, height);
+        assert!(show(&mut panel, wide, most).join("\n").contains("[Reject]"));
+        panel.scroll(isize::MAX, Paint::none(), wide, height);
+        let shown = show(&mut panel, wide, most).join("\n");
+        assert!(
+            shown.contains("$ step 40") && shown.contains("[Allow once]"),
+            "{shown}"
+        );
+        // It was read, and stays so.
+        panel.scroll(isize::MIN, Paint::none(), wide, height);
+        assert!(
+            show(&mut panel, wide, most)
+                .join("\n")
+                .contains("[Allow once]")
+        );
+    }
+}
+
+#[test]
+fn reading_to_the_end_does_not_undo_what_the_user_selected() {
+    for key in [Char('n'), Left, Right] {
+        let mut panel = script(40);
+        show(&mut panel, 60, 12);
+        press(&mut panel, key);
+        let at = panel.at;
+        panel.scroll(isize::MAX, Paint::none(), 60, 7);
+        show(&mut panel, 60, 12);
+        assert_eq!(panel.at, at);
+    }
+}
+
+#[test]
+fn a_window_too_narrow_for_a_character_shows_nothing_to_agree_to() {
+    let drawn = script(2).draw(Paint::none(), 7, 20);
+    assert!(drawn.unseen && drawn.buttons.is_empty());
+}
+
+#[test]
+fn nothing_of_a_very_long_file_is_left_out() {
+    let mut panel = script(60_000);
+    let shown = show(&mut panel, 60, 12);
+    assert!(shown[1].contains("$ step 1 "), "{shown:#?}");
+    assert!(shown[8].contains(" of 60000"), "{shown:#?}");
 }
 
 #[test]

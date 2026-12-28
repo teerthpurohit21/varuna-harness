@@ -1,9 +1,12 @@
 //! Widths and line breaks for text that may carry our own colour codes.
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const RESET: &str = "\x1b[0m";
+/// The widest that one character of any script is. Text can chain letters without end into what counts
+/// as one character, and that is broken like a word that is too long.
+pub const WIDEST: usize = 4;
 
 enum Piece<'a> {
     Code(&'a str),
@@ -30,15 +33,78 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
             rest = &rest[end..];
         } else {
             let end = rest.find('\x1b').unwrap_or(rest.len());
-            let glyphs = rest[..end].graphemes(true);
-            found.extend(glyphs.map(|g| Piece::Glyph(g, g.width())));
+            for glyph in rest[..end].graphemes(true) {
+                let wide = widest(glyph);
+                if wide <= WIDEST {
+                    found.push(Piece::Glyph(glyph, wide));
+                } else {
+                    let letters = glyph.char_indices();
+                    found.extend(letters.map(|(at, c)| {
+                        let letter = &glyph[at..at + c.len_utf8()];
+                        Piece::Glyph(letter, letter.width())
+                    }));
+                }
+            }
             rest = &rest[end..];
         }
     }
     found
 }
 
-/// Columns the text takes on screen.
+/// Terminals do not agree on letters that join into one: some draw them next to each other. Whoever
+/// counts too little loses the end of a row, so the widest way counts. Signs such as a thumb with the
+/// colour of a hand are the exception: what does not fit is only drawn over, see `anchored`.
+fn widest(glyph: &str) -> usize {
+    let joins = |c| matches!(c, '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}');
+    let sign = !glyph.starts_with(char::is_alphabetic) && glyph.contains(joins);
+    let together = glyph.width();
+    if sign {
+        return together;
+    }
+    let apart: usize = glyph.chars().filter_map(UnicodeWidthChar::width).sum();
+    together.max(apart)
+}
+
+/// The text for this row of the window, counted from 0. After each character that a terminal may draw
+/// wider or narrower than we count it, the cursor goes to where we count it to be. So nothing after it
+/// is moved, or pushed over the edge and lost.
+pub fn anchored(text: &str, row: usize) -> String {
+    const RULE: &str = "─";
+    let mut out = String::new();
+    let mut at = 0;
+    // The last character, if it was such a one.
+    let mut unsure = "";
+    for piece in pieces(text) {
+        match piece {
+            Piece::Code(code) => out += code,
+            Piece::Glyph(glyph, wide) => {
+                if !(unsure.is_empty() || unsure == RULE && glyph == RULE) {
+                    out += &format!("\x1b[{};{}H", row + 1, at + 1);
+                }
+                unsure = if glyph.is_ascii() { "" } else { glyph };
+                if !unsure.is_empty() && wide > 1 {
+                    // Of whatever stood here before, nothing may show beside it.
+                    out += &format!("\x1b[{wide}X");
+                }
+                out += glyph;
+                at += wide;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the text fills a row of this width, and every terminal agrees on where its end is.
+pub fn fills(text: &str, columns: usize) -> bool {
+    let pieces = pieces(text);
+    let last = pieces.iter().rev().find_map(|piece| match piece {
+        Piece::Glyph(glyph, _) => Some(glyph.is_ascii()),
+        Piece::Code(_) => None,
+    });
+    last == Some(true) && pieces.iter().map(Piece::width).sum::<usize>() == columns
+}
+
+/// Columns the text takes on screen, at the most.
 pub fn width(text: &str) -> usize {
     pieces(text).iter().map(Piece::width).sum()
 }
@@ -337,6 +403,40 @@ mod tests {
         assert_eq!(widths[..3], [3, 3, 4]);
         assert_eq!(widths[4], 2);
         assert!(widths[3] < "नमस्ते".chars().count());
+    }
+
+    #[test]
+    fn a_character_counts_as_wide_as_any_terminal_draws_it() {
+        // Two letters below each other, which many terminals put next to each other.
+        assert_eq!(width("ក្ក"), 2);
+        assert_eq!(width("👍 🏽"), 5);
+        // One sign in some terminals, two in others, and never more than its room.
+        assert_eq!(width("👍🏽"), 2);
+        assert_eq!(width("❤\u{fe0f}"), 2);
+    }
+
+    #[test]
+    fn one_endless_character_is_broken_like_other_text() {
+        let fit = Fit {
+            room: 10,
+            edge: None,
+        };
+        for one in ["ក្", "क्", "\u{1100}"] {
+            let text = one.repeat(50);
+            let rows = chop("", "", &text, fit);
+            assert!(rows.iter().all(|row| width(&row.text) <= 10), "{rows:?}");
+            let whole: String = rows.iter().map(|row| row.text.as_str()).collect();
+            assert_eq!(whole, text);
+        }
+    }
+
+    #[test]
+    fn after_an_unsure_character_the_cursor_goes_to_where_we_count() {
+        assert_eq!(anchored("plain", 0), "plain");
+        assert_eq!(anchored("é|", 0), "é\u{1b}[1;2H|");
+        assert_eq!(anchored("日|", 2), "\u{1b}[2X日\u{1b}[3;3H|");
+        // One jump is enough for a whole line of a frame.
+        assert_eq!(anchored("╭───╮", 0), "╭\u{1b}[1;2H───\u{1b}[1;5H╮");
     }
 
     #[test]

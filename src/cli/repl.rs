@@ -643,7 +643,7 @@ impl Session {
             let choices = vec![
                 Choice::new("Carry it out", "y yes"),
                 Choice::new("Not now", "n no"),
-                Choice::new("Change it", "").say("what should be different?"),
+                Choice::new("Change it", "c change").say("what should be different?"),
             ];
             match chat.ask(Panel::new("Carry out this plan?", choices)).await {
                 Some(Reply::Said(wish)) => {
@@ -763,7 +763,7 @@ impl Session {
         let choices = vec![
             Choice::new("Send it", "y yes"),
             Choice::new("No", "n no"),
-            Choice::new("Say what to fix", "").say("what should be fixed?"),
+            Choice::new("Say what to fix", "s say").say("what should be fixed?"),
         ];
         let title = format!("Send this to {} to fix?", plain(&author));
         let wish = match chat.ask(Panel::new(&title, choices)).await {

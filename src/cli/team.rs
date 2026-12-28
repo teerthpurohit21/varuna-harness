@@ -117,11 +117,11 @@ impl Team {
         })
     }
 
-    /// Whose tool call this is.
-    pub fn asks(&self, call_id: &str) -> Option<&str> {
+    /// Whose tool call this is. Agents number their calls themselves, so it can be of more than one.
+    pub fn asks(&self, call_id: &str) -> Vec<&str> {
         let now = self.members[self.first..].iter();
-        let mut asking = now.filter(|member| member.view.runs(call_id));
-        asking.next().map(|member| member.name.as_str())
+        let asking = now.filter(|member| member.view.runs(call_id));
+        asking.map(|member| member.name.as_str()).collect()
     }
 
     /// The turn is over, and nobody works any more.
