@@ -14,8 +14,14 @@ mod before;
 mod copy;
 mod detect;
 mod findings;
+mod guard;
+mod leads;
 mod old;
+mod reason;
 mod run;
+mod shelf;
+mod trial;
+mod untracked;
 
 pub use before::Before;
 pub use old::question;
@@ -346,5 +352,7 @@ fn parse(workspace: &Workspace, changed: &[PathBuf]) -> Ran {
 
 #[cfg(test)]
 mod before_tests;
+#[cfg(test)]
+mod fair_tests;
 #[cfg(test)]
 mod tests;

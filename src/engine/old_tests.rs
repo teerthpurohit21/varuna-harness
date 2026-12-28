@@ -32,6 +32,9 @@ fn told(b: &Bench, request: usize) -> String {
     }
 }
 
+/// It says what is wrong. A check that fails without a word is unclear, and nobody is asked about it.
+const OLD: &str = "echo old trouble; exit 1";
+
 fn requests(b: &Bench) -> usize {
     b.seen.lock().unwrap().len()
 }
@@ -47,7 +50,7 @@ async fn an_old_failure_goes_back_once_and_is_blamed_on_nobody_when_nothing_foll
         say("I made b."),
         say("The tests are not part of it."),
     ];
-    let mut config = tested("echo old trouble; exit 1");
+    let mut config = tested(OLD);
     config.roles.insert(Role::Escalate, "fake/strong".into());
     let mut b = bench(config, script, vec![]).await;
     let outcome = turn(&mut b, "make b").await;
@@ -108,7 +111,7 @@ async fn a_repair_with_a_command_counts_as_going_on() {
 async fn a_command_that_changes_nothing_is_no_repair() {
     let look = call("bash", json!({"command": "ls"}));
     let script = vec![write("b.txt", "fine"), say("done"), look, say("Not mine.")];
-    let mut b = bench(tested("exit 1"), script, vec![]).await;
+    let mut b = bench(tested(OLD), script, vec![]).await;
     let outcome = turn(&mut b, "make b").await;
     assert_eq!(
         (outcome.stop, outcome.checks),
@@ -119,7 +122,7 @@ async fn a_command_that_changes_nothing_is_no_repair() {
 #[tokio::test]
 async fn a_failure_that_nobody_can_place_goes_back_with_the_reason() {
     let script = vec![write("b.txt", "fine"), say("done"), say("Not mine.")];
-    let mut b = bench(tested("exit 1"), script, vec![]).await;
+    let mut b = bench(tested(OLD), script, vec![]).await;
     // A file where the snapshot folder belongs makes every snapshot fail.
     put(&b, ".varuna/checkpoints", "in the way");
     let outcome = turn(&mut b, "make b").await;
@@ -138,7 +141,7 @@ async fn a_turn_without_a_change_is_not_asked_about_old_failures() {
     let look = call("bash", json!({"command": "ls"}));
     for script in [vec![say("It is a list.")], vec![look, say("It is a list.")]] {
         let steps = script.len();
-        let mut b = bench(tested("exit 1"), script, vec![]).await;
+        let mut b = bench(tested(OLD), script, vec![]).await;
         let outcome = turn(&mut b, "what is a.txt?").await;
         assert_eq!(outcome.checks, Status::Skipped);
         assert_eq!(requests(&b), steps);
@@ -229,7 +232,7 @@ async fn work_that_was_done_stays_done_when_the_question_fails() {
         ],
     ] {
         let script = vec![write("b.txt", "fine"), say("I made b."), broken];
-        let mut b = bench(tested("exit 1"), script, vec![]).await;
+        let mut b = bench(tested(OLD), script, vec![]).await;
         let outcome = turn(&mut b, "make b").await;
         assert_eq!(
             (outcome.stop, outcome.checks),
@@ -245,7 +248,7 @@ async fn no_step_is_left_for_the_question_at_the_step_limit() {
     let script = vec![write("b.txt", "fine"), say("I made b.")];
     let config = Config {
         max_steps: 2,
-        ..tested("exit 1")
+        ..tested(OLD)
     };
     let mut b = bench(config, script, vec![]).await;
     let outcome = turn(&mut b, "make b").await;
@@ -292,7 +295,7 @@ impl ModelBackend for Meanwhile {
 
 #[tokio::test]
 async fn what_the_user_saves_meanwhile_is_not_taken_for_the_models_repair() {
-    let mut b = bench(tested("exit 1"), vec![], vec![]).await;
+    let mut b = bench(tested(OLD), vec![], vec![]).await;
     let script = vec![write("b.txt", "fine"), say("done"), say("Not mine.")];
     let users = b.dir.path().join("notes.txt");
     let model = Meanwhile(users, script.into());
@@ -372,11 +375,7 @@ fn writes(dir: &Path, text: &str) -> DelegateStatus {
 #[tokio::test]
 async fn an_agent_alone_is_asked_about_old_failures_in_the_same_way() {
     let nothing: fn(&Path) -> DelegateStatus = |_| DelegateStatus::Completed;
-    let (_, outcome, asked) = alone(
-        "echo old trouble; exit 1",
-        vec![|d| writes(d, "1"), nothing],
-    )
-    .await;
+    let (_, outcome, asked) = alone(OLD, vec![|d| writes(d, "1"), nothing]).await;
     assert_eq!(
         (outcome.stop, outcome.checks),
         (Stop::Done, Status::FailedBefore)
@@ -400,11 +399,7 @@ async fn an_agent_alone_is_asked_about_old_failures_in_the_same_way() {
     assert_eq!(asked.len(), 2, "as many tries as for a new failure");
 
     // It breaks off after the question, when its work was done already.
-    let (_, outcome, _) = alone(
-        "exit 1",
-        vec![|d| writes(d, "1"), |_| DelegateStatus::Failed],
-    )
-    .await;
+    let (_, outcome, _) = alone(OLD, vec![|d| writes(d, "1"), |_| DelegateStatus::Failed]).await;
     assert_eq!(
         (outcome.stop, outcome.checks),
         (Stop::Done, Status::FailedBefore)
