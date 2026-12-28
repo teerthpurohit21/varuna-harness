@@ -14,6 +14,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::back::Undos;
 use super::input::{Input, Typed};
 use super::keys::{Keys, keys};
 use super::line::{Line, Lines};
@@ -39,6 +40,7 @@ const PICTURE: Duration = Duration::from_millis(20);
 const LEAVE_LIMIT: Duration = Duration::from_secs(12);
 /// What another program gets to end by itself after the terminal closed.
 const GUEST_LIMIT: Duration = Duration::from_secs(2);
+const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
 const STOP_ALL: &str = "esc again stops all the agents";
@@ -57,6 +59,9 @@ pub struct Chat {
     pub view: View,
     /// The conversation.
     pub(super) page: Page,
+    /// So many lines at its end are the last message as it was typed, with nothing after them yet.
+    pub(super) echoed: usize,
+    pub(super) undone: Undos,
     /// So many agents have their section in it.
     seated: usize,
     /// The agent whose own page is in its place.
@@ -81,6 +86,10 @@ pub struct Chat {
     pub(super) queue: VecDeque<String>,
     /// The turn before them was stopped or failed, so they wait for the user as well.
     pub(super) held: bool,
+    /// So many events the session had before the turn that runs, or that `/undo` has stopped.
+    pub(super) turn: Option<u64>,
+    /// The user wants that turn undone, and that comes before anything that waits.
+    undo_next: bool,
     /// What agents may do now.
     pub mode: Mode,
     /// Who works, and where: in the top edge of the box, the most important first.
@@ -154,6 +163,8 @@ impl Chat {
             keys: Some(keys),
             paint,
             page: Page::default(),
+            echoed: 0,
+            undone: Undos::new(),
             seated: 0,
             opened: None,
             pointed: None,
@@ -168,6 +179,8 @@ impl Chat {
             names: Vec::new(),
             queue: VecDeque::new(),
             held: false,
+            turn: None,
+            undo_next: false,
             mode: Mode::Ask,
             status: Vec::new(),
             cost: String::new(),
@@ -197,6 +210,9 @@ impl Chat {
 
     /// Put lines at the end of the conversation.
     pub fn show(&mut self, lines: Lines) {
+        if !lines.is_empty() {
+            self.echoed = 0;
+        }
         self.page.add(lines);
     }
 
@@ -223,6 +239,7 @@ impl Chat {
         self.view.shown(&message);
         self.view.next_reply();
         self.show(gap.then(Line::blank).into_iter().chain([message]).collect());
+        self.echoed = 1 + usize::from(gap);
         self.go_to_end();
     }
 
@@ -235,6 +252,8 @@ impl Chat {
     /// Begin again with an empty window.
     pub fn clear(&mut self) {
         self.page = Page::default();
+        self.echoed = 0;
+        self.undone.clear();
         self.seated = 0;
         self.view.clear();
         self.opened = None;
@@ -274,6 +293,9 @@ impl Chat {
 
     /// The next message: one that was waiting, or what the user sends now. `None` means leave.
     pub fn waiting(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.undo_next) {
+            return Some(UNDO.into());
+        }
         if self.held {
             return None;
         }
@@ -323,6 +345,11 @@ impl Chat {
                         self.leaving = true;
                         cancel.cancel();
                     }
+                    Did::Sent(message) if message == UNDO && self.turn.is_some() => {
+                        self.undo_next = true;
+                        cancel.cancel();
+                        self.hint("stopping, and then this goes back");
+                    }
                     Did::Sent(message) => {
                         self.go_to_end();
                         self.queue.push_back(message);
@@ -354,6 +381,7 @@ impl Chat {
         self.ended = (!cancel.is_cancelled()).then_some("It is done.");
         self.clear_seat();
         self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
+        self.turn = self.turn.filter(|_| self.undo_next);
         result
     }
 
@@ -564,6 +592,7 @@ impl Chat {
             let before = self.view.pause();
             self.show(before);
             self.page.add_agent(self.seated);
+            self.echoed = 0;
             self.view.team_shown();
             self.seated += 1;
         }

@@ -31,6 +31,7 @@ mod graph_tool;
 mod mention;
 mod model;
 mod old;
+mod past;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -123,6 +124,10 @@ pub struct Engine {
     agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
+    /// The last of it that a message was given.
+    given_context: Option<String>,
+    /// What the user typed to get the next turn, when that is not its text.
+    typed: Option<String>,
     /// Snapshot taken before the first change of this turn.
     checkpoint: Option<String>,
     /// The files as they were when the last checks started.
@@ -182,21 +187,14 @@ impl Engine {
             Some(id) => store.resume(id)?,
             None => store.create()?,
         };
-        let messages = rebuild(session.events());
+        let past = past::Past::of(session.events());
+        // Also of what was taken back: a call is in the ledger for good.
         let call_ids = session
             .events()
             .iter()
             .filter(|e| e.kind == "tool_call_emitted")
             .filter_map(call_id)
             .collect();
-        let agent_sessions = session
-            .events()
-            .iter()
-            .filter(|e| e.kind == "delegation")
-            .filter_map(|e| Some((text(&e.payload, "agent")?, text(&e.payload, "session_ref")?)))
-            .collect();
-        let agents_seen = agents_seen(session.events());
-        let agent_skills = agent_skills(session.events());
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
         let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
@@ -215,8 +213,7 @@ impl Engine {
                 registry.register(tool);
             }
         }
-        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
-        let plan_pending = config.require_plan && !approved;
+        let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
         let (records, decided) = unbounded_channel();
         let consent = Consent {
@@ -253,7 +250,10 @@ impl Engine {
             policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             before: Before::new(workspace.clone(), live.clone()),
-            state: Arc::default(),
+            state: Arc::new(Mutex::new(SharedState {
+                todos: past.todos,
+                ..SharedState::default()
+            })),
             agents_allowed: Arc::default(),
             checkpoint: None,
             tested: None,
@@ -277,12 +277,14 @@ impl Engine {
             decided,
             hooks,
             live,
-            messages,
+            messages: past.messages,
             call_ids,
-            agent_sessions,
-            agent_skills,
-            agents_seen,
+            agent_sessions: past.agent_sessions,
+            agent_skills: past.agent_skills,
+            agents_seen: past.agents_seen,
             pending_context,
+            given_context: None,
+            typed: None,
         })
     }
 
@@ -367,8 +369,12 @@ impl Engine {
             self.logged_model = model;
         }
         let context = self.pending_context.take();
+        if context.is_some() {
+            self.given_context.clone_from(&context);
+        }
+        self.typed.get_or_insert_with(|| input.to_string());
         let input = match &context {
-            Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
+            Some(context) => input.to_owned() + &context_block(context),
             None => input.to_string(),
         };
         let outcome = match (jobs, self.router.main().clone()) {
@@ -377,6 +383,8 @@ impl Engine {
             (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
+        // It belongs to a message that did not get as far as the session.
+        self.typed = None;
         let outcome = match outcome {
             Err(Error::Cancelled) => {
                 self.drop_question()?;
@@ -404,9 +412,11 @@ impl Engine {
         let outcome = self.record_decided().and(outcome);
         match &outcome {
             Ok(done) => {
+                let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
+                let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
                 self.session.append(
                     "turn_ended",
-                    json!({"stop": done.stop, "checks": done.checks}),
+                    json!({"stop": done.stop, "checks": done.checks, "planned": planned}),
                 )?;
             }
             Err(error) => {
@@ -436,7 +446,7 @@ impl Engine {
     fn close_interrupted(&mut self) -> Result<()> {
         if close_dangling(&mut self.messages) || !self.session.pending_calls().is_empty() {
             self.session.close_interrupted()?;
-            self.messages = rebuild(self.session.events());
+            self.messages = rebuild(&self.session.now().events);
             self.measured = None;
         }
         Ok(())
@@ -463,14 +473,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
-    pub async fn undo(&mut self, id: Option<&str>) -> Result<undo::Undone> {
-        let undone = undo::undo(&self.workspace, &mut self.session, id).await?;
-        if let Ok(mut state) = self.state.lock() {
-            state.seen.clear();
-        }
-        push_user(&mut self.messages, undo::NOTE);
-        Ok(undone)
+    /// What the user typed to get the next turn. That comes back into the box when they undo it.
+    pub fn typed(&mut self, line: &str) {
+        self.typed = Some(line.into());
     }
 
     /// What undo needs, recorded however the turn ended.
@@ -478,22 +483,28 @@ impl Engine {
         let Some(before) = self.checkpoint.clone() else {
             return Ok(());
         };
-        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
-            return Ok(());
+        // Without it nothing shows what this turn changed, and undo has to say so.
+        let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
+        let after = after.ok().map(|point| point.id);
+        let changed = match &after {
+            Some(after) => checkpoint::changed(&self.workspace, &before, after).await,
+            None => Ok(Vec::new()),
         };
-        if checkpoint::changed(&self.workspace, &before, &after.id)
-            .await
-            .is_ok_and(|files| !files.is_empty())
-        {
+        if after.is_none() || !changed.is_ok_and(|files| files.is_empty()) {
             self.session
-                .append("turn_changed", json!({"before": before, "after": after.id}))?;
+                .append("turn_changed", json!({"before": before, "after": after}))?;
         }
         Ok(())
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
-        self.session
-            .append("user_message", json!({"text": message, "source": source}))?;
+        let mut said = json!({"text": message, "source": source});
+        if let Some(typed) = self.typed.take_if(|_| source == "user")
+            && typed != message
+        {
+            said["typed"] = typed.into();
+        }
+        self.session.append("user_message", said)?;
         push_user(&mut self.messages, message);
         Ok(())
     }
@@ -541,6 +552,8 @@ impl Engine {
             Err(error) => {
                 self.before.start(None).await;
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
+                    let why = json!({"error": error.to_string()});
+                    self.session.append(undo::NO_CHECKPOINT, why)?;
                     self.live
                         .notice(format!("No undo point for this change: {error}"));
                 }
@@ -854,8 +867,13 @@ fn call_id(event: &Event) -> Option<String> {
     text(&event.payload, "id")
 }
 
+/// How a message ends that carries the words of a hook.
+fn context_block(context: &str) -> String {
+    format!("\n\n<context>\n{context}\n</context>")
+}
+
 /// Conversation state from durable events only.
-fn rebuild(events: &[Event]) -> Vec<Message> {
+fn rebuild(events: &[&Event]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     for event in events {
         let payload = &event.payload;
@@ -918,7 +936,7 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
     messages
 }
 
-fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
+fn agent_skills(events: &[&Event]) -> HashMap<String, BTreeSet<String>> {
     let told = events.iter().filter(|e| e.kind == "delegation");
     told.filter_map(|e| {
         let skills = e.payload.get("skills")?.clone();
@@ -931,7 +949,7 @@ fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
 }
 
 /// Every agent has read the chat up to its own last answer, unless a summary took its place since.
-fn agents_seen(events: &[Event]) -> HashMap<String, usize> {
+fn agents_seen(events: &[&Event]) -> HashMap<String, usize> {
     let mut ends = HashMap::new();
     for (at, event) in events.iter().enumerate() {
         if event.kind == "context_reset" {
@@ -1029,3 +1047,5 @@ mod old_tests;
 mod team_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_tests;

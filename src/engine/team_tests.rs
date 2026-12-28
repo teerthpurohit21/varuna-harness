@@ -127,8 +127,17 @@ async fn models_named_in_a_message_each_do_their_part() {
     // The next one to answer knows what happened.
     assert!(engine.chat_since(None).unwrap().contains("two is finished"));
 
-    engine.undo(None).await.unwrap();
+    // The whole team's work goes with the message, and comes again with it.
+    let undone = engine.undo(None).await.unwrap();
+    assert_eq!(undone.message.unwrap().said, message);
     assert!(!dir.path().join("one.txt").exists() && !dir.path().join("two.txt").exists());
+    assert!(engine.chat_since(None).is_none());
+    engine.redo().await.unwrap();
+    assert_eq!(
+        read(dir.path(), "one.txt") + &read(dir.path(), "two.txt"),
+        "onetwo"
+    );
+    assert!(engine.chat_since(None).unwrap().contains("two is finished"));
 }
 
 /// What the agents of a team said to the screen, in order. An answer is `agent = text`.
@@ -505,7 +514,7 @@ async fn a_resumed_agent_is_told_only_what_it_missed() {
     engine.push_answer("by claude").unwrap();
     engine.push_user("second", "user").unwrap();
     engine.push_answer("by codex").unwrap();
-    engine.agents_seen = agents_seen(engine.session.events());
+    engine.agents_seen = agents_seen(&engine.session.now().events);
     let missed = engine.chat_since(Some("claude")).unwrap();
     // One that was stopped back then is not one that works now.
     assert!(missed.contains("Those turns are over"), "{missed}");
@@ -532,7 +541,7 @@ async fn an_agent_gets_each_skill_once_whenever_it_first_fits() {
         engine
             .agent_sessions
             .insert("claude".into(), session.into());
-        engine.agent_skills = agent_skills(engine.session.events());
+        engine.agent_skills = agent_skills(&engine.session.now().events);
     };
     assert!(needs(&mut engine, "claude", "heyy").is_empty());
     told(&mut engine, "s", json!([]));
@@ -836,7 +845,7 @@ async fn an_agent_is_told_the_summary_that_took_the_place_of_the_chat() {
     engine.push_user("later", "user").unwrap();
 
     let live = engine.chat_since(Some("claude")).unwrap();
-    engine.agents_seen = agents_seen(engine.session.events());
+    engine.agents_seen = agents_seen(&engine.session.now().events);
     let resumed = engine.chat_since(Some("claude")).unwrap();
     for told in [live, resumed] {
         assert!(
@@ -1153,6 +1162,9 @@ async fn a_team_can_be_stopped_while_it_waits_for_an_answer() {
     assert_eq!(done.unwrap().stop, Stop::Cancelled);
     assert!(!dir.path().join("one.txt").exists());
     assert_ledger_closed(&engine);
+    let undone = engine.undo(None).await.unwrap();
+    assert_eq!(undone.message.unwrap().said, message);
+    assert!(undone.left.is_empty() && engine.messages.is_empty());
 }
 
 /// Another vendor's agent: asks about each of these and answers with what it was told.

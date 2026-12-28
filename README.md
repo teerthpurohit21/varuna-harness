@@ -37,7 +37,7 @@ varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna swarm "add CSV export with tests and docs"
 varuna review              # a different vendor's agent reviews your changes
-varuna undo                # put the files back
+varuna undo                # take the last message back, with what it did to the files
 ```
 
 | You want to | Command |
@@ -103,6 +103,15 @@ terminal shows it, so it must be one that can: kitty, foot, Ghostty, WezTerm,
 Warp, iTerm2, Konsole, Windows Terminal and some others. In tmux it needs
 `set -g focus-events on` and `set -g allow-passthrough all`. The terminal's bell
 rings everywhere when something is asked, and after more than 20 seconds of work.
+
+`/undo` takes your last message back: the conversation and the files are as they
+were before it, and your words are in the box again, to change and send. It also
+works while something still runs, and after a restart. `/redo` cancels it, step by
+step, until you send something new. `/back` lists all your messages, to go back to
+an earlier one, with its files or only in the conversation. What you or another
+program changed in the meantime is never overwritten: such a file stays as it is,
+and Varuna names it. What the work cost stays counted. Outside the chat,
+`varuna undo` and `varuna redo` do the same for the last one here.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
