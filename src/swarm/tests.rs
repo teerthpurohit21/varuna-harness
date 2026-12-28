@@ -12,6 +12,9 @@ use crate::session::SessionStore;
 use crate::vcs::git::{self, tests::repo};
 use crate::workspace::slashed;
 
+#[path = "loss_tests.rs"]
+mod loss;
+
 type Script = Box<dyn Fn(&Delegation, usize) -> DelegateStatus + Send + Sync>;
 
 struct Fake {
@@ -21,6 +24,8 @@ struct Fake {
     reply: &'static str,
     /// Finishes its work even when it was cancelled.
     late: bool,
+    /// The longest prompt it takes.
+    limit: usize,
     script: Script,
     calls: Mutex<Vec<Delegation>>,
     /// Every run waits here, proving they overlap.
@@ -36,6 +41,7 @@ impl Fake {
             family: "test",
             reply: "done",
             late: false,
+            limit: usize::MAX,
             script: Box::new(script),
             calls: Mutex::default(),
             barrier: None,
@@ -54,6 +60,9 @@ impl AgentBackend for Fake {
     }
     fn available(&self) -> bool {
         true
+    }
+    fn prompt_limit(&self) -> usize {
+        self.limit
     }
     async fn run(
         &self,

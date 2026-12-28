@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::permissions::is_secret;
 use crate::process::{self, End};
-use crate::workspace::slashed;
+use crate::workspace::{STATE_DIR, real_path, slashed};
 use crate::{Error, Result};
 
 const MAX_OUTPUT: usize = 16 << 20;
@@ -76,6 +76,41 @@ pub enum MergeOutcome {
     Conflict(Vec<PathBuf>),
 }
 
+/// Where a swarm keeps the copies its agents work in: `<workspace>/.varuna/worktrees/<swarm>/<task>`.
+pub(crate) const COPIES: &str = "worktrees";
+
+/// The agent's copy that `dir` is in, if it is in one.
+pub(crate) fn copy_of(dir: &Path) -> Option<&Path> {
+    let copies = Path::new(STATE_DIR).join(COPIES);
+    dir.ancestors().find(|at| {
+        let above = at.ancestors().nth(2);
+        above.is_some_and(|above| above.ends_with(&copies))
+    })
+}
+
+/// The git folder that belongs to an agent's copy. The copy lies inside the user's own checkout, so when an
+/// agent or a check has removed its `.git`, or put another one there, git would work on the user's files.
+pub(crate) fn own_git_dir(copy: &Path) -> Result<PathBuf> {
+    let named = |file: PathBuf, before: &str| {
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(PathBuf::from(text.strip_prefix(before)?.trim_end()))
+    };
+    let own = named(copy.join(".git"), "gitdir: ")
+        .map(|dir| copy.join(dir))
+        .filter(|dir| {
+            // Git notes in there which copy it made the folder for.
+            let back = named(dir.join("gitdir"), "").map(|file| dir.join(file));
+            let back = back.and_then(|file| real_path(file.parent()?).ok());
+            back.is_some() && back == real_path(copy).ok()
+        });
+    own.ok_or_else(|| {
+        Error::Other(format!(
+            "an agent or a check removed or replaced .git in {}. Git would work on another repository there, so it was not run",
+            copy.display()
+        ))
+    })
+}
+
 struct Output {
     ok: bool,
     stdout: String,
@@ -96,6 +131,11 @@ async fn exec(
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true");
+    if let Some(copy) = copy_of(dir) {
+        command
+            .env("GIT_DIR", own_git_dir(copy)?)
+            .env("GIT_WORK_TREE", copy);
+    }
     command.envs(envs.iter().copied());
     let done = process::capture(
         command,
@@ -765,5 +805,28 @@ pub(crate) mod tests {
             assert!(!out.contains('\x1b'), "{args:?}: {out}");
         }
         assert!(!diff(dir).await.unwrap().contains('\x1b'));
+    }
+
+    #[tokio::test]
+    async fn a_change_with_too_many_names_is_an_error_and_not_an_empty_change() {
+        let dir = repo().await;
+        let dir = dir.path();
+        let from = run(dir, &["rev-parse", "HEAD"]).await.unwrap();
+        let blob = run(dir, &["rev-parse", "HEAD:base.txt"]).await.unwrap();
+        // Only in the index: paths this long would not fit on a disk.
+        let deep = vec!["d".repeat(250); 15].join("/");
+        let names: String = (0..4_600)
+            .map(|i| format!("100644 {blob}\t{deep}/{i}\n"))
+            .collect();
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        let add = ["update-index", "--index-info"];
+        checked(dir, &add, &env, Some(names.into_bytes()))
+            .await
+            .unwrap();
+        let tree = checked(dir, &["write-tree"], &env, None).await.unwrap();
+        let lost = land(dir, &from, tree.trim()).await.unwrap_err();
+        assert!(lost.to_string().contains("too large"), "{lost}");
     }
 }

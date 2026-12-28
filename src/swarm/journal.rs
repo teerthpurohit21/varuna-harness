@@ -15,6 +15,7 @@ use crate::process::at_work_in;
 use crate::protocol::DelegateStatus;
 use crate::redaction::redact_value;
 use crate::session::{Session, SessionStore};
+use crate::vcs::git::COPIES;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -126,7 +127,7 @@ impl Journal {
             )));
         }
         let lock = lock(&dir, &id)?;
-        let worktrees = workspace.state_dir().join("worktrees").join(&id);
+        let worktrees = workspace.state_dir().join(COPIES).join(&id);
         if let Some(pid) = at_work_in(&worktrees) {
             return Err(Error::Other(format!(
                 "process {pid} is still working in {}, left over from the interrupted run; wait for it or stop it with `kill {pid}`",

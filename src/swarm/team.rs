@@ -127,7 +127,7 @@ pub async fn team(
     }
 
     // Agents name files by their path in a copy that is gone now.
-    let copies = workspace.state_dir().join("worktrees").join(&swarm.id);
+    let copies = workspace.state_dir().join(git::COPIES).join(&swarm.id);
     let top = git::run(repo, &["rev-parse", "--show-toplevel"]).await?;
     let top: PathBuf = Path::new(&top).components().collect();
     for task in swarm.tasks.iter_mut().filter(|t| t.worktree.is_none()) {

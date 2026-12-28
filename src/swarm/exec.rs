@@ -124,9 +124,10 @@ async fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
     git::run(dir, &git::unattended(dir, args).await).await
 }
 
-/// Drop whatever a check left behind, so it is neither committed nor in a merge's way.
-async fn tidy(dir: &Path) -> Result<()> {
-    git_in(dir, &["reset", "--hard", "-q"]).await?;
+/// Drop whatever a check left behind, so it is neither committed nor in a merge's way. The check may also
+/// have switched to a branch of the user's.
+async fn tidy(dir: &Path, branch: &str) -> Result<()> {
+    git_in(dir, &["checkout", "-q", "-f", branch, "--"]).await?;
     git_in(dir, &["clean", "-fdq"]).await.map(drop)
 }
 
@@ -167,8 +168,8 @@ pub(super) fn verdict(review: &str) -> Option<std::result::Result<(), String>> {
 
 /// Check `branch` out at `path`, creating whatever an interruption left missing.
 async fn open_worktree(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
-    if path.join(".git").exists() {
-        return Ok(());
+    if std::fs::read_dir(path).is_ok_and(|mut files| files.next().is_some()) {
+        return git::own_git_dir(path).map(drop);
     }
     if !has_branch(repo, branch).await {
         return git::worktree_add(repo, path, branch, base).await;
@@ -364,7 +365,7 @@ impl Swarm {
             return Ok(failure);
         }
         if work.record.task.read_only {
-            tidy(&work.worktree).await?;
+            tidy(&work.worktree, &work.branch).await?;
             return Ok(Attempt::Ready { changed: false });
         }
         commit_all(work).await?;
@@ -378,7 +379,7 @@ impl Swarm {
             let evidence = checks
                 .run(&work.record.task, &work.workdir, &self.cancel)
                 .await;
-            tidy(&work.worktree).await?;
+            tidy(&work.worktree, &work.branch).await?;
             if self.cancel.is_cancelled() {
                 return Ok(failed(
                     TaskState::Cancelled,
@@ -453,7 +454,7 @@ impl Swarm {
             .delegate(work, reviewer.as_ref(), |r| &mut r.reviews, task)
             .await;
         // Whatever the reviewer left must not be committed as the author's work later.
-        tidy(&work.worktree).await?;
+        tidy(&work.worktree, &work.branch).await?;
         if self.cancel.is_cancelled() {
             return Ok(Some(failed(
                 TaskState::Cancelled,
@@ -535,7 +536,7 @@ impl Swarm {
         if matches!(outcome, Ok(Attempt::Ready { .. })) {
             work.record.report.state = TaskState::Merged;
         } else {
-            git_in(&self.integration, &["reset", "--hard", "-q", &before]).await?;
+            self.restore_integration(&before).await?;
         }
         // One write: an interruption sees both or neither.
         self.update(|state| {
@@ -543,6 +544,19 @@ impl Swarm {
             state.tasks[work.index] = work.record.clone();
         });
         outcome
+    }
+
+    /// Put the integration branch and its copy back to `commit`, whatever a check did to them.
+    async fn restore_integration(&self, commit: &str) -> Result<()> {
+        let back = ["checkout", "-q", "-f", "-B", &self.branch, commit, "--"];
+        if git_in(&self.integration, &back).await.is_ok() {
+            return Ok(());
+        }
+        // Without its own `.git` git does not remove it. No agent ever worked in here.
+        std::fs::remove_dir_all(&self.integration)?;
+        let _ = git::worktree_remove(&self.repo, &self.integration, true).await;
+        git_in(&self.repo, &["branch", "-f", "--", &self.branch, commit]).await?;
+        open_worktree(&self.repo, &self.integration, &self.branch, commit).await
     }
 
     async fn try_merge(&self, work: &mut Work) -> Result<Attempt> {
@@ -561,7 +575,7 @@ impl Swarm {
         let dir = self.integration.join(&self.prefix);
         std::fs::create_dir_all(&dir)?;
         let evidence = self.checks.run(&work.record.task, &dir, &self.cancel).await;
-        tidy(&self.integration).await?;
+        tidy(&self.integration, &self.branch).await?;
         let why = rejected(&evidence).then(|| failures(&evidence));
         let verified = evidence.iter().any(|e| e.status == Status::Passed)
             && evidence
@@ -837,12 +851,13 @@ pub(super) async fn drive(
     if !has_branch(repo, &branch).await && !git::changed_files(repo).await?.is_empty() {
         live.notice("You have uncommitted changes. Agents start from HEAD and will not see them.");
     }
-    let root = workspace.state_dir().join("worktrees").join(&state.id);
+    let root = workspace.state_dir().join(git::COPIES).join(&state.id);
     std::fs::create_dir_all(&root)?;
     let integration = root.join("_integration");
     if integration.exists() {
         // From an interrupted run. Everything confirmed is on the branch.
-        git::worktree_remove(repo, &integration, true).await?;
+        std::fs::remove_dir_all(&integration)?;
+        let _ = git::worktree_remove(repo, &integration, true).await;
     }
     open_worktree(repo, &integration, &branch, "HEAD").await?;
     if let Some(confirmed) = &state.merging_from {
