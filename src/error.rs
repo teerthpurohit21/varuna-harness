@@ -21,6 +21,10 @@ pub enum BackendErrorKind {
     Malformed,
     /// 4xx we caused: bad model name, invalid request.
     InvalidRequest,
+    /// The credential is good, but may not use this model. Another one of this provider may.
+    NoAccess,
+    /// The credit that is left does not cover so long an answer. It may cover a shorter one.
+    TooDear,
     /// Not installed or not running.
     Unavailable,
 }

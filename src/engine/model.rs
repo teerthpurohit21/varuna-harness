@@ -294,11 +294,18 @@ impl Engine {
             };
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
-                BackendErrorKind::InvalidRequest => return Err(error),
+                BackendErrorKind::InvalidRequest | BackendErrorKind::NoAccess => return Err(error),
                 // The answer that was asked for counts too, and our own count of the prompt can be too low.
-                BackendErrorKind::ContextOverflow if shorter.is_none() && answer > MIN_ANSWER => {
+                BackendErrorKind::ContextOverflow | BackendErrorKind::TooDear
+                    if shorter.is_none() && answer > MIN_ANSWER =>
+                {
                     shorter = Some((answer / 4).max(MIN_ANSWER));
-                    self.recovery("too long together with the answer; asking for a shorter one")?;
+                    self.recovery(match kind {
+                        BackendErrorKind::TooDear => {
+                            "too little credit for so long an answer; asking for a shorter one"
+                        }
+                        _ => "too long together with the answer; asking for a shorter one",
+                    })?;
                 }
                 BackendErrorKind::ContextOverflow if compactions < 2 => {
                     compactions += 1;
@@ -307,8 +314,12 @@ impl Engine {
                     self.free_context(tier, true, cancel).await?;
                 }
                 _ => {
+                    let asked = tier.spec.clone();
                     self.wait_or_switch(error, tier, role, &mut patience, &mut tried, cancel)
                         .await?;
+                    if tier.spec != asked {
+                        shorter = None;
+                    }
                 }
             }
         }
@@ -398,21 +409,28 @@ impl Engine {
         } else {
             self.registry.clone()
         };
+        let (measured, estimated) = self.prompt_size();
         Request {
             system: self.prompt.with_note(note),
             messages: self.messages.clone(),
             tools: registry.specs(),
-            max_tokens: room_for_reply(&backend.capabilities(), self.context_size()),
+            max_tokens: room_for_reply(&backend.capabilities(), measured, estimated),
         }
     }
 
-    /// Tokens the next request will carry: measured where the provider told us, estimated for the rest.
+    /// Tokens the next request will carry.
     fn context_size(&self) -> usize {
+        let (measured, estimated) = self.prompt_size();
+        measured + estimated
+    }
+
+    /// What the provider told us about the next request, and our estimate of the rest.
+    fn prompt_size(&self) -> (usize, usize) {
         match self.measured {
             Some((count, size)) if count <= self.messages.len() => {
-                size + context::estimate(&self.messages[count..])
+                (size, context::estimate(&self.messages[count..]))
             }
-            _ => self.overhead + context::estimate(&self.messages),
+            _ => (0, self.overhead + context::estimate(&self.messages)),
         }
     }
 
@@ -703,9 +721,16 @@ impl Repeats {
     }
 }
 
-fn room_for_reply(caps: &Capabilities, used: usize) -> u32 {
+fn room_for_reply(caps: &Capabilities, measured: usize, estimated: usize) -> u32 {
     /// For what our own count leaves out.
     const MARGIN: u32 = 1_024;
+    /// Our estimate runs low on dense text such as code. As in opencode's
+    /// `packages/core/src/session/model-request.ts`.
+    const ESTIMATE_ERROR_PERCENT: usize = 15;
+    let error = estimated
+        .saturating_mul(ESTIMATE_ERROR_PERCENT)
+        .div_ceil(100);
+    let used = measured.saturating_add(estimated).saturating_add(error);
     let used = u32::try_from(used).unwrap_or(u32::MAX);
     caps.max_output
         .min(
@@ -750,8 +775,20 @@ mod tests {
             max_output: 64_000,
             local: false,
         };
-        assert_eq!(room_for_reply(&caps, 10_000), 64_000);
-        assert_eq!(room_for_reply(&caps, 80_000), 18_976);
-        assert_eq!(room_for_reply(&caps, 200_000), 1_024);
+        assert_eq!(room_for_reply(&caps, 10_000, 0), 64_000);
+        assert_eq!(room_for_reply(&caps, 80_000, 0), 18_976);
+        assert_eq!(room_for_reply(&caps, 200_000, 0), 1_024);
+    }
+
+    #[test]
+    fn only_what_is_estimated_of_the_prompt_gets_a_margin() {
+        let caps = Capabilities {
+            context_window: 100_000,
+            max_output: 64_000,
+            local: false,
+        };
+        assert_eq!(room_for_reply(&caps, 0, 80_000), 6_976);
+        assert_eq!(room_for_reply(&caps, 40_000, 20_000), 35_976);
+        assert_eq!(room_for_reply(&caps, 0, usize::MAX), 1_024);
     }
 }

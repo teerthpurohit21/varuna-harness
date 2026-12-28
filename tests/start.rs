@@ -302,10 +302,12 @@ mod unix {
     #[test]
     fn dense_files_are_read_without_shortening_the_conversation() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        // The first lists its whole window as the limit of an answer. In the second there is no room
-        // for the answer that is asked for at first.
+        // Three list their whole window as the limit of an answer. In the last there is no room for the
+        // answer that is asked for at first.
         for (spec, window, tries) in [
             ("mistral/mistral-medium-latest", 262_144, 2),
+            ("xai/grok-4.7", 500_000, 2),
+            ("deepinfra/openai/gpt-oss-120b", 131_072, 2),
             ("lan/m", 42_000, 3),
         ] {
             let server = strict_server(&runtime, window);
@@ -322,7 +324,10 @@ mod unix {
             }
             let args = ["run", "x", "--model", spec, "--output-format", "json"];
             let mut command = place.varuna(&args);
-            let out = command.env("MISTRAL_API_KEY", "k").output().unwrap();
+            for key in ["MISTRAL_API_KEY", "XAI_API_KEY", "DEEPINFRA_API_KEY"] {
+                command.env(key, "k");
+            }
+            let out = command.output().unwrap();
             let shown = said(&out.stdout);
             let result: Value = serde_json::from_str(shown.lines().last().unwrap()).unwrap();
             assert_eq!(result["text"], "I read both.", "{spec}: {shown}");
@@ -330,6 +335,9 @@ mod unix {
             let requests = runtime.block_on(server.received_requests()).unwrap();
             let sizes: Vec<_> = requests.iter().map(|r| r.body.len() / 2).collect();
             assert_eq!(requests.len(), tries, "{spec}: {sizes:?}");
+            let last = said(&requests.last().unwrap().body);
+            let rows = last.matches("7,3,1,9,4,2,8,6,5,0").count();
+            assert!(rows > 2_000, "{spec} did not get the files: {sizes:?}");
         }
     }
 

@@ -160,8 +160,10 @@ deny = ["read(private/**)", "edit(migrations/**)"]
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
-passes the ones you name; the keys of model providers never pass. The first
-command that fails in a session says which ones it did not get.
+passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
+OpenRouter never pass, because an agent could then bill the key instead of using
+your plan. The first command that fails in a session says which ones it did not
+get.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks

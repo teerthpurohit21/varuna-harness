@@ -2,6 +2,7 @@
 //! waiting takes no time.
 
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::StreamExt;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -25,6 +26,9 @@ struct Provider {
     answer: Answer,
     /// When each request came.
     asked: StdMutex<Vec<Duration>>,
+    longest: AtomicU32,
+    /// How long an answer each request asked for.
+    rooms: StdMutex<Vec<u32>>,
 }
 
 #[async_trait::async_trait]
@@ -41,11 +45,12 @@ impl ModelBackend for Provider {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             context_window: 100_000,
-            max_output: 1_000,
+            max_output: self.longest.load(Ordering::Relaxed),
             local: self.local,
         }
     }
-    async fn stream(&self, _: Request) -> Result<EventStream> {
+    async fn stream(&self, request: Request) -> Result<EventStream> {
+        self.rooms.lock().unwrap().push(request.max_tokens);
         let since = self.begun.elapsed();
         let nth = {
             let mut asked = self.asked.lock().unwrap();
@@ -63,6 +68,8 @@ impl Provider {
             begun: Instant::now(),
             answer,
             asked: StdMutex::default(),
+            longest: 1_000.into(),
+            rooms: StdMutex::default(),
         })
     }
 
@@ -153,11 +160,15 @@ fn until(end: Duration, kind: BackendErrorKind) -> Answer {
 }
 
 fn paid() -> Script {
+    paid_for(10)
+}
+
+fn paid_for(input_tokens: u64) -> Script {
     let mut script = say("fine");
     script.insert(
         0,
         Ok(BackendEvent::Usage(Usage {
-            input_tokens: 10,
+            input_tokens,
             ..Usage::default()
         })),
     );
@@ -234,6 +245,7 @@ async fn what_waiting_cannot_solve_is_said_at_once() {
     let hours = Some(3 * HOUR);
     for (kind, asked) in [
         (Auth, None),
+        (NoAccess, None),
         (InvalidRequest, None),
         (Unavailable, None),
         (RateLimit, hours),
@@ -254,6 +266,53 @@ async fn a_request_that_is_too_large_is_made_smaller_and_not_waited_for() {
     let mut b = Bench::new(test_config(), true, Box::new(answer)).await;
     b.turn().await.unwrap_err();
     assert!(b.main.asked().iter().all(Duration::is_zero));
+}
+
+#[tokio::test]
+async fn too_little_credit_for_a_long_answer_buys_a_shorter_one() {
+    let answer = |nth, _| match nth {
+        0 => down(TooDear, None),
+        _ => paid(),
+    };
+    let mut b = Bench::new(test_config(), true, Box::new(answer)).await;
+    b.main.longest.store(40_000, Ordering::Relaxed);
+    assert_eq!(b.turn().await.unwrap().text, "fine");
+    assert_eq!(*b.main.rooms.lock().unwrap(), [40_000, 10_000]);
+    assert_eq!(b.count("routing"), 1, "the same model");
+}
+
+#[tokio::test]
+async fn too_little_credit_for_a_shorter_answer_too_is_said_after_one_more_try() {
+    let answer = |_, _| down(TooDear, None);
+    let mut b = Bench::new(test_config(), true, Box::new(answer)).await;
+    b.main.longest.store(40_000, Ordering::Relaxed);
+    let error = b.turn().await.unwrap_err();
+    assert!(error.to_string().contains("scripted"), "{error}");
+    assert_eq!(*b.main.rooms.lock().unwrap(), [40_000, 10_000]);
+    assert!(b.main.asked().iter().all(Duration::is_zero));
+}
+
+#[tokio::test]
+async fn the_provider_that_takes_over_may_give_a_long_answer_again() {
+    let (mut b, other) = with_others(TooDear, true, false).await;
+    for provider in [&b.main, &other] {
+        provider.longest.store(40_000, Ordering::Relaxed);
+    }
+    assert_eq!(b.turn().await.unwrap().text, "the other one");
+    assert_eq!(*b.main.rooms.lock().unwrap(), [40_000, 10_000]);
+    assert_eq!(*other.rooms.lock().unwrap(), [40_000]);
+}
+
+#[tokio::test]
+async fn a_measured_prompt_leaves_the_rest_of_the_window_to_the_answer() {
+    let answer = |_, _| paid_for(50_000);
+    let mut b = Bench::new(test_config(), true, Box::new(answer)).await;
+    b.main.longest.store(100_000, Ordering::Relaxed);
+    b.turn().await.unwrap();
+    b.turn().await.unwrap();
+    let second = b.main.rooms.lock().unwrap()[1];
+    // 1,024 and a few words less than the half that is left.
+    assert!((48_900..=48_976).contains(&second), "{second}");
 }
 
 #[tokio::test]
