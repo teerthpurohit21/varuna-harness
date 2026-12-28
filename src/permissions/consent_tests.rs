@@ -46,7 +46,7 @@ impl User {
 
 #[async_trait]
 impl Approver for User {
-    async fn approve(&self, _: &ToolCall, reason: &str, _: &str) -> Approval {
+    async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
         self.asked.lock().unwrap().push(reason.into());
         assert_eq!(self.open.fetch_add(1, SeqCst), 0, "two questions at once");
         self.was_asked.notify_one();
@@ -62,8 +62,8 @@ struct Asks(Arc<User>);
 
 #[async_trait]
 impl Approver for Asks {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
-        self.0.approve(call, reason, rule).await
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.0.approve(wish).await
     }
 }
 
@@ -196,8 +196,9 @@ async fn a_question_waits_for_the_one_before_it_and_that_answer_can_settle_it() 
     let user = User::new(&[always("bash(make*)"), Approval::Once]);
     let desk = Desk::new(Arc::new(Asks(user.clone())), PermissionConfig::default());
     let named = |who: &str| {
-        let (here, live) = (desk.consent.workspace.root(), &desk.consent.live);
-        desk.consent.for_helper(who.into(), here, live).unwrap()
+        let live = desk.consent.live.for_agent(who);
+        let here = desk.consent.workspace.root();
+        desk.consent.for_helper(here, &live).unwrap()
     };
     let (claude, model) = (named("claude"), named("local/one"));
     let first = run(&claude, "make");
@@ -264,10 +265,8 @@ impl Helper {
                 std::fs::write(file, "text").unwrap();
             }
         }
-        let live = &desk.consent.live;
-        let helper = desk
-            .consent
-            .for_helper("claude".into(), &users.join(copies[0]), live);
+        let live = desk.consent.live.for_agent("claude");
+        let helper = desk.consent.for_helper(&users.join(copies[0]), &live);
         Self {
             consent: helper.unwrap(),
             desk,

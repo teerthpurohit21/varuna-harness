@@ -26,7 +26,7 @@ use crate::config::{self, McpServerConfig};
 use crate::engine::{Engine, Options, Stop};
 use crate::extend::clip;
 use crate::mcp::read_message;
-use crate::permissions::{Approval, Approver, Saved, trust};
+use crate::permissions::{Approval, Approver, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
 use crate::session::{Event, SessionStore};
 use crate::vcs::forge::untrusted;
@@ -165,9 +165,7 @@ impl From<Error> for Refusal {
 type Reply = std::result::Result<Value, Refusal>;
 
 struct Question {
-    call: ToolCall,
-    reason: String,
-    rule: String,
+    wish: Wish,
     answer: oneshot::Sender<Approval>,
 }
 
@@ -175,16 +173,10 @@ struct Asker(UnboundedSender<Question>);
 
 #[async_trait]
 impl Approver for Asker {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question {
-            call: call.clone(),
-            reason: reason.into(),
-            rule: rule.into(),
-            answer,
-        };
         // Whichever way the question is lost, a lost question is a no.
-        let _ = self.0.send(question);
+        let _ = self.0.send(Question { wish, answer });
         wait.await
             .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
@@ -534,12 +526,10 @@ impl Agent {
     }
 
     fn ask(&self, session: &str, view: &View, question: Question) {
-        let Question {
-            call,
-            reason,
-            rule,
-            answer,
-        } = question;
+        let Question { wish, answer } = question;
+        let Wish {
+            call, reason, rule, ..
+        } = wish;
         // The turn was cancelled before the question got here.
         if answer.is_closed() {
             return;

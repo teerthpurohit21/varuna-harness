@@ -66,10 +66,9 @@ impl Engine {
         self.push_user(input, "user")?;
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
-        let (mut access, asked) = gate.lead_access(name, agent.asks(), cancel).await?;
-        if let Some(asked) = asked {
-            self.session.append("permission", asked)?;
-        }
+        let access = gate.lead_access(name, agent.asks(), cancel).await;
+        self.record_decided()?;
+        let mut access = access?;
 
         let mut objective = input.to_string();
         let mut failures = 0;

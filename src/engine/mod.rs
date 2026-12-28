@@ -119,7 +119,7 @@ pub struct Engine {
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
     /// Agents the user allowed for the rest of this session, and whether to write too.
-    agents_allowed: Arc<Mutex<HashSet<(String, bool)>>>,
+    agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// Snapshot taken before the first change of this turn.

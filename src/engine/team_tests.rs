@@ -11,7 +11,7 @@ use wiremock::{Mock, MockServer, Request as HttpRequest, ResponseTemplate, match
 use super::tests::{assert_ledger_closed, call, paid, say, start, test_config};
 use super::*;
 use crate::config::ProviderConfig;
-use crate::permissions::Approval;
+use crate::permissions::{Approval, Wish};
 use crate::tools::Subject;
 use crate::vcs::git::tests::repo;
 
@@ -161,10 +161,10 @@ async fn models_of_a_team_are_heard_while_they_work_and_answer_one_by_one() {
     assert_eq!(
         said(&mut events),
         [
-            "local-one: one is finished",
-            "local-one = one is finished",
-            "local-two: two is finished",
-            "local-two = two is finished",
+            "local/one: one is finished",
+            "local/one = one is finished",
+            "local/two: two is finished",
+            "local/two = two is finished",
         ]
     );
     let requests = server.received_requests().await.unwrap();
@@ -195,7 +195,7 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
     let [_, answer, last] = &said[..] else {
         panic!("{said:?}")
     };
-    assert_eq!(answer, "local-one = one is finished");
+    assert_eq!(answer, "local/one = one is finished");
     assert!(
         last.starts_with("The work does not fit your files"),
         "{last}"
@@ -306,10 +306,20 @@ struct Answer(Approval, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Approver for Answer {
-    async fn approve(&self, _: &ToolCall, reason: &str, _: &str) -> Approval {
+    async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
         self.1.lock().unwrap().push(reason.into());
         self.0.clone()
     }
+}
+
+/// Whom the gate lets write.
+async fn writers(engine: &Engine, names: &[&str]) -> Result<DelegateAccess> {
+    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    let never = CancellationToken::new();
+    engine
+        .gate()
+        .access(&names, team::Work::InCopies, &never)
+        .await
 }
 
 #[tokio::test]
@@ -318,30 +328,160 @@ async fn one_question_covers_all_agents_and_a_deny_rule_wins() {
     let mut engine = chat(dir.path(), test_config(), vec![]).await;
     engine.set_mode(Mode::Ask);
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-    let names = ["claude:opus".to_owned(), "codex".into(), "claude".into()];
-    let stop = CancellationToken::new();
+    let names = ["claude:opus", "codex", "claude"];
     let answer = |approval| Arc::new(Answer(approval, asked.clone()));
 
     engine.consent.approver = answer(Approval::Deny("no".into()));
-    let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+    let access = writers(&engine, &names).await.unwrap();
     assert_eq!(access, DelegateAccess::ReadOnly);
     engine.consent.approver = answer(Approval::Session("agent".into()));
     for _ in 0..2 {
-        let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+        let access = writers(&engine, &names).await.unwrap();
         assert_eq!(access, DelegateAccess::WorkspaceWrite);
     }
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!(
-        asked[0].starts_with("claude and codex want to edit"),
-        "{asked:?}"
-    );
 
     engine.policy.rules.deny = vec!["agent(codex)".into()];
-    let refused = engine.gate().access(&names, &stop).await;
+    let refused = writers(&engine, &names).await;
     assert!(matches!(refused, Err(Error::Permission(_))), "{refused:?}");
-    let allowed = engine.gate().access(&names[..1], &stop).await;
-    assert!(allowed.is_ok());
+    assert!(writers(&engine, &names[..1]).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_question_before_a_team_says_what_a_yes_lets_each_agent_do() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    writers(&engine, &["claude", "local/one", "codex"])
+        .await
+        .unwrap();
+    let never = CancellationToken::new();
+    engine
+        .gate()
+        .lead_access("codex", false, &never)
+        .await
+        .unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        [
+            "claude, local/one and codex want to start. They change files, each in its own copy of the project, and the result comes into your files. claude and local/one still ask before every command that is not an ordinary build or test. codex cannot ask, so it runs commands without asking",
+            "codex wants to start. It cannot ask, so it changes your files and runs commands here without asking",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn no_rule_about_starting_it_changes_what_a_leading_agent_that_asks_may_do() {
+    let dir = repo().await;
+    let never = CancellationToken::new();
+    let rule = || vec!["agent(claude)".to_owned()];
+    for (in_config, saved) in [(true, false), (false, true), (true, true)] {
+        let mut config = test_config();
+        if in_config {
+            config.permissions.allow = rule();
+        }
+        let mut engine = chat(dir.path(), config, vec![]).await;
+        if saved {
+            engine.policy.set_saved(rule());
+        }
+        for (mode, access) in [
+            (Mode::Ask, DelegateAccess::Ask),
+            (Mode::Plan, DelegateAccess::ReadOnly),
+            (Mode::AcceptEdits, DelegateAccess::WorkspaceWrite),
+        ] {
+            engine.set_mode(mode);
+            let given = engine.gate().lead_access("claude", true, &never).await;
+            assert_eq!(given.unwrap(), access, "{mode:?} {in_config} {saved}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_of_a_team_that_a_rule_started_still_asks_before_a_command() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    engine.policy.set_saved(vec!["agent(claude)".into()]);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let access = writers(&engine, &["claude"]).await.unwrap();
+    assert_eq!(access, DelegateAccess::WorkspaceWrite);
+    assert!(asked.lock().unwrap().is_empty());
+    let claude = Asking {
+        id: "claude",
+        asks: true,
+        wants: vec![("Bash", json!({"command": "npm install"}))],
+    };
+    assert_eq!(answers_of(&engine, vec![claude]).await, ["allow"]);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked, ["claude wants to run `npm install`"]);
+}
+
+/// Answers as somebody does who picks "always": with the rule that was suggested.
+struct Always(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Approver for Always {
+    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
+        self.0.lock().unwrap().push(format!("{reason} | {rule}"));
+        Approval::Session(rule.into())
+    }
+}
+
+#[tokio::test]
+async fn always_for_a_call_that_starts_several_agents_covers_exactly_those() {
+    let (dir, server) = (repo().await, workers().await);
+    let start = |names: &[&str]| {
+        let tasks = names
+            .iter()
+            .map(|name| json!({"agent": name, "task": "go"}));
+        call("agent", json!({"tasks": tasks.collect::<Vec<_>>()}))
+    };
+    let script = vec![
+        start(&["local/one", "local/two"]),
+        start(&["local/two"]),
+        start(&["local/two", "local/three"]),
+        say("done"),
+    ];
+    let mut engine = chat(dir.path(), config(&server), script).await;
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Always(asked.clone()));
+    let never = CancellationToken::new();
+    engine.turn("do both", &never).await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].starts_with("local/one and local/two want to start."));
+    assert!(asked[0].ends_with(" | agent(local/one) agent(local/two)"));
+    assert!(asked[1].starts_with("local/three wants to start."));
+    assert!(asked[1].ends_with(" | agent(local/three)"));
+    let rules = engine.policy.session_rules();
+    let each = ["one", "two", "three"].map(|name| format!("agent(local/{name})"));
+    assert_eq!(rules, each);
+    let decisions = decided(&engine);
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_ledger_closed(&engine);
+}
+
+#[tokio::test]
+async fn a_no_to_a_call_that_starts_agents_starts_none_and_says_why() {
+    let (dir, server) = (repo().await, workers().await);
+    let tasks = json!([{"agent": "local/one", "task": "go"}]);
+    let script = vec![call("agent", json!({"tasks": tasks})), say("ok")];
+    let mut engine = chat(dir.path(), config(&server), script).await;
+    let no = Approval::Deny("do it yourself".into());
+    engine.consent.approver = Arc::new(Answer(no, Arc::default()));
+    let never = CancellationToken::new();
+    engine.turn("do it", &never).await.unwrap();
+    let events = engine.session.events().iter();
+    let mut results = events.filter(|e| e.kind == "tool_result_recorded");
+    let result = &results.next().unwrap().payload;
+    assert_eq!(result["outcome"], "denied");
+    assert!(result.to_string().contains("do it yourself"), "{result}");
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -440,9 +580,8 @@ async fn agents_only_read_until_the_plan_is_approved() {
     let dir = repo().await;
     let mut engine = chat(dir.path(), test_config(), vec![]).await;
     engine.policy.plan_pending = true;
-    let stop = CancellationToken::new();
-    let access = engine.gate().access(&["codex".into()], &stop).await;
-    assert_eq!(access.unwrap().0, DelegateAccess::ReadOnly);
+    let access = writers(&engine, &["codex"]).await;
+    assert_eq!(access.unwrap(), DelegateAccess::ReadOnly);
 }
 
 /// Speaks to the tool the way Claude's own program does before a change.
@@ -466,7 +605,7 @@ async fn an_agent_that_can_ask_is_not_asked_about_before_it_starts() {
     let stop = CancellationToken::new();
     let access = async |engine: &Engine, asks| {
         let gate = engine.gate();
-        gate.lead_access("claude", asks, &stop).await.unwrap().0
+        gate.lead_access("claude", asks, &stop).await.unwrap()
     };
     assert_eq!(access(&engine, true).await, DelegateAccess::Ask);
     assert!(asked.lock().unwrap().is_empty());
@@ -551,6 +690,57 @@ async fn an_agents_changes_go_through_the_same_rules_and_the_same_question() {
 }
 
 #[tokio::test]
+async fn a_rule_that_says_ask_also_holds_where_an_agent_edits_freely() {
+    let dir = repo().await;
+    let mut config = test_config();
+    config.permissions.ask = vec!["edit(sql/**)".into(), "bash(make deploy*)".into()];
+    let mut engine = chat(dir.path(), config, vec![]).await;
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let access = DelegateAccess::WorkspaceWrite;
+    let lead = engine.serve_lead(access, true).unwrap();
+    let write = |file: &str| json!({"file_path": file, "content": "x"});
+    for (tool, input) in [
+        ("Write", write("a.txt")),
+        ("Bash", json!({"command": "make"})),
+        ("Bash", json!({"command": "make test && cargo test --lib"})),
+    ] {
+        assert_eq!(may(&lead, tool, input).await["behavior"], "allow");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    may(&lead, "Write", write("sql/1.sql")).await;
+    for command in ["make deploy", "rm -r src", "makeself x"] {
+        may(&lead, "Bash", json!({"command": command})).await;
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        [
+            "write: write sql/1.sql, which matches the ask rule `edit(sql/**)`",
+            "bash: run `make deploy`, which matches the ask rule `bash(make deploy*)`",
+            "bash: run `rm -r src`",
+            "bash: run `makeself x`",
+        ]
+    );
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn a_model_cannot_name_an_agent_that_stands_for_several() {
+    let (dir, server) = (repo().await, workers().await);
+    let start = |name: &str| call("agent", json!({"tasks": [{"agent": name, "task": "go"}]}));
+    let names = ["local/*", "local/a) agent(codex", "local/a b", "local/a\\"];
+    let script = names.map(start).into_iter().chain([say("ok")]);
+    let mut engine = chat(dir.path(), config(&server), script.collect()).await;
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Always(asked.clone()));
+    let never = CancellationToken::new();
+    engine.turn("do it", &never).await.unwrap();
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    assert!(engine.policy.session_rules().is_empty());
+}
+
+#[tokio::test]
 async fn a_no_reaches_the_agent_with_its_reason() {
     let dir = repo().await;
     let mut engine = chat(dir.path(), test_config(), vec![]).await;
@@ -602,10 +792,7 @@ async fn an_ask_rule_for_an_agent_holds_in_every_mode() {
     let no = Approval::Deny("no".into());
     engine.consent.approver = Arc::new(Answer(no, asked.clone()));
     let stop = CancellationToken::new();
-    let access = async |engine: &Engine, name: &str| {
-        let names = [name.to_owned()];
-        engine.gate().access(&names, &stop).await.map(|a| a.0)
-    };
+    let access = async |engine: &Engine, name: &str| writers(engine, &[name]).await;
     let write = DelegateAccess::WorkspaceWrite;
     assert_eq!(access(&engine, "claude").await.unwrap(), write);
     assert!(asked.lock().unwrap().is_empty());
@@ -890,6 +1077,46 @@ async fn models_of_a_team_ask_in_the_chat_by_their_name() {
 }
 
 #[tokio::test]
+async fn two_agents_with_one_name_are_told_apart_everywhere() {
+    let (dir, server) = (repo().await, makers().await);
+    let (live, mut events) = unbounded_channel();
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    engine.live = LiveSink::new(live);
+    engine.consent.live = engine.live.clone();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let message = "@local/one make it @local/one make it too";
+    let never = CancellationToken::new();
+    let done = engine.turn(message, &never).await.unwrap();
+    let names = ["local/one", "local/one-2"];
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    let wants = |name| format!("{name} wants to run `sh -c 'echo made > one.txt'`");
+    assert_eq!(asked, names.map(wants));
+    let who: Vec<String> = decided(&engine).into_iter().map(|(who, _)| who).collect();
+    assert_eq!(who, names);
+    for name in names {
+        assert!(done.text.contains(&format!("## {name}\n")), "{}", done.text);
+    }
+    let mut told = std::collections::BTreeSet::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            LiveEvent::Agent { agent, .. } | LiveEvent::Answer { agent, .. } => {
+                told.insert(agent);
+            }
+            LiveEvent::Task { id, .. } => {
+                told.insert(id);
+            }
+            LiveEvent::Routing { backend, .. } => {
+                told.extend(backend.split(" + ").map(String::from));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(told.into_iter().collect::<Vec<_>>(), names);
+}
+
+#[tokio::test]
 async fn agents_of_a_team_are_refused_when_nobody_can_answer() {
     let (dir, server) = (repo().await, makers().await);
     let mut engine = chat(dir.path(), config(&server), vec![]).await;
@@ -905,7 +1132,7 @@ struct Silent(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl Approver for Silent {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> Approval {
+    async fn approve(&self, _: Wish) -> Approval {
         self.0.notify_one();
         std::future::pending().await
     }
@@ -1054,8 +1281,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
     let (dir, data) = (repo().await, tempfile::tempdir().unwrap());
     let project = crate::workspace::Workspace::at(dir.path()).unwrap();
     let saved = Saved::in_folder(data.path(), &project, true);
-    let names = ["claude:opus".to_owned(), "codex".into()];
-    let stop = CancellationToken::new();
+    let names = ["claude:opus", "codex"];
     let mut asked = Vec::new();
     for lasts in [false, true, false] {
         let mut engine = chat(dir.path(), test_config(), vec![]).await;
@@ -1069,7 +1295,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
         engine.consent.saved = Some(saved.clone());
         engine.load_saved();
         for _ in 0..2 {
-            let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+            let access = writers(&engine, &names).await.unwrap();
             assert_eq!(access, DelegateAccess::WorkspaceWrite);
         }
         asked.push(questions.lock().unwrap().len());
@@ -1082,7 +1308,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
     engine.consent.saved = Some(saved.clone());
     engine.load_saved();
     engine.forget_allowed("agent(codex)").unwrap();
-    let (access, _) = engine.gate().access(&names, &stop).await.unwrap();
+    let access = writers(&engine, &names).await.unwrap();
     assert_eq!(access, DelegateAccess::ReadOnly, "nobody was there to ask");
     assert_eq!(saved.rules().unwrap(), ["agent(claude)"]);
 }

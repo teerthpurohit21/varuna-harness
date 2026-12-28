@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Approval, Approver, Decision, Policy, Saved};
+use super::{Approval, Approver, Decision, Policy, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -44,9 +44,9 @@ pub struct Consent {
 
 impl Consent {
     /// For somebody who works beside others, on a copy of these files.
-    pub fn for_helper(&self, who: String, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
+    pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
         Ok(Self {
-            who: Some(who),
+            who: live.agent().map(String::from),
             workspace: self.workspace.copied_to(copy)?,
             live: live.clone(),
             ..self.clone()
@@ -68,7 +68,14 @@ impl Consent {
         let rule = self
             .policy
             .suggest_rule(&call.name, request.subjects, &self.workspace);
-        match self.approver.approve(call, &reason, &rule).await {
+        let wish = Wish {
+            who: self.who.clone(),
+            call: call.clone(),
+            reason: reason.clone(),
+            lasts: self.lasts(&rule, call, request.subjects),
+            rule,
+        };
+        match self.approver.approve(wish).await {
             Approval::Once => self.record(call, "approved_once", &reason),
             Approval::Session(rule) => {
                 self.record(call, "approved_session", &rule);
@@ -85,11 +92,15 @@ impl Consent {
     /// A question of a model that has nothing to do with permission. `None` when nobody can answer.
     pub async fn question(&self, text: &str, options: &[String]) -> Option<String> {
         let _turn = self.turn.lock().await;
-        let text = match &self.who {
-            Some(who) => format!("{who} asks: {text}"),
-            None => text.to_owned(),
-        };
-        self.approver.question(&text, options).await
+        let who = self.who.as_deref();
+        self.approver.question(who, text, options).await
+    }
+
+    /// Whether an "always" to this is also for later chats.
+    pub fn lasts(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) -> bool {
+        let saved = self.saved.as_ref().filter(|_| self.approver.lasts());
+        let later = self.policy.in_a_later_chat(rule);
+        saved.is_some_and(Saved::counts) && self.asked_again(&later, call, subjects).is_none()
     }
 
     /// `None` when a rule allows it, and an error when one refuses it.

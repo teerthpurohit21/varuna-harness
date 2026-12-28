@@ -44,13 +44,46 @@ pub enum Approval {
     Deny(String),
 }
 
+/// A call that needs a yes.
+#[derive(Debug, Clone)]
+pub struct Wish {
+    /// Named when several work at once. `None` for the one that leads the turn.
+    pub who: Option<String>,
+    pub call: ToolCall,
+    /// `run x`, or a whole sentence.
+    pub reason: String,
+    /// What "always" would allow.
+    pub rule: String,
+    /// Whether that is for later chats too.
+    pub lasts: bool,
+}
+
+#[cfg(test)]
+impl Wish {
+    /// Of the one that leads the turn, for good.
+    pub fn new(call: &ToolCall, reason: &str, rule: &str) -> Self {
+        Self {
+            who: None,
+            call: call.clone(),
+            reason: reason.into(),
+            rule: rule.into(),
+            lasts: true,
+        }
+    }
+}
+
 /// Asks a human, inline, and resumes the same call.
 #[async_trait]
 pub trait Approver: Send + Sync {
-    async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval;
+    async fn approve(&self, wish: Wish) -> Approval;
 
-    /// A question from the model. `None` when nobody can answer.
-    async fn question(&self, _text: &str, _options: &[String]) -> Option<String> {
+    /// A question from a model, and who that is, as in `Wish`. `None` when nobody can answer.
+    async fn question(
+        &self,
+        _who: Option<&str>,
+        _text: &str,
+        _options: &[String],
+    ) -> Option<String> {
         None
     }
 
@@ -68,12 +101,12 @@ pub struct ForGood<A>(pub A);
 #[cfg(test)]
 #[async_trait]
 impl<A: Approver> Approver for ForGood<A> {
-    async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval {
-        self.0.approve(call, reason, suggested_rule).await
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.0.approve(wish).await
     }
 
-    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
-        self.0.question(text, options).await
+    async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
+        self.0.question(who, text, options).await
     }
 
     fn lasts(&self) -> bool {
@@ -86,7 +119,7 @@ pub struct DenyAll;
 
 #[async_trait]
 impl Approver for DenyAll {
-    async fn approve(&self, _call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
         Approval::Deny(format!(
             "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
         ))

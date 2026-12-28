@@ -415,14 +415,15 @@ impl Swarm {
             if let Purpose::Chat { voices, .. } = &self.purpose {
                 let Task { id, needs, .. } = &work.record.task;
                 let before = board.reports.values().filter(|r| needs.contains(&r.id));
-                let answer = |r: &TaskReport| (r.agent.clone(), voices.handed_on(r, id));
+                let answer =
+                    |r: &TaskReport| (voices.name(&r.id).to_owned(), voices.handed_on(r, id));
                 work.answers = before.map(answer).collect();
             }
             match self.start(&mut work).await {
                 Ok(Some(head)) => {
                     work.tries += 1;
                     self.live.send(LiveEvent::Task {
-                        id: work.record.task.id.clone(),
+                        id: self.name(&work),
                         state: format!("started on {}", work.agent.id()),
                     });
                     let swarm = Arc::clone(self);
@@ -499,7 +500,7 @@ impl Swarm {
             self.drop_empty(&mut report).await;
             if *audience == Audience::User {
                 self.live.send(LiveEvent::Answer {
-                    agent: report.id.clone(),
+                    agent: voices.name(&report.id).to_owned(),
                     text: voices.answer(&report),
                 });
             }
@@ -585,7 +586,7 @@ impl Swarm {
         let at = runs(&mut work.record.report).len();
         runs(&mut work.record.report).push(run.clone());
         self.save(work);
-        let live = self.live.for_agent(work.record.task.id.clone());
+        let live = self.live.for_agent(self.name(work));
         let started = Instant::now();
         let mut running = agent.run(task, live.clone(), self.cancel.clone());
         let result = loop {
@@ -700,6 +701,15 @@ impl Swarm {
     }
 
     /// What the agents that `work` waited for said, in at most `room` bytes.
+    /// What the user knows it by.
+    fn name(&self, work: &Work) -> String {
+        let id = &work.record.task.id;
+        match &self.purpose {
+            Purpose::Chat { voices, .. } => voices.name(id).to_owned(),
+            Purpose::Branch(_) => id.clone(),
+        }
+    }
+
     fn answers(&self, work: &Work, mut room: usize) -> Option<String> {
         let mut out = ANSWERS.to_owned();
         for (at, (agent, answer)) in work.answers.iter().enumerate() {
@@ -708,7 +718,7 @@ impl Swarm {
             if shown != untrusted(agent, answer) {
                 self.live.notice(format!(
                     "The answer of {agent} is too long for {}, so it gets only the start of it.",
-                    work.record.report.agent
+                    self.name(work)
                 ));
             }
             room = room.saturating_sub(shown.len());
@@ -898,7 +908,7 @@ impl Swarm {
     }
 
     fn record(&self, work: &mut Work, evidence: Vec<Evidence>) {
-        let live = self.live.for_agent(work.record.task.id.clone());
+        let live = self.live.for_agent(self.name(work));
         for item in &evidence {
             live.send(LiveEvent::Verify {
                 evidence: item.clone(),
@@ -1106,7 +1116,7 @@ impl Swarm {
         }
         self.save(&work);
         self.live.send(LiveEvent::Task {
-            id: work.record.task.id.clone(),
+            id: self.name(&work),
             state: format!("{state:?}"),
         });
         work.record.report

@@ -292,8 +292,11 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
     for access in [ReadOnly, DelegateAccess::Ask, WorkspaceWrite] {
         assert!(line("claude", access, Some(offered(0, true))).contains(asks));
     }
-    let asking = line("claude", DelegateAccess::Ask, Some(offered(0, true)));
-    assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
+    // What it may do without a question is up to our rules, which claude does not know.
+    for access in [DelegateAccess::Ask, WorkspaceWrite] {
+        let asking = line("claude", access, Some(offered(0, true)));
+        assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
+    }
     // The others cannot ask, so there it means no more than reading.
     assert!(line("codex", DelegateAccess::Ask, None).contains("read-only"));
     assert!(line("agy", DelegateAccess::Ask, None).contains("plan"));

@@ -39,11 +39,32 @@ const MAX_REFUSALS: usize = 5;
 const MAX_REFUSAL: usize = 200;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// Ordinary build and test commands claude may run while editing; everything else is refused.
-const CLAUDE_COMMANDS: &str = "Bash(cargo build:*),Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),\
-Bash(cargo fmt:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm test:*),Bash(pnpm run:*),Bash(pytest:*),\
-Bash(python -m pytest:*),Bash(go build:*),Bash(go test:*),Bash(go vet:*),Bash(make:*),Bash(git status:*),\
-Bash(git diff:*),Bash(git log:*)";
+/// Ordinary builds and tests, which an agent that edits freely may run without a question.
+const BUILDS: [&str; 15] = [
+    "cargo build",
+    "cargo check",
+    "cargo test",
+    "cargo clippy",
+    "cargo fmt",
+    "npm test",
+    "npm run",
+    "pnpm test",
+    "pnpm run",
+    "pytest",
+    "python -m pytest",
+    "go build",
+    "go test",
+    "go vet",
+    "make",
+];
+/// Only looks, which our own rules know without a list.
+const LOOKS: [&str; 3] = ["git status", "git diff", "git log"];
+
+/// `BUILDS` as rules of ours.
+pub fn builds() -> impl Iterator<Item = String> {
+    let rules = |build| [format!("bash({build})"), format!("bash({build} *)")];
+    BUILDS.into_iter().flat_map(rules)
+}
 
 struct Cli {
     id: &'static str,
@@ -96,6 +117,10 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     ]
     .map(String::from)
     .into();
+    // One that asks us gets no permission here, or a rule of the user that says to ask would never be
+    // looked at.
+    let asks = task.tools.as_ref().is_some_and(|tools| tools.approves);
+    let free = task.access == DelegateAccess::WorkspaceWrite && !asks;
     match task.access {
         // Not plan mode: it swaps in a larger model and asks to leave the mode.
         DelegateAccess::ReadOnly => args.extend(
@@ -108,17 +133,16 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
             ]
             .map(String::from),
         ),
-        DelegateAccess::Ask => {
-            args.extend(["--permission-mode", "default"].map(String::from));
-        }
-        DelegateAccess::WorkspaceWrite => {
-            args.extend(["--permission-mode", "acceptEdits"].map(String::from));
+        _ => {
+            let mode = if free { "acceptEdits" } else { "default" };
+            args.extend(["--permission-mode", mode].map(String::from));
         }
     }
     args.extend(deny::claude_args(&task.deny, &task.workdir));
     let mut allowed = Vec::new();
-    if task.access == DelegateAccess::WorkspaceWrite {
-        allowed.push(CLAUDE_COMMANDS);
+    if free {
+        let commands = BUILDS.iter().chain(&LOOKS);
+        allowed.extend(commands.map(|command| format!("Bash({command}:*)")));
     }
     if let Some(tools) = &task.tools {
         let server = json!({"command": tools.command, "args": tools.args});
@@ -127,7 +151,7 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
         if tools.approves {
             args.extend(["--permission-prompt-tool", approve::OFFERED_AS].map(String::from));
         }
-        allowed.push("mcp__varuna__agent");
+        allowed.push("mcp__varuna__agent".into());
     }
     if !allowed.is_empty() {
         args.push(format!("--allowedTools={}", allowed.join(",")));

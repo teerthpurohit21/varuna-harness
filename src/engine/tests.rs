@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 use super::*;
 use crate::BackendErrorKind;
-use crate::permissions::{DenyAll, Holds};
+use crate::permissions::{DenyAll, Holds, Wish};
 
 pub(super) type Script = Vec<Result<BackendEvent>>;
 
@@ -619,7 +619,7 @@ struct ApproveThenCancel(CancellationToken);
 
 #[async_trait]
 impl Approver for ApproveThenCancel {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         self.0.cancel();
         crate::permissions::Approval::Once
     }
@@ -1253,10 +1253,10 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
     struct Answers(Option<&'static str>);
     #[async_trait]
     impl Approver for Answers {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             unreachable!("a question needs no permission")
         }
-        async fn question(&self, _: &str, options: &[String]) -> Option<String> {
+        async fn question(&self, _: Option<&str>, _: &str, options: &[String]) -> Option<String> {
             assert_eq!(options, ["red", "blue"]);
             self.0.map(String::from)
         }
@@ -1397,10 +1397,10 @@ struct DiesAsking(CancellationToken);
 
 #[async_trait]
 impl Approver for DiesAsking {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         unreachable!("only a question is asked here")
     }
-    async fn question(&self, _: &str, _: &[String]) -> Option<String> {
+    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
         self.0.cancel();
         std::future::pending().await
     }
@@ -1759,7 +1759,7 @@ async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
     struct Swap(std::path::PathBuf);
     #[async_trait]
     impl crate::permissions::Approver for Swap {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             std::fs::remove_dir(self.0.join("docs")).unwrap();
             crate::workspace::symlink(".git/hooks", self.0.join("docs")).unwrap();
             crate::permissions::Approval::Once
@@ -1793,7 +1793,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
     struct Always;
     #[async_trait]
     impl Approver for Always {
-        async fn approve(&self, _: &ToolCall, _: &str, rule: &str) -> crate::permissions::Approval {
+        async fn approve(&self, Wish { rule, .. }: Wish) -> crate::permissions::Approval {
             crate::permissions::Approval::Session(rule.into())
         }
     }

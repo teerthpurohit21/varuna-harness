@@ -91,14 +91,13 @@ impl Team {
 
     pub fn find(&self, name: &str) -> Option<usize> {
         let mut now = self.members.iter().enumerate().skip(self.first);
-        now.find(|(_, member)| same(&member.name, name))
+        now.find(|(_, member)| member.name == name)
             .map(|(at, _)| at)
     }
 
-    /// Events carry an agent's name in the form that also names its branch.
     pub fn join(&mut self, name: &str, paint: Paint, root: &Path, now: Instant) -> usize {
-        self.find(name).unwrap_or_else(|| {
-            let name = plain(name);
+        let name = plain(name);
+        self.find(&name).unwrap_or_else(|| {
             self.members.push(Member {
                 view: View::of_member(&name, paint, root),
                 name,
@@ -115,13 +114,6 @@ impl Team {
             });
             self.members.len() - 1
         })
-    }
-
-    /// Whose tool call this is. Agents number their calls themselves, so it can be of more than one.
-    pub fn asks(&self, call_id: &str) -> Vec<&str> {
-        let now = self.members[self.first..].iter();
-        let asking = now.filter(|member| member.view.runs(call_id));
-        asking.map(|member| member.name.as_str()).collect()
     }
 
     /// The turn is over, and nobody works any more.
@@ -395,18 +387,4 @@ impl Member {
             .chain(rows)
             .collect()
     }
-}
-
-/// Events name an agent by its branch: `claude:opus` works on `claude-opus`, and a long name is cut there.
-fn same(a: &str, b: &str) -> bool {
-    const BRANCH: usize = 36;
-    let plain = |c: char| {
-        if c.is_ascii_alphanumeric() {
-            c.to_ascii_lowercase()
-        } else {
-            '-'
-        }
-    };
-    let [a, b] = [a, b].map(|name| name.chars().map(plain).take(BRANCH));
-    a.eq(b)
 }
