@@ -16,6 +16,7 @@ pub mod permissions;
 pub(crate) mod process;
 pub mod protocol;
 pub mod redaction;
+pub(crate) mod research;
 pub mod session;
 pub mod swarm;
 pub mod tools;

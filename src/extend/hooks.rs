@@ -464,14 +464,14 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_group() {
         let (dir, mut hooks) = hooks(pre("", "sleep 30 & echo $! > pid; wait"), true);
-        // Long enough for the shell to write the pid, short enough for the test.
-        hooks.entries[0].timeout = Duration::from_millis(300);
+        // Long enough for the shell to write the pid, also on a busy Windows, and far from the 30 seconds.
+        hooks.entries[0].timeout = Duration::from_secs(3);
         let started = std::time::Instant::now();
         assert_eq!(
             hooks.pre_tool("s", &call("bash", json!({}))).await,
             HookVerdict::Abstain
         );
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert!(hooks.take_warnings()[0].contains("timed out"));
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         crate::extend::eventually(|| crate::extend::process_gone(&pid)).await;

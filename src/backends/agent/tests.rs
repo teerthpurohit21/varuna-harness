@@ -338,6 +338,9 @@ fn an_agent_gets_its_own_sign_in_and_no_other_secret() {
     assert!(!signs_in("claude", "GITHUB_TOKEN", &bedrock));
 }
 
+/// A limit that a script reaches only after its first lines: a busy Windows takes a second to start bash.
+const START: Duration = Duration::from_secs(3);
+
 /// A shell script standing in for the claude binary.
 fn fake(dir: &Path, script: &str) -> CliAgent {
     let program = dir.join("fake-claude");
@@ -473,10 +476,7 @@ wait"#,
         assert_dies(&std::fs::read_to_string(dir.path().join(file)).unwrap());
     }
 
-    let (dir, result) = run_fake("sleep 30 & echo $! > a.pid\nwait", |t| {
-        t.timeout = Duration::from_millis(300)
-    })
-    .await;
+    let (dir, result) = run_fake("sleep 30 & echo $! > a.pid\nwait", |t| t.timeout = START).await;
     assert_eq!(result.unwrap().status, DelegateStatus::TimedOut);
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
@@ -515,7 +515,7 @@ echo '{"type":"result","result":"done","is_error":false}'"#;
 async fn silence_ends_a_run_but_steady_output_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = fake(dir.path(), "echo '{}'\nsleep 30 & echo $! > a.pid\nwait");
-    agent.idle = Duration::from_millis(400);
+    agent.idle = START;
     let run = |agent: CliAgent| async move {
         agent
             .run(
@@ -531,9 +531,9 @@ async fn silence_ends_a_run_but_steady_output_does_not() {
     assert!(result.summary.contains("went silent"));
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 
-    let script = "for i in 1 2 3 4 5 6 7 8; do echo '{}'; sleep 0.1; done\necho '{\"type\":\"result\",\"result\":\"done\",\"is_error\":false}'";
+    let script = "for i in 1 2 3 4 5 6 7 8; do echo '{}'; sleep 0.5; done\necho '{\"type\":\"result\",\"result\":\"done\",\"is_error\":false}'";
     let mut busy = fake(dir.path(), script);
-    busy.idle = Duration::from_millis(400);
+    busy.idle = START;
     assert_eq!(run(busy).await.status, DelegateStatus::Completed);
 }
 

@@ -989,3 +989,24 @@ remain separate work and are not part of this task.
 respect to combining VAR-5 and VAR-6 into one active implementation task. Its
 JSONL/SQLite, ledger, configuration, credential, redaction, and OAuth-preflight
 requirements remain applicable to VAR-5.
+
+---
+
+## Narada retrieval tiers for the Rust build (2026-12-28)
+
+**Goal:** Keep "Narada native web research" (2026-09-07) and say how it retrieves
+pages now that Varuna is one Rust binary.
+
+**Success criteria:**
+
+- The native tier fetches and reduces public pages in process, with no Python, browser
+  or container, and is the default.
+- The rendered tier is Crawl4AI in a container pinned by digest, reached over local
+  HTTP. Its absence is reported as "unavailable" and never as a failed fetch.
+- Every request of either tier obeys one address policy: a plain http(s) address,
+  every resolved address public unless the owner approved a scope, checked again on
+  each redirect.
+- A result names the tier that produced it, so the two can be compared.
+
+**Amends:** only the retrieval mechanism of the 2026-09-07 entry. Its tools, discovery
+order, gates and acceptance evidence are unchanged.
