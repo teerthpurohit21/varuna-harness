@@ -1801,3 +1801,7 @@ in the tests: helpers that only Unix tests use, and a native path in a `bash` co
   unquoted `C:\Users\x`, so the command names another place, and some tests pass by luck.
 - `cargo test` stops after the first test program that fails. GitHub now uses `--no-fail-fast`,
   because `tests/start.rs` was not run at all.
+- Windows writes the text of an error in the user's language. Recognise it by its number, as
+  `says_closed_pipe` does.
+- Windows can be checked on Linux: `cargo-zigbuild` for `x86_64-pc-windows-gnu` compiles and
+  lints, and Wine runs the tests that need no Git.

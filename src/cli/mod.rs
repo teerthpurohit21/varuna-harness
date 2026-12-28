@@ -315,6 +315,18 @@ pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
 /// What a shell reports for a program that SIGPIPE ended.
 const CLOSED_PIPE: i32 = 141;
 
+/// Told by the number, because Windows writes the words in the user's language.
+fn says_closed_pipe(error: &str) -> bool {
+    let codes: &[u32] = if cfg!(windows) {
+        &[109, 232, 233]
+    } else {
+        &[32]
+    };
+    codes
+        .iter()
+        .any(|code| error.ends_with(&format!("(os error {code})")))
+}
+
 pub async fn main() -> ExitCode {
     crate::process::guard();
     let report = std::panic::take_hook();
@@ -323,7 +335,7 @@ pub async fn main() -> ExitCode {
         if let Some(why) = unwritten.filter(|m| m.starts_with("failed printing to std")) {
             crate::process::kill_all();
             // `varuna skills | head` closes the pipe early, which is not a crash, but work is cut short too.
-            if why.contains("pipe") {
+            if says_closed_pipe(why) {
                 std::process::exit(CLOSED_PIPE);
             }
             // Not `eprintln`, which would crash again if that is what failed.
@@ -439,6 +451,21 @@ mod tests {
     #[test]
     fn arguments_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_closed_pipe_is_known_in_every_language() {
+        let (codes, other) = if cfg!(windows) {
+            (vec![109, 232, 233], 112)
+        } else {
+            (vec![32], 28)
+        };
+        for code in codes {
+            let text = format!("failed printing to stdout: Canal fermé. (os error {code})");
+            assert!(says_closed_pipe(&text), "{text}");
+        }
+        let full = format!("failed printing to stdout: /mnt/pipes is full (os error {other})");
+        assert!(!says_closed_pipe(&full));
     }
 
     #[test]
