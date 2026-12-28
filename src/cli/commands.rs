@@ -1,6 +1,7 @@
 //! One function per command.
 
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,7 +52,6 @@ deny = []
 ";
 
 pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
-    let root = cx.workspace.root();
     match command {
         Command::Run { prompt } => return run_task(prompt, cx).await,
         Command::Swarm {
@@ -60,250 +60,60 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             planner,
             dry_run,
             yes,
-        } if cx.global.resume.is_some() => {
+        } => {
+            let Some(saved) = cx.global.resume.as_deref() else {
+                return start_swarm(&cx, &goal.join(" "), tasks, planner, dry_run, yes).await;
+            };
             if !goal.is_empty() || tasks.is_some() || planner.is_some() {
                 return Err(Error::Config("--resume continues a saved swarm as it was planned; leave out the goal, --tasks and --planner".into()));
             }
-            require_trust(&cx)?;
-            let saved = swarm::interrupted(
-                cx.global.resume.as_deref().unwrap_or("latest"),
-                &cx.workspace,
-            )?;
-            // Not on stdout, which may have to be JSON.
-            eprintln!("Swarm {}:", saved.id());
-            saved
-                .describe()
-                .iter()
-                .for_each(|line| eprintln!("  {}", visible(line)));
-            if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
-                return Ok(ExitCode::SUCCESS);
-            }
-            let report = watch_swarm(&cx, |live, cancel| {
-                swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)
-            })
-            .await?;
-            return show_swarm(&cx, &report);
+            return resume_swarm(&cx, saved, dry_run, yes).await;
         }
-        Command::Swarm {
-            goal,
-            tasks,
-            planner,
-            dry_run,
-            yes,
-        } => {
-            let plan = match tasks {
-                Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
-                    .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?,
-                None => {
-                    let goal = goal.join(" ");
-                    if goal.trim().is_empty() {
-                        return Err(Error::Config(
-                            "say what the swarm should do, or pass --tasks FILE".into(),
-                        ));
-                    }
-                    plan_swarm(&cx, &goal, planner.as_deref()).await?
-                }
-            };
-            swarm::validate(&plan)?;
-            if dry_run {
-                print!(
-                    "{}",
-                    toml::to_string_pretty(&plan).map_err(|e| Error::Other(e.to_string()))?
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            eprint!("{}", plan_text(&plan));
-            if !yes && !confirm("Start these agents?").await? {
-                return Ok(ExitCode::SUCCESS);
-            }
-            return show_swarm(&cx, &run_swarm(&cx, plan).await?);
-        }
-        Command::Review { by, base } => {
-            run_review(&cx, by, base.as_deref()).await?;
-        }
-        Command::Verify => {
-            let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-            let (cancel, _guard) = cancel_on_ctrl_c();
-            let result = verify_now(&cx, &ui.live, &cancel).await;
-            ui.settle().await;
-            if cx.global.output_format == Format::Text {
-                println!(
-                    "{}",
-                    match result {
-                        Status::Passed => "All checks passed.",
-                        Status::Failed => "Checks failed.",
-                        Status::Skipped => "There was nothing to check here.",
-                        _ => "Some checks could not run, so this is not a pass.",
-                    }
-                );
-            }
-            return Ok(code(matches!(result, Status::Passed | Status::Skipped)));
-        }
+        Command::Review { by, base } => run_review(&cx, by, base.as_deref()).await?,
+        Command::Verify => return run_checks(&cx).await,
         Command::Security => {
-            let changed = git::changed_files(root).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&shani::scan(&cx.workspace, &changed))?
-            );
+            let changed = git::changed_files(cx.workspace.root()).await?;
+            let found = shani::scan(&cx.workspace, &changed);
+            println!("{}", serde_json::to_string_pretty(&found)?);
         }
-        Command::Undo {
-            checkpoint: id,
-            list,
-        } => {
-            if list {
-                for p in checkpoint::list(&cx.workspace).await? {
-                    println!(
-                        "{}  {}  {:<8} {}",
-                        short(&p.id),
-                        p.created_at.format("%Y-%m-%d %H:%M"),
-                        p.health,
-                        plain(&p.label)
-                    );
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            let store = cx.store();
-            let latest = store
-                .latest()?
-                .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
-            let undone =
-                undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
-            println!("{}", plain(&undone.to_string()));
-        }
-        Command::Graph { question } => {
-            cx.prepare_state()?;
-            let graph = Graph::open(&cx.workspace)?;
-            let question = question.join(" ");
-            let found = match question.as_str() {
-                "" => graph.repo_map(&[], 4_000),
-                _ => graph.query(&question, &[], 4_000),
-            };
-            println!("{}", plain(&found));
-        }
-        Command::Commit { message, paths } => {
-            let paths = paths
-                .iter()
-                .map(|p| cx.workspace.resolve(std::path::absolute(p)?))
-                .collect::<Result<Vec<_>>>()?;
-            let done = git::commit_paths(root, &paths, &message).await?;
-            println!("{}", plain(&done));
-        }
+        Command::Undo { list: true, .. } => print_checkpoints(&cx).await?,
+        Command::Undo { checkpoint, .. } => undo_change(&cx, checkpoint.as_deref()).await?,
+        Command::Graph { question } => ask_graph(&cx, &question.join(" "))?,
+        Command::Commit { message, paths } => commit(&cx, &message, &paths).await?,
         Command::Pr {
-            number,
-            title,
+            number: Some(number),
+            ..
+        } => show_pull_request(&cx, number).await?,
+        Command::Pr {
+            title: Some(title),
             body,
             base,
             ready,
+            ..
         } => {
-            let forge = forge::github(root);
-            match (number, title) {
-                (Some(number), _) => {
-                    let pr = forge.pull_request(number).await?;
-                    println!(
-                        "#{} {} [{}]\n{}\n",
-                        pr.number,
-                        plain(&pr.title),
-                        plain(&pr.state),
-                        plain(&pr.url)
-                    );
-                    for check in forge.checks(number).await? {
-                        println!("  {:<8} {}", plain(&check.status), plain(&check.name));
-                    }
-                }
-                (None, Some(title)) => {
-                    let body = body.unwrap_or_default();
-                    let opened = forge.create_pull_request(&title, &body, &base, !ready);
-                    println!("{}", plain(&opened.await?));
-                }
-                (None, None) => {
-                    return Err(Error::Config(
-                        "pass a pull request number, or --title and --body to open one".into(),
-                    ));
-                }
-            }
+            let forge = forge::github(cx.workspace.root());
+            let body = body.unwrap_or_default();
+            let opened = forge.create_pull_request(&title, &body, &base, !ready);
+            println!("{}", plain(&opened.await?));
         }
-        Command::Issue { number } => {
-            let issue = forge::github(root).issue(number).await?;
-            println!(
-                "#{} {} [{}]\n{}\n\n{}",
-                issue.number,
-                plain(&issue.title),
-                plain(&issue.state),
-                plain(&issue.url),
-                plain(&issue.body)
-            );
+        Command::Pr { .. } => {
+            return Err(Error::Config(
+                "pass a pull request number, or --title and --body to open one".into(),
+            ));
         }
+        Command::Issue { number } => show_issue(&cx, number).await?,
         Command::Auth(command) => auth_command(command, &cx.config).await?,
-        Command::Models => {
-            let usable = backends::model::usable(&cx.config).await;
-            if usable.is_empty() {
-                println!(
-                    "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
-                );
-            }
-            usable.iter().for_each(|spec| println!("{}", plain(spec)));
-        }
-        Command::Agents => {
-            for agent in backends::agents() {
-                println!(
-                    "{:<8} {:<10} {}",
-                    agent.id(),
-                    agent.family(),
-                    if agent.available() {
-                        "installed"
-                    } else {
-                        "not found"
-                    }
-                );
+        Command::Models => print_models(&cx).await,
+        Command::Agents => print_agents(),
+        Command::Skills { name } => show_skills(&cx, name.as_deref())?,
+        Command::Sessions { id: Some(id) } => {
+            for event in cx.store().read(&id)? {
+                println!("{}", serde_json::to_string(&event)?);
             }
         }
-        Command::Skills { name } => {
-            let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
-            match name {
-                Some(name) => println!("{}", plain(&set.load(&name)?)),
-                None => {
-                    for skill in &set.skills {
-                        println!(
-                            "{:<44} {:<24} {}",
-                            plain(&skill.name),
-                            plain(&skill.source),
-                            first_words(&skill.description, 80)
-                        );
-                    }
-                    println!("\n{} skills", set.skills.len());
-                }
-            }
-        }
-        Command::Sessions { id } => match id {
-            Some(id) => {
-                for event in cx.store().read(&id)? {
-                    println!("{}", serde_json::to_string(&event)?);
-                }
-            }
-            None => print_sessions(&cx)?,
-        },
-        Command::Trace { id } => match id {
-            Some(id) => print!(
-                "{}",
-                plain(&backends::agent::read_trace(cx.workspace.root(), &id).await?)
-            ),
-            None => backends::agent::traces(cx.workspace.root())
-                .await?
-                .iter()
-                .for_each(|id| println!("{}", plain(id))),
-        },
-        Command::Trust { revoke } => {
-            trust::set_trusted(&cx.workspace, !revoke)?;
-            println!(
-                "{} is {}.",
-                visible(&root.display().to_string()),
-                if revoke {
-                    "no longer trusted"
-                } else {
-                    "trusted: agents may work there, and its own hooks, MCP servers and settings take effect. Settings can say what runs without asking and where your API keys are sent"
-                }
-            );
-        }
+        Command::Sessions { id: None } => print_sessions(&cx)?,
+        Command::Trace { id } => show_traces(&cx, id.as_deref()).await?,
+        Command::Trust { revoke } => set_trust(&cx, !revoke)?,
         Command::Mcp(McpCommand::List) => {
             for (name, server) in mcp::client::servers(&cx.workspace, &cx.config, cx.trusted) {
                 let from = server.url.or(server.command).unwrap_or_default();
@@ -311,58 +121,266 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             }
         }
         Command::Mcp(McpCommand::Connect { .. }) => {}
-        Command::Mcp(McpCommand::Serve { write }) => {
-            let registry = match write {
-                true => tools::builtin(),
-                false => tools::builtin().read_only(),
-            };
-            // As if not trusted: the project's files add to the user's rules and allow nothing by themselves.
-            let strict = config::load(&cx.workspace, &cx.global.overrides(), false)?.config;
-            // No session can approve a plan here.
-            let policy = Policy::new(cx.config.mode, strict.permissions, strict.require_plan);
-            mcp::server::serve_stdio(registry, cx.workspace.clone(), policy).await?;
-        }
+        Command::Mcp(McpCommand::Serve { write }) => serve_mcp(&cx, write).await?,
         Command::Acp => acp::serve_stdio(cx.global.overrides()).await?,
-        Command::Eval(args) => {
-            cx.prepare_state()?;
-            let (cancel, _guard) = cancel_on_ctrl_c();
-            let passed = eval::run(
-                args,
-                &cx.global.overrides(),
-                &cx.workspace.state_dir().join("eval"),
-                &cancel,
-            )
-            .await?;
-            return Ok(if cancel.is_cancelled() {
-                ExitCode::from(130)
-            } else {
-                code(passed)
-            });
-        }
-        Command::Init => {
-            let path = root.join(config::SHARED_FILE);
-            if path.exists() {
-                return Err(Error::Config(format!("{} already exists", path.display())));
-            }
-            std::fs::write(&path, STARTER_CONFIG)?;
-            // Our own template is no reason to ask for trust again.
-            if cx.trusted {
-                trust::set_trusted(&cx.workspace, true)?;
-            }
-            println!("Wrote {}", visible(&path.display().to_string()));
-        }
-        Command::Config => {
-            let text =
-                toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
-            println!("{}", plain(&text));
-            for (field, source) in &cx.provenance {
-                println!("# {}: {}", plain(field), plain(source));
-            }
-        }
+        Command::Eval(args) => return run_eval(&cx, args).await,
+        Command::Init => write_starter_config(&cx)?,
+        Command::Config => print_config(&cx)?,
         Command::Login { way } => return repl::login(cx, way.as_deref()).await,
         Command::Doctor => doctor(&cx).await?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn resume_swarm(cx: &Context, id: &str, dry_run: bool, yes: bool) -> Result<ExitCode> {
+    require_trust(cx)?;
+    let saved = swarm::interrupted(id, &cx.workspace)?;
+    // Not on stdout, which may have to be JSON.
+    eprintln!("Swarm {}:", saved.id());
+    let tasks = saved.describe();
+    tasks
+        .iter()
+        .for_each(|line| eprintln!("  {}", visible(line)));
+    if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let report = watch_swarm(cx, |live, cancel| {
+        swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)
+    });
+    show_swarm(cx, &report.await?)
+}
+
+async fn start_swarm(
+    cx: &Context,
+    goal: &str,
+    tasks: Option<PathBuf>,
+    planner: Option<String>,
+    dry_run: bool,
+    yes: bool,
+) -> Result<ExitCode> {
+    let plan = match tasks {
+        Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
+            .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?,
+        None if goal.trim().is_empty() => {
+            return Err(Error::Config(
+                "say what the swarm should do, or pass --tasks FILE".into(),
+            ));
+        }
+        None => plan_swarm(cx, goal, planner.as_deref()).await?,
+    };
+    swarm::validate(&plan)?;
+    if dry_run {
+        let text = toml::to_string_pretty(&plan).map_err(|e| Error::Other(e.to_string()))?;
+        print!("{text}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprint!("{}", plan_text(&plan));
+    if !yes && !confirm("Start these agents?").await? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    show_swarm(cx, &run_swarm(cx, plan).await?)
+}
+
+async fn run_checks(cx: &Context) -> Result<ExitCode> {
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
+    let (cancel, _guard) = cancel_on_ctrl_c();
+    let result = verify_now(cx, &ui.live, &cancel).await;
+    ui.settle().await;
+    if cx.global.output_format == Format::Text {
+        println!(
+            "{}",
+            match result {
+                Status::Passed => "All checks passed.",
+                Status::Failed => "Checks failed.",
+                Status::Skipped => "There was nothing to check here.",
+                _ => "Some checks could not run, so this is not a pass.",
+            }
+        );
+    }
+    Ok(code(matches!(result, Status::Passed | Status::Skipped)))
+}
+
+async fn print_checkpoints(cx: &Context) -> Result<()> {
+    for p in checkpoint::list(&cx.workspace).await? {
+        println!(
+            "{}  {}  {:<8} {}",
+            short(&p.id),
+            p.created_at.format("%Y-%m-%d %H:%M"),
+            p.health,
+            plain(&p.label)
+        );
+    }
+    Ok(())
+}
+
+async fn undo_change(cx: &Context, checkpoint: Option<&str>) -> Result<()> {
+    let store = cx.store();
+    let latest = store
+        .latest()?
+        .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
+    let undone = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, checkpoint).await?;
+    println!("{}", plain(&undone.to_string()));
+    Ok(())
+}
+
+fn ask_graph(cx: &Context, question: &str) -> Result<()> {
+    cx.prepare_state()?;
+    let graph = Graph::open(&cx.workspace)?;
+    let found = match question {
+        "" => graph.repo_map(&[], 4_000),
+        _ => graph.query(question, &[], 4_000),
+    };
+    println!("{}", plain(&found));
+    Ok(())
+}
+
+async fn commit(cx: &Context, message: &str, paths: &[PathBuf]) -> Result<()> {
+    let paths = paths
+        .iter()
+        .map(|p| cx.workspace.resolve(std::path::absolute(p)?))
+        .collect::<Result<Vec<_>>>()?;
+    let done = git::commit_paths(cx.workspace.root(), &paths, message).await?;
+    println!("{}", plain(&done));
+    Ok(())
+}
+
+async fn show_pull_request(cx: &Context, number: u64) -> Result<()> {
+    let forge = forge::github(cx.workspace.root());
+    let pr = forge.pull_request(number).await?;
+    println!(
+        "#{} {} [{}]\n{}\n",
+        pr.number,
+        plain(&pr.title),
+        plain(&pr.state),
+        plain(&pr.url)
+    );
+    for check in forge.checks(number).await? {
+        println!("  {:<8} {}", plain(&check.status), plain(&check.name));
+    }
+    Ok(())
+}
+
+async fn show_issue(cx: &Context, number: u64) -> Result<()> {
+    let issue = forge::github(cx.workspace.root()).issue(number).await?;
+    println!(
+        "#{} {} [{}]\n{}\n\n{}",
+        issue.number,
+        plain(&issue.title),
+        plain(&issue.state),
+        plain(&issue.url),
+        plain(&issue.body)
+    );
+    Ok(())
+}
+
+async fn print_models(cx: &Context) {
+    let usable = backends::model::usable(&cx.config).await;
+    if usable.is_empty() {
+        println!(
+            "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
+        );
+    }
+    usable.iter().for_each(|spec| println!("{}", plain(spec)));
+}
+
+fn print_agents() {
+    for agent in backends::agents() {
+        let found = match agent.available() {
+            true => "installed",
+            false => "not found",
+        };
+        println!("{:<8} {:<10} {found}", agent.id(), agent.family());
+    }
+}
+
+fn show_skills(cx: &Context, name: Option<&str>) -> Result<()> {
+    let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
+    if let Some(name) = name {
+        println!("{}", plain(&set.load(name)?));
+        return Ok(());
+    }
+    for skill in &set.skills {
+        println!(
+            "{:<44} {:<24} {}",
+            plain(&skill.name),
+            plain(&skill.source),
+            first_words(&skill.description, 80)
+        );
+    }
+    println!("\n{} skills", set.skills.len());
+    Ok(())
+}
+
+async fn show_traces(cx: &Context, id: Option<&str>) -> Result<()> {
+    let root = cx.workspace.root();
+    match id {
+        Some(id) => print!("{}", plain(&backends::agent::read_trace(root, id).await?)),
+        None => {
+            let ids = backends::agent::traces(root).await?;
+            ids.iter().for_each(|id| println!("{}", plain(id)));
+        }
+    }
+    Ok(())
+}
+
+fn set_trust(cx: &Context, trusted: bool) -> Result<()> {
+    trust::set_trusted(&cx.workspace, trusted)?;
+    let now = match trusted {
+        true => {
+            "trusted: agents may work there, and its own hooks, MCP servers and settings take effect. Settings can say what runs without asking and where your API keys are sent"
+        }
+        false => "no longer trusted",
+    };
+    let root = visible(&cx.workspace.root().display().to_string());
+    println!("{root} is {now}.");
+    Ok(())
+}
+
+async fn serve_mcp(cx: &Context, write: bool) -> Result<()> {
+    let registry = match write {
+        true => tools::builtin(),
+        false => tools::builtin().read_only(),
+    };
+    // As if not trusted: the project's files add to the user's rules and allow nothing by themselves.
+    let strict = config::load(&cx.workspace, &cx.global.overrides(), false)?.config;
+    // No session can approve a plan here.
+    let policy = Policy::new(cx.config.mode, strict.permissions, strict.require_plan);
+    mcp::server::serve_stdio(registry, cx.workspace.clone(), policy).await
+}
+
+async fn run_eval(cx: &Context, args: eval::Args) -> Result<ExitCode> {
+    cx.prepare_state()?;
+    let (cancel, _guard) = cancel_on_ctrl_c();
+    let results = cx.workspace.state_dir().join("eval");
+    let passed = eval::run(args, &cx.global.overrides(), &results, &cancel).await?;
+    Ok(if cancel.is_cancelled() {
+        ExitCode::from(130)
+    } else {
+        code(passed)
+    })
+}
+
+fn write_starter_config(cx: &Context) -> Result<()> {
+    let path = cx.workspace.root().join(config::SHARED_FILE);
+    if path.exists() {
+        return Err(Error::Config(format!("{} already exists", path.display())));
+    }
+    std::fs::write(&path, STARTER_CONFIG)?;
+    // Our own template is no reason to ask for trust again.
+    if cx.trusted {
+        trust::set_trusted(&cx.workspace, true)?;
+    }
+    println!("Wrote {}", visible(&path.display().to_string()));
+    Ok(())
+}
+
+fn print_config(cx: &Context) -> Result<()> {
+    let text = toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
+    println!("{}", plain(&text));
+    for (field, source) in &cx.provenance {
+        println!("# {}: {}", plain(field), plain(source));
+    }
+    Ok(())
 }
 
 fn code(ok: bool) -> ExitCode {
