@@ -927,7 +927,7 @@ pub(super) async fn run(
     let tasks = assign(plan, &agents)?;
     let crew = crew(&tasks, agents, config)?;
     ignore_state_dir(workspace.root()).await?;
-    let journal = Journal::create(workspace, tasks)?;
+    let journal = Journal::create(workspace, tasks, false)?;
     drive(journal, crew, workspace, config, project, live, cancel).await
 }
 

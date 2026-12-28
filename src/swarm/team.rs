@@ -130,7 +130,7 @@ pub async fn team(
             clip(&files.join(", "), 2 << 10)
         ));
     }
-    let journal = Journal::create(workspace, records)?;
+    let journal = Journal::create(workspace, records, true)?;
     let branch = journal.state().integration_branch;
     git::run(repo, &["branch", "--no-track", "--", &branch, &base]).await?;
     // The checks run once, on the user's own files: a fresh copy has no build cache and no

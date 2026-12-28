@@ -435,3 +435,54 @@ async fn files_that_the_agents_do_not_get_are_named() {
     );
     assert!(!said.contains("small.txt"), "{said}");
 }
+
+#[tokio::test]
+async fn a_killed_chat_turn_is_not_what_resume_takes() {
+    let dir = repo().await;
+    let root = dir.path();
+    let agent = Arc::new(Fake::new(|_, _| DelegateStatus::Failed));
+    let mine = swarm(
+        root,
+        &agent,
+        vec![task("mine", "x")],
+        CancellationToken::new(),
+    )
+    .await;
+    let (started, mut reached) = unbounded_channel();
+    let agent = Arc::new(Slow {
+        inner: Arc::new(Fake::new(writes)),
+        slow: "y.txt=1",
+        started,
+    });
+    let path = root.to_path_buf();
+    let run = tokio::spawn(async move {
+        let workspace = Workspace::at(&path).unwrap();
+        let (live, cancel) = (LiveSink::null(), CancellationToken::new());
+        let jobs = vec![job("claude", "y.txt=1")];
+        team(
+            jobs,
+            &workspace,
+            &Config::default(),
+            vec![agent],
+            live,
+            cancel,
+        )
+        .await
+    });
+    reached.recv().await.unwrap();
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    // The saved states are told apart by when they were written.
+    let states = std::fs::read_dir(root.join(".varuna/swarms"))
+        .unwrap()
+        .flatten();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for state in states.filter(|s| s.file_name().to_string_lossy() == format!("{}.json", mine.id)) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(state.path())
+            .unwrap();
+        file.set_modified(old).unwrap();
+    }
+    assert_eq!(saved(root).await.id(), mine.id);
+}

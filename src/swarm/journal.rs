@@ -75,6 +75,9 @@ pub(super) struct State {
     pub integration_branch: String,
     /// While a merge is being checked: the commit the branch returns to if that never ends.
     pub merging_from: Option<String>,
+    /// Part of a chat turn. What it left to do is said in the chat, not taken up by `--resume`.
+    #[serde(default)]
+    pub team: bool,
     pub tasks: Vec<Record>,
 }
 
@@ -97,7 +100,7 @@ fn branch(id: &str) -> String {
 }
 
 impl Journal {
-    pub fn create(workspace: &Workspace, tasks: Vec<Record>) -> Result<Self> {
+    pub fn create(workspace: &Workspace, tasks: Vec<Record>, team: bool) -> Result<Self> {
         let dir = workspace.state_dir().join("swarms");
         std::fs::create_dir_all(&dir)?;
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
@@ -106,6 +109,7 @@ impl Journal {
             integration_branch: branch(&id),
             id,
             merging_from: None,
+            team,
             tasks,
         };
         let journal = Self::new(&dir, state, lock);
@@ -251,7 +255,8 @@ fn latest(dir: &Path) -> Result<String> {
         })
         .collect();
     found.sort();
-    let open = |id: &String| read(dir, id).is_ok_and(|s| !s.tasks.iter().all(Record::finished));
+    let open =
+        |id: &String| read(dir, id).is_ok_and(|s| !s.team && !s.tasks.iter().all(Record::finished));
     let mut newest_first = found.into_iter().rev().map(|(_, id)| id);
     newest_first.find(open).ok_or_else(none)
 }
