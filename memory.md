@@ -1742,3 +1742,52 @@ tree.
 - GitHub deletes the log of a cancelled job. The test step has a time limit instead.
 - The Windows tests take about 2 minutes, because git starts slowly there.
 - `graphify` is not installed on the Linux computer, so the graph was not updated.
+
+## 2026-12-28 - Everything the review of the whole repository found is fixed (branch `fix/review-findings`)
+
+**Did:** The 32 findings of the review at `91f6ed8`, and what independent reviewers found
+in the fixes. Each fix has a test that failed first. The README section "What it refuses"
+says what changed for users. Not published.
+**Decided on the way:**
+- In a folder that is not trusted, `varuna verify` only parses, and says so.
+- The yes to a plan is the session event `plan_approved`. `.varuna/plan.md` is ignored.
+- An agent that changes a file under a deny rule gets it put back, and its version is
+  kept in a checkpoint. That cannot see files git ignores, such as `.env`.
+- A spending limit on a model without a known price is said once and does not stop it.
+- The chat commands `/mode`, `/details` and `/todos` are gone. They were in no help text.
+**Gotchas:**
+- After this change a trusted folder that has `.claude/agents`, `.claude/skills`,
+  `.claude/commands` or `.codex/rules` needs `varuna trust` once more.
+- `permissions/secrets.rs` holds the one list of secret files; `backends/agent/deny.rs`
+  hands it to wrapped agents. In Claude's rules `//` is the root of the disk, `Edit(path)`
+  covers all its tools that edit, and braces mean nothing.
+- Which files a git command prints is not guessed from its words: `permissions/git_files.rs`
+  asks git for the names, with a limit of 5 seconds. What it does not know is a question.
+  Every word that may be a commit gets `^{commit}`, or git prints a file by its hash.
+- Git takes a folder with `HEAD` and `refs` in it for a repository and starts what its `config`
+  names. `git_files::repository` makes that a question. Not solved with
+  `safe.bareRepository=explicit` for all of `bash`: it breaks projects whose tests use bare
+  repositories.
+- `Segment.globs` holds the words with an unquoted `*`, `?` or `[`, and `reads::expand` turns
+  them into files as bash does. `globset` is no help there: its `?` is one byte, so it misses
+  `é`. Compare changes with real bash on random patterns; that found it.
+- `Segment.reads` in `permissions/shell.rs` holds the targets of `<`. They are no arguments
+  of the program, so do not count them as the folder it searches.
+- `check_agent` is the one place that says whether a deny rule covers an agent. Whoever
+  picks an agent has to call it.
+- `Evidence::rejects` is the one rule for "this check speaks against the change". A check that
+  hangs or crashes does, but only a failed test moves on to a stronger model (`escalates`).
+- A folder of another repository is empty in an agent's copy, and git does not mention files
+  that are put there. `swarm/leftover.rs` looks for them.
+- Helpers share the `Purse` of the turn. Only the owner of the turn writes the costs to its
+  session (`record_owed`), or they count twice.
+- After a crash, undo names the files that changed and stops. `undo <id>` goes back anyway.
+- Windows holds a long secret in several entries (`a2#id`, `b2#id`). Older versions cannot
+  read those.
+- `View` draws the chat and `varuna run`. With `raw` a reply goes to a file as it was written.
+- In tests that open a terminal, mark its two ends close-on-exec, or a child of another test
+  keeps it open and the test hangs.
+- To try things by hand, put harmless stand-ins for `claude`, `codex`, `agy`, `gh` and `ollama`
+  first in the PATH. The real ones are easily started by accident.
+**Not tried:** Windows and Mac (only GitHub can build those), the real agents, a real
+keyring, and typing a hidden key on Windows.

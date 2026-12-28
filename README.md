@@ -160,9 +160,12 @@ variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
 passes the ones you name; the keys of model providers never pass. The first
 command that fails in a session says which ones it did not get.
 
-A git command that would print such a file (`git show HEAD:.env`) is judged like
-reading it. An agent you deny with `deny = ["agent(codex)"]` also reviews nothing
-and gets no part of a swarm.
+Naming such a file in another way does not help: for `cat .en?`, a search through
+its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
+when it cannot tell which files a git command prints, as with `git archive`.
+
+An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
+part of a swarm.
 
 With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp
