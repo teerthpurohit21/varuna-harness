@@ -349,6 +349,33 @@ mod unix {
     }
 
     #[test]
+    fn a_first_ctrl_c_is_answered_on_the_screen() {
+        let place = Place::new();
+        // It does not end when it is asked to, so the message has to stay for a while.
+        let command = "trap '' TERM INT; echo started; read line < fifo";
+        std::fs::write(
+            place.0.path().join("home/config.toml"),
+            "[permissions]\nallow = [\"bash\"]\n",
+        )
+        .unwrap();
+        let name = std::ffi::CString::new(place.project().join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a valid name that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let model = Model::saying(vec![call("bash", json!({"command": command}))]);
+        let mut terminal = Terminal::start(model.run(&place, &[]), "", None);
+        terminal.wait_for("started");
+        terminal.press("\u{3}");
+        terminal.wait_for("Press Ctrl-C again");
+        let (status, seen) = terminal.end();
+        assert_eq!(status.code(), Some(130), "{seen}");
+        let mut screen = vt100::Parser::default();
+        screen.process(seen.as_bytes());
+        let left = screen.screen().contents();
+        assert!(left.contains("Press Ctrl-C again"), "{left}");
+        assert!(!left.contains("ctrl-c stops"), "{left}");
+    }
+
+    #[test]
     fn a_failed_command_says_once_which_variables_it_did_not_get() {
         let place = Place::new();
         let model = Model::saying(vec![

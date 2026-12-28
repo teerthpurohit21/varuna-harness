@@ -37,6 +37,8 @@ pub struct Ui {
     pub live: LiveSink,
     questions: mpsc::UnboundedSender<Asking>,
     flush: mpsc::UnboundedSender<oneshot::Sender<bool>>,
+    /// It takes lines on the terminal back, so nobody else may write there.
+    pub redraws: bool,
 }
 
 impl Ui {
@@ -45,6 +47,7 @@ impl Ui {
         let (questions, mut asked) = mpsc::unbounded_channel::<Asking>();
         let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
         let mut painter = Painter::new(format, root);
+        let redraws = painter.live.is_some();
         tokio::spawn(async move {
             let mut beat = tokio::time::interval(BEAT);
             beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -83,6 +86,7 @@ impl Ui {
             live: LiveSink::new(live),
             questions,
             flush,
+            redraws,
         }
     }
 

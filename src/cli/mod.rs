@@ -33,7 +33,7 @@ mod text;
 pub mod ui;
 mod view;
 
-use ui::Format;
+use ui::{Format, Ui};
 
 #[derive(Parser)]
 #[command(
@@ -385,13 +385,18 @@ fn quit() -> ! {
     std::process::exit(130)
 }
 
-/// Cancels on the first Ctrl-C and exits hard on the second.
-fn cancel_on_ctrl_c() -> (CancellationToken, tokio::task::JoinHandle<()>) {
+/// Cancels on the first Ctrl-C, which it says on the `ui` if there is one, and exits hard on the second.
+fn cancel_on_ctrl_c(ui: Option<&Ui>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let live = ui.filter(|ui| ui.redraws).map(|ui| ui.live.clone());
     let token = CancellationToken::new();
     let trigger = token.clone();
     let watcher = tokio::spawn(async move {
         stop_signal().await;
-        eprintln!("\nStopping. Press Ctrl-C again to quit now.");
+        let text = "Stopping. Press Ctrl-C again to quit now.";
+        match live {
+            Some(live) => live.notice(text),
+            None => eprintln!("\n{text}"),
+        }
         trigger.cancel();
         stop_signal().await;
         quit()

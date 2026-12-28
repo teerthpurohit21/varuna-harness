@@ -184,7 +184,7 @@ async fn start_swarm(
 
 async fn run_checks(cx: &Context) -> Result<ExitCode> {
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-    let (cancel, _guard) = cancel_on_ctrl_c();
+    let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     let result = verify_now(cx, &ui.live, &cancel).await;
     ui.settle().await;
     if cx.global.output_format == Format::Text {
@@ -352,7 +352,7 @@ async fn serve_mcp(cx: &Context, write: bool) -> Result<()> {
 
 async fn run_eval(cx: &Context, args: eval::Args) -> Result<ExitCode> {
     cx.prepare_state()?;
-    let (cancel, _guard) = cancel_on_ctrl_c();
+    let (cancel, _guard) = cancel_on_ctrl_c(None);
     let results = cx.workspace.state_dir().join("eval");
     let passed = eval::run(args, &cx.global.overrides(), &results, &cancel).await?;
     Ok(if cancel.is_cancelled() {
@@ -424,7 +424,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     };
     let mut engine = cx.engine(ui.live.clone(), approver).await?;
     let earlier = engine.session.events().len();
-    let (cancel, _guard) = cancel_on_ctrl_c();
+    let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     let outcome = engine.turn(&prompt, &cancel).await;
     let spoke = ui.settle().await;
     let outcome = match outcome {
@@ -541,7 +541,7 @@ async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<s
         None => swarm_planner(&cx.config.permissions.deny)?,
     };
     eprintln!("{planner} is splitting the goal into tasks...");
-    let (cancel, guard) = cancel_on_ctrl_c();
+    let (cancel, guard) = cancel_on_ctrl_c(None);
     let live = LiveSink::null();
     let plan = swarm::plan(goal, &planner, &cx.workspace, &cx.config, live, cancel).await;
     guard.abort();
@@ -565,7 +565,7 @@ async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
     require_trust(cx)?;
     cx.prepare_state()?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-    let (cancel, guard) = cancel_on_ctrl_c();
+    let (cancel, guard) = cancel_on_ctrl_c(Some(&ui));
     let report = start(ui.live.clone(), cancel).await;
     guard.abort();
     ui.settle().await;
@@ -701,7 +701,7 @@ async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Res
     let reviewer = reviewer(cx, by, &[]).await?;
     eprintln!("Checking, then {reviewer} reviews...");
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-    let (cancel, guard) = cancel_on_ctrl_c();
+    let (cancel, guard) = cancel_on_ctrl_c(Some(&ui));
     let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
     guard.abort();
     let spoke = ui.settle().await;
