@@ -365,6 +365,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             Context::load_with(cli.global, |workspace, overrides, trusted| {
                 let (loaded, error) = config::load_lenient(workspace, overrides, trusted);
                 error.into_iter().for_each(|e| {
+                    let e = ui::plain(&e.to_string());
                     println!("{e}\nVaruna will not run tasks here until this is fixed.\n")
                 });
                 Ok(loaded)

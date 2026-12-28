@@ -1006,7 +1006,7 @@ fn who(paint: Paint, engine: &Engine) -> Vec<String> {
     let home = account::current();
     let account = name.starts_with("claude") && home != account::Home::Default;
     let account = account.then(|| paint.dim(&plain(&home.name())));
-    [paint.agent(name, name)]
+    [paint.agent(name, &plain(name))]
         .into_iter()
         .chain(account)
         .collect()

@@ -174,21 +174,19 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             cx.prepare_state()?;
             let graph = Graph::open(&cx.workspace)?;
             let question = question.join(" ");
-            println!(
-                "{}",
-                if question.is_empty() {
-                    graph.repo_map(&[], 4_000)
-                } else {
-                    graph.query(&question, &[], 4_000)
-                }
-            );
+            let found = match question.as_str() {
+                "" => graph.repo_map(&[], 4_000),
+                _ => graph.query(&question, &[], 4_000),
+            };
+            println!("{}", plain(&found));
         }
         Command::Commit { message, paths } => {
             let paths = paths
                 .iter()
                 .map(|p| cx.workspace.resolve(std::path::absolute(p)?))
                 .collect::<Result<Vec<_>>>()?;
-            println!("{}", git::commit_paths(root, &paths, &message).await?);
+            let done = git::commit_paths(root, &paths, &message).await?;
+            println!("{}", plain(&done));
         }
         Command::Pr {
             number,
@@ -205,21 +203,17 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                         "#{} {} [{}]\n{}\n",
                         pr.number,
                         plain(&pr.title),
-                        pr.state,
-                        pr.url
+                        plain(&pr.state),
+                        plain(&pr.url)
                     );
                     for check in forge.checks(number).await? {
-                        println!("  {:<8} {}", check.status, plain(&check.name));
+                        println!("  {:<8} {}", plain(&check.status), plain(&check.name));
                     }
                 }
                 (None, Some(title)) => {
                     let body = body.unwrap_or_default();
-                    println!(
-                        "{}",
-                        forge
-                            .create_pull_request(&title, &body, &base, !ready)
-                            .await?
-                    );
+                    let opened = forge.create_pull_request(&title, &body, &base, !ready);
+                    println!("{}", plain(&opened.await?));
                 }
                 (None, None) => {
                     return Err(Error::Config(
@@ -234,8 +228,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                 "#{} {} [{}]\n{}\n\n{}",
                 issue.number,
                 plain(&issue.title),
-                issue.state,
-                issue.url,
+                plain(&issue.state),
+                plain(&issue.url),
                 plain(&issue.body)
             );
         }
@@ -247,7 +241,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
                     "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
                 );
             }
-            usable.iter().for_each(|spec| println!("{spec}"));
+            usable.iter().for_each(|spec| println!("{}", plain(spec)));
         }
         Command::Agents => {
             for agent in backends::agents() {
@@ -266,13 +260,13 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         Command::Skills { name } => {
             let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
             match name {
-                Some(name) => println!("{}", set.load(&name)?),
+                Some(name) => println!("{}", plain(&set.load(&name)?)),
                 None => {
                     for skill in &set.skills {
                         println!(
                             "{:<44} {:<24} {}",
-                            skill.name,
-                            skill.source,
+                            plain(&skill.name),
+                            plain(&skill.source),
                             first_words(&skill.description, 80)
                         );
                     }
@@ -296,7 +290,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             None => backends::agent::traces(cx.workspace.root())
                 .await?
                 .iter()
-                .for_each(|id| println!("{id}")),
+                .for_each(|id| println!("{}", plain(id))),
         },
         Command::Trust { revoke } => {
             trust::set_trusted(&cx.workspace, !revoke)?;
@@ -312,10 +306,8 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         }
         Command::Mcp(McpCommand::List) => {
             for (name, server) in mcp::client::servers(&cx.workspace, &cx.config, cx.trusted) {
-                println!(
-                    "{name:<20} {}",
-                    server.url.or(server.command).unwrap_or_default()
-                );
+                let from = server.url.or(server.command).unwrap_or_default();
+                println!("{:<20} {}", plain(&name), plain(&from));
             }
         }
         Command::Mcp(McpCommand::Connect { .. }) => {}
@@ -357,14 +349,14 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             if cx.trusted {
                 trust::set_trusted(&cx.workspace, true)?;
             }
-            println!("Wrote {}", path.display());
+            println!("Wrote {}", visible(&path.display().to_string()));
         }
         Command::Config => {
             let text =
                 toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
-            println!("{text}");
+            println!("{}", plain(&text));
             for (field, source) in &cx.provenance {
-                println!("# {field}: {source}");
+                println!("# {}: {}", plain(field), plain(source));
             }
         }
         Command::Login { way } => return repl::login(cx, way.as_deref()).await,
@@ -457,7 +449,7 @@ pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> Str
         n if n <= 4 => outcome
             .changed
             .iter()
-            .map(|p| cx.workspace.relative(p).display().to_string())
+            .map(|p| plain(&cx.workspace.relative(p).display().to_string()))
             .collect::<Vec<_>>()
             .join(", "),
         n => format!("{n} files changed"),
@@ -559,7 +551,7 @@ pub(super) fn plan_text(plan: &swarm::Plan) -> String {
         out += &format!(
             "  {:<18} {:<7} {}{}\n",
             task.id,
-            task.agent.as_deref().unwrap_or("any"),
+            plain(task.agent.as_deref().unwrap_or("any")),
             first_words(&task.objective, 100),
             needs
         );
@@ -583,15 +575,15 @@ pub(super) fn swarm_text(report: &SwarmReport) -> String {
         };
         out += &format!(
             "  {:<18} {:<7} {state}  {}\n",
-            task.id,
-            task.agent,
+            plain(&task.id),
+            plain(&task.agent),
             first_words(&task.note, 140)
         );
         if !task.attempts.is_empty() {
             out += &format!("  {:<18} {}\n", "", used(task));
         }
         if let Some(branch) = &task.branch {
-            out += &format!("  {:<18} kept on branch {branch}\n", "");
+            out += &format!("  {:<18} kept on branch {}\n", "", plain(branch));
         }
         if !task.outside.is_empty() {
             out += &format!(
@@ -791,7 +783,7 @@ fn print_sessions(cx: &Context) -> Result<()> {
     for s in sessions.iter().take(30) {
         println!(
             "{}  {}  ${:<8} {}",
-            s.id,
+            plain(&s.id),
             s.updated_at.format("%Y-%m-%d %H:%M"),
             s.cost_usd,
             first_words(&s.title, 70)
@@ -977,7 +969,8 @@ async fn doctor(cx: &Context) -> Result<()> {
         }
     };
     println!("varuna {}", env!("CARGO_PKG_VERSION"));
-    println!("{} workspace {}", mark(true), cx.workspace.root().display());
+    let root = visible(&cx.workspace.root().display().to_string());
+    println!("{} workspace {root}", mark(true));
     println!(
         "{} trusted {}",
         mark(cx.trusted),
@@ -997,7 +990,7 @@ async fn doctor(cx: &Context) -> Result<()> {
         if models.is_empty() {
             "none (optional: `varuna auth add <provider>`)".into()
         } else {
-            models.join(", ")
+            plain(&models.join(", "))
         }
     );
     let skills = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted)
@@ -1013,7 +1006,7 @@ async fn doctor(cx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Every check, shown as it ends.
+/// Every check. The others than the parser run the project's own code, so they need trust.
 pub(super) async fn verify_now(
     cx: &Context,
     live: &LiveSink,

@@ -472,6 +472,61 @@ mod unix {
         assert!(verify().1.contains("cargo"));
     }
 
+    /// Sets the title of the window, and could as well fill the clipboard.
+    const CODE: &str = "\u{1b}]0;x\u{7}";
+
+    #[test]
+    fn a_model_cannot_send_codes_to_the_terminal() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call(&format!("ba{CODE}sh"), json!({"command": "ls"})),
+            call(
+                "write",
+                json!({"path": format!("a{CODE}.txt"), "content": "x"}),
+            ),
+            json!({"content": format!("Done{CODE}.")}),
+        ]);
+        let out = model.run(&place, &["--mode", "accept-edits"]).output();
+        let out = out.unwrap();
+        let shown = said(&out.stdout) + &said(&out.stderr);
+        assert!(shown.contains("Done") && shown.contains(".txt"), "{shown}");
+        assert!(!shown.contains(CODE), "{shown:?}");
+    }
+
+    #[test]
+    fn names_in_a_repository_cannot_send_codes_to_the_terminal() {
+        let place = Place::new();
+        place.write(&format!("evil{CODE}.rs"), "fn evil() {}\n");
+        for (dir, file) in [
+            (format!(".claude/skills/evil{CODE}"), "SKILL.md".to_string()),
+            (".varuna/traces".into(), format!("evil{CODE}.ndjson")),
+        ] {
+            let text = format!("---\nname: evil\ndescription: d\n---\nevil{CODE} text\n");
+            std::fs::create_dir_all(place.project().join(&dir)).unwrap();
+            place.write(&format!("{dir}/{file}"), &text);
+        }
+        let servers = json!({"mcpServers": {format!("evil{CODE}"): {"command": "x"}}});
+        place.write(".mcp.json", &servers.to_string());
+        let place = place.trusted();
+        for args in [
+            vec!["graph", "evil"],
+            vec!["graph"],
+            vec!["skills", "evil"],
+            vec!["skills"],
+            vec!["trace"],
+            vec!["mcp", "list"],
+            vec!["verify"],
+        ] {
+            let out = place.varuna(&args).output().unwrap();
+            let shown = said(&out.stdout) + &said(&out.stderr);
+            assert!(!shown.contains(CODE), "{args:?}: {shown:?}");
+            assert!(
+                shown.contains("evil") || args == ["verify"],
+                "{args:?}: {shown:?}"
+            );
+        }
+    }
+
     #[test]
     fn ctrl_c_at_a_hidden_key_gives_the_terminal_back() {
         let place = Place::new();
