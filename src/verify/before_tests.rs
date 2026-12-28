@@ -229,7 +229,10 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
     let outside = tempfile::tempdir().unwrap();
     let log = outside.path().join("log");
     let runs = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
-    let mut project = Project::tested(&counted(&log, "test ! -e broken"));
+    let mut project = Project::tested(&counted(
+        &log,
+        "if [ -e broken ]; then echo 'error: broken'; exit 1; fi",
+    ));
     project.start().await;
     assert_eq!((project.test().await.status, runs()), (Status::Passed, 1));
 
@@ -242,12 +245,12 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
     project.put("c", "");
     assert_eq!(
         (project.test().await.status, runs()),
-        (Status::FailedBefore, 4)
+        (Status::FailedBefore, 5)
     );
     project.before.finishing();
     assert_eq!(
         (project.test().await.status, runs()),
-        (Status::FailedBefore, 5)
+        (Status::FailedBefore, 6)
     );
     let id = project.checkpoint().await;
     project.before.finished(Some(&id));
@@ -257,7 +260,7 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
     project.put("d", "");
     assert_eq!(
         (project.test().await.status, runs()),
-        (Status::FailedBefore, 6)
+        (Status::FailedBefore, 7)
     );
 }
 
@@ -293,12 +296,14 @@ async fn the_earlier_files_are_gone_after_the_check_and_the_present_ones_untouch
     project.put("a.py", "bad\nx\n");
     let test = project.test().await;
     let places = std::fs::read_to_string(&place).unwrap();
-    let [present, earlier] = places.lines().collect::<Vec<_>>()[..] else {
+    let [present, earlier, again] = places.lines().collect::<Vec<_>>()[..] else {
         panic!("{places}")
     };
     assert_eq!(Path::new(present), project.ladder.workspace().root());
-    assert!(!Path::new(earlier).starts_with(present), "{earlier}");
-    assert!(!Path::new(earlier).exists());
+    for copy in [earlier, again] {
+        assert!(!Path::new(copy).starts_with(present), "{copy}");
+        assert!(!Path::new(copy).exists());
+    }
     assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
     let text = |name| std::fs::read_to_string(project.dir.path().join(name)).unwrap();
     assert_eq!(
@@ -309,7 +314,7 @@ async fn the_earlier_files_are_gone_after_the_check_and_the_present_ones_untouch
 
 #[tokio::test]
 async fn a_check_on_the_earlier_files_writes_to_its_own() {
-    let command = "case $PWD in */varuna-before-*) echo old > data/out;; esac; ! grep -q bad a.py";
+    let command = "case $PWD in */varuna-before-*) echo old > data/out;; esac; ! grep bad a.py";
     let mut project = Project::tested(command);
     project.put("a.py", "bad\n");
     project.put("data/out", "mine");
@@ -437,7 +442,7 @@ async fn a_failure_is_unknown_when_something_changed_that_no_snapshot_holds() {
     project.put("data/x", "broken by the change");
     let test = project.test().await;
     assert_eq!(test.status, Status::Inconclusive);
-    assert!(test.output.contains("'data' changed"), "{}", test.output);
+    assert!(test.output.contains("'data/x' changed"), "{}", test.output);
 }
 
 #[cfg(unix)]

@@ -3,15 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use super::copy::Copy;
-use super::detect::{self, Kind};
+use super::copy::Setting;
+use super::detect::Kind;
 use super::findings::{Difference, Findings};
-use super::run::{self, Job, Ran, trim};
-use super::{Evidence, Rung, Status, parse};
+use super::run::{Job, Ran, trim};
+use super::trial::Trial;
+use super::untracked::Untracked;
+use super::{Evidence, Rung, Status, shelf};
 use crate::Result;
 use crate::permissions::{Place, State, checkpoint};
 use crate::protocol::{LiveEvent, LiveSink};
@@ -34,9 +37,8 @@ pub struct Before {
 
 struct Start {
     state: State,
-    /// What no snapshot holds and is younger than this may have been different. `None` when only the
-    /// recorded files are meant to be compared.
-    at: Option<SystemTime>,
+    /// What no snapshot holds. `None` when only the recorded files are meant to be compared.
+    untracked: Option<Arc<Untracked>>,
 }
 
 /// The state in which a turn left the files, and what the checks said about it.
@@ -54,7 +56,7 @@ struct Check {
 }
 
 #[derive(Debug, Clone)]
-enum Reading {
+pub(super) enum Reading {
     Passed,
     Failed {
         findings: Findings,
@@ -70,8 +72,9 @@ enum Reading {
 enum Blame {
     /// The change's, all of it.
     Change,
-    /// These of the problems are the change's.
-    Partly(Vec<usize>),
+    /// The problems at these places are the change's. The others are old, unless there is a reason
+    /// why nobody knows.
+    Partly(Vec<usize>, Option<String>),
     Before,
     Unknown(String),
 }
@@ -94,7 +97,7 @@ impl Before {
     pub fn commit(workspace: Workspace, live: LiveSink, id: &str) -> Self {
         let start = Start {
             state: State::Commit(id.into()),
-            at: None,
+            untracked: None,
         };
         Self {
             start: Some(start),
@@ -115,10 +118,18 @@ impl Before {
         });
         self.passed.clear();
         self.said = None;
-        self.start = checkpoint.map(|id| Start {
-            state: State::Checkpoint(id.into()),
-            at: Some(SystemTime::now()),
-        });
+        // Said when a copy is needed and cannot be made. Nothing depends on it here.
+        let _ = tokio::task::spawn_blocking(shelf::tidy).await;
+        self.start = None;
+        if let Some(id) = checkpoint {
+            let state = State::Checkpoint(id.into());
+            // Without it nothing is known about the start of this turn.
+            let untracked = Untracked::note(&self.workspace, &state).await.ok();
+            self.start = untracked.map(|untracked| Start {
+                state,
+                untracked: Some(Arc::new(untracked)),
+            });
+        }
         if let (Some(last), Some(now)) = (last, checkpoint) {
             let moved = checkpoint::changed(&self.workspace, &last.checkpoint, now).await;
             // When that cannot be found out, the checks are run again.
@@ -161,7 +172,7 @@ impl Before {
         }
         let started = Instant::now();
         let place = Place::of(&self.workspace).await;
-        let before = self.reading(&check, job, &place, limit, cancel).await;
+        let before = self.reading(&check, job, &ran, &place, limit, cancel).await;
         if cancel.is_cancelled() {
             return job.evidence(Status::Inconclusive, "cancelled");
         }
@@ -169,9 +180,12 @@ impl Before {
         let blame = self.blame(job, &ran.evidence, &now, &before).await;
         // A failure that a turn leaves behind stays its own in the next one, which is there to repair it.
         let next = match blame {
-            Blame::Change | Blame::Partly(_) => before,
+            Blame::Change | Blame::Partly(..) => before,
             Blame::Before | Blame::Unknown(_) => Reading::Failed {
-                findings: now.clone(),
+                findings: match &before {
+                    Reading::Failed { findings, .. } => now.clone().varying_as(findings),
+                    _ => now.clone(),
+                },
                 exit_code: ran.evidence.exit_code,
                 doubt: None,
             },
@@ -217,7 +231,8 @@ impl Before {
                 let made = self.made_since(job, now).await;
                 return match made.is_empty() {
                     true => Blame::Unknown(why.clone()),
-                    false => Blame::Partly(made),
+                    false if made.len() == now.count() => Blame::Change,
+                    false => Blame::Partly(made, Some(why.clone())),
                 };
             }
             Reading::Failed {
@@ -233,7 +248,11 @@ impl Before {
         let gone = |file: &str| !job.dir.join(file).exists();
         match now.since(then, gone) {
             Difference::New(some) if some.len() == now.count() => Blame::Change,
-            Difference::New(some) => Blame::Partly(some),
+            Difference::New(some) => {
+                let unsure = || now.unsure_besides(then, &some).map(str::to_owned);
+                let doubt = doubt.clone().or_else(unsure);
+                Blame::Partly(some, doubt)
+            }
             Difference::Unclear(why) => Blame::Unknown(why.into()),
             Difference::Nothing if *exit_code != evidence.exit_code => {
                 Blame::Unknown("it failed then too, but ended in another way".into())
@@ -261,6 +280,7 @@ impl Before {
         &mut self,
         check: &Check,
         job: &Job,
+        ran: &Ran,
         place: &Place,
         limit: Duration,
         cancel: &CancellationToken,
@@ -277,7 +297,7 @@ impl Before {
                 return known.clone();
             }
         }
-        let reading = match self.look_back(job, place, limit, cancel).await {
+        let reading = match self.look_back(job, ran, place, limit, cancel).await {
             Ok(reading) => reading,
             Err(error) => Reading::Unknown(format!(
                 "the earlier files could not be laid out for it ({error})"
@@ -289,10 +309,11 @@ impl Before {
         reading
     }
 
-    /// Runs the check on a copy of the files as they were.
+    /// Runs the check on a copy of the files as they were. `ran` is how it ended in the project.
     async fn look_back(
         &mut self,
         job: &Job,
+        ran: &Ran,
         place: &Place,
         limit: Duration,
         cancel: &CancellationToken,
@@ -308,59 +329,26 @@ impl Before {
         if !concerned(&files, &dir, job.kind) {
             return Ok(Reading::Passed);
         }
-        let copy = Copy::lay_out(&self.workspace, place, &start.state, start.at, &dir).await?;
-        let reading = self.ask(&copy, job, &dir, limit, cancel).await;
-        copy.remove().await;
-        reading
-    }
-
-    async fn ask(
-        &mut self,
-        copy: &Copy,
-        job: &Job,
-        dir: &Path,
-        limit: Duration,
-        cancel: &CancellationToken,
-    ) -> Result<Reading> {
-        if job.rung == Rung::Syntax {
-            let scope: Vec<PathBuf> = job.scope.iter().map(|file| self.inside(file)).collect();
-            let ran = parse(&Workspace::at(copy.project())?, &scope);
-            return Ok(read(&ran, job, &copy.folders(), None));
-        }
-        let mut then = Job {
-            dir: copy.project().join(dir),
-            ..job.clone()
+        let mut trial = Trial {
+            setting: Setting {
+                workspace: &self.workspace,
+                place,
+                state: &start.state,
+                untracked: start.untracked.clone(),
+                dir: &dir,
+                command: job.command_anywhere(),
+                cancel,
+            },
+            job,
+            limit,
+            cancel,
+            imports: &mut self.imports,
         };
-        then.targets.retain(|target| then.dir.join(target).exists());
-        if then.targets.is_empty() && !job.targets.is_empty() {
-            return Ok(Reading::Passed);
+        if job.rung == Rung::Syntax {
+            return trial.parse().await;
         }
-        if let Some(kind) = job.kind {
-            let had = detect::jobs(&copy.project(), kind, &then.dir, &[], job.rung);
-            if !had.iter().any(|had| is_same_program(had, job)) {
-                let why = "the project had no such check then";
-                return Ok(Reading::Unknown(why.into()));
-            }
-        }
-        then.env = copy.env(&self.imports);
-        let mut ran = run::run(&then, limit, cancel).await;
-        let mut doubt = copy.doubt(job.rung).map(str::to_owned);
-        if job.rung == Rung::Test {
-            let found = copy.imports();
-            if found.iter().any(|folder| !self.imports.contains(folder)) {
-                self.imports.extend(found);
-                copy.forget_imports()?;
-                then.env = copy.env(&self.imports);
-                ran = run::run(&then, limit, cancel).await;
-            }
-            if let Some(folder) = copy.imports().first() {
-                doubt = Some(format!(
-                    "its tests used the present files in '{}' instead of the earlier ones",
-                    folder.display()
-                ));
-            }
-        }
-        Ok(read(&ran, &then, &copy.folders(), doubt))
+        let now = ran.findings(job, &[self.workspace.root(), &place.top]);
+        trial.read(&ran.evidence, &now).await
     }
 }
 
@@ -371,17 +359,7 @@ fn concerned(files: &HashSet<String>, dir: &Path, kind: Option<Kind>) -> bool {
     })
 }
 
-/// A program can be in the environment of the project at one time and on the computer at another.
-fn is_same_program(one: &Job, other: &Job) -> bool {
-    let parts = |job: &Job| {
-        let (program, args) = job.argv.split_first()?;
-        let name = Path::new(program).file_name()?.to_owned();
-        Some((name, args.to_vec()))
-    };
-    parts(one) == parts(other)
-}
-
-fn read(ran: &Ran, job: &Job, folders: &[PathBuf], doubt: Option<String>) -> Reading {
+pub(super) fn read(ran: &Ran, job: &Job, folders: &[PathBuf], doubt: Option<String>) -> Reading {
     let unknown = |why: &str| Reading::Unknown(why.into());
     match ran.evidence.status {
         // Nothing to run is nothing that failed.
@@ -404,10 +382,13 @@ fn read(ran: &Ran, job: &Job, folders: &[PathBuf], doubt: Option<String>) -> Rea
 fn told(evidence: Evidence, now: &Findings, blame: Blame) -> Evidence {
     let (status, output) = match blame {
         Blame::Change => return evidence,
-        Blame::Partly(some) => {
+        Blame::Partly(some, doubt) => {
             let rest = now.count() - some.len();
             let new = now.about(&some);
-            let text = format!("New since this change:\n{new}({rest} more, not new)\n");
+            let known = doubt.map_or("not new".to_owned(), |why| {
+                format!("and nobody knows whether they are new: {why}")
+            });
+            let text = format!("New since this change:\n{new}({rest} more, {known})\n");
             (evidence.status, trim(&text, evidence.status))
         }
         Blame::Before => {
