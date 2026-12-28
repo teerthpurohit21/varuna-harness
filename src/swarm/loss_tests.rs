@@ -414,3 +414,24 @@ async fn what_a_stopped_or_failed_part_did_is_on_the_branch_that_is_named() {
         assert!(!root.join("a.txt").exists());
     }
 }
+
+#[tokio::test]
+async fn files_that_the_agents_do_not_get_are_named() {
+    let dir = repo().await;
+    let root = dir.path();
+    std::fs::write(root.join("big.csv"), vec![b'x'; 3 << 20]).unwrap();
+    std::fs::write(root.join("key.pem"), "secret").unwrap();
+    std::fs::write(root.join("small.txt"), "x").unwrap();
+    let agent = Arc::new(Fake::new(|task, _| {
+        assert!(task.workdir.join("small.txt").exists());
+        assert!(!task.workdir.join("big.csv").exists());
+        DelegateStatus::Completed
+    }));
+    let jobs = vec![job("claude", "read big.csv")];
+    let (_, said) = team_with(root, Config::default(), agent, jobs).await;
+    assert!(
+        said.contains("big.csv") && said.contains("key.pem"),
+        "{said}"
+    );
+    assert!(!said.contains("small.txt"), "{said}");
+}

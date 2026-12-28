@@ -14,6 +14,7 @@ use super::leftover::unrecorded;
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
+use crate::process::clip;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
 use crate::workspace::{Workspace, slashed};
@@ -118,7 +119,17 @@ pub async fn team(
     let crew = crew(&records, agents, config)?;
     ignore_state_dir(repo).await?;
 
-    let base = git::snapshot(repo).await?;
+    let (base, left_out) = git::snapshot(repo).await?;
+    if !left_out.is_empty() {
+        let files: Vec<String> = left_out
+            .iter()
+            .map(|(file, why)| format!("{} ({why})", file.display()))
+            .collect();
+        live.notice(format!(
+            "The agents do not get these files as they are now: {}",
+            clip(&files.join(", "), 2 << 10)
+        ));
+    }
     let journal = Journal::create(workspace, records)?;
     let branch = journal.state().integration_branch;
     git::run(repo, &["branch", "--no-track", "--", &branch, &base]).await?;

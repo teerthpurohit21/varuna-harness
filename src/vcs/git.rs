@@ -238,7 +238,42 @@ pub async fn current_branch(dir: &Path) -> Result<String> {
         })
 }
 
-/// Working tree plus index against HEAD, including untracked files.
+/// Changed files larger than this are left out of a diff and a snapshot.
+const MAX_CHANGED_FILE: u64 = 2 << 20;
+
+/// A changed file that agents and reviewers do not get, and why.
+pub type LeftOut = (PathBuf, &'static str);
+
+fn left_out(top: &Path, changed: Vec<PathBuf>) -> Vec<LeftOut> {
+    let reason = |file: &Path| {
+        let meta = top.join(file).symlink_metadata();
+        if is_secret(file) {
+            Some("it may hold credentials")
+        } else if meta.is_ok_and(|m| m.is_file() && m.len() > MAX_CHANGED_FILE) {
+            Some("it is larger than 2 MB")
+        } else {
+            None
+        }
+    };
+    let named = changed.into_iter().filter_map(|file| {
+        let why = reason(&file)?;
+        Some((file, why))
+    });
+    named.collect()
+}
+
+/// Put the files as they are now into the index that `env` names. Those left out stay as they are there.
+async fn add_all(dir: &Path, env: &[(&str, &OsStr)], left_out: &[LeftOut]) -> Result<()> {
+    let left_out: Vec<String> = left_out
+        .iter()
+        .map(|(file, _)| format!(":(exclude,top,literal){}", slashed(file)))
+        .collect();
+    let mut add = vec!["add", "-A", "--", ":/"];
+    add.extend(left_out.iter().map(String::as_str));
+    checked(dir, &add, env, None).await.map(drop)
+}
+
+/// Working tree plus index against HEAD, including untracked files. Files left out are only named.
 pub async fn diff(dir: &Path) -> Result<String> {
     // A throwaway index lets untracked files appear without touching the real one.
     let temp = tempfile::tempdir()?;
@@ -250,20 +285,24 @@ pub async fn diff(dir: &Path) -> Result<String> {
     if born {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
-    checked(dir, &["add", "-A", "--", ":/"], &env, None).await?;
-    checked(dir, &["diff", "--cached"], &env, None).await
+    let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
+    let left_out = left_out(&top, changed_files(dir).await?);
+    add_all(dir, &env, &left_out).await?;
+    let mut text = checked(dir, &["diff", "--cached"], &env, None).await?;
+    for (file, why) in &left_out {
+        let file = slashed(file);
+        text.push_str(&format!("diff --git a/{file} b/{file}\nNot shown: {why}\n"));
+    }
+    Ok(text)
 }
 
-/// Changed files larger than this are left out of a snapshot.
-const MAX_SNAPSHOT_FILE: u64 = 2 << 20;
-
 /// A commit of the files as they are now, on no branch. The user's index is not touched.
-/// Changed credentials and very large files stay as they were at the last commit.
-pub async fn snapshot(dir: &Path) -> Result<String> {
+/// Changed credentials and very large files stay as they were at the last commit; they are returned.
+pub async fn snapshot(dir: &Path) -> Result<(String, Vec<LeftOut>)> {
     let head = run(dir, &["rev-parse", "HEAD"]).await?;
     let changed = changed_files(dir).await?;
     if changed.is_empty() {
-        return Ok(head);
+        return Ok((head, Vec::new()));
     }
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
     let temp = tempfile::tempdir()?;
@@ -274,17 +313,8 @@ pub async fn snapshot(dir: &Path) -> Result<String> {
     if std::fs::copy(real, &index).is_err() {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
-    let left_out: Vec<String> = changed
-        .iter()
-        .filter(|file| {
-            let meta = top.join(file).symlink_metadata();
-            is_secret(file) || meta.is_ok_and(|m| m.is_file() && m.len() > MAX_SNAPSHOT_FILE)
-        })
-        .map(|file| format!(":(exclude,top,literal){}", slashed(file)))
-        .collect();
-    let mut add = vec!["add", "-A", "--", ":/"];
-    add.extend(left_out.iter().map(String::as_str));
-    checked(dir, &add, &env, None).await?;
+    let left_out = left_out(&top, changed);
+    add_all(dir, &env, &left_out).await?;
     let tree = checked(dir, &["write-tree"], &env, None).await?;
     let commit = [
         "commit-tree",
@@ -294,7 +324,8 @@ pub async fn snapshot(dir: &Path) -> Result<String> {
         "-m",
         "your files as they were when the agents started",
     ];
-    run(dir, &unattended(dir, &commit).await).await
+    let commit = run(dir, &unattended(dir, &commit).await).await?;
+    Ok((commit, left_out))
 }
 
 /// Bring what changed between two commits into the files at `dir`: all of it, or nothing when it
@@ -817,6 +848,20 @@ pub(crate) mod tests {
             let open = run(dir, &["ls-files", "-u"]).await.unwrap();
             assert_eq!(open.lines().count(), 3, "still a conflict: {open}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_diff_names_large_files_and_credentials_instead_of_showing_them() {
+        let dir = repo().await;
+        let dir = dir.path();
+        write(dir, "small.txt", "hello\n");
+        write(dir, "big.csv", &"a,b,c,d\n".repeat(2_200_000));
+        write(dir, "server.pem", "SECRET\n");
+        let text = diff(dir).await.unwrap();
+        assert!(text.contains("+hello") && text.len() < 2_000);
+        assert!(text.contains("diff --git a/big.csv b/big.csv\nNot shown: "));
+        assert!(text.contains("diff --git a/server.pem b/server.pem\nNot shown: "));
+        assert!(!text.contains("SECRET"));
     }
 
     #[tokio::test]
