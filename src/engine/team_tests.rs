@@ -265,17 +265,21 @@ async fn call_lead(lead: &team::LeadServer, tool: &str, arguments: Value) -> Val
 }
 
 async fn call_offered(offered: &OfferedTools, tool: &str, arguments: Value) -> Value {
+    offered.family.set(std::process::id());
+    let line = answer_from(offered, tool, arguments).await;
+    serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+}
+
+async fn answer_from(offered: &OfferedTools, tool: &str, arguments: Value) -> String {
     let socket = offered.args.last().unwrap();
     let mut stream = crate::mcp::local::connect(socket.as_ref()).await.unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}});
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await.unwrap();
-    serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    // A connection that is refused can end with an error in both.
+    let _ = stream.write_all(format!("{request}\n").as_bytes()).await;
+    let _ = BufReader::new(stream).read_line(&mut line).await;
+    line
 }
 
 #[tokio::test]
@@ -316,7 +320,7 @@ struct Answer(Approval, Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Approver for Answer {
     async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
-        self.1.lock().unwrap().push(reason.into());
+        self.1.lock().unwrap().push(reason);
         self.0.clone()
     }
 }
@@ -437,7 +441,7 @@ struct Always(Arc<Mutex<Vec<String>>>);
 impl Approver for Always {
     async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
         self.0.lock().unwrap().push(format!("{reason} | {rule}"));
-        Approval::Session(rule.into())
+        Approval::Session(rule)
     }
 }
 
@@ -905,6 +909,60 @@ async fn nothing_an_agent_asks_for_is_left_out_of_the_question() {
 }
 
 #[tokio::test]
+async fn nobody_can_ask_in_the_name_of_another_agent() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let (sender, mut told) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
+    let mut agent = crate::process::shell("sh", "sleep 30").unwrap();
+    let mut agent = agent.kill_on_drop(true).spawn().unwrap();
+    lead.offered.family.set(agent.id().unwrap());
+    let input = json!({"tool_name": "Bash", "input": {"command": "touch x"}, "tool_use_id": "t"});
+    assert_eq!(answer_from(&lead.offered, "approve", input).await, "");
+    assert!(asked.lock().unwrap().is_empty());
+    let refused =
+        |event| matches!(event, LiveEvent::Notice { text } if text.contains("in its name"));
+    assert!(std::iter::from_fn(|| told.try_recv().ok()).any(refused));
+    agent.kill().await.unwrap();
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn an_always_does_not_cover_a_field_that_it_did_not_show() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Always(asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
+    let unboxed = "dangerouslyDisableSandbox";
+    let plain = json!({"command": "touch k.txt"});
+    let slow =
+        json!({"command": "touch k.txt", "timeout": 9, "run_in_background": true, unboxed: false});
+    let free = json!({"command": "touch k.txt", unboxed: true});
+    for (input, questions) in [
+        (plain.clone(), 1),
+        (plain, 1),
+        (slow, 1),
+        (free.clone(), 2),
+        // Its own "always" cannot say this either, so it stays a question.
+        (free, 3),
+    ] {
+        assert_eq!(may(&lead, "Bash", input.clone()).await["behavior"], "allow");
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), questions, "{input}: {asked:?}");
+        let unboxed: Vec<_> = asked.iter().filter(|a| a.contains(unboxed)).collect();
+        assert_eq!(unboxed.len(), questions - 1);
+        // No rule would help, so none is offered.
+        assert!(unboxed.iter().all(|a| a.ends_with("| ")), "{asked:?}");
+    }
+    lead.close().await;
+}
+
+#[tokio::test]
 async fn a_rule_about_edits_covers_notebooks() {
     let dir = repo().await;
     let mut config = test_config();
@@ -1319,7 +1377,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
     engine.set_mode(Mode::Ask);
     engine.consent.saved = Some(saved.clone());
     engine.load_saved();
-    engine.forget_allowed("agent(codex)").unwrap();
+    engine.gate().forget_allowed("agent(codex)").unwrap();
     let access = writers(&engine, &names).await.unwrap();
     assert_eq!(access, DelegateAccess::ReadOnly, "nobody was there to ask");
     assert_eq!(saved.rules().unwrap(), ["agent(claude)"]);
@@ -1337,6 +1395,9 @@ async fn what_failed_before_a_teams_work_is_blamed_on_nobody() {
         (done.stop, done.checks),
         (Stop::Done, crate::verify::Status::FailedBefore)
     );
+    // Enough for a "repair them" as the next message.
+    let last = format!("{:?}", engine.messages.last());
+    assert!(last.contains("fails as it did before"), "{last}");
     assert_eq!(read(dir.path(), "one.txt"), "one");
 }
 

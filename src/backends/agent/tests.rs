@@ -129,6 +129,68 @@ fn parses_agy() {
     assert_eq!(parsed.usage.unwrap().cache_read_tokens, 11397);
 }
 
+/// What claude 2 and codex 0.179 wrote on a computer without a network.
+const CLAUDE_WAITS: &str = r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":605,"error_status":null,"error":"unknown","session_id":"s"}
+{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":35222,"error_status":429,"error":"rate_limit","session_id":"s"}"#;
+const CODEX_WAITS: &str = r#"{"type":"error","message":"Reconnecting... 2/5 (stream disconnected before completion: Network is unreachable (os error 101))"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}"#;
+
+fn waits(events: &[LiveEvent]) -> Vec<(&str, u64, u32)> {
+    let waits = events.iter().filter_map(|event| match event {
+        LiveEvent::Waiting {
+            reason,
+            seconds,
+            attempt,
+        } => Some((reason.as_str(), *seconds, *attempt)),
+        _ => None,
+    });
+    waits.collect()
+}
+
+#[test]
+fn the_waiting_of_an_agent_is_shown() {
+    let (_, events) = replay("claude", CLAUDE_WAITS);
+    assert_eq!(
+        waits(&events),
+        [
+            ("claude gets no answer from its service", 1, 1),
+            ("claude was told: rate limit (HTTP 429)", 36, 2),
+        ]
+    );
+    let (parsed, events) = replay("codex", CODEX_WAITS);
+    assert_eq!(
+        waits(&events),
+        [
+            (
+                "codex: stream disconnected before completion: Network is unreachable (os error 101)",
+                0,
+                1
+            ),
+            ("codex: Connection failed: error sending request", 0, 2),
+        ]
+    );
+    assert!(parsed.waits > 0);
+
+    // It got through, so an error after that has nothing to do with the network.
+    let said = r#"{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"hi"}}"#;
+    let (parsed, _) = replay("codex", &format!("{CODEX_WAITS}\n{said}"));
+    assert_eq!(parsed.waits, 0);
+    let said = r#"{"type":"assistant","message":{"content":[]}}"#;
+    let (parsed, _) = replay("claude", &format!("{CLAUDE_WAITS}\n{said}"));
+    assert_eq!(parsed.waits, 0);
+}
+
+#[tokio::test]
+async fn an_agent_that_waited_in_vain_is_told_from_one_that_failed() {
+    let gave_up = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"API Error: No internet route"}]},"is_api_error_message":true}
+{"type":"result","is_error":true,"api_error":"connection_failed","result":"API Error: No internet route"}"#;
+    let script = format!("cat <<'END'\n{CLAUDE_WAITS}\n{gave_up}\nEND\nexit 1");
+    let (_dir, result) = run_fake(&script, |_| {}).await;
+    let result = result.unwrap();
+    assert_eq!(result.status, DelegateStatus::Unreachable);
+    assert_eq!(result.reason(), "API Error: No internet route");
+}
+
 /// The `path` or `command` of every tool call, which is what the user gets to see.
 fn shown(events: &[LiveEvent]) -> Vec<String> {
     let calls = events.iter().filter_map(|event| match event {
@@ -262,6 +324,7 @@ fn offered(running: usize, approves: bool) -> OfferedTools {
         args: vec!["mcp".into(), "connect".into(), "/tmp/a b.sock".into()],
         approves,
         running: Arc::new(running.into()),
+        family: Default::default(),
     }
 }
 

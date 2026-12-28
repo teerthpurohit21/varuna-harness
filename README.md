@@ -59,7 +59,10 @@ Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
 turn stops after 5 dollars of metered cost, helper models included; change
 `max_turn_usd` to allow more. Agents on a subscription and models without a known
-price do not count, and Varuna says so once for such a model.
+price do not count, and Varuna says so once for such a model. Without a network, or
+when a provider is busy, Varuna waits and goes on by itself: an hour at most for one
+answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
+stops it.
 
 ## The chat
 
@@ -123,8 +126,9 @@ message is sent again afterwards.
 What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
-  says so, and is never counted as passed. What already failed before the change
-  is shown, but not held against it.
+  says so, and is never counted as passed. "Failed before this change too" means
+  that the check was already failing, so nobody is blamed for it. Say "repair
+  them" and an agent works on them; from then on they count as its own.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
@@ -158,6 +162,11 @@ included. What they change is then put into your files and checked once, and
 `/undo` takes it all back. If two changes collide, the second agent redoes its
 part. If your files changed meanwhile and the result no longer fits, it stays
 on a branch and Varuna says which.
+
+One question before they start says who starts and what a yes covers. Edits in
+the copies need no more questions. Commands other than ordinary builds and tests
+still do, one by one; an agent that cannot ask runs them without, and the
+question says so.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
@@ -202,15 +211,19 @@ deny = ["read(private/**)", "edit(migrations/**)"]
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
-passes the ones you name; the keys of model providers never pass. The first
-command that fails in a session says which ones it did not get.
+passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
+OpenRouter never pass, because an agent could then bill the key instead of using
+your plan. The first command that fails in a session says which ones it did not
+get.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
 when it cannot tell which files a git command prints, as with `git archive`.
 
 An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
-part of a swarm.
+part of a swarm. `allow = ["agent(claude)"]` lets Claude start in a team without
+the question before it. It does not change how Claude works alone in a chat: there
+it asks before each change, unless you let it edit freely.
 
 With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp

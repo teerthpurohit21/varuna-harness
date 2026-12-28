@@ -136,6 +136,19 @@ impl State {
         Ok(names(&self.ask(workspace, &args).await?).collect())
     }
 
+    /// Of all its files together, in bytes.
+    pub(crate) async fn size(&self, workspace: &Workspace) -> Result<u64> {
+        // The whole tree, also when the project is only a part of it.
+        let args = ["ls-tree", "-r", "-l", "-z", "--full-tree", self.id()];
+        let tree = self.ask(workspace, &args).await?;
+        let sizes = names(&tree).filter_map(|entry| {
+            let (about, _) = entry.split_once('\t')?;
+            // A repository inside has none.
+            about.split_whitespace().last()?.parse::<u64>().ok()
+        });
+        Ok(sizes.sum())
+    }
+
     /// What is there now and never in such a state: ignored or secret files, those that are too large,
     /// repositories inside, and what is around the project. A folder stands for all in it. The names
     /// begin at the top of the repository.

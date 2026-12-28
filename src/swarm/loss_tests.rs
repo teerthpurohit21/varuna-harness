@@ -614,11 +614,98 @@ async fn a_killed_chat_turn_is_not_what_resume_takes() {
 }
 
 #[tokio::test]
-async fn a_part_that_spent_its_budget_is_not_started_again() {
+async fn a_part_that_spent_its_budget_or_waited_in_vain_is_not_started_again() {
+    for status in [DelegateStatus::OverBudget, DelegateStatus::Unreachable] {
+        let dir = repo().await;
+        let agent = Arc::new(Fake::new(move |_, _| status));
+        let tasks = vec![task("a", "a.txt=A")];
+        let report = swarm(dir.path(), &agent, tasks, CancellationToken::new()).await;
+        assert_eq!(states(&report), [TaskState::AgentFailed]);
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "{status:?}");
+    }
+}
+
+/// `b.txt` was wrong before anybody started, and `then` is what the agent does when it is asked about it.
+async fn asked_about_old(
+    then: impl Fn(&Path) -> DelegateStatus + Send + Sync + 'static,
+) -> (SwarmReport, Vec<Delegation>, tempfile::TempDir) {
     let dir = repo().await;
-    let agent = Arc::new(Fake::new(|_, _| DelegateStatus::OverBudget));
+    git::tests::commit(dir.path(), "b.txt", "bad\n").await;
+    let agent = Arc::new(Fake::new(move |task, n| match n {
+        1 => writes(task, n),
+        _ => then(&task.workdir),
+    }));
+    let config = VerifyConfig {
+        test: Some("grep good b.txt || { echo old trouble; exit 1; }".into()),
+        ..VerifyConfig::default()
+    };
+    let ladder = exec::project_ladder(config);
     let tasks = vec![task("a", "a.txt=A")];
-    let report = swarm(dir.path(), &agent, tasks, CancellationToken::new()).await;
-    assert_eq!(states(&report), [TaskState::AgentFailed]);
-    assert_eq!(agent.calls.lock().unwrap().len(), 1);
+    let report = start(dir.path(), vec![agent.clone()], tasks, ladder).await;
+    let calls = agent.calls.lock().unwrap().clone();
+    (report, calls, dir)
+}
+
+#[tokio::test]
+async fn an_agent_is_asked_once_about_what_failed_before_and_may_leave_it() {
+    for status in [DelegateStatus::Completed, DelegateStatus::Failed] {
+        let (report, calls, _dir) = asked_about_old(move |_| status).await;
+        let task = &report.tasks[0];
+        assert_eq!(task.state, TaskState::Merged, "{}", task.note);
+        assert!(task.note.contains("failed before as well: test"));
+        assert_eq!((calls.len(), calls[1].resume.as_deref()), (2, Some("s")));
+        let told = calls[1].inputs.join("\n");
+        assert!(told.contains("old trouble"), "{told}");
+        assert!(told.contains("change nothing"), "{told}");
+        assert!(!told.contains("rejected") && !told.contains("interrupted"));
+        let result = task.result.as_ref().unwrap();
+        assert_eq!(result.status, DelegateStatus::Completed);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_goes_on_has_what_failed_before_for_its_own() {
+    for (text, state, attempts) in [
+        ("good\n", TaskState::Merged, 2),
+        ("worse\n", TaskState::VerifyFailed, 2),
+    ] {
+        let (report, calls, dir) = asked_about_old(move |dir| {
+            put(dir, "b.txt", text);
+            DelegateStatus::Completed
+        })
+        .await;
+        let task = &report.tasks[0];
+        assert_eq!((task.state, calls.len()), (state, attempts), "{text}");
+        assert!(!task.note.contains("before"), "{}", task.note);
+        let merged = show(dir.path(), &report.integration_branch, "b.txt").await;
+        let is_in = merged.as_deref().map(str::trim) == Some(text.trim());
+        assert_eq!(is_in, state == TaskState::Merged, "{merged:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_an_agent_is_asked_about_old_failures_stops_the_task() {
+    let (report, calls, _dir) = asked_about_old(|_| DelegateStatus::Cancelled).await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(report.tasks[0].state, TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn work_that_comes_back_from_its_review_is_not_asked_about_old_failures_again() {
+    let dir = repo().await;
+    let author = Arc::new(Fake::new(writes));
+    let judge = reviewer("VERDICT: REJECT no newline", DelegateStatus::Completed);
+    let config = VerifyConfig {
+        test: Some("exit 1".into()),
+        ..VerifyConfig::default()
+    };
+    let ladder = exec::project_ladder(config);
+    let work = Task {
+        agent: Some("claude".into()),
+        ..task("a", "a.txt=A")
+    };
+    start(dir.path(), vec![author.clone(), judge], vec![work], ladder).await;
+    let calls = author.calls.lock().unwrap();
+    let asked = |call: &&Delegation| call.inputs.iter().any(|i| i.contains("change nothing"));
+    assert_eq!((calls.len(), calls.iter().filter(asked).count()), (3, 1));
 }

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::line::{Line, Lines};
 use super::logo::{self, Colours, SMALL_WIDTH};
 use super::reply::{MARGIN, Reply};
-use super::step::{Kind, Running, Track, changed_lines, clock, took, totals};
+use super::step::{Kind, Running, Track, Wait, changed_lines, clock, took, totals};
 use super::team::Team;
 use super::text::{self, Fit};
 use super::todo::Todos;
@@ -270,6 +270,13 @@ impl View {
     /// The lines this event adds to the conversation.
     pub fn event(&mut self, event: &LiveEvent, now: Instant) -> Lines {
         let paint = self.paint;
+        let of_another = matches!(
+            event,
+            LiveEvent::Agent { .. } | LiveEvent::Answer { .. } | LiveEvent::Task { .. }
+        );
+        if !of_another && !matches!(event, LiveEvent::Waiting { .. }) {
+            self.lead.wait = None;
+        }
         match event {
             LiveEvent::Text { text } => {
                 let mut out = self.close_steps();
@@ -325,6 +332,18 @@ impl View {
                 self.check(evidence)
             }
             LiveEvent::Recovery { action } => self.remark(&paint.yellow(&plain(action))),
+            LiveEvent::Waiting {
+                reason,
+                seconds,
+                attempt,
+            } => {
+                let told = self.lead.waits_for(reason);
+                self.lead.wait = Some(Wait::new(reason, *seconds, *attempt, now));
+                match told {
+                    true => Lines::new(),
+                    false => self.remark(&self.unreached(reason)),
+                }
+            }
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
@@ -397,7 +416,7 @@ impl View {
         let paint = self.paint;
         let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
         let clock = paint.dim(&format!("{}   {} stops", clock(time), self.stop_key));
-        let parts = [self.doing(), self.lead.counts()];
+        let parts = [self.doing(now), self.lead.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         let doing = parts.join(" · ");
         if self.colours == Colours::Few || width < ROOM.0 || rows < ROOM.1 {
@@ -426,7 +445,10 @@ impl View {
         format!("{} ", self.paint.agent(&self.speaker, "●"))
     }
 
-    pub fn doing(&self) -> String {
+    pub fn doing(&self, now: Instant) -> String {
+        if let Some(wait) = &self.lead.wait {
+            return wait.doing(now);
+        }
         let Some(running) = self.lead.running.last() else {
             return self.lead.doing.clone();
         };
@@ -456,7 +478,8 @@ impl View {
 
     fn routed(&mut self, backend: &str, trigger: &str, now: Instant) -> Lines {
         let line = match trigger {
-            "default" => {
+            // The name of the model is in view all the time, and `run` tells about the variable itself.
+            _ if trigger == "default" || trigger.starts_with("env:") => {
                 self.speaker = backend.into();
                 return Lines::new();
             }
@@ -476,6 +499,12 @@ impl View {
             _ => format!("now using {backend}, the other one is not answering"),
         };
         self.remark(&self.paint.yellow(&line))
+    }
+
+    /// Why a model is not answering. Without a live row this has to say that it goes on by itself.
+    fn unreached(&self, reason: &str) -> String {
+        let goes_on = if self.raw { "; trying again" } else { "" };
+        self.paint.yellow(&format!("{}{goes_on}", plain(reason)))
     }
 
     /// A piece of what a command prints while it runs.
@@ -714,6 +743,21 @@ impl View {
                 out.push(self.close_frame(Rail::Failed, &joined(&[&command, &more])));
                 out
             }
+            // Both ran, so "not checked" would be wrong. The first line says what is known.
+            Status::FailedBefore => {
+                let how = "failed before this change too";
+                let (body, more) = self.body(Rail::Quiet, &evidence.output, 1);
+                self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
+            }
+            Status::Inconclusive if evidence.is_unclear() => {
+                let how = "fail, unclear whether before this change too";
+                let output = evidence.output.as_str();
+                let (why, said) = output.split_once('\n').unwrap_or((output, ""));
+                let (mut body, _) = self.body(Rail::Quiet, why, 1);
+                let (end, more) = self.ending(Rail::Quiet, said);
+                body.extend(end);
+                self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
+            }
             other => {
                 let why = match other {
                     Status::Unavailable if evidence.command.contains("varuna trust") => {
@@ -729,6 +773,17 @@ impl View {
         }
     }
 
+    /// A failed check that is not held against the change.
+    fn unblamed(&mut self, what: &str, body: Lines, command: &str, more: &str) -> Lines {
+        let paint = self.paint;
+        let mut out = self.close_words();
+        out.extend(self.open_frame(Rail::Quiet, &paint.yellow(&format!("! {what}"))));
+        out.extend(body);
+        let command = paint.dim(&plain(command));
+        out.push(self.close_frame(Rail::Quiet, &joined(&[&command, more])));
+        out
+    }
+
     /// One agent of the team goes on. All of it is on its own page; here stands what changed and what
     /// went wrong.
     fn helper(&mut self, agent: &str, event: &LiveEvent, now: Instant) -> Lines {
@@ -741,6 +796,7 @@ impl View {
             _ => None,
         };
         let call = call.map(|running| running.call.clone());
+        let told = matches!(event, LiveEvent::Waiting { reason, .. } if member.view.lead.waits_for(reason));
         member.hear(event, now);
         let paint = self.paint;
         let name = paint.agent(&member.name, &member.name);
@@ -766,6 +822,7 @@ impl View {
             }
             LiveEvent::Notice { text } => paint.dim(&plain(text)),
             LiveEvent::Recovery { action } => paint.yellow(&plain(action)),
+            LiveEvent::Waiting { reason, .. } if !told => self.unreached(reason),
             LiveEvent::Error { message } => paint.red(&plain(message)),
             _ => return Lines::new(),
         };
@@ -901,7 +958,10 @@ impl View {
 
     fn shorten(&mut self, whole: &str, left_out: usize) -> String {
         self.hidden = plain(whole).replace('\t', "    ");
-        let more = format!("{left_out} more lines, ctrl-o shows them");
+        let more = match left_out {
+            1 => "1 more line, ctrl-o shows it".into(),
+            _ => format!("{left_out} more lines, ctrl-o shows them"),
+        };
         self.paint.dim(&more)
     }
 

@@ -58,10 +58,13 @@ pub fn request_cost(
     took: Duration,
 ) -> CostRecord {
     let on_plan = backend.on_plan();
-    let cost_usd = (!on_plan)
+    let local = backend.capabilities().local;
+    // No request uses nothing, so this answer did not say what it used.
+    let known = local || usage != Usage::default();
+    let cost_usd = (!on_plan && known)
         .then(|| model::price_usd(backend.provider(), backend.model(), &usage))
         .flatten();
-    let billing = match (backend.capabilities().local, &cost_usd) {
+    let billing = match (local, &cost_usd) {
         _ if on_plan => "subscription",
         (true, _) => "local",
         (_, Some(_)) => "metered",

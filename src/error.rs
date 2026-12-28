@@ -12,13 +12,19 @@ pub enum BackendErrorKind {
     Auth,
     RateLimit,
     ContextOverflow,
-    /// Connection reset, DNS failure, 5xx.
+    /// Connection reset, server overloaded, 5xx.
     Transport,
+    /// This computer has no way to the provider: no network, or its name is not found.
+    Offline,
     Timeout,
     /// The provider answered with something we could not decode.
     Malformed,
     /// 4xx we caused: bad model name, invalid request.
     InvalidRequest,
+    /// The credential is good, but may not use this model. Another one of this provider may.
+    NoAccess,
+    /// The credit that is left does not cover so long an answer. It may cover a shorter one.
+    TooDear,
     /// Not installed or not running.
     Unavailable,
 }
@@ -69,6 +75,24 @@ impl Error {
         }
     }
 
+    /// The same failure with one more sentence. Only a backend's message is ours to add to.
+    pub(crate) fn and(self, next: &str) -> Self {
+        match self {
+            Self::Backend {
+                provider,
+                kind,
+                message,
+                retry_after,
+            } => Self::Backend {
+                message: sentences(&message, next),
+                provider,
+                kind,
+                retry_after,
+            },
+            other => other,
+        }
+    }
+
     pub fn tool(message: impl Into<String>) -> Self {
         Self::Tool(message.into())
     }
@@ -84,5 +108,33 @@ impl Error {
             Self::Cancelled => 130,
             _ => 1,
         }
+    }
+}
+
+/// `next` after `first`, which may end like a sentence or not.
+pub(crate) fn sentences(first: &str, next: &str) -> String {
+    let gap = match first.ends_with(['.', '!', '?', '…']) {
+        _ if next.is_empty() => "",
+        true => " ",
+        false => ". ",
+    };
+    format!("{first}{gap}{next}")
+}
+
+/// A time to wait, by its two largest units: `3 h 20 min`.
+pub(crate) fn spell(time: Duration) -> String {
+    let secs = time.as_secs();
+    let days = secs / 86_400;
+    let parts = [
+        (days, if days == 1 { "day" } else { "days" }),
+        (secs / 3_600 % 24, "h"),
+        (secs / 60 % 60, "min"),
+        (secs % 60, "s"),
+    ];
+    let first = parts.iter().position(|(count, _)| *count > 0).unwrap_or(3);
+    let (count, unit) = parts[first];
+    match parts.get(first + 1) {
+        Some((more, smaller)) if *more > 0 => format!("{count} {unit} {more} {smaller}"),
+        _ => format!("{count} {unit}"),
     }
 }

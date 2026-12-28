@@ -34,12 +34,11 @@ pub(super) struct Target {
 impl Target {
     pub(super) fn new(provider: &str, model: &str, effort: Option<&str>, direct: bool) -> Self {
         let api = match providers::find(provider) {
-            // Behind another address, these two speak what every gateway speaks.
-            Some(_) if !direct && matches!(provider, "openai" | "gemini") => CHAT,
-            Some(known) => catalog::find(provider, model)
+            Some(known) if direct || provider == "anthropic" => catalog::find(provider, model)
                 .and_then(|model| model.api.as_deref())
                 .unwrap_or(known.api),
-            None => CHAT,
+            // What every gateway and every server of one's own speaks.
+            _ => CHAT,
         };
         Self {
             provider: provider.into(),
@@ -90,9 +89,9 @@ impl Target {
 
     fn library(&self, base: &str) -> ai::Provider {
         let provider: ai::Provider = match providers::find(&self.provider) {
-            Some(known)
-                if self.direct || !matches!(known.id, "anthropic" | "openai" | "gemini") =>
-            {
+            // These two say more in this format than others, and need it back, also behind another
+            // address. The library's version of the rest is for their own address only.
+            Some(known) if self.direct || matches!(known.id, "deepseek" | "openrouter") => {
                 (known.typed)()
             }
             Some(known) if known.id == "anthropic" => {

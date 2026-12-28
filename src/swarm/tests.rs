@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::sync::Barrier;
 
-use super::exec::{self, ProjectChecks};
+use super::exec::{self, Checked, ProjectChecks};
 use super::journal::Journal;
 use super::*;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation, LiveEvent};
@@ -131,7 +131,7 @@ fn task(id: &str, objective: &str) -> Task {
 }
 
 fn no_checks() -> ProjectChecks {
-    Arc::new(|_, _, _| Box::pin(async { Vec::new() }))
+    Arc::new(|_, _, _| Box::pin(async { Checked::default() }))
 }
 
 async fn swarm(
@@ -689,7 +689,7 @@ async fn a_crash_while_a_merge_is_checked_counts_the_merge_once() {
                 started.send(()).unwrap();
                 std::future::pending::<()>().await;
             }
-            Vec::new()
+            Checked::default()
         })
     });
     let tasks = vec![task("a", "a.txt=A")];

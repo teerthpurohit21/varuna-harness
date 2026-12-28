@@ -123,6 +123,9 @@ pub struct Config {
     pub max_steps: u32,
     /// Ends a turn once its metered cost passes this. 0 means no limit.
     pub max_turn_usd: f64,
+    /// Seconds one model call may wait for the network, a limit or a busy server. 0 never waits. Unset
+    /// means an hour, or ten minutes when nobody watches.
+    pub max_wait_secs: Option<u64>,
     /// Agents running at once in a swarm.
     pub swarm_parallel: usize,
     /// An agent from another vendor must approve each swarm task before it merges.
@@ -145,6 +148,7 @@ impl Default for Config {
             escalate_after: 2,
             max_steps: 100,
             max_turn_usd: 5.0,
+            max_wait_secs: None,
             swarm_parallel: 4,
             swarm_review: false,
         }
@@ -246,13 +250,14 @@ pub fn remembered_claude() -> Option<PathBuf> {
 }
 
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
-const ENV_FIELDS: [&str; 8] = [
+const ENV_FIELDS: [&str; 9] = [
     "model",
     "mode",
     "require_plan",
     "escalate_after",
     "max_steps",
     "max_turn_usd",
+    "max_wait_secs",
     "swarm_parallel",
     "swarm_review",
 ];
@@ -625,6 +630,7 @@ mod tests {
 
         let env = [
             ("VARUNA_MAX_STEPS", "4"),
+            ("VARUNA_MAX_WAIT_SECS", "0"),
             ("VARUNA_MODEL", "a/b"),
             ("VARUNA_HOME", "/x"),
         ];
@@ -633,6 +639,7 @@ mod tests {
             (loaded.config.max_steps, loaded.config.model.as_deref()),
             (4, Some("a/b"))
         );
+        assert_eq!(loaded.config.max_wait_secs, Some(0));
         assert_eq!(loaded.provenance["model"], "environment VARUNA_MODEL");
 
         let cli = [

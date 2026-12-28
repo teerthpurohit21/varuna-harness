@@ -347,6 +347,7 @@ async fn limits_are_recovered_on_the_same_model() {
         say("fine"),
     ];
     let mut b = bench(test_config(), script, vec![]).await;
+    tokio::time::pause();
     let outcome = b
         .engine
         .turn("hello", &CancellationToken::new())
@@ -727,7 +728,7 @@ async fn a_bad_summary_never_replaces_the_conversation() {
         Ok(BackendEvent::Text("## Goa".into())),
         Ok(BackendEvent::Stop(StopReason::MaxTokens)),
     ];
-    for bad in [say("  "), cut_off, fails(BackendErrorKind::Transport)] {
+    for bad in [say("  "), cut_off, fails(BackendErrorKind::InvalidRequest)] {
         let (_dir, engine, outcome) = overfull(bad, &CancellationToken::new()).await;
         assert_eq!(outcome.unwrap().text, "finished");
         let Message::User { text } = &engine.messages[0] else {
@@ -885,6 +886,67 @@ async fn the_user_hears_who_pays_for_the_answer() {
     assert!(
         told.any(|event| matches!(event, LiveEvent::Notice { text } if text == "your key pays"))
     );
+}
+
+#[tokio::test]
+async fn an_answer_that_does_not_say_what_it_used_has_no_known_cost() {
+    struct Silent(Usage);
+    #[async_trait]
+    impl ModelBackend for Silent {
+        fn provider(&self) -> &str {
+            "anthropic"
+        }
+        fn model(&self) -> &str {
+            "claude-opus-5-6"
+        }
+        fn family(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                context_window: 100_000,
+                max_output: 1_000,
+                local: false,
+            }
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            let mut said = say("hello");
+            said.insert(0, Ok(BackendEvent::Usage(self.0)));
+            Ok(futures::stream::iter(said).boxed())
+        }
+    }
+    let told = Usage {
+        input_tokens: 1_000,
+        ..Usage::default()
+    };
+    for (usage, cost, billing) in [
+        (Usage::default(), None, "unknown"),
+        (told, Some("0.004"), "metered"),
+    ] {
+        let mut b = bench(test_config(), vec![], vec![]).await;
+        let backend = Arc::new(Silent(usage));
+        b.engine.router.insert("fake/main", backend);
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        b.engine.live = LiveSink::new(send);
+        let stop = CancellationToken::new();
+        b.engine.turn("hello", &stop).await.unwrap();
+        let paid = b
+            .engine
+            .session
+            .events()
+            .iter()
+            .find(|e| e.kind == "cost_recorded");
+        let paid = &paid.unwrap().payload;
+        assert_eq!(
+            (paid["cost_usd"].as_str(), &paid["billing"]),
+            (cost, &json!(billing))
+        );
+        let mut events = std::iter::from_fn(|| events.try_recv().ok());
+        let warned = events.any(
+            |event| matches!(event, LiveEvent::Notice { text } if text.contains("max_turn_usd")),
+        );
+        assert_eq!(warned, cost.is_none());
+    }
 }
 
 #[tokio::test]
@@ -1500,6 +1562,7 @@ async fn providers_that_all_fail_are_each_tried_once() {
         b.engine.router.usable.push(spec.into());
     }
     let never = CancellationToken::new();
+    tokio::time::pause();
     assert!(b.engine.turn("hello", &never).await.is_err());
     let events = b.engine.session.events().iter();
     let switches = events.filter(|e| e.payload["trigger"] == "availability");
@@ -1795,7 +1858,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
     #[async_trait]
     impl Approver for Always {
         async fn approve(&self, Wish { rule, .. }: Wish) -> crate::permissions::Approval {
-            crate::permissions::Approval::Session(rule.into())
+            crate::permissions::Approval::Session(rule)
         }
     }
     let data = tempfile::tempdir().unwrap();
@@ -1815,7 +1878,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
         panic!("one answer, one rule");
     };
     assert_eq!(
-        b.engine.allowed().unwrap(),
+        b.engine.gate().allowed().unwrap(),
         [(rule.clone(), Holds::ForGood)]
     );
     drop(b.engine);

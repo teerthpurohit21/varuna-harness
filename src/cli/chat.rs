@@ -23,12 +23,14 @@ use super::mouse::Drag;
 use super::page::Page;
 use super::panel::{Panel, Reply};
 use super::question::{After, Asked};
+use super::repl::refusal;
 use super::screen::{self, Screen};
-use super::stop_signal;
 use super::ui::{Asking, Paint, Prompter, plain};
 use super::view::View;
 use super::window::{Areas, Opening};
+use super::{commands, stop_signal};
 use crate::config::Mode;
+use crate::engine::Gate;
 use crate::permissions::Approver;
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
@@ -96,6 +98,8 @@ pub struct Chat {
     pub status: Vec<String>,
     /// What it costs.
     pub cost: String,
+    /// What the user has allowed, to look at and take back also during a turn.
+    pub gate: Option<Gate>,
     pub(super) hint: Option<(String, Instant)>,
     last_key: Instant,
     /// The name of the project's folder.
@@ -184,6 +188,7 @@ impl Chat {
             mode: Mode::Ask,
             status: Vec::new(),
             cost: String::new(),
+            gate: None,
             hint: None,
             last_key: Instant::now(),
             folder: root.file_name().unwrap_or_default().display().to_string(),
@@ -352,7 +357,9 @@ impl Chat {
                     }
                     Did::Sent(message) => {
                         self.go_to_end();
-                        self.queue.push_back(message);
+                        if !self.permissions(&message) {
+                            self.queue.push_back(message);
+                        }
                     }
                     Did::Quit if cancel.is_cancelled() => self.quit(),
                     Did::Leave => {
@@ -383,6 +390,20 @@ impl Chat {
         self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
         self.turn = self.turn.filter(|_| self.undo_next);
         result
+    }
+
+    /// `/permissions` in the middle of a turn. A yes that is taken back must not hold until the end of it.
+    fn permissions(&mut self, message: &str) -> bool {
+        let wish = message.strip_prefix("/permissions");
+        let wish = wish.filter(|rest| rest.is_empty() || rest.starts_with(' '));
+        let (Some(wish), Some(gate)) = (wish, &self.gate) else {
+            return false;
+        };
+        let done = commands::permissions(gate, wish.trim());
+        let said = done.unwrap_or_else(|error| refusal(self.paint, &error));
+        self.echo(message);
+        self.say(&said);
+        true
     }
 
     /// Leave now, with the terminal as it was.

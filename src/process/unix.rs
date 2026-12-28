@@ -65,6 +65,10 @@ impl Group {
         Self(child.id())
     }
 
+    pub(super) fn kin(&self) -> Option<Kin> {
+        self.pid().map(Kin)
+    }
+
     fn pid(&self) -> Option<i32> {
         self.0
             .and_then(|id| i32::try_from(id).ok())
@@ -114,6 +118,26 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// How a child and what it started are recognised.
+#[derive(Debug, Clone)]
+pub(super) struct Kin(i32);
+
+impl Kin {
+    #[cfg(test)]
+    pub(super) fn of(child: u32) -> Self {
+        Self(child.try_into().unwrap())
+    }
+
+    pub(super) fn has(&self, pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: getsid(2) takes a plain integer. Nobody can join a session, only leave one.
+        let same_session = unsafe { libc::getsid(pid) } == self.0;
+        same_session || pid == self.0 || below(self.0, &processes()).contains(&pid)
     }
 }
 

@@ -25,16 +25,19 @@ use crate::backends::{
 use crate::config::{Config, Mode};
 use crate::mcp::{local, server};
 use crate::permissions::{Approval, Consent, Decision, Policy, Wish};
+use crate::process::Family;
 use crate::protocol::*;
 use crate::swarm::{self, Audience, Job, TeamReport};
 use crate::tools::{Registry, Subject, Tool, ToolCtx, ToolOutput};
-use crate::verify::{Status, verdict};
+use crate::verify::{Evidence, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 pub(super) const NAME: &str = "agent";
 const MAX_JOBS: usize = 8;
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
+const STRANGER: &str =
+    "a program that this agent did not start tried to ask in its name, and was refused";
 
 /// Whether a word names something that can take a task.
 pub(super) fn knows(name: &str, config: &Config) -> bool {
@@ -682,7 +685,7 @@ impl Tool for TeamTool {
     }
 }
 
-/// Our tools for one agent, on a connection only this user can use.
+/// Our tools for one agent, on a connection that only its own processes can use.
 struct Server {
     offered: OfferedTools,
     stop: CancellationToken,
@@ -720,16 +723,34 @@ impl Server {
         let mut listener = local::Listener::open()?;
         let address = listener.address().display().to_string();
         let ends = stop.clone();
+        let family = Family::default();
+        let agent = family.clone();
         let task = tokio::spawn(async move {
             let mut open = JoinSet::new();
             loop {
                 tokio::select! {
                     () = ends.cancelled() => break,
-                    Ok(stream) = listener.accept() => {
+                    Ok((stream, peer)) = listener.accept() => {
                         let (from, to) = tokio::io::split(stream);
                         // The tools decide and ask themselves, because the answer depends on what is in the call.
                         let gate: server::Gate = Arc::new(|_, _| None);
-                        open.spawn(server::serve(BufReader::new(from), to, registry.clone(), ctx.clone(), gate));
+                        let (registry, ctx) = (registry.clone(), ctx.clone());
+                        let (agent, ends) = (agent.clone(), ends.clone());
+                        open.spawn(async move {
+                            // Another agent can find the address in the list of processes.
+                            let is_own = async {
+                                match peer {
+                                    Some(pid) => agent.has(pid).await,
+                                    None => false,
+                                }
+                            };
+                            match ends.run_until_cancelled(is_own).await {
+                                Some(true) => server::serve(BufReader::new(from), to, registry, ctx, gate).await?,
+                                Some(false) => ctx.live.notice(STRANGER),
+                                None => {}
+                            }
+                            Ok::<_, Error>(())
+                        });
                     }
                 }
             }
@@ -741,6 +762,7 @@ impl Server {
                 args: vec!["mcp".into(), "connect".into(), address],
                 approves,
                 running,
+                family,
             },
             stop,
             task,
@@ -948,9 +970,13 @@ impl Engine {
         }
         let evidence = self.check_all(&changed, cancel).await?;
         let checks = verdict(&evidence);
-        if checks == Status::Failed {
+        let failed =
+            |e: &Evidence| e.rejects() || e.status == Status::FailedBefore || e.is_unclear();
+        if evidence.iter().any(failed) {
             // So that "fix it" is enough as the next message.
             self.push_user(&describe(&evidence), "verify")?;
+        }
+        if checks == Status::Failed {
             stop = Stop::VerifyFailed;
         }
         self.finish(stop, text, checks).await

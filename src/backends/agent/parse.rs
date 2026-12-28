@@ -20,6 +20,8 @@ pub(super) struct Parsed {
     pub finished: bool,
     /// The model of the last request and how many tokens it carried.
     carried: Option<(String, u64)>,
+    /// How often the agent has said that it waits for its provider, since the last sign of life.
+    pub waits: u32,
     /// What was refused during the run: the command, the file, or else the name of the tool.
     pub denied: Vec<String>,
 }
@@ -58,6 +60,16 @@ fn claude_usage(usage: &Value) -> Usage {
         cache_read_tokens: count(usage, "cache_read_input_tokens"),
         cache_write_tokens: count(usage, "cache_creation_input_tokens"),
     }
+}
+
+/// The agent asks its provider again by itself. `seconds` is 0 when it does not say when.
+fn waiting(parsed: &mut Parsed, live: &LiveSink, reason: &str, seconds: u64) {
+    parsed.waits += 1;
+    live.send(LiveEvent::Waiting {
+        reason: clip(reason, MAX_TOOL_OUTPUT),
+        seconds,
+        attempt: parsed.waits,
+    });
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -143,7 +155,25 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
     if let Some(id) = event["session_id"].as_str() {
         parsed.session = Some(id.into());
     }
-    match text(event, "type") {
+    let kind = text(event, "type");
+    // It writes that it gave up in the form of an answer.
+    if ["stream_event", "assistant", "user"].contains(&kind)
+        && event["is_api_error_message"] != true
+    {
+        parsed.waits = 0;
+    }
+    match kind {
+        "system" if text(event, "subtype") == "api_retry" => {
+            let reason = match event["error_status"].as_u64() {
+                Some(status) => {
+                    let error = text(event, "error").replace('_', " ");
+                    format!("claude was told: {error} (HTTP {status})")
+                }
+                None => "claude gets no answer from its service".into(),
+            };
+            let pause = count(event, "retry_delay_ms").div_ceil(1_000);
+            waiting(parsed, live, &reason, pause);
+        }
         "stream_event" => {
             let delta = &event["event"]["delta"];
             match text(delta, "type") {
@@ -242,6 +272,10 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
 pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
     let item = &event["item"];
     let id = text(item, "id");
+    // An item can also be a warning about the connection.
+    if item.is_object() && item["type"] != "error" {
+        parsed.waits = 0;
+    }
     match (text(event, "type"), text(item, "type")) {
         ("thread.started", _) => parsed.session = event["thread_id"].as_str().map(Into::into),
         ("item.started", "command_execution") => {
@@ -316,7 +350,16 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         ("turn.failed", _) => {
             parsed.error = Some(clip(text(&event["error"], "message"), MAX_TOOL_OUTPUT))
         }
-        ("error", _) => parsed.error = Some(clip(text(event, "message"), MAX_TOOL_OUTPUT)),
+        ("error", _) => {
+            let message = text(event, "message");
+            parsed.error = Some(clip(message, MAX_TOOL_OUTPUT));
+            // "Reconnecting... 2/5 (why)", and "Reconnecting... waiting for network (why)".
+            if let Some(what) = message.strip_prefix("Reconnecting... ") {
+                let why = what.split_once('(').map_or(what, |(_, why)| why);
+                let why = why.strip_suffix(')').unwrap_or(why);
+                waiting(parsed, live, &format!("codex: {why}"), 0);
+            }
+        }
         _ => {}
     }
 }

@@ -65,7 +65,7 @@ fn a_step_is_on_the_terminal_while_it_runs() {
     let place = Place::new();
     let command = "read line < fifo";
     let allow = format!("[permissions]\nallow = [\"bash({command})\"]\n");
-    std::fs::write(place.0.path().join("home/config.toml"), allow).unwrap();
+    place.config(&allow);
     let fifo = place.project().join("fifo");
     let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
     // SAFETY: a valid name that ends with a zero.
@@ -97,11 +97,7 @@ fn a_first_ctrl_c_is_answered_on_the_screen() {
     let place = Place::new();
     // It does not end when it is asked to, so the message has to stay for a while.
     let command = "trap '' TERM INT; echo started; read line < fifo";
-    std::fs::write(
-        place.0.path().join("home/config.toml"),
-        "[permissions]\nallow = [\"bash\"]\n",
-    )
-    .unwrap();
+    place.config("[permissions]\nallow = [\"bash\"]\n");
     let name = std::ffi::CString::new(place.project().join("fifo").to_str().unwrap()).unwrap();
     // SAFETY: a valid name that ends with a zero.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
@@ -128,7 +124,7 @@ fn a_failed_command_says_once_which_variables_it_did_not_get() {
         json!({"content": "Both failed."}),
     ]);
     let allow = "[permissions]\nallow = [\"bash(exit*)\"]\n";
-    std::fs::write(place.0.path().join("home/config.toml"), allow).unwrap();
+    place.config(allow);
     let mut command = model.run(&place, &["--output-format", "json"]);
     command
         .env("GH_TOKEN", "secret-value")
@@ -215,11 +211,7 @@ fn json_output_of_a_swarm_is_only_json() {
 #[test]
 fn testing_a_key_fails_when_no_key_works() {
     let place = Place::new();
-    std::fs::write(
-        place.0.path().join("home/config.toml"),
-        "[providers.openai]\nbase_url = \"http://127.0.0.1:9\"\n",
-    )
-    .unwrap();
+    place.config("[providers.openai]\nbase_url = \"http://127.0.0.1:9\"\n");
     let mut command = place.varuna(&["auth", "test", "openai"]);
     let out = command.env("OPENAI_API_KEY", "sk-x").output().unwrap();
     assert!(
@@ -313,8 +305,7 @@ fn over_mcp_the_stricter_of_the_users_and_the_projects_rules_holds() {
         "varuna.toml",
         "[permissions]\ndeny = [\"edit(other.txt)\"]\n",
     );
-    let config = place.0.path().join("home/config.toml");
-    std::fs::write(config, "[permissions]\ndeny = [\"edit(made.txt)\"]\n").unwrap();
+    place.config("[permissions]\ndeny = [\"edit(made.txt)\"]\n");
     let (wrote, why) = write_through_mcp(&place.trusted(), &free);
     assert!(!wrote && why.contains("edit(made.txt)"), "{why}");
 }

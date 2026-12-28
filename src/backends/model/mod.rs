@@ -18,7 +18,7 @@ use crate::{Error, Result};
 mod answer;
 mod ask;
 mod catalog;
-mod failure;
+pub(crate) mod failure;
 mod http;
 mod normalize;
 mod ollama;
@@ -135,6 +135,7 @@ pub async fn offered(provider: &str, config: &Config) -> Vec<String> {
 /// `provider/model` specs that can run right now, best default first. Never fails; empty when none.
 pub async fn usable(config: &Config) -> Vec<String> {
     let (chosen, stray) = ranked(config).await;
+    let stray = stray.into_iter().map(|(spec, _)| spec);
     chosen.into_iter().chain(stray).collect()
 }
 
@@ -143,29 +144,32 @@ pub async fn preferred(config: &Config) -> Option<String> {
     ranked(config).await.0.into_iter().next()
 }
 
-async fn ranked(config: &Config) -> (Vec<String>, Vec<String>) {
+/// The best default that only such a variable speaks for, and the name of the variable.
+pub async fn stray(config: &Config) -> Option<(String, String)> {
+    ranked(config).await.1.into_iter().next()
+}
+
+async fn ranked(config: &Config) -> (Vec<String>, Vec<(String, String)>) {
     let saved = crate::auth::list().unwrap_or_default();
     rank(&saved, ollama::with_tools(&ollama::root(config)).await)
 }
 
 /// Models that the user has set up, and those that can run only through a variable outside [`STARTS`].
-fn rank(saved: &[CredentialSummary], local: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let chose = |held: &CredentialSummary| {
-        !held.source.starts_with("env:") || STARTS.contains(&held.source.as_str())
+fn rank(saved: &[CredentialSummary], local: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let by_chance = |held: &&CredentialSummary| {
+        held.source.starts_with("env:") && !STARTS.contains(&held.source.as_str())
     };
     let (mut chosen, mut stray) = (Vec::new(), Vec::new());
     for provider in providers::ALL {
-        let mut held = saved
-            .iter()
-            .filter(|held| held.provider == provider.id)
-            .peekable();
-        if held.peek().is_some() {
-            let list = if held.any(chose) {
-                &mut chosen
-            } else {
-                &mut stray
-            };
-            list.push(format!("{}/{}", provider.id, provider.default));
+        let of_it = saved.iter().filter(|held| held.provider == provider.id);
+        let held: Vec<_> = of_it.collect();
+        let spec = format!("{}/{}", provider.id, provider.default);
+        match held.first() {
+            None => {}
+            Some(first) if held.iter().all(by_chance) => {
+                stray.push((spec, first.source.trim_start_matches("env:").into()));
+            }
+            Some(_) => chosen.push(spec),
         }
     }
     chosen.extend(local.into_iter().map(|model| format!("{OLLAMA}/{model}")));
@@ -228,6 +232,19 @@ fn adapter(
     })
 }
 
+/// The longest answer to ask for when the config does not say, from what the catalogue lists. The two
+/// numbers are opencode's, from `packages/core/src/session/model-request.ts`.
+fn longest_answer(window: u32, listed: u32) -> u32 {
+    /// No answer needs more, whatever the model allows.
+    const LONGEST: u32 = 256_000;
+    /// opencode asks for this much when no limit is known.
+    const USUAL: u32 = 32_000;
+    // Many models list all or most of their window. That says "whatever is left" and is no limit, and
+    // asking for it leaves no room for the prompt.
+    let real = listed <= window / 2;
+    listed.min(if real { LONGEST } else { USUAL })
+}
+
 fn capabilities(
     provider: &str,
     model: &str,
@@ -246,7 +263,10 @@ fn capabilities(
     let context_window = settings.context_window.unwrap_or(window);
     Capabilities {
         context_window,
-        max_output: settings.max_output.unwrap_or(output).min(context_window),
+        max_output: settings
+            .max_output
+            .unwrap_or(longest_answer(window, output))
+            .min(context_window),
         local,
     }
 }

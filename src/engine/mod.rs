@@ -32,6 +32,7 @@ mod mention;
 mod model;
 mod old;
 mod past;
+mod patience;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -175,7 +176,7 @@ impl Engine {
     pub async fn with_router(options: Options, router: Router) -> Result<Self> {
         let Options {
             workspace,
-            config,
+            mut config,
             trusted,
             store,
             resume,
@@ -183,6 +184,9 @@ impl Engine {
             saved,
             live,
         } = options;
+        // Helpers get it with the rest of the config, because the same person waits for them.
+        let usual = patience::usual(approver.attended()).as_secs();
+        config.max_wait_secs.get_or_insert(usual);
         let session = match &resume {
             Some(id) => store.resume(id)?,
             None => store.create()?,
@@ -842,7 +846,7 @@ fn describe(evidence: &[Evidence]) -> String {
                 item.command,
                 redact_text(item.output.lines().next().unwrap_or(""), &[])
             )),
-            Status::Inconclusive if item.exit_code.is_some_and(|code| code != 0) => {
+            Status::Inconclusive if item.is_unclear() => {
                 let output = redact_text(&item.output, &[]);
                 out.push_str(&format!(
                     "\n{rung}: unclear ({})\n{}",
@@ -1043,6 +1047,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod old_tests;
+#[cfg(test)]
+mod patience_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

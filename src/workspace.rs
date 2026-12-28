@@ -253,7 +253,7 @@ const NO_LINKS: &str = "\nnote: Windows made no symbolic link, so the tests that
 Turn on Developer Mode (Settings, System, For developers) or run as administrator.\n";
 
 /// Folders and files that tools fill again on their own and that nothing else reads, in lower case.
-const CACHES: [&str; 17] = [
+pub(crate) const CACHES: [&str; 17] = [
     STATE_DIR,
     ".coverage",
     ".dart_tool",
