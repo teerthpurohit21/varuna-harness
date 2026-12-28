@@ -107,6 +107,19 @@ fn proof(evidence: &[Evidence]) -> String {
     )
 }
 
+/// What is said about a task whose agent left nothing to merge.
+fn without_change(record: &Record) -> String {
+    let result = record.report.result.as_ref();
+    let summary = clip(result.map_or("", |r| first_line(&r.summary)), 300);
+    if record.task.read_only {
+        summary
+    } else if !record.report.unrecorded.is_empty() {
+        format!("nothing to merge: {summary}")
+    } else {
+        format!("nothing was done, the agent changed no file: {summary}")
+    }
+}
+
 /// What a retry is told about the failed checks.
 fn failures(evidence: &[Evidence]) -> String {
     let text: Vec<String> = evidence
@@ -243,6 +256,33 @@ async fn has_branch(repo: &Path, branch: &str) -> bool {
         .is_ok()
 }
 
+/// Where every task of a running swarm is.
+#[derive(Default)]
+struct Board {
+    queue: VecDeque<Work>,
+    /// Dropping the set aborts the agents, whose process guards kill their groups.
+    running: JoinSet<(Work, Result<Attempt>)>,
+    /// Of every task that is over.
+    states: BTreeMap<String, TaskState>,
+    reports: BTreeMap<usize, TaskReport>,
+}
+
+impl Board {
+    /// The first task that can start now, or that never will because of one it needs, which is then named.
+    fn next(&mut self, parallel: usize) -> Option<(Work, Option<String>)> {
+        let done = |s: &TaskState| matches!(s, TaskState::Merged | TaskState::NoChange);
+        let free = self.running.len() < parallel;
+        let (at, blocker) = self.queue.iter().enumerate().find_map(|(at, work)| {
+            let needs = &work.record.task.needs;
+            let state = |id: &String| self.states.get(id);
+            let blocker = needs.iter().find(|n| state(n).is_some_and(|s| !done(s)));
+            let ready = free && needs.iter().all(|n| state(n).is_some_and(done));
+            (blocker.is_some() || ready).then(|| (at, blocker.cloned()))
+        })?;
+        Some((self.queue.remove(at)?, blocker))
+    }
+}
+
 struct Swarm {
     /// Root of the workspace, where git bookkeeping commands run.
     repo: PathBuf,
@@ -259,12 +299,202 @@ struct Swarm {
     rules: PermissionConfig,
     /// Set when tasks need another agent's approval.
     reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
+    /// Agents at work at the same time.
+    parallel: usize,
     journal: Journal,
     live: LiveSink,
     cancel: CancellationToken,
 }
 
 impl Swarm {
+    /// Set up the integration branch and its copy.
+    async fn open(
+        journal: Journal,
+        reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
+        workspace: &Workspace,
+        config: &Config,
+        project: ProjectChecks,
+        live: LiveSink,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        let repo = workspace.root();
+        let state = journal.state();
+        let branch = state.integration_branch;
+        if !has_branch(repo, &branch).await && !git::changed_files(repo).await?.is_empty() {
+            live.notice(
+                "You have uncommitted changes. Agents start from HEAD and will not see them.",
+            );
+        }
+        let root = workspace.state_dir().join(git::COPIES).join(&state.id);
+        std::fs::create_dir_all(&root)?;
+        let integration = root.join("_integration");
+        if integration.exists() {
+            // From an interrupted run. Everything confirmed is on the branch.
+            std::fs::remove_dir_all(&integration)?;
+            let _ = git::worktree_remove(repo, &integration, true).await;
+        }
+        open_worktree(repo, &integration, &branch, "HEAD").await?;
+        if let Some(confirmed) = &state.merging_from {
+            git_in(&integration, &["reset", "--hard", "-q", confirmed]).await?;
+            journal.update(|state| state.merging_from = None)?;
+        }
+        let limit = config.verify.timeout_secs.unwrap_or(VERIFY_TIMEOUT_SECS);
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            checkout: git::run(repo, &["rev-parse", "--show-toplevel"])
+                .await?
+                .into(),
+            integration,
+            prefix: git::run(repo, &["rev-parse", "--show-prefix"]).await?,
+            checks: Checks {
+                project,
+                timeout: Duration::from_secs(limit),
+            },
+            rules: config.permissions.clone(),
+            reviewers,
+            parallel: config.swarm_parallel.max(1),
+            journal,
+            root,
+            branch,
+            live,
+            cancel,
+        })
+    }
+
+    /// Finished tasks are only reported, all others wait for their turn.
+    async fn board(
+        &self,
+        tasks: Vec<Record>,
+        authors: Vec<Option<Arc<dyn AgentBackend>>>,
+    ) -> Board {
+        let mut board = Board::default();
+        for (index, (mut record, agent)) in tasks.into_iter().zip(authors).enumerate() {
+            let Some(agent) = agent else {
+                if record.report.worktree.is_some() && record.report.unrecorded.is_empty() {
+                    // Interrupted between the merge and the clean-up.
+                    let _ = self.discard(&mut record.report).await;
+                }
+                board.states.insert(record.task.id, record.report.state);
+                board.reports.insert(index, record.report);
+                continue;
+            };
+            let (branch, worktree) = self.place(&record.task.id);
+            record.report.state = TaskState::Pending;
+            record.report.note.clear();
+            board.queue.push_back(Work {
+                index,
+                branch,
+                workdir: worktree.join(&self.prefix),
+                worktree,
+                agent,
+                tries: 0,
+                from_checks: BTreeSet::new(),
+                record,
+            });
+        }
+        board
+    }
+
+    /// Start every task that can start, and settle those that cannot any more.
+    async fn start_ready(self: &Arc<Self>, board: &mut Board) {
+        while !self.cancel.is_cancelled()
+            && let Some((mut work, blocker)) = board.next(self.parallel)
+        {
+            if let Some(blocker) = blocker {
+                work.record.report.note = format!("needs '{blocker}', which did not merge");
+                self.settle(board, work, TaskState::Blocked).await;
+                continue;
+            }
+            match self.start(&mut work).await {
+                Ok(Some(head)) => {
+                    work.tries += 1;
+                    self.live.send(LiveEvent::Task {
+                        id: work.record.task.id.clone(),
+                        state: format!("started on {}", work.agent.id()),
+                    });
+                    let swarm = Arc::clone(self);
+                    board.running.spawn(async move {
+                        let outcome = swarm.watched_attempt(&mut work, &head).await;
+                        (work, outcome)
+                    });
+                }
+                Ok(None) => {
+                    let note = &mut work.record.report.note;
+                    note.push_str("\nNot retried: it conflicts with newly merged work.");
+                    self.settle(board, work, TaskState::Conflict).await;
+                }
+                Err(error) => {
+                    work.record.report.note = error.to_string();
+                    self.settle(board, work, TaskState::AgentFailed).await;
+                }
+            }
+        }
+    }
+
+    /// An attempt has ended: merge it, settle the task, or put it back for its second try.
+    async fn conclude(&self, board: &mut Board, mut work: Work, outcome: Result<Attempt>) {
+        let outcome = match outcome {
+            // A success that comes after the user said stop stays cancelled.
+            Ok(Attempt::Ready { .. }) if self.cancel.is_cancelled() => Ok(failed(
+                TaskState::Cancelled,
+                "cancelled before merging",
+                false,
+            )),
+            Ok(Attempt::Ready { changed: true }) => self.merge(&mut work).await,
+            other => other,
+        };
+        let state = match outcome {
+            Ok(Attempt::Ready { changed: true }) => TaskState::Merged,
+            Ok(Attempt::Ready { changed: false }) => {
+                work.record.report.note = without_change(&work.record);
+                TaskState::NoChange
+            }
+            Ok(Attempt::Failed { state, why, retry }) => {
+                if retry {
+                    work.record.feedback = Some(if state == TaskState::Rejected {
+                        untrusted("review", &why)
+                    } else {
+                        why.clone()
+                    });
+                }
+                work.record.report.note = why;
+                if retry && work.tries < MAX_ATTEMPTS && !self.cancel.is_cancelled() {
+                    self.live.notice(format!(
+                        "Task {} failed ({state:?}), retrying once",
+                        work.record.task.id
+                    ));
+                    work.record.report.state = TaskState::Pending;
+                    self.save(&work);
+                    board.queue.push_front(work);
+                    return;
+                }
+                state
+            }
+            Err(error) => {
+                work.record.report.note = error.to_string();
+                TaskState::AgentFailed
+            }
+        };
+        self.settle(board, work, state).await;
+    }
+
+    async fn settle(&self, board: &mut Board, work: Work, state: TaskState) {
+        board.states.insert(work.record.task.id.clone(), state);
+        let index = work.index;
+        board.reports.insert(index, self.close(work, state).await);
+    }
+
+    async fn clean_up(&self) {
+        // Everything on the integration branch is committed; freeing it lets the user check it out.
+        if let Err(error) = git::worktree_remove(&self.repo, &self.integration, true).await {
+            self.live.notice(format!(
+                "Could not remove the integration worktree: {error}"
+            ));
+        }
+        // Fails while kept task worktrees are inside, which is intended.
+        let _ = std::fs::remove_dir(&self.root);
+    }
+
     /// Only resuming needs the file, so a full disk does not stop agents that are at work.
     fn update(&self, change: impl FnOnce(&mut State)) {
         if let Err(error) = self.journal.update(change) {
@@ -959,7 +1189,7 @@ pub(super) async fn resume(
     drive(journal, crew, workspace, config, project, live, cancel).await
 }
 
-/// Starts from the integration branch when it is already there, else from HEAD.
+/// Run every task that is left. Starts from the integration branch when it is already there, else from HEAD.
 pub(super) async fn drive(
     journal: Journal,
     crew: Crew,
@@ -969,217 +1199,32 @@ pub(super) async fn drive(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
-    let repo = workspace.root();
     let state = journal.state();
-    let branch = state.integration_branch;
-    if !has_branch(repo, &branch).await && !git::changed_files(repo).await?.is_empty() {
-        live.notice("You have uncommitted changes. Agents start from HEAD and will not see them.");
-    }
-    let root = workspace.state_dir().join(git::COPIES).join(&state.id);
-    std::fs::create_dir_all(&root)?;
-    let integration = root.join("_integration");
-    if integration.exists() {
-        // From an interrupted run. Everything confirmed is on the branch.
-        std::fs::remove_dir_all(&integration)?;
-        let _ = git::worktree_remove(repo, &integration, true).await;
-    }
-    open_worktree(repo, &integration, &branch, "HEAD").await?;
-    if let Some(confirmed) = &state.merging_from {
-        git_in(&integration, &["reset", "--hard", "-q", confirmed]).await?;
-        journal.update(|state| state.merging_from = None)?;
-    }
-
-    let swarm = Arc::new(Swarm {
-        repo: repo.to_path_buf(),
-        checkout: git::run(repo, &["rev-parse", "--show-toplevel"])
-            .await?
-            .into(),
-        integration,
-        prefix: git::run(repo, &["rev-parse", "--show-prefix"]).await?,
-        checks: Checks {
-            project,
-            timeout: Duration::from_secs(config.verify.timeout_secs.unwrap_or(VERIFY_TIMEOUT_SECS)),
-        },
-        rules: config.permissions.clone(),
-        reviewers: crew.reviewers,
-        journal,
-        root,
-        branch: branch.clone(),
-        live: live.clone(),
-        cancel: cancel.clone(),
-    });
-    let mut reports: BTreeMap<usize, TaskReport> = BTreeMap::new();
-    let mut states: BTreeMap<String, TaskState> = BTreeMap::new();
-    let mut queue: VecDeque<Work> = VecDeque::new();
-    for (index, (mut record, agent)) in state.tasks.into_iter().zip(crew.authors).enumerate() {
-        let Some(agent) = agent else {
-            if record.report.worktree.is_some() && record.report.unrecorded.is_empty() {
-                // Interrupted between the merge and the clean-up.
-                let _ = swarm.discard(&mut record.report).await;
-            }
-            states.insert(record.task.id, record.report.state);
-            reports.insert(index, record.report);
-            continue;
-        };
-        let (branch, worktree) = swarm.place(&record.task.id);
-        let mut work = Work {
-            index,
-            branch,
-            workdir: worktree.join(&swarm.prefix),
-            worktree,
-            agent,
-            tries: 0,
-            from_checks: BTreeSet::new(),
-            record,
-        };
-        work.record.report.state = TaskState::Pending;
-        work.record.report.note.clear();
-        queue.push_back(work);
-    }
-    // Dropping the set aborts the agents, whose process guards kill their groups.
-    let mut running = JoinSet::new();
-    let done = |s: &TaskState| matches!(s, TaskState::Merged | TaskState::NoChange);
-
+    let reviewers = crew.reviewers;
+    let swarm = Swarm::open(journal, reviewers, workspace, config, project, live, cancel).await?;
+    let swarm = Arc::new(swarm);
+    let mut board = swarm.board(state.tasks, crew.authors).await;
     loop {
-        let mut i = 0;
-        while i < queue.len() && !cancel.is_cancelled() {
-            let needs = &queue[i].record.task.needs;
-            let blocker = needs
-                .iter()
-                .find(|n| states.get(*n).is_some_and(|s| !done(s)))
-                .cloned();
-            let ready = needs.iter().all(|n| states.get(n).is_some_and(done));
-            if blocker.is_none() && (!ready || running.len() >= config.swarm_parallel.max(1)) {
-                i += 1;
-                continue;
-            }
-            let Some(mut work) = queue.remove(i) else {
-                break;
-            };
-            if let Some(blocker) = blocker {
-                work.record.report.note = format!("needs '{blocker}', which did not merge");
-                states.insert(work.record.task.id.clone(), TaskState::Blocked);
-                reports.insert(work.index, swarm.close(work, TaskState::Blocked).await);
-                // Earlier tasks may depend on this one.
-                i = 0;
-                continue;
-            }
-            match swarm.start(&mut work).await {
-                Ok(Some(head)) => {
-                    work.tries += 1;
-                    live.send(LiveEvent::Task {
-                        id: work.record.task.id.clone(),
-                        state: format!("started on {}", work.agent.id()),
-                    });
-                    let swarm = Arc::clone(&swarm);
-                    running.spawn(async move {
-                        let outcome = swarm.watched_attempt(&mut work, &head).await;
-                        (work, outcome)
-                    });
-                }
-                not_started => {
-                    let state = match not_started {
-                        Err(error) => {
-                            work.record.report.note = error.to_string();
-                            TaskState::AgentFailed
-                        }
-                        Ok(_) => {
-                            work.record
-                                .report
-                                .note
-                                .push_str("\nNot retried: it conflicts with newly merged work.");
-                            TaskState::Conflict
-                        }
-                    };
-                    states.insert(work.record.task.id.clone(), state);
-                    reports.insert(work.index, swarm.close(work, state).await);
-                    i = 0;
-                }
-            }
-        }
-        let Some(joined) = running.join_next().await else {
+        swarm.start_ready(&mut board).await;
+        let Some(joined) = board.running.join_next().await else {
             break;
         };
-        let (mut work, outcome) =
+        let (work, outcome) =
             joined.map_err(|e| Error::Other(format!("a swarm task crashed: {e}")))?;
-        let outcome = match outcome {
-            // A success that comes after the user said stop stays cancelled.
-            Ok(Attempt::Ready { .. }) if cancel.is_cancelled() => Ok(failed(
-                TaskState::Cancelled,
-                "cancelled before merging",
-                false,
-            )),
-            Ok(Attempt::Ready { changed: true }) => swarm.merge(&mut work).await,
-            other => other,
-        };
-        let state = match outcome {
-            Ok(Attempt::Ready { changed }) => {
-                if !changed {
-                    let result = work.record.report.result.as_ref();
-                    let summary = clip(result.map_or("", |r| first_line(&r.summary)), 300);
-                    work.record.report.note = if work.record.task.read_only {
-                        summary
-                    } else if !work.record.report.unrecorded.is_empty() {
-                        format!("nothing to merge: {summary}")
-                    } else {
-                        format!("nothing was done, the agent changed no file: {summary}")
-                    };
-                }
-                if changed {
-                    TaskState::Merged
-                } else {
-                    TaskState::NoChange
-                }
-            }
-            Ok(Attempt::Failed { state, why, retry }) => {
-                if retry {
-                    work.record.feedback = Some(if state == TaskState::Rejected {
-                        untrusted("review", &why)
-                    } else {
-                        why.clone()
-                    });
-                }
-                work.record.report.note = why;
-                if retry && work.tries < MAX_ATTEMPTS && !cancel.is_cancelled() {
-                    live.notice(format!(
-                        "Task {} failed ({state:?}), retrying once",
-                        work.record.task.id
-                    ));
-                    work.record.report.state = TaskState::Pending;
-                    swarm.save(&work);
-                    queue.push_front(work);
-                    continue;
-                }
-                state
-            }
-            Err(error) => {
-                work.record.report.note = error.to_string();
-                TaskState::AgentFailed
-            }
-        };
-        states.insert(work.record.task.id.clone(), state);
-        reports.insert(work.index, swarm.close(work, state).await);
+        swarm.conclude(&mut board, work, outcome).await;
     }
-
     // Only cancellation leaves tasks queued.
-    for mut work in queue {
+    while let Some(mut work) = board.queue.pop_front() {
         if work.record.report.note.is_empty() {
             work.record.report.note = "cancelled before it started".into();
         }
-        reports.insert(work.index, swarm.close(work, TaskState::Cancelled).await);
+        swarm.settle(&mut board, work, TaskState::Cancelled).await;
     }
-    // Everything on the integration branch is committed; freeing it lets the user check it out.
-    if let Err(error) = git::worktree_remove(repo, &swarm.integration, true).await {
-        live.notice(format!(
-            "Could not remove the integration worktree: {error}"
-        ));
-    }
-    // Fails while kept task worktrees are inside, which is intended.
-    let _ = std::fs::remove_dir(&swarm.root);
+    swarm.clean_up().await;
     Ok(SwarmReport {
         id: state.id,
-        integration_branch: branch,
-        tasks: reports.into_values().collect(),
+        integration_branch: state.integration_branch,
+        tasks: board.reports.into_values().collect(),
     })
 }
 
