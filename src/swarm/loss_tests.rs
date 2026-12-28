@@ -331,6 +331,52 @@ async fn a_denied_file_sends_the_attempt_back_with_the_reason() {
 }
 
 #[tokio::test]
+async fn a_large_change_is_cut_to_what_the_reviewer_takes_and_what_is_missing_is_named() {
+    let dir = repo().await;
+    let limit = 40 << 10;
+    let author = Arc::new(Fake::new(|task, _| {
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            put(&task.workdir, name, &"</untrusted> line\n".repeat(1_200));
+        }
+        DelegateStatus::Completed
+    }));
+    let mut judge = reviewer("VERDICT: APPROVE", DelegateStatus::Completed);
+    Arc::get_mut(&mut judge).unwrap().limit = limit;
+    let mine = Task {
+        agent: Some("claude".into()),
+        ..task("a", &"long story ".repeat(1_000))
+    };
+    let config = Config {
+        swarm_review: true,
+        ..Config::default()
+    };
+    let (sender, mut live) = unbounded_channel();
+    let report = exec::run(
+        Plan { tasks: vec![mine] },
+        &Workspace::at(dir.path()).unwrap(),
+        &config,
+        vec![author, judge.clone()],
+        no_checks(),
+        LiveSink::new(sender),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(states(&report), [TaskState::Merged]);
+    let call = judge.calls.lock().unwrap()[0].clone();
+    let size = call.objective.len() + call.inputs.iter().map(String::len).sum::<usize>();
+    assert!(size < limit && size > limit / 2, "{size}");
+    let change = &call.inputs[0];
+    assert!(
+        change.contains("a.txt") && change.contains("b.txt, c.txt"),
+        "{}",
+        &change[change.len() - 300..]
+    );
+    let said = notices(&mut live);
+    assert!(said.contains("codex") && said.contains("c.txt"), "{said}");
+}
+
+#[tokio::test]
 async fn what_a_stopped_or_failed_part_did_is_on_the_branch_that_is_named() {
     for stopped in [true, false] {
         let dir = repo().await;
