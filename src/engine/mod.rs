@@ -551,7 +551,7 @@ impl Engine {
         if self.trusted {
             self.ladder.after_edit(changed, cancel).await
         } else {
-            parse_only(changed)
+            vec![self.ladder.syntax(changed)]
         }
     }
 
@@ -851,44 +851,6 @@ fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResu
         diff: None,
         data: Value::Null,
     }
-}
-
-fn parse_only(changed: &[PathBuf]) -> Vec<Evidence> {
-    let mut checked = false;
-    let mut output = String::new();
-    for path in changed {
-        let Ok(source) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Some(errors) = crate::graph::syntax::check(path, &source) else {
-            continue;
-        };
-        checked = true;
-        for error in errors {
-            output.push_str(&format!(
-                "{}:{}:{}: {}\n",
-                path.display(),
-                error.line,
-                error.column,
-                error.message
-            ));
-        }
-    }
-    let status = match (checked, output.is_empty()) {
-        (false, _) => Status::Skipped,
-        (true, true) => Status::Passed,
-        (true, false) => Status::Failed,
-    };
-    vec![Evidence {
-        rung: Rung::Syntax,
-        status,
-        command: "parse".into(),
-        exit_code: None,
-        signal: None,
-        duration_ms: 0,
-        scope: changed.to_vec(),
-        output,
-    }]
 }
 
 /// Only a failing test is a reason to try a stronger model. Earlier rungs retry at the same tier.

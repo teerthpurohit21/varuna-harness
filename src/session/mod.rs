@@ -62,9 +62,8 @@ const RECOVERED: &str = "session_recovered";
 const CALL: &str = "tool_call_emitted";
 const RESULT: &str = "tool_result_recorded";
 const COST: &str = "cost_recorded";
-const COMPLETED: &str = "session_completed";
 /// Kinds that must survive a power cut before anything acts on them.
-const DURABLE: [&str; 5] = [STARTED, RECOVERED, CALL, RESULT, COMPLETED];
+const DURABLE: [&str; 4] = [STARTED, RECOVERED, CALL, RESULT];
 const TITLE_CHARS: usize = 80;
 
 /// Locates sessions under `<root>/sessions/<id>.jsonl`, with `blobs/` and `recovery/` beside it.
@@ -136,17 +135,7 @@ impl SessionStore {
             shorten(&session.path, history.len() as u64)?;
             session.append(RECOVERED, json!({ "rejected_tail": name }))?;
         }
-        for call_id in session.pending_calls() {
-            session.record_result(&ToolResult {
-                call_id,
-                outcome: Outcome::Interrupted,
-                content: "Interrupted: the process stopped before this call finished. \
-                          Check what it changed before retrying."
-                    .into(),
-                diff: None,
-                data: Value::Null,
-            })?;
-        }
+        session.close_interrupted()?;
         Ok(session)
     }
 
@@ -156,12 +145,12 @@ impl SessionStore {
         replay(&fs::read(&path)?, &path, id)
     }
 
-    /// Newest first; damaged ones last, so the first entry can be resumed.
     /// The last session where something was said. Opening a chat and leaving it writes one too.
     pub fn latest(&self) -> Result<Option<SessionSummary>> {
         Ok(self.list()?.into_iter().find(|s| !s.title.is_empty()))
     }
 
+    /// Newest first; damaged ones last, so the first entry can be resumed.
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
         let entries = match fs::read_dir(self.root.join("sessions")) {
             Ok(entries) => entries,
@@ -313,7 +302,7 @@ impl Session {
         &self.path
     }
 
-    /// Redact, append one line, flush. Fsyncs for calls, results, recovery and completion.
+    /// Redact, append one line, flush. Fsyncs for calls, results and recovery.
     pub fn append(&mut self, kind: &str, payload: Value) -> Result<Event> {
         if self.broken {
             return Err(Error::Other(format!(
@@ -355,11 +344,6 @@ impl Session {
 
     /// Durable before dispatch. Kind `tool_call_emitted`, payload = the ToolCall.
     pub fn emit_call(&mut self, call: &ToolCall) -> Result<()> {
-        if self.completed() {
-            return Err(Error::Ledger(
-                "the session is completed; start a new session to run more tools".into(),
-            ));
-        }
         let payload = redact_value(&serde_json::to_value(call)?, &self.store.secrets);
         if self.payloads(CALL).any(|p| p["id"] == payload["id"]) {
             return Err(Error::Ledger(format!(
@@ -406,6 +390,22 @@ impl Session {
             .collect()
     }
 
+    /// Give every call that has no result one that says so.
+    pub fn close_interrupted(&mut self) -> Result<()> {
+        for call_id in self.pending_calls() {
+            self.record_result(&ToolResult {
+                call_id,
+                outcome: Outcome::Interrupted,
+                content: "Interrupted: the result of this call was not saved. \
+                          Check what it changed before retrying."
+                    .into(),
+                diff: None,
+                data: Value::Null,
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn record_cost(&mut self, cost: &CostRecord) -> Result<()> {
         if let Some(amount) = &cost.cost_usd
             && !Decimal::from_str_exact(amount).is_ok_and(|d| d >= Decimal::ZERO)
@@ -440,24 +440,6 @@ impl Session {
             write_durable(&path, &content)?;
         }
         Ok(digest)
-    }
-
-    /// Refused while calls are pending.
-    pub fn complete(&mut self) -> Result<()> {
-        let pending = self.pending_calls().len();
-        if pending > 0 {
-            return Err(Error::Ledger(format!(
-                "{pending} tool calls have no result; record them before completing"
-            )));
-        }
-        if self.completed() {
-            return Ok(());
-        }
-        self.append(COMPLETED, json!({})).map(drop)
-    }
-
-    fn completed(&self) -> bool {
-        self.events.iter().any(|e| e.kind == COMPLETED)
     }
 
     fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -516,13 +498,13 @@ fn total(events: &[Event]) -> String {
         .to_string()
 }
 
-/// `None` for a history that cannot be read; it still fails loudly on `resume` and `read`.
 /// Replies whose price is not known. Local models and agent subscriptions are not among them.
 fn unpriced(events: &[Event]) -> usize {
     let unknown = |e: &&Event| e.kind == "cost_recorded" && e.payload["billing"] == "unknown";
     events.iter().filter(unknown).count()
 }
 
+/// `None` for a history that cannot be read; it still fails loudly on `resume` and `read`.
 fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
     let raw = fs::read(path).ok()?;
     // A writer may be mid-line; only complete lines count here.

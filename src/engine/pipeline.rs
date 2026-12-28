@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::{Engine, synthetic, team};
@@ -297,6 +297,6 @@ fn finished(id: &str, output: ToolOutput) -> ToolResult {
         outcome,
         content,
         diff,
-        data: if data.is_null() { Value::Null } else { data },
+        data,
     }
 }

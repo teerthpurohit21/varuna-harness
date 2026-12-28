@@ -103,7 +103,6 @@ fn ledger_closes_every_call_exactly_once() {
             .is_err()
     );
     assert_eq!(session.pending_calls(), ["b"]);
-    assert!(matches!(session.complete(), Err(Error::Ledger(_))));
     drop(session);
 
     drop(store.resume(&id).unwrap());
@@ -113,17 +112,6 @@ fn ledger_closes_every_call_exactly_once() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[1]["outcome"], "interrupted");
     session.record_result(&done).unwrap();
-    session.complete().unwrap();
-    session.complete().unwrap();
-    assert!(session.emit_call(&call("c")).is_err());
-    assert_eq!(
-        session
-            .events()
-            .iter()
-            .filter(|e| e.kind == COMPLETED)
-            .count(),
-        1
-    );
 }
 
 #[test]
