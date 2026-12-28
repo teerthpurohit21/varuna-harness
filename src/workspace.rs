@@ -12,6 +12,8 @@ pub const STATE_DIR: &str = ".varuna";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     root: PathBuf,
+    /// The project itself, when this is a copy of it that somebody works in.
+    original: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -27,7 +29,25 @@ impl Workspace {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical })
+        Ok(Self {
+            root: canonical,
+            original: None,
+        })
+    }
+
+    /// This project as somebody sees it who works in a copy of it.
+    pub fn copied_to(&self, copy: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            original: Some(self.root.clone()),
+            ..Self::at(copy)?
+        })
+    }
+
+    /// The project that this is a copy of.
+    pub fn original(&self) -> Option<Self> {
+        let root = self.original.clone()?;
+        let original = None;
+        Some(Self { root, original })
     }
 
     /// Walk up from `start` to the nearest `.git`, `varuna.toml` or `.varuna`; else use `start`.
@@ -46,6 +66,7 @@ impl Workspace {
             .map(Path::to_path_buf);
         Ok(Self {
             root: found.unwrap_or(here.root),
+            original: None,
         })
     }
 
@@ -111,9 +132,24 @@ impl Workspace {
         is_wide(&self.root, home.as_deref())
     }
 
-    /// Path relative to the root, for display.
+    /// Whether a file belongs to the project: here, or where this is a copy of. What other agents do
+    /// there does not.
+    pub fn has(&self, path: &Path) -> bool {
+        let in_original = |original: Self| {
+            let real = original.resolve(path);
+            real.is_ok_and(|real| !real.starts_with(original.state_dir()))
+        };
+        self.resolve(path).is_ok() || self.original().is_some_and(in_original)
+    }
+
+    /// Path relative to the root, for display and for the rules. In a copy, a file of the original has
+    /// the name that it has there.
     pub fn relative<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
-        let shown = path.strip_prefix(&self.root).unwrap_or(path);
+        let mut roots = [Some(&self.root), self.original.as_ref()]
+            .into_iter()
+            .flatten();
+        let inside = roots.find_map(|root| path.strip_prefix(root).ok());
+        let shown = inside.unwrap_or(path);
         if cfg!(windows) {
             PathBuf::from(slashed(shown)).into()
         } else {

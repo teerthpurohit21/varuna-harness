@@ -30,8 +30,6 @@ pub struct Consent {
     pub policy: Policy,
     /// Where the one who asks works.
     pub workspace: Workspace,
-    /// The user's own files, when that is a copy of them.
-    pub original: Option<Workspace>,
     /// Named in the question when several work at once.
     pub who: Option<String>,
     pub approver: Arc<dyn Approver>,
@@ -49,8 +47,7 @@ impl Consent {
     pub fn for_helper(&self, who: String, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
         Ok(Self {
             who: Some(who),
-            workspace: Workspace::at(copy)?,
-            original: Some(self.workspace.clone()),
+            workspace: self.workspace.copied_to(copy)?,
             live: live.clone(),
             ..self.clone()
         })
@@ -68,10 +65,9 @@ impl Consent {
         };
         let call = request.call;
         let reason = self.named(call, &reason) + request.more;
-        let place = self.place_of(request.subjects);
         let rule = self
             .policy
-            .suggest_rule(&call.name, request.subjects, place);
+            .suggest_rule(&call.name, request.subjects, &self.workspace);
         match self.approver.approve(call, &reason, &rule).await {
             Approval::Once => self.record(call, "approved_once", &reason),
             Approval::Session(rule) => {
@@ -99,10 +95,7 @@ impl Consent {
     /// `None` when a rule allows it, and an error when one refuses it.
     fn reason_to_ask(&self, request: &Request) -> Result<Option<String>, String> {
         let Request { call, subjects, .. } = request;
-        match self
-            .policy
-            .decide(&call.name, subjects, self.place_of(subjects))
-        {
+        match self.policy.decide(&call.name, subjects, &self.workspace) {
             Decision::Allow => Ok(None),
             Decision::Ask(reason) => Ok(Some(reason)),
             Decision::Deny(why) => {
@@ -110,19 +103,6 @@ impl Consent {
                 Err(why)
             }
         }
-    }
-
-    /// Whose rules hold. A copy is made from the user's files, and the agent in it is often told about
-    /// those by their whole path. It may read them like its own.
-    fn place_of(&self, subjects: &[Subject]) -> &Workspace {
-        let in_original = |original: &&Workspace| {
-            subjects.iter().all(|subject| {
-                matches!(subject, Subject::Read(path)
-                    if original.resolve(path).is_ok() && self.workspace.resolve(path).is_err())
-            })
-        };
-        let original = self.original.as_ref().filter(in_original);
-        original.unwrap_or(&self.workspace)
     }
 
     /// `bash: run x` becomes `claude wants to run x`.
@@ -170,7 +150,7 @@ impl Consent {
         call: &ToolCall,
         subjects: &[Subject],
     ) -> Option<String> {
-        match policy.decide(&call.name, subjects, self.place_of(subjects)) {
+        match policy.decide(&call.name, subjects, &self.workspace) {
             Decision::Allow => None,
             Decision::Ask(why) | Decision::Deny(why) => Some(why),
         }

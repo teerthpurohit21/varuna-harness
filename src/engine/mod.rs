@@ -30,6 +30,7 @@ mod delegate;
 mod graph_tool;
 mod mention;
 mod model;
+mod old;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -131,6 +132,7 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
     /// Tokens every request carries besides the messages: instructions and tool schemas.
@@ -219,7 +221,6 @@ impl Engine {
         let consent = Consent {
             policy: policy.clone(),
             workspace: workspace.clone(),
-            original: None,
             who: None,
             approver,
             saved,
@@ -258,6 +259,7 @@ impl Engine {
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: None,
             logged_model: String::new(),
@@ -335,6 +337,8 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        self.old = old::Old::NotAsked;
+        self.before.release();
         self.hooks
             .take_warnings()
             .into_iter()
@@ -362,12 +366,25 @@ impl Engine {
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
         let outcome = match outcome {
-            Err(Error::Cancelled) => Ok(TurnOutcome {
-                stop: Stop::Cancelled,
-                text: String::new(),
-                changed: self.changed_this_turn().await,
-                checks: Status::Inconclusive,
-            }),
+            Err(Error::Cancelled) => {
+                self.drop_question()?;
+                Ok(TurnOutcome {
+                    stop: Stop::Cancelled,
+                    text: String::new(),
+                    changed: self.changed_this_turn().await,
+                    checks: Status::Inconclusive,
+                })
+            }
+            Err(error) if self.old.is_open() && !self.went_on().await => {
+                if is_sign_in(&error) {
+                    self.router.forget();
+                }
+                self.live.notice(format!(
+                    "The work is done. Only the question about what failed before got no answer: {error}"
+                ));
+                self.finish(Stop::Done, String::new(), Status::Skipped)
+                    .await
+            }
             other => other,
         };
         let outcome = self.note_changes().await.and(outcome);
@@ -538,10 +555,14 @@ impl Engine {
     /// A pass only counts for the files that were tested, so anything edited meanwhile takes it back.
     async fn finish(
         &mut self,
-        stop: Stop,
-        text: String,
+        mut stop: Stop,
+        mut text: String,
         mut checks: Status,
     ) -> Result<TurnOutcome> {
+        if let Some(ended) = self.left_alone(&text).await? {
+            stop = Stop::Done;
+            (text, checks) = ended;
+        }
         let tested = self.tested.take();
         let changed = self.changed_this_turn().await;
         let mut settled = None;
@@ -702,17 +723,18 @@ impl Engine {
                 evidence: item.clone(),
             });
         }
-        self.failed_tests.extend(
-            evidence
-                .iter()
-                .filter(|e| e.rung == Rung::Test && e.status == Status::Failed)
-                .cloned(),
-        );
+        self.remember_failed(evidence);
         self.session.append(
             "verification",
             json!({"call_id": call, "note": note, "evidence": evidence}),
         )?;
         Ok(())
+    }
+
+    fn remember_failed(&mut self, evidence: &[Evidence]) {
+        let failed = |e: &&Evidence| e.rung == Rung::Test && e.status == Status::Failed;
+        self.failed_tests
+            .extend(evidence.iter().filter(failed).cloned());
     }
 
     fn route(&mut self, role: Role, backend: &str, trigger: &str) -> Result<()> {
@@ -793,7 +815,7 @@ fn describe(evidence: &[Evidence]) -> String {
             Status::FailedBefore => out.push_str(&format!(
                 "\n{rung}: fails as it did before your change ({}). Repair that only if it was asked for. {}",
                 item.command,
-                item.output.lines().next().unwrap_or("")
+                redact_text(item.output.lines().next().unwrap_or(""), &[])
             )),
             Status::Inconclusive if item.exit_code.is_some_and(|code| code != 0) => {
                 let output = redact_text(&item.output, &[]);
@@ -810,14 +832,6 @@ fn describe(evidence: &[Evidence]) -> String {
         }
     }
     out
-}
-
-/// What an agent or a model is asked when its change broke something.
-fn repair(evidence: &[Evidence]) -> String {
-    format!(
-        "The checks found problems that were not there before your change. Fix the cause.\n\n{}",
-        describe(evidence)
-    )
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -997,6 +1011,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod old_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

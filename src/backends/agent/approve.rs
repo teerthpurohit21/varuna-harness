@@ -1,6 +1,7 @@
 //! How claude asks whether a tool may run: its program calls a tool that we offer. This translates its
 //! question into ours and the answer back, and decides nothing.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -30,6 +31,40 @@ fn unshown(input: &Value, shown: &[&str]) -> String {
         .filter(|(key, _)| *key != "description" && !shown.contains(&key.as_str()))
         .map(|(key, value)| format!(", with {key}: {value}"))
         .collect()
+}
+
+fn searched(place: PathBuf, only: Vec<String>) -> Subject {
+    match place.is_file() {
+        true => Subject::Read(place),
+        false => Subject::Search {
+            folder: place,
+            only,
+        },
+    }
+}
+
+/// The folder that a pattern begins with, which may be anywhere, and the rest of the pattern.
+fn fixed_part(pattern: &str) -> (&str, &str) {
+    let Some(open) = pattern.find(['*', '?', '[', '{', '\\']) else {
+        return (pattern, "");
+    };
+    let end = pattern[..open].rfind('/').map_or(0, |at| at + 1);
+    pattern.split_at(end)
+}
+
+/// `*.ts,*.tsx` and `*.ts *.tsx` are two patterns, `*.{ts,tsx}` is one.
+fn separate(patterns: &str) -> Vec<String> {
+    let mut depth = 0_usize;
+    let parts = patterns.split(|c: char| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && (c == ',' || c.is_whitespace())
+    });
+    let parts = parts.filter(|part| !part.is_empty());
+    parts.map(String::from).collect()
 }
 
 /// The agent's call as the one of ours that does the same, what it would touch, and what else to show.
@@ -78,14 +113,26 @@ fn ours(
             input.clone(),
             vec![Subject::Network(text("url").into())],
         ),
-        // Files here it reads without asking, so this is somewhere else.
+        // Files here it reads without asking, so this is mostly somewhere else.
         "Read" => {
             let file = workspace.place(text("file_path"));
-            (name, input.clone(), vec![Subject::Read(file)])
+            more = unshown(input, &["file_path"]);
+            let path = workspace.relative(&file).display().to_string();
+            ("read", json!({"path": path}), vec![Subject::Read(file)])
         }
-        "Glob" | "Grep" => {
-            let folder = workspace.place(text("path"));
-            (name, input.clone(), vec![Subject::Read(folder)])
+        "Glob" => {
+            let (folder, rest) = fixed_part(text("pattern"));
+            let start = workspace.place(Path::new(text("path")).join(folder));
+            let subject = match rest {
+                "" => Subject::Read(start),
+                rest => searched(start, vec![rest.into()]),
+            };
+            ("glob", input.clone(), vec![subject])
+        }
+        "Grep" => {
+            let start = workspace.place(text("path"));
+            let subject = searched(start, separate(text("glob")));
+            ("grep", input.clone(), vec![subject])
         }
         _ => (name, input.clone(), vec![Subject::External(name.into())]),
     };
@@ -179,9 +226,61 @@ mod tests {
         let (call, subjects, _) = read("/srv/notes (old).txt");
         let rule = policy.suggest_rule(&call.name, &subjects, &ws);
         policy.allow_for_session(rule);
-        assert_eq!(policy.decide("Read", &subjects, &ws), Decision::Allow);
+        assert_eq!(policy.decide("read", &subjects, &ws), Decision::Allow);
         let (_, other, _) = read("/srv/diary.txt");
-        let decision = policy.decide("Read", &other, &ws);
+        let decision = policy.decide("read", &other, &ws);
+        assert!(matches!(decision, Decision::Ask(_)), "{decision:?}");
+    }
+
+    #[test]
+    fn a_search_of_another_agent_is_every_file_that_it_could_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        for file in ["private/x.txt", "src/a.rs"] {
+            let file = ws.root().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let deny = |rule: &str| PermissionConfig {
+            deny: vec![rule.into()],
+            ..Default::default()
+        };
+        let decide = |rule: &str, tool: &str, input: Value| {
+            let (call, subjects, _) = ours(tool, &input, &ws).unwrap();
+            let policy = Policy::new(Mode::Ask, deny(rule), false);
+            policy.decide(&call.name, &subjects, &ws)
+        };
+        let root = ws.root().display();
+        let rule = "read(private/**)";
+        for (tool, input) in [
+            ("Grep", json!({"pattern": "x"})),
+            ("Grep", json!({"pattern": "x", "path": ws.root()})),
+            ("Grep", json!({"pattern": "x", "glob": "*.rs,*.txt"})),
+            ("Grep", json!({"pattern": "x", "glob": "*.rs private/**"})),
+            ("Grep", json!({"pattern": "x", "path": "private/x.txt"})),
+            ("Glob", json!({"pattern": "**/*"})),
+            ("Glob", json!({"pattern": "private/*.txt"})),
+            ("Glob", json!({"pattern": "src/../private/*"})),
+            ("Glob", json!({"pattern": format!("{root}/pri*/*")})),
+            ("Glob", json!({"pattern": "*", "path": "private"})),
+        ] {
+            let decision = decide(rule, tool, input.clone());
+            assert!(matches!(decision, Decision::Deny(_)), "{tool} {input}");
+        }
+        for (tool, input) in [
+            ("Grep", json!({"pattern": "x", "glob": "*.{rs,toml}"})),
+            ("Grep", json!({"pattern": "x", "path": "src"})),
+            ("Glob", json!({"pattern": "src/**/*.rs"})),
+        ] {
+            assert_eq!(
+                decide(rule, tool, input.clone()),
+                Decision::Allow,
+                "{input}"
+            );
+        }
+        let decision = decide("grep(private/**)", "Grep", json!({"pattern": "x"}));
+        assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
+        let decision = decide(rule, "Glob", json!({"pattern": "/srv/**"}));
         assert!(matches!(decision, Decision::Ask(_)), "{decision:?}");
     }
 }

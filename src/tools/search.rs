@@ -154,7 +154,10 @@ impl Tool for Ls {
     }
 }
 
-pub(super) struct Glob;
+pub(super) struct Glob {
+    /// As for `Grep`.
+    pub rules: Vec<String>,
+}
 
 #[async_trait]
 impl Tool for Glob {
@@ -187,10 +190,11 @@ impl Tool for Glob {
             ));
         }
         let glob = matcher(str_arg(&args, "pattern")?)?;
+        let kept = kept_from("glob", &self.rules, &dir, &ctx.workspace);
         let workspace = ctx.workspace.clone();
         let cancel = ctx.cancel.clone();
         blocking(&ctx.workspace, move || {
-            let (mut total, mut symlinks) = (0, 0);
+            let (mut total, mut symlinks, mut ruled) = (0, 0, 0);
             let mut lines = Vec::new();
             for entry in walk(&dir, None).filter(is_file_or_link) {
                 check(&cancel)?;
@@ -200,6 +204,10 @@ impl Tool for Glob {
                         symlinks += 1;
                         continue;
                     }
+                    if kept(path) {
+                        ruled += 1;
+                        continue;
+                    }
                     total += 1;
                     if lines.len() < MAX_ENTRIES {
                         lines.push(workspace.relative(path).display().to_string());
@@ -207,7 +215,10 @@ impl Tool for Glob {
                 }
             }
             let mut out = listing(lines, total, "No files match.");
-            out.content.extend(skipped(&[(symlinks, "symlinks")]));
+            out.content.extend(skipped(&[
+                (symlinks, "symlinks"),
+                (ruled, "behind a read rule"),
+            ]));
             Ok(out)
         })
         .await
@@ -369,6 +380,8 @@ mod tests {
 
     #[allow(non_upper_case_globals)]
     const Grep: super::Grep = super::Grep { rules: Vec::new() };
+    #[allow(non_upper_case_globals)]
+    const Glob: super::Glob = super::Glob { rules: Vec::new() };
 
     #[tokio::test]
     async fn gitignore_aware_ordered_bounded_and_secret_free() {
