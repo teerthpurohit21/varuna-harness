@@ -1,5 +1,6 @@
 //! Thin wrappers over the `git` binary. Failures keep git's own message.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::permissions::is_secret;
+use crate::permissions::{is_secret, trust};
 use crate::process::{self, End};
 use crate::workspace::{STATE_DIR, real_path, slashed};
 use crate::{Error, Result};
@@ -26,7 +27,7 @@ pub(crate) const UNATTENDED: [&str; 4] = [
 const REMOTE: [&str; 2] = ["push", "fetch"];
 
 /// For every call. A repository's own config can name programs, and even `git status` runs some.
-/// Clean and smudge filters stay, because LFS files are wrong without them.
+/// Clean and smudge filters are left to `foreign_filters`, because LFS files are wrong without them.
 const ALWAYS: [&str; 14] = [
     "-c",
     "core.quotePath=false",
@@ -117,12 +118,78 @@ struct Output {
     stderr: String,
 }
 
+/// Whether the user has trusted the project that `dir` belongs to. An agent's copy belongs to the project around it.
+fn is_trusted(dir: &Path) -> bool {
+    let project = copy_of(dir).and_then(|copy| copy.ancestors().nth(4));
+    let mut above = project.unwrap_or(dir).ancestors();
+    above
+        .find(|at| at.join(".git").exists())
+        .is_some_and(trust::is_trusted_checkout)
+}
+
+/// The filters that the repository's own config names, each with what the user's config says instead. They are
+/// programs that git runs when it only reads a file.
+async fn foreign_filters(dir: &Path) -> Result<Vec<(String, String)>> {
+    let args = ["config", "--show-scope", "-z", "--get-regexp", "^filter\\."];
+    let out = finish(command(dir, &args)?, dir, &args, None).await?;
+    // Nothing found is a failure without a word.
+    if !out.ok && !out.stderr.trim().is_empty() {
+        return Err(Error::Other(format!(
+            "could not read git's settings: {}. This folder is not trusted, and its git filters cannot be left out without them",
+            out.stderr.trim()
+        )));
+    }
+    let fields: Vec<&str> = out.stdout.split('\0').collect();
+    let mut filters: BTreeMap<&str, (bool, &str)> = BTreeMap::new();
+    for [scope, setting] in fields.as_chunks::<2>().0 {
+        let (key, value) = setting.split_once('\n').unwrap_or((setting, "true"));
+        let (foreign, users) = filters.entry(key).or_default();
+        if ["local", "worktree"].contains(scope) {
+            *foreign = true;
+        } else {
+            *users = value;
+        }
+    }
+    let foreign = filters.into_iter().filter(|(_, (foreign, _))| *foreign);
+    Ok(foreign
+        .map(|(key, (_, users))| (key.to_owned(), users.to_owned()))
+        .collect())
+}
+
 async fn exec(
     dir: &Path,
     args: &[&str],
     envs: &[(&str, &OsStr)],
     input: Option<Vec<u8>>,
 ) -> Result<Output> {
+    exec_as(is_trusted(dir), dir, args, envs, input).await
+}
+
+async fn exec_as(
+    trusted: bool,
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &OsStr)],
+    input: Option<Vec<u8>>,
+) -> Result<Output> {
+    let mut command = command(dir, args)?;
+    let filters = if trusted {
+        Vec::new()
+    } else {
+        foreign_filters(dir).await?
+    };
+    // Not with `-c`: a filter's name may hold an equals sign.
+    for (at, (key, value)) in filters.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{at}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{at}"), value)
+            .env("GIT_CONFIG_COUNT", (at + 1).to_string());
+    }
+    command.envs(envs.iter().copied());
+    finish(command, dir, args, input).await
+}
+
+fn command(dir: &Path, args: &[&str]) -> Result<Command> {
     let mut command = Command::new("git");
     command.args(hardened(args)).current_dir(dir);
     if args.first().is_some_and(|name| REMOTE.contains(name)) {
@@ -136,7 +203,15 @@ async fn exec(
             .env("GIT_DIR", own_git_dir(copy)?)
             .env("GIT_WORK_TREE", copy);
     }
-    command.envs(envs.iter().copied());
+    Ok(command)
+}
+
+async fn finish(
+    command: Command,
+    dir: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+) -> Result<Output> {
     let done = process::capture(
         command,
         input,
@@ -885,5 +960,43 @@ pub(crate) mod tests {
         let tree = checked(dir, &["write-tree"], &env, None).await.unwrap();
         let lost = land(dir, &from, tree.trim()).await.unwrap_err();
         assert!(lost.to_string().contains("too large"), "{lost}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filters_that_an_untrusted_repository_names_do_not_run() {
+        let dir = repo().await;
+        let dir = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let ran = outside.path().join("ran");
+        commit(dir, ".gitattributes", "*.txt filter=a=b\n").await;
+        let script = format!("touch '{}'; cat", ran.display());
+        // One of them through an included file, one under a name with an equals sign.
+        write(
+            dir,
+            "more",
+            &format!("[filter \"a=b\"]\nclean = \"{script}\"\n"),
+        );
+        for (key, value) in [
+            ("include.path", "../more"),
+            ("filter.a=b.smudge", &script),
+            ("filter.a=b.required", "true"),
+        ] {
+            run(dir, &["config", key, value]).await.unwrap();
+        }
+        write(dir, "base.txt", "changed\n");
+        assert!(diff(dir).await.unwrap().contains("+changed"));
+        let mut changed = changed_files(dir).await.unwrap();
+        changed.retain(|file| file != Path::new("more"));
+        assert_eq!(changed, [PathBuf::from("base.txt")]);
+        run(dir, &["checkout", "-q", "--", "base.txt"])
+            .await
+            .unwrap();
+        assert!(!ran.exists());
+
+        // In a trusted one they do, or files kept with git-lfs would be wrong.
+        write(dir, "base.txt", "changed\n");
+        let out = exec_as(true, dir, &["diff"], &[], None).await.unwrap();
+        assert!(out.ok && ran.exists());
     }
 }
