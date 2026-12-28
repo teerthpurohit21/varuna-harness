@@ -43,18 +43,20 @@ varuna undo                # put the files back
 | choose how hard it thinks | `--effort high`, or at the end of the name: `claude:opus:high` |
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
-| stop being asked about each edit | `--mode accept-edits` (commands still ask) |
+| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
 | continue yesterday's session | `varuna --resume` |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, exit code 0 only when done |
+| use it from a script | `--output-format json`: one event per line, exit code 0 only when done. `refused` counts the steps that were not allowed |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
-| let another agent use its tools | `varuna mcp serve` |
+| let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |
 | measure models on your own tasks | `varuna eval suite.toml` |
 
 Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
-turn stops after 5 dollars of metered cost; change `max_turn_usd` to allow more.
+turn stops after 5 dollars of metered cost, helper models included; change
+`max_turn_usd` to allow more. Agents on a subscription and models without a known
+price do not count, and Varuna says so once for such a model.
 
 ## The chat
 
@@ -120,7 +122,12 @@ This needs a git repository with at least one commit. Pressing Esc twice stops
 them all. What had finished by then stays on a branch, not in your files.
 
 `varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
-leaves the result on a branch.
+leaves the result on a branch. It names files that an agent made and git does not
+record, such as ignored ones, and keeps them under `.varuna/worktrees/`. Remove
+such a copy with `git worktree remove --force <path>`.
+
+Agents started from the chat get a copy without credentials and without changed
+files over 2 MB. Varuna names what it left out.
 
 ## Skills
 
@@ -134,6 +141,30 @@ The six built-in ones also start by themselves. When a message mentions a page,
 an API, a bug, a test, a password or an agent, the skill that fits goes along,
 once per chat, and a grey line says so: `claude uses frontend, yama`. A model
 with a key sees the list and picks for itself.
+
+## What it refuses
+
+Rules go in the config. The `ask` and `deny` rules of every config file add up. For
+`allow`, the last file counts:
+
+```toml
+[permissions]
+allow = ["bash(cargo test*)"]
+ask = ["bash(git push*)"]
+deny = ["read(private/**)", "edit(migrations/**)"]
+```
+
+Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
+others) are refused in every mode. Programs that Varuna starts do not see
+variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
+passes the ones you name; the keys of model providers never pass.
+
+Claude is given your deny rules. Codex and Antigravity cannot be, so Varuna names
+the rules they may not follow. If an agent changes a file that a rule protects,
+Varuna puts it back and keeps the agent's version for you.
+
+In a folder you have not trusted, `varuna verify` only checks syntax, because the
+other checks are the project's own programs.
 
 ## What it does not protect you from
 
@@ -193,6 +224,9 @@ per token. To use the plan first, put this in `varuna.toml`:
 [providers.openai]
 credential = "chatgpt"
 ```
+
+If that login stops working, Varuna goes on with the API key and tells you once,
+with the reason.
 
 This is for personal use with your own accounts: not resale, not serving other
 people. Each provider's terms still apply to what you run through it.
