@@ -243,6 +243,30 @@ with the reason.
 This is for personal use with your own accounts: not resale, not serving other
 people. Each provider's terms still apply to what you run through it.
 
+## Web search
+
+`fetch` reads one public page and needs no setup. `web_search` needs a search
+service, and Varuna does not pick one for you: it asks a
+[SearXNG](https://docs.searxng.org) instance that you run. Put its address in
+your own Varuna config:
+
+```toml
+[research]
+searxng = "http://localhost:8080"
+```
+
+- The instance may be on this machine or your network. No other local address is
+  reachable through `fetch` or `web_search`.
+- SearXNG answers 403 until its JSON output is on: add `json` to `search.formats`
+  in its `settings.yml` and restart it.
+- The address counts only from your own config or from a project you trust.
+- Without it, `web_search` says that search is not set up. It never scrapes a
+  search engine's page.
+
+To start an instance, follow SearXNG's own installation guide; its container
+image is the shortest way. Varuna has only been tested against a stand-in for
+SearXNG so far, not a real instance.
+
 ## Development
 
 ```bash

@@ -1881,3 +1881,27 @@ it on a Mac with an Apple chip before publishing 0.3.0.
   private archive `macos-latest` started within seconds. The cause is not known. To see
   what starts today, run one tiny job per type.
 - The Intel Mac needs 18 minutes, 14 of them to build. That is not a hang.
+
+## 2026-12-29 - Narada: `web_search` through SearXNG
+
+**Did:** Added the `web_search` tool, the `[research]` section of the config with
+`searxng`, and `research/search.rs`, which asks a SearXNG instance for JSON and returns
+ranked hits. Manvi has no instance, so it was built against a stand-in server.
+**Why:** Discovery has to come from a real index that the operator chose. A search
+engine's page is never scraped.
+**Gotchas:**
+- The configured endpoint may be on this machine or a private network
+  (`Preflight::operator_endpoint`), but never link-local: that is where a cloud keeps its
+  credentials. Only `SearxNg` uses that gate, and it asks one address and follows no
+  redirect. Do not hand that gate to anything that takes an address from a model.
+- An untrusted project cannot set `research.searxng` (`tighten` in `config.rs` ignores
+  it). Keep it that way: it is an address that skips the public-only check.
+- Without a provider `web_search` is an error with `outcome = unavailable`, not an empty
+  list. "Could not find out" must not read as "nothing found".
+- A hit whose address is not plain http(s) is left out and counted in `dropped`.
+- There is no `SearchProvider` trait yet: one implementation. It arrives with provider
+  grounding.
+- `tools::builtin` now takes the research config too.
+- Deny rules and Claude-format hooks know `web_search` as `WebSearch`.
+**Not tried:** A real SearXNG. That 403 means "JSON output is off" comes from its
+documentation as I remember it, not from a run.

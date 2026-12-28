@@ -176,7 +176,9 @@ executing code supplied by crawled content.
 2. Typed results, the content envelope, budgets and a named outcome for
    every ending of a fetch. *Done 2026-12-28.*
 3. `fetch` on the native tier, with HTML reduced to Markdown. *Done
-   2026-12-28.* `web_search` with SearXNG, then provider grounding.
+   2026-12-28.* `web_search` with SearXNG. *Done 2026-12-29, against a
+   stand-in only.* Provider grounding is next; the `SearchProvider` trait
+   arrives with it, as the second provider.
 4. `domain_map` for an approved scope.
 5. The Crawl4AI container tier, after the advisory and release review.
 6. Authenticated and proxy profiles.
