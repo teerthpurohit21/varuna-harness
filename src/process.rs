@@ -114,7 +114,9 @@ fn is_private(name: &str, passed: &str) -> bool {
     let secret = ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"]
         .iter()
         .any(|word| upper.contains(word));
-    secret && !passed.split(',').any(|allowed| allowed.trim() == name)
+    // Holds the name of a setting. Git refuses to run when one that is counted is missing.
+    let git_setting = upper.starts_with("GIT_CONFIG_KEY_");
+    secret && !git_setting && !passed.split(',').any(|allowed| allowed.trim() == name)
 }
 
 fn is_session_var(name: &str) -> bool {
@@ -410,6 +412,7 @@ mod tests {
             assert!(!is_private(name, &format!("OTHER, {name}")), "{name}");
         }
         for name in [
+            "GIT_CONFIG_KEY_0",
             "PATH",
             "HOME",
             "CLAUDE_CONFIG_DIR",
