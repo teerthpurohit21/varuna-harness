@@ -1,71 +1,24 @@
-//! HTTP GET for documentation. The address is resolved here and pinned, so DNS cannot redirect it inward.
+//! HTTP GET for documentation. `research::preflight` vets and pins the address of every request.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use regex::Regex;
-use reqwest::{Url, header, redirect};
+use reqwest::{Url, header};
 use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{cut_middle, saved_note, spec, str_arg};
-use crate::permissions::without_final_dot;
 use crate::protocol::ToolSpec;
+use crate::research::preflight::{Preflight, Stopped, parse};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 const MAX_BODY: usize = 2_000_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
-
-fn public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && (b == 18 || b == 19)))
-}
-
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => public_v4(ip),
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            let embedded =
-                |hi: u16, lo: u16| public_v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                public_v4(v4)
-            } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                embedded(s[6], s[7])
-            } else if s[0] == 0x2002 {
-                embedded(s[1], s[2])
-            } else {
-                // Global unicast only, minus Teredo and documentation.
-                (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0xdb8))
-            }
-        }
-    }
-}
-
-fn parse(url: &str) -> Result<Url> {
-    let url = Url::parse(url).map_err(|e| Error::tool(format!("Bad URL: {e}")))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(Error::tool("Only http and https URLs can be fetched."));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Error::tool("Remove the credentials from the URL."));
-    }
-    Ok(without_final_dot(url))
-}
 
 fn html_to_text(html: &str) -> String {
     static DROP: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -114,8 +67,7 @@ fn html_to_text(html: &str) -> String {
 }
 
 pub(super) struct Fetch {
-    /// Which addresses may be contacted. Injected so tests can use a local server.
-    allow: fn(IpAddr) -> bool,
+    gate: Preflight,
     /// The name of a proxy variable that is set.
     proxy: fn() -> Option<&'static str>,
 }
@@ -137,7 +89,7 @@ fn proxy_variable() -> Option<&'static str> {
 impl Default for Fetch {
     fn default() -> Self {
         Self {
-            allow: is_public,
+            gate: Preflight::default(),
             proxy: proxy_variable,
         }
     }
@@ -154,32 +106,11 @@ impl Fetch {
         Error::tool(what + &hint.unwrap_or_default())
     }
 
-    /// One request to a vetted, pinned address. Redirects come back to the caller.
     async fn get(&self, url: &Url) -> Result<reqwest::Response> {
-        let host = url.host_str().unwrap_or_default();
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
-            .await
-            .map_err(|e| self.unreachable(format!("Cannot resolve {host}: {e}.")))?
-            .collect();
-        if addresses.is_empty() || !addresses.iter().all(|a| (self.allow)(a.ip())) {
-            return Err(Error::tool(format!(
-                "{host} resolves to a local or private address. Only public sites can be fetched."
-            )));
-        }
-        reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            // A proxy would resolve the name itself and skip the check above.
-            .no_proxy()
-            .resolve_to_addrs(host, &addresses)
-            .user_agent("varuna")
-            .build()
-            .map_err(|e| Error::tool(format!("HTTP client failed: {e}")))?
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| self.unreachable(format!("Request failed: {}.", e.without_url())))
+        self.gate.get(url).await.map_err(|stopped| match stopped {
+            Stopped::Refused(why) => Error::tool(why),
+            Stopped::Unreachable(what) => self.unreachable(what),
+        })
     }
 
     async fn fetch(&self, start: Url, workspace: &Workspace) -> Result<ToolOutput> {
@@ -309,38 +240,13 @@ impl Tool for Fetch {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::tools::test_ctx;
-
-    #[test]
-    fn only_public_addresses() {
-        for bad in [
-            "127.0.0.1",
-            "10.1.1.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "100.64.0.1",
-            "224.0.0.1",
-            "::1",
-            "::",
-            "fe80::1",
-            "fc00::1",
-            "::ffff:127.0.0.1",
-            "64:ff9b::7f00:1",
-            "2002:7f00:1::1",
-            "::127.0.0.1",
-        ] {
-            assert!(!is_public(bad.parse().unwrap()), "{bad}");
-        }
-        for good in ["8.8.8.8", "93.184.216.34", "2606:4700::1111"] {
-            assert!(is_public(good.parse().unwrap()), "{good}");
-        }
-    }
 
     #[tokio::test]
     async fn refuses_local_targets_in_every_spelling() {
@@ -382,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let local = Fetch {
-            allow: |ip| ip == IpAddr::from([127, 0, 0, 1]),
+            gate: Preflight::allowing(|ip| ip == IpAddr::from([127, 0, 0, 1])),
             proxy: || None,
         };
         let url = |p: &str| json!({"url": format!("{}{p}", server.uri())});
@@ -411,7 +317,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let fetch = Fetch {
-            allow: |_| true,
+            gate: Preflight::allowing(|_| true),
             proxy: || None,
         };
         let url = json!({"url": format!("http://127.0.0.1:{port}/start")});
@@ -441,7 +347,7 @@ mod tests {
         for url in [closed, unknown] {
             for proxy in [None, Some("HTTPS_PROXY")] {
                 let fetch = Fetch {
-                    allow: |_| true,
+                    gate: Preflight::allowing(|_| true),
                     proxy: if proxy.is_some() {
                         || Some("HTTPS_PROXY")
                     } else {
@@ -467,7 +373,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let fetch = Fetch {
-            allow: |_| true,
+            gate: Preflight::allowing(|_| true),
             proxy: || None,
         };
         let out = fetch.run(json!({"url": server.uri()}), &ctx).await.unwrap();

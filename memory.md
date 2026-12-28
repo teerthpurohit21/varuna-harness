@@ -1801,3 +1801,23 @@ in the tests: helpers that only Unix tests use, and a native path in a `bash` co
   unquoted `C:\Users\x`, so the command names another place, and some tests pass by luck.
 - `cargo test` stops after the first test program that fails. GitHub now uses `--no-fail-fast`,
   because `tests/start.rs` was not run at all.
+
+## 2026-12-28 - Narada for Rust: the plan and the shared address check
+
+**Did:** Rewrote `narada_plan.md` for the Rust build and recorded the decision and the
+spec: a native retrieval tier by default, Crawl4AI as an optional container. Moved the
+address check out of `tools/fetch.rs` into `research/preflight.rs`, so that the three
+Narada tools and `fetch` share one. Nothing else of Narada exists yet.
+**Why:** The plan of 2026-09-07 installed Crawl4AI as a Python extra, which one Rust
+binary cannot do.
+**Gotchas:**
+- `Preflight::vetted` refuses a name when any one of its addresses is inward, and when
+  it has none. Do not relax it to "any public address": that is how a name is turned
+  around after the check.
+- `Stopped::Unreachable` is the only case where `fetch` adds its hint about a proxy.
+  A refusal by policy must stay `Stopped::Refused`, or the hint sends the model to `curl`.
+- The Crawl4AI container cannot use this check. Its network profile has to enforce the
+  same rules.
+**Not tried:** On this Windows machine 41 tests fail because it may not create symlinks
+(error 1314), and `mcp::client::tests::timeout_notifies_and_drop_kills_the_group` timed
+out. Neither touches this change; the `research::` and `tools::fetch` tests pass.

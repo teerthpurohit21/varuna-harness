@@ -1317,3 +1317,32 @@ a window. Every change is tested on Windows too.
 **Alternatives considered:**
 - *PowerShell or `cmd`.* Rejected for the second set of permission rules.
 - *Only WSL.* Rejected by the owner: one installation should work for everyone.
+
+## Narada retrieves in two tiers: native Rust first, Crawl4AI as an optional container (2026-12-28)
+
+**Decision:** Narada fetches pages in process by default, with `reqwest` and its own
+reduction of HTML to text. Crawl4AI stays as the engine for pages that need JavaScript,
+but as a separate container that Narada talks to over local HTTP. It is never linked
+in and never required. When it is absent the rendered tier reports as unavailable, not
+as a failure. Manvi approved this on 2026-12-28. It amends "Narada is a native
+web-research surface" (2026-09-07), which installed Crawl4AI as an optional Python
+extra; everything else in that decision stands.
+
+**Rationale:** Crawl4AI is a Python library and Varuna is now one Rust binary. A
+research path that needs a Python environment would undo the reason for the rewrite.
+Most documentation is plain HTML, so the native tier covers the common case on a fresh
+install. A container also gives the browser the isolation the earlier plan asked for.
+
+**Consequences:** `src/research/preflight.rs` is the one address check for every web
+request, and `fetch` already goes through it. The container cannot use that check,
+because Narada cannot pin DNS inside another program's browser, so its network profile
+must enforce the same address rules. Hooks, expert browser arguments and
+private-network targets wait for the container sandbox, which the Rust tree does not
+have yet. The image is pinned by digest after an advisory and release review.
+
+**Alternatives considered:**
+- *Drive headless Chrome from Rust.* Rejected: browser automation as built-in code is a
+  named non-goal.
+- *Drop Crawl4AI.* Rejected: it loses pages that need JavaScript and reverses more of
+  the approved decision than the rewrite requires.
+- *Keep the Python extra.* Rejected: there is no Python package left to hang it on.
