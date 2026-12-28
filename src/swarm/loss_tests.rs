@@ -280,6 +280,30 @@ async fn work_in_the_folder_of_another_repository_is_named_and_kept() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_an_inner_repository_ignores_is_named_and_kept() {
+    let dir = repo().await;
+    let root = dir.path();
+    let inner = "mkdir sub; cd sub; git init -q; printf '*.out\\ntarget/\\n' > .gitignore; git add -A; \
+                 git -c user.name=a -c user.email=a@b commit -qm x; cd ..; git add sub; git commit -qm sub";
+    sh(root, inner);
+    for (file, kept) in [("sub/r.out", true), ("sub/target/x", false)] {
+        let fetch = format!("rmdir sub; git clone -q {}/sub sub", root.display());
+        let agent = Arc::new(Fake::new(move |task, n| {
+            sh(&task.workdir, &fetch);
+            put(&task.workdir, file, "R");
+            writes(task, n)
+        }));
+        let tasks = vec![task("a", "a.txt=A")];
+        let report = swarm(root, &agent, tasks, CancellationToken::new()).await;
+        let task = &report.tasks[0];
+        assert_eq!(task.state, TaskState::Merged);
+        assert_eq!(task.worktree.is_some(), kept, "{file}: {}", task.note);
+        assert_eq!(task.note.contains("sub/r.out"), kept, "{}", task.note);
+    }
+}
+
 #[tokio::test]
 async fn build_output_and_what_the_checks_leave_do_not_keep_a_copy() {
     let dir = repo().await;
