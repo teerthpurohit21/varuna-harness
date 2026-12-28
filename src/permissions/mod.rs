@@ -157,15 +157,12 @@ impl Policy {
                 "{what}, which also reads {file}, and that matches the ask rule `{rule}`"
             ));
         }
-        // Project config can grant permissions, so editing it is never silent.
-        if let Subject::Write(path) = subject {
-            let name = path.file_name().and_then(|n| n.to_str());
-            if matches!(
-                name,
-                Some(crate::config::SHARED_FILE | crate::config::LOCAL_FILE)
-            ) {
-                return Decision::Ask(format!("{what}, which changes Varuna's own configuration"));
-            }
+        // Such config can start programs and grant permissions, so changing it is never silent.
+        let config = |file: &str| format!("{what}, and {file} can start programs or allow more");
+        if let Subject::Write(path) = subject
+            && trust::is_executable_config(&ws.relative(path))
+        {
+            return Decision::Ask(config("this file"));
         }
         let allow: Vec<&String> = self.rules.allow.iter().chain(&self.session_allow).collect();
         if let Subject::Exec(command) = subject
@@ -174,6 +171,9 @@ impl Policy {
                 .flatten()
                 .any(|p| names_exactly(p, command))
         {
+            if let Some(file) = written_config(command, base, ws) {
+                return Decision::Ask(config(&file));
+            }
             if let Some(rule) = unchecked(&self.rules.deny, tool, command, base) {
                 return Decision::Ask(format!(
                     "{what}, which cannot be checked against the deny rule `{rule}`"
@@ -792,6 +792,28 @@ fn writes(pattern: Option<&str>, segments: &[Segment], base: &Path, ws: &Workspa
                 })
             })
         })
+}
+
+/// The config that a shell command would change, if it can start programs.
+fn written_config(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
+    let mut segments = Vec::new();
+    shell::all_segments(command, 0, &mut segments);
+    let places = shell::places(&segments, base);
+    places.iter().find_map(|(segment, places)| {
+        let written = shell::written(segment).paths;
+        let mut paths = written.iter().flat_map(|path| {
+            let word = path.to_string_lossy();
+            places
+                .iter()
+                .map(move |place| shell::place(place, &word))
+                .collect::<Vec<_>>()
+        });
+        let config = paths.find(|path| {
+            let real = ws.resolve(path).unwrap_or_else(|_| path.clone());
+            trust::is_executable_config(&ws.relative(&real))
+        });
+        config.map(|path| ws.relative(&path).display().to_string())
+    })
 }
 
 /// Whether the rule's tool part covers this call. `read` covers every read, `edit`/`write` every write.

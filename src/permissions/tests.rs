@@ -878,3 +878,60 @@ fn a_denial_sees_through_wrappers_and_shortened_flags() {
         assert_eq!(decision, Decision::Allow, "{fine}");
     }
 }
+
+#[test]
+fn config_that_starts_programs_is_never_changed_silently() {
+    let f = fixture();
+    let root = f.ws.root();
+    let accept = policy(Mode::AcceptEdits, &["edit", "bash"], &[], &[]);
+    for file in [
+        "varuna.toml",
+        "Varuna.toml",
+        "sub/varuna.local.toml",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".Claude/Settings.json",
+        ".claude/settings.local.json",
+        ".claude/hooks/deep/x.sh",
+        ".claude/agents/a.md",
+        ".claude/skills/s/SKILL.md",
+        ".claude/commands/c.md",
+        "sub/.claude/skills/s/SKILL.md",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/rules/default.rules",
+        ".gemini/settings.json",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+    ] {
+        let write = [Subject::Write(root.join(file))];
+        let decision = accept.decide("write", &write, &f.ws);
+        assert!(asks(&decision), "{file}: {decision:?}");
+        for command in [
+            format!("echo x > {file}"),
+            format!("cp x ./{file}"),
+            format!("cd src && tee ../{file}"),
+        ] {
+            let decision = exec(&accept, &f.ws, &command);
+            assert!(asks(&decision), "{command}: {decision:?}");
+        }
+    }
+    for command in ["cp -r evil/. .claude", "mv evil .claude/", "rm -r .codex"] {
+        let decision = exec(&accept, &f.ws, command);
+        assert!(asks(&decision), "{command}: {decision:?}");
+    }
+    for file in [
+        "src/a.rs",
+        ".claude/notes.md",
+        "claude/hooks/x",
+        "settings.json",
+    ] {
+        let write = [Subject::Write(root.join(file))];
+        assert_eq!(accept.decide("write", &write, &f.ws), Decision::Allow);
+        let command = format!("echo x > {file}");
+        assert_eq!(exec(&accept, &f.ws, &command), Decision::Allow, "{file}");
+    }
+    let mut seen = accept.clone();
+    seen.allow_for_session("bash(cp x .mcp.json)".into());
+    assert_eq!(exec(&seen, &f.ws, "cp x .mcp.json"), Decision::Allow);
+}
