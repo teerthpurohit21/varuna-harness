@@ -249,6 +249,10 @@ pub trait AgentBackend: Send + Sync {
     fn family(&self) -> &str;
     /// Binary found on PATH.
     fn available(&self) -> bool;
+    /// The most bytes one task's text may have. A longer one is an error, never cut.
+    fn prompt_limit(&self) -> usize {
+        usize::MAX
+    }
     /// Whether it can stop before a change and wait for the answer.
     fn asks(&self) -> bool {
         false

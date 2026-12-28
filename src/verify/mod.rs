@@ -215,7 +215,7 @@ impl Ladder {
     }
 
     /// Parse the changed files, or every file when nothing is named.
-    fn syntax(&self, changed: &[PathBuf]) -> Evidence {
+    pub fn syntax(&self, changed: &[PathBuf]) -> Evidence {
         let start = Instant::now();
         let files: Vec<PathBuf> = if changed.is_empty() {
             walk(self.workspace.root()).map(|e| e.into_path()).collect()

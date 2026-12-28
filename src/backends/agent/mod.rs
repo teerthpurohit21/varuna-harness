@@ -23,6 +23,8 @@ use crate::protocol::{
 use crate::{Error, Result};
 use parse::Parsed;
 
+/// One argument is limited to 128 KiB by the kernel.
+const MAX_ARGUMENT: usize = 100 << 10;
 const MAX_TRACE: usize = 20 << 20;
 /// `agy models` goes to the network and takes about six seconds.
 const ASK_LIMIT: Duration = Duration::from_secs(20);
@@ -395,6 +397,13 @@ impl AgentBackend for CliAgent {
     fn available(&self) -> bool {
         process::find(&self.program).is_some()
     }
+    fn prompt_limit(&self) -> usize {
+        if self.cli.stdin_prompt {
+            usize::MAX
+        } else {
+            MAX_ARGUMENT
+        }
+    }
 
     fn asks(&self) -> bool {
         self.cli.asks
@@ -425,8 +434,7 @@ impl AgentBackend for CliAgent {
         let input = if self.cli.stdin_prompt {
             Some(prompt.into_bytes())
         } else {
-            // One argument is limited to 128 KiB by the kernel.
-            command.arg(format!("--print={}", clip(&prompt, 100 << 10)));
+            command.arg(format!("--print={}", clip(&prompt, MAX_ARGUMENT)));
             None
         };
 
