@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::team::{LeadServer, Note};
-use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
+use super::{Engine, Stop, TurnOutcome, prompt, repair, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
 #[cfg(not(test))]
@@ -65,7 +65,7 @@ impl Engine {
         loop {
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
-                .serve_lead(access)
+                .serve_lead(access, agent.asks())
                 .inspect_err(|e| {
                     self.live
                         .notice(format!("{id} cannot ask you or start other agents: {e}"))
@@ -107,6 +107,9 @@ impl Engine {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
                     Some(note) = noted(&mut lead) => self.note(note)?,
+                    Some(decided) = self.decided.recv() => {
+                        self.session.append("permission", decided)?;
+                    }
                 }
             };
             drop(run);
@@ -115,6 +118,7 @@ impl Engine {
                     self.note(note)?;
                 }
             }
+            self.record_decided()?;
             let undone = match access {
                 DelegateAccess::ReadOnly => None,
                 _ => self.put_back_refused(id).await?,
@@ -194,10 +198,7 @@ impl Engine {
                 };
                 return self.finish(stop, text, checks).await;
             }
-            objective = format!(
-                "The checks failed after your change. Fix the cause. If a failure existed before your change, say so and stop.\n\n{}",
-                describe(&evidence)
-            );
+            objective = repair(&evidence);
             self.push_user(&objective, "verify")?;
             still_trusted(&self.workspace)?;
         }

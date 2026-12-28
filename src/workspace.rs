@@ -97,6 +97,14 @@ impl Workspace {
         }
     }
 
+    /// Where a path leads, also outside of here. For what is only looked at.
+    pub fn place(&self, path: impl AsRef<Path>) -> PathBuf {
+        let joined = self.root.join(path);
+        let real = self.resolve(&joined).or_else(|_| real_path(&joined));
+        // Of a file that is not there nothing more is known.
+        real.unwrap_or(joined)
+    }
+
     /// Home, or anything above it: copying or indexing that would take in the user's whole life.
     pub fn is_wide(&self) -> bool {
         let home = dirs::home_dir().map(|home| real_path(&home).unwrap_or(home));
@@ -158,8 +166,7 @@ fn is_alias(part: Component) -> bool {
     cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' ']))
 }
 
-/// A link for a test. Windows wants to know what it leads to.
-#[cfg(test)]
+/// Windows wants to know what the link leads to, and lets not everybody make one.
 pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, link);
@@ -209,15 +216,69 @@ pub(crate) fn can_link() -> bool {
 const NO_LINKS: &str = "\nnote: Windows made no symbolic link, so the tests that need one checked nothing. \
 Turn on Developer Mode (Settings, System, For developers) or run as administrator.\n";
 
+/// Folders and files that tools fill again on their own and that nothing else reads, in lower case.
+const CACHES: [&str; 17] = [
+    STATE_DIR,
+    ".coverage",
+    ".dart_tool",
+    ".ds_store",
+    ".eggs",
+    ".gradle",
+    ".hypothesis",
+    ".next",
+    ".nox",
+    ".nyc_output",
+    ".tox",
+    ".turbo",
+    "_build",
+    "coverage",
+    "deriveddata",
+    "htmlcov",
+    "target",
+];
+const CACHE_ENDS: [&str; 7] = [
+    ".class",
+    ".log",
+    ".o",
+    ".obj",
+    ".pyc",
+    ".tmp",
+    ".tsbuildinfo",
+];
+
+/// Whether a folder or file with this name is a cache.
+pub(crate) fn is_cache(name: &str) -> bool {
+    let name = name.to_lowercase();
+    CACHES.contains(&name.as_str())
+        || name.trim_end_matches('_').ends_with("cache")
+        || CACHE_ENDS.iter().any(|end| name.ends_with(end))
+}
+
 /// An exclusive lock on a file. Excludes other processes and other handles in this one.
 pub(crate) struct FileLock(pub(crate) File);
 
 impl FileLock {
     /// Waits until the lock is free.
     pub(crate) fn wait(path: &Path) -> std::io::Result<Self> {
-        let file = File::create(path)?;
+        let file = Self::open(path)?;
         file.lock()?;
         Ok(Self(file))
+    }
+
+    /// Never emptied: a project can come with a link in its place.
+    fn open(path: &Path) -> std::io::Result<File> {
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false).open(path)
+    }
+
+    /// `None` when somebody else has it.
+    pub(crate) fn if_free(path: &Path) -> std::io::Result<Option<Self>> {
+        let file = Self::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 }
 
@@ -235,6 +296,22 @@ fn is_wide(root: &Path, home: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_empties_no_file_that_a_link_in_its_place_leads_to() {
+        if !can_link() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, lock) = (dir.path().join("mine.txt"), dir.path().join("x.lock"));
+        std::fs::write(&mine, "mine").unwrap();
+        symlink(&mine, &lock).unwrap();
+        let held = FileLock::wait(&lock).unwrap();
+        assert!(FileLock::if_free(&lock).unwrap().is_none());
+        drop(held);
+        assert!(FileLock::if_free(&lock).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+    }
 
     #[test]
     fn home_and_everything_above_it_is_wide() {

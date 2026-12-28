@@ -8,7 +8,9 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
+use super::{
+    Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt, repair,
+};
 use crate::config::Mode;
 use crate::protocol::*;
 use crate::verify::{Evidence, Status, verdict};
@@ -179,11 +181,9 @@ impl Engine {
             if checks != Status::Failed {
                 return self.finish(done, text, checks).await;
             }
-            let note = describe(&evidence);
-
             attempts.push(Attempt {
                 diff: self.turn_diff().await,
-                failure: note.clone(),
+                failure: describe(&evidence),
             });
             let diff = self
                 .session
@@ -192,7 +192,7 @@ impl Engine {
             if attempts.len() < self.config.escalate_after.max(1) as usize
                 || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize)
             {
-                self.push_user(&format!("The checks failed after your change. Fix the cause. If a failure existed before your change, say so and stop.\n\n{note}"), "verify")?;
+                self.push_user(&repair(&evidence), "verify")?;
                 continue;
             }
             let stronger = if escalated || !escalates(&evidence) {

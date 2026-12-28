@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 use super::*;
 use crate::BackendErrorKind;
-use crate::permissions::DenyAll;
+use crate::permissions::{DenyAll, Holds};
 
 pub(super) type Script = Vec<Result<BackendEvent>>;
 
@@ -136,6 +136,7 @@ pub(super) async fn start(
         store,
         resume,
         approver: Arc::new(DenyAll),
+        saved: None,
         live: LiveSink::null(),
     };
     Engine::with_router(options, router).await.unwrap()
@@ -389,7 +390,7 @@ async fn failing_tests_escalate_with_evidence_and_no_transcript() {
         say("fixed"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("grep -q good b.txt".into());
+    config.verify.test = Some("! grep -q bad b.txt".into());
     config.roles.insert(Role::Escalate, "fake/strong".into());
     let mut b = bench(config, main, strong).await;
     let outcome = b
@@ -427,7 +428,7 @@ async fn a_check_that_crashes_goes_back_to_the_same_model() {
         say("still done"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("kill -9 $$".into());
+    config.verify.test = Some("test ! -e b.txt || kill -9 $$".into());
     config.roles.insert(Role::Escalate, "fake/strong".into());
     let mut b = bench(config, main, vec![]).await;
     let cancel = CancellationToken::new();
@@ -451,7 +452,7 @@ async fn gives_up_honestly_without_a_stronger_model() {
         say("done!"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("false".into());
+    config.verify.test = Some("test ! -e b.txt".into());
     let mut b = bench(config, main, vec![]).await;
     let outcome = b
         .engine
@@ -635,7 +636,7 @@ async fn cancelling_after_approval_still_stops_the_write() {
     )
     .await;
     let cancel = CancellationToken::new();
-    b.engine.approver = Arc::new(ApproveThenCancel(cancel.clone()));
+    b.engine.consent.approver = Arc::new(ApproveThenCancel(cancel.clone()));
     let outcome = b.engine.turn("write", &cancel).await.unwrap();
     assert_eq!(outcome.stop, Stop::Cancelled);
     assert!(!b.dir.path().join("new.txt").exists());
@@ -797,10 +798,59 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
         .turn("make b good", &CancellationToken::new())
         .await
         .unwrap();
+    // It ran and failed, but nothing shows that it did not fail before.
     assert_eq!(
         (outcome.stop, outcome.checks),
-        (Stop::VerifyFailed, Status::Failed)
+        (Stop::Done, Status::Inconclusive)
     );
+    let events = b.engine.session.events();
+    let said = events.iter().any(|event| {
+        let text = event.payload.to_string();
+        text.contains("nobody knows") && text.contains("no snapshot")
+    });
+    assert!(said, "{events:?}");
+}
+
+#[tokio::test]
+async fn what_failed_before_the_turn_is_shown_and_blamed_on_nobody() {
+    let script = vec![write("b.txt", "fine"), say("done")];
+    let mut config = test_config();
+    config.verify.test = Some("echo old trouble; exit 1".into());
+    config.roles.insert(Role::Escalate, "fake/strong".into());
+    let mut b = bench(config, script, vec![]).await;
+    let cancel = CancellationToken::new();
+    let outcome = b.engine.turn("make b", &cancel).await.unwrap();
+    assert_eq!(
+        (outcome.stop, outcome.checks),
+        (Stop::Done, Status::FailedBefore)
+    );
+    for kind in ["attempt_failed", "escalated"] {
+        assert_eq!(count(&b.engine, kind), 0, "{kind}");
+    }
+    assert_eq!(b.seen.lock().unwrap().len(), 2, "nothing was sent back");
+    let points = checkpoint::list(&b.engine.workspace).await.unwrap();
+    assert!(points.iter().all(|p| p.health != "passed"));
+}
+
+#[tokio::test]
+async fn what_a_turn_broke_is_blamed_on_it_in_the_next_one_too() {
+    let script = vec![
+        write("b.txt", "bad"),
+        say("done"),
+        say("still done"),
+        write("c.txt", "more"),
+        say("done"),
+        edit2("bad", "good"),
+        say("repaired"),
+    ];
+    let mut config = test_config();
+    config.verify.test = Some("! grep bad b.txt".into());
+    let mut b = bench(config, script, vec![]).await;
+    let cancel = CancellationToken::new();
+    let first = b.engine.turn("make b", &cancel).await.unwrap();
+    assert_eq!(first.stop, Stop::VerifyFailed);
+    let second = b.engine.turn("fix it", &cancel).await.unwrap();
+    assert_eq!((second.stop, second.checks), (Stop::Done, Status::Passed));
 }
 
 fn stops(events: Vec<BackendEvent>, stop: StopReason) -> Script {
@@ -1248,7 +1298,7 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
             say("done"),
         ];
         let mut b = bench(test_config(), script, vec![]).await;
-        b.engine.approver = Arc::new(Answers(answer));
+        b.engine.consent.approver = Arc::new(Answers(answer));
         b.engine
             .turn("paint it", &CancellationToken::new())
             .await
@@ -1275,7 +1325,7 @@ async fn a_regression_fixed_after_two_failures_is_remembered_in_the_next_session
         say("done"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("grep -q good b.txt || { echo b.txt is not good; exit 1; }".into());
+    config.verify.test = Some("if grep bad b.txt; then echo b.txt is not good; exit 1; fi".into());
     let mut b = bench(config.clone(), main, vec![]).await;
     assert_eq!(
         b.engine
@@ -1350,7 +1400,7 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
 async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
     let script = vec![write("b.txt", "bad"), say("All good."), say("Really.")];
     let mut config = test_config();
-    config.verify.check = Some("echo type error; false".into());
+    config.verify.check = Some("test ! -e b.txt || { echo type error; false; }".into());
     config.verify.test = Some("true".into());
     let mut b = bench(config, script, vec![]).await;
     let never = CancellationToken::new();
@@ -1389,7 +1439,7 @@ async fn crashed(change: Script, next: Vec<Script>) -> Bench {
     let never = CancellationToken::new();
     b.engine.turn("first", &never).await.unwrap();
     let dead = CancellationToken::new();
-    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    b.engine.consent.approver = Arc::new(DiesAsking(dead.clone()));
     tokio::select! {
         biased;
         () = dead.cancelled() => {}
@@ -1658,6 +1708,7 @@ async fn lessons_count_only_in_a_trusted_project() {
             store: SessionStore::new(workspace.state_dir(), Vec::new()),
             resume: None,
             approver: Arc::new(DenyAll),
+            saved: None,
             live: LiveSink::null(),
         };
         let engine = Engine::new(options).await.unwrap();
@@ -1673,7 +1724,7 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
     let script = vec![cut, call("ask", ask), next, say("ok")];
     let mut b = bench(test_config(), script, vec![]).await;
     let (never, dead) = (CancellationToken::new(), CancellationToken::new());
-    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    b.engine.consent.approver = Arc::new(DiesAsking(dead.clone()));
     tokio::select! {
         biased;
         () = dead.cancelled() => {}
@@ -1750,10 +1801,79 @@ async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
     let root = b.engine.workspace.root().to_path_buf();
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-    b.engine.approver = Arc::new(Swap(root.clone()));
+    b.engine.consent.approver = Arc::new(Swap(root.clone()));
     b.engine
         .turn("write", &CancellationToken::new())
         .await
         .unwrap();
     assert!(!root.join(".git/hooks/pre-commit").exists());
+}
+
+#[tokio::test]
+async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() {
+    struct Always;
+    #[async_trait]
+    impl Approver for Always {
+        async fn approve(&self, _: &ToolCall, _: &str, rule: &str) -> crate::permissions::Approval {
+            crate::permissions::Approval::Session(rule.into())
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let make = || {
+        let command = json!({"command": "sh -c 'echo x >> made.txt'"});
+        vec![call("bash", command), say("done")]
+    };
+    let mut config = test_config();
+    config.mode = Mode::Ask;
+    let mut b = bench(config.clone(), make(), vec![]).await;
+    let saved = Saved::in_folder(data.path(), &b.engine.workspace, true);
+    b.engine.consent.approver = Arc::new(crate::permissions::ForGood(Always));
+    b.engine.consent.saved = Some(saved.clone());
+    let never = CancellationToken::new();
+    b.engine.turn("make it", &never).await.unwrap();
+    let [rule] = &saved.rules().unwrap()[..] else {
+        panic!("one answer, one rule");
+    };
+    assert_eq!(
+        b.engine.allowed().unwrap(),
+        [(rule.clone(), Holds::ForGood)]
+    );
+    drop(b.engine);
+
+    // From here on nobody is there to ask.
+    let root = b.dir.path().to_owned();
+    let made = async |saved: &Saved| {
+        let before = std::fs::read(root.join("made.txt")).unwrap().len();
+        let mut engine = start(
+            &root,
+            config.clone(),
+            make(),
+            vec![],
+            &Arc::default(),
+            None,
+            100_000,
+        )
+        .await;
+        engine.consent.saved = Some(saved.clone());
+        engine.turn("make it", &never).await.unwrap();
+        std::fs::read(root.join("made.txt")).unwrap().len() > before
+    };
+    assert!(made(&saved).await);
+
+    // A list that comes with the project is not looked at, and nor is one of another project.
+    let mine = std::fs::read(data.path().join("allowed.json")).unwrap();
+    for folder in [root.clone(), root.join(".varuna")] {
+        std::fs::write(folder.join("allowed.json"), &mine).unwrap();
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    let empty = Saved::in_folder(elsewhere.path(), &Workspace::at(&root).unwrap(), true);
+    assert!(!made(&empty).await);
+
+    let hook = root.join(".mcp.json");
+    std::fs::write(&hook, "{}").unwrap();
+    assert!(!made(&saved).await, "a pull ended the trust");
+    std::fs::remove_file(hook).unwrap();
+    assert!(made(&saved).await);
+    saved.remove(rule).unwrap();
+    assert!(!made(&saved).await);
 }

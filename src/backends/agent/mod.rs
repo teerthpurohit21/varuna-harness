@@ -1,6 +1,7 @@
 //! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
 
 pub mod account;
+mod approve;
 mod deny;
 mod parse;
 
@@ -22,6 +23,7 @@ use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
 use crate::{Error, Result};
+pub use approve::Approve;
 use parse::Parsed;
 
 /// Linux takes 128 KiB in one argument, and Windows 32 KiB in all of them.
@@ -32,6 +34,9 @@ const MAX_TRACE: usize = 20 << 20;
 /// `agy models` goes to the network and takes about six seconds.
 const ASK_LIMIT: Duration = Duration::from_secs(20);
 const MAX_ANSWER: usize = 4 << 20;
+/// How many refused actions are named, and how long each may be.
+const MAX_REFUSALS: usize = 5;
+const MAX_REFUSAL: usize = 200;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Ordinary build and test commands claude may run while editing; everything else is refused.
@@ -105,7 +110,6 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
         ),
         DelegateAccess::Ask => {
             args.extend(["--permission-mode", "default"].map(String::from));
-            args.extend(["--permission-prompt-tool", "mcp__varuna__approve"].map(String::from));
         }
         DelegateAccess::WorkspaceWrite => {
             args.extend(["--permission-mode", "acceptEdits"].map(String::from));
@@ -120,6 +124,9 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
         let server = json!({"command": tools.command, "args": tools.args});
         let config = json!({"mcpServers": {"varuna": server}});
         args.push(format!("--mcp-config={config}"));
+        if tools.approves {
+            args.extend(["--permission-prompt-tool", approve::OFFERED_AS].map(String::from));
+        }
         allowed.push("mcp__varuna__agent");
     }
     if !allowed.is_empty() {
@@ -372,6 +379,25 @@ async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::Fi
     Some((path, file))
 }
 
+/// All that an agent was refused, once each and in one line. `None` when that is nothing.
+fn refusals(denied: &[String]) -> Option<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for what in denied {
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        let what = clip(&what, MAX_REFUSAL);
+        if !seen.contains(&what) {
+            seen.push(what);
+        }
+    }
+    let more = seen.len().saturating_sub(MAX_REFUSALS);
+    seen.truncate(MAX_REFUSALS);
+    let shown = seen.join(", ");
+    match more {
+        0 => (!shown.is_empty()).then_some(shown),
+        more => Some(format!("{shown} and {more} more")),
+    }
+}
+
 fn is_auth_failure(text: &str) -> bool {
     let text = text.to_lowercase();
     [
@@ -501,6 +527,12 @@ impl AgentBackend for CliAgent {
         })?;
 
         let answered = !parsed.summary.trim().is_empty();
+        // Without an answer the reason why it failed says this.
+        if let Some(refused) = refusals(&parsed.denied).filter(|_| answered) {
+            live.notice(format!(
+                "{id} went on without this, because it was not allowed: {refused}"
+            ));
+        }
         let status = match finished.end {
             End::Cancelled => DelegateStatus::Cancelled,
             End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
@@ -542,10 +574,9 @@ impl AgentBackend for CliAgent {
                     )
                 }
                 None => {
-                    let refused = match parsed.denied.join(", ") {
-                        names if names.is_empty() => names,
-                        names => format!(" after it was refused: {names}"),
-                    };
+                    let refused = refusals(&parsed.denied)
+                        .map(|refused| format!(" after it was refused: {refused}"))
+                        .unwrap_or_default();
                     format!("{id} ended without a final answer{refused}\n{stderr}")
                 }
             };

@@ -121,6 +121,10 @@ pub enum Asking {
 
 #[async_trait]
 impl Approver for Prompter {
+    fn lasts(&self) -> bool {
+        true
+    }
+
     async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
         let (answer, wait) = oneshot::channel();
         let question = Question {

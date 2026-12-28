@@ -13,7 +13,7 @@ use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
-use crate::permissions::{Approver, DenyAll, trust};
+use crate::permissions::{Approver, DenyAll, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
@@ -286,6 +286,7 @@ impl Context {
             store,
             resume,
             approver,
+            saved: Some(Saved::of(&self.workspace)),
             live,
         })
         .await?;

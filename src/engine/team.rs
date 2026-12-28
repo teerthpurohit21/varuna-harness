@@ -1,7 +1,8 @@
 //! Several agents inside one chat: named by the user with `@`, or started by the agent that leads it.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::pin::pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,17 +13,16 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use super::consent::Consent;
 use super::delegate::{skill_texts, still_trusted};
 use super::purse::Purse;
 use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
-use crate::backends::{self, split};
+use crate::backends::{self, agent::Approve, split};
 use crate::config::{Config, Mode};
 use crate::mcp::{local, server};
-use crate::permissions::{Approval, Approver, Decision, Policy};
+use crate::permissions::{Approval, Consent, Decision, Policy};
 use crate::protocol::*;
-use crate::swarm::{self, Job, TeamReport};
+use crate::swarm::{self, Audience, Job, TeamReport};
 use crate::tools::{Registry, Subject, Tool, ToolCtx, ToolOutput};
 use crate::verify::{Status, verdict};
 use crate::workspace::Workspace;
@@ -42,24 +42,100 @@ pub(super) fn knows(name: &str, config: &Config) -> bool {
     }
 }
 
+/// `consent` is that of whoever gives out the work: the agents of a team ask in the same chat.
 async fn run(
     jobs: Vec<Job>,
-    workspace: &Workspace,
+    audience: Audience,
     config: &Config,
     purse: &Purse,
-    live: LiveSink,
+    consent: &Consent,
     cancel: CancellationToken,
 ) -> Result<TeamReport> {
+    let workspace = &consent.workspace;
     still_trusted(workspace)?;
-    let mut agents = backends::agents();
+    let mut agents: Vec<_> = backends::agents()
+        .into_iter()
+        .map(|agent| attended(agent, consent))
+        .collect();
     for job in &jobs {
         let new = agents.iter().all(|a| a.id() != job.agent);
         if new && backends::agent(&job.agent).is_none() {
-            let worker = ModelWorker::new(&job.agent, config, workspace, purse.clone());
+            let worker = ModelWorker::new(&job.agent, config, purse.clone(), consent.clone());
             agents.push(Arc::new(worker));
         }
     }
-    swarm::team(jobs, workspace, config, agents, live, cancel).await
+    let live = consent.live.clone();
+    swarm::team(jobs, audience, workspace, config, agents, live, cancel).await
+}
+
+/// The same agent, with somebody to ask while it works in a team, if it can.
+pub(super) fn attended(agent: Arc<dyn AgentBackend>, consent: &Consent) -> Arc<dyn AgentBackend> {
+    if !agent.asks() {
+        return agent;
+    }
+    let consent = consent.clone();
+    Arc::new(Attended { agent, consent })
+}
+
+struct Attended {
+    agent: Arc<dyn AgentBackend>,
+    consent: Consent,
+}
+
+#[async_trait]
+impl AgentBackend for Attended {
+    fn id(&self) -> &str {
+        self.agent.id()
+    }
+
+    fn family(&self) -> &str {
+        self.agent.family()
+    }
+
+    fn available(&self) -> bool {
+        self.agent.available()
+    }
+
+    fn prompt_limit(&self) -> usize {
+        self.agent.prompt_limit()
+    }
+
+    fn asks(&self) -> bool {
+        true
+    }
+
+    async fn run(
+        &self,
+        mut task: Delegation,
+        live: LiveSink,
+        cancel: CancellationToken,
+    ) -> Result<DelegationResult> {
+        let who = match &task.model {
+            Some(model) => format!("{}:{model}", self.id()),
+            None => self.id().to_owned(),
+        };
+        let consent = self.consent.for_helper(who, &task.workdir, &live)?;
+        let server = Server::open(consent, task.access, true, None).inspect_err(|e| {
+            live.notice(format!("{} cannot ask you: {e}", self.id()));
+        });
+        // Without it the agent works all the same, and what needs a question is refused.
+        let server = server.ok();
+        task.tools = server.as_ref().map(|server| server.offered.clone());
+        let result = self.agent.run(task, live, cancel).await;
+        if let Some(server) = server {
+            server.close().await;
+        }
+        result
+    }
+}
+
+/// How the rules look at an agent that was given this access.
+fn mode_for(access: DelegateAccess, chat: Mode) -> Mode {
+    match access {
+        DelegateAccess::ReadOnly => Mode::Plan,
+        DelegateAccess::Ask => chat,
+        DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
+    }
 }
 
 /// What the ledger needs from a finished team, as the tool's data.
@@ -77,15 +153,9 @@ fn data(report: &TeamReport) -> Value {
 /// Whether agents may change files. Shared by a chat turn and the tool its lead agent gets.
 #[derive(Clone)]
 pub(super) struct Gate {
-    mode: Mode,
-    /// The project wants an approved plan first. An agent may still look, or it could never make one.
-    plan_pending: bool,
-    /// The rules alone: allow, deny, or nothing said.
-    rules: Policy,
+    consent: Consent,
+    /// Agents the user allowed in this chat, and whether to write too. Also where a rule says to ask.
     allowed: Arc<Mutex<HashSet<(String, bool)>>>,
-    approver: Arc<dyn Approver>,
-    live: LiveSink,
-    workspace: Workspace,
 }
 
 impl Gate {
@@ -99,7 +169,10 @@ impl Gate {
     ) -> Result<(DelegateAccess, Option<Value>)> {
         let names = [name.to_owned()];
         let unsure = !self.unsure(&names, true)?.is_empty();
-        if asks && unsure && self.mode == Mode::Ask && !self.plan_pending {
+        let Policy {
+            mode, plan_pending, ..
+        } = self.consent.policy;
+        if asks && unsure && mode == Mode::Ask && !plan_pending {
             let permission = self.may_read(&names, cancel).await?;
             return Ok((DelegateAccess::Ask, permission));
         }
@@ -109,15 +182,20 @@ impl Gate {
     /// The agents that need a question first. A denied one is an error. In itself only writing needs
     /// one, and only in ask mode; a rule that says to ask always counts.
     fn unsure<'a>(&self, names: &'a [String], writes: bool) -> Result<Vec<&'a str>> {
-        let mut rules = self.rules.clone();
-        if !writes || self.mode != Mode::Ask {
-            rules.allow_for_session(NAME.into());
-        }
+        // The rules alone: allow, deny, or nothing said.
+        let policy = &self.consent.policy;
+        let mut rules = match !writes || policy.mode != Mode::Ask {
+            true => policy.with(NAME.into()),
+            false => policy.clone(),
+        };
+        rules.mode = Mode::AcceptEdits;
+        // An agent may still look, or it could never make the plan.
+        rules.plan_pending = false;
         let mut unsure: Vec<&str> = Vec::new();
         for name in names {
             let (id, _) = split(name);
             let subject = Subject::External(format!("{NAME}({id})"));
-            match rules.decide(NAME, &[subject], &self.workspace) {
+            match rules.decide(NAME, &[subject], &self.consent.workspace) {
                 Decision::Deny(why) => return Err(Error::Permission(why)),
                 Decision::Ask(_) if !unsure.contains(&id) && !self.is_allowed(id, writes) => {
                     unsure.push(id);
@@ -135,11 +213,12 @@ impl Gate {
         names: &[String],
         cancel: &CancellationToken,
     ) -> Result<(DelegateAccess, Option<Value>)> {
-        if self.plan_pending || self.mode == Mode::Plan {
+        let policy = &self.consent.policy;
+        if policy.plan_pending || policy.mode == Mode::Plan {
             let permission = self.may_read(names, cancel).await?;
-            if self.plan_pending {
-                self.live
-                    .notice("No plan is approved yet, so agents can only read.");
+            if policy.plan_pending {
+                let live = &self.consent.live;
+                live.notice("No plan is approved yet, so agents can only read.");
             }
             return Ok((DelegateAccess::ReadOnly, permission));
         }
@@ -148,15 +227,16 @@ impl Gate {
             return Ok((DelegateAccess::WorkspaceWrite, None));
         }
         let what = "edit files and run build commands here";
-        let (approval, record) = self.ask(names, &unsure, what, true, cancel).await?;
+        let (approval, record) = self.ask(names, what, true, cancel).await?;
         let access = if let Approval::Deny(_) = approval {
             let who = unsure.join(" and ");
-            self.live.notice(format!("{who} will only read this time."));
+            let live = &self.consent.live;
+            live.notice(format!("{who} will only read this time."));
             DelegateAccess::ReadOnly
         } else {
             DelegateAccess::WorkspaceWrite
         };
-        Ok((access, Some(record)))
+        Ok((access, record))
     }
 
     /// For agents that will only read. A no leaves them nothing to do, so then they do not start.
@@ -170,23 +250,32 @@ impl Gate {
             return Ok(None);
         }
         let what = "read this project";
-        match self.ask(names, &unsure, what, false, cancel).await? {
+        match self.ask(names, what, false, cancel).await? {
             (Approval::Deny(why), _) => Err(Error::Permission(format!(
                 "{} was not started. {why}",
                 unsure.join(" and ")
             ))),
-            (_, record) => Ok(Some(record)),
+            (_, record) => Ok(record),
         }
     }
 
     async fn ask(
         &self,
         names: &[String],
-        unsure: &[&str],
         what: &str,
         writes: bool,
         cancel: &CancellationToken,
-    ) -> Result<(Approval, Value)> {
+    ) -> Result<(Approval, Option<Value>)> {
+        let _turn = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            turn = self.consent.turn.lock() => turn,
+        };
+        // The answer to somebody else's question may cover this one too.
+        let unsure = self.unsure(names, writes)?;
+        if unsure.is_empty() {
+            return Ok((Approval::Once, None));
+        }
         let rules: Vec<String> = unsure.iter().map(|id| format!("{NAME}({id})")).collect();
         let rule = rules.join(" ");
         let call = ToolCall {
@@ -198,15 +287,39 @@ impl Gate {
         let reason = format!("{} {verb} to {what}", unsure.join(" and "));
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),
-            approval = self.approver.approve(&call, &reason, &rule) => approval,
+            approval = self.consent.approver.approve(&call, &reason, &rule) => approval,
         };
         let record =
             json!({"call_id": rule, "decision": format!("{approval:?}"), "reason": reason});
         if let Approval::Session(_) = approval {
             let mut allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
             allowed.extend(unsure.iter().map(|id| ((*id).to_owned(), writes)));
+            drop(allowed);
+            // A rule allows an agent as a whole, so a yes to reading alone is not kept for good.
+            for rule in rules.into_iter().filter(|_| writes) {
+                self.consent.policy.allow_for_session(rule.clone());
+                let subject = Subject::External(rule.clone());
+                self.consent.keep(&rule, &call, &[subject]);
+            }
         }
-        Ok((approval, record))
+        Ok((approval, Some(record)))
+    }
+
+    /// The agents it does not ask about again, as rules.
+    pub fn rules(&self) -> Vec<String> {
+        let allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rules: Vec<_> = allowed
+            .iter()
+            .map(|(id, _)| format!("{NAME}({id})"))
+            .collect();
+        rules.sort();
+        rules
+    }
+
+    /// `rule` as a question of this gate has named it.
+    pub fn forget(&self, rule: &str) {
+        let mut allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+        allowed.retain(|(id, _)| rule != format!("{NAME}({id})") && rule != NAME);
     }
 
     /// Who may write may also read.
@@ -216,34 +329,11 @@ impl Gate {
     }
 }
 
-/// What happened in a lead agent's tools, to be written to the session by the engine that owns it.
-pub(super) enum Note {
-    Team {
-        call: ToolCall,
-        result: Box<ToolResult>,
-        permissions: Vec<Value>,
-    },
-    Permission {
-        record: Value,
-        /// A rule the user allowed for the rest of the chat.
-        allowed: Option<String>,
-    },
-}
-
-/// One more call is being worked on, until this is dropped.
-pub(super) struct Running<'a>(&'a AtomicUsize);
-
-impl<'a> Running<'a> {
-    pub fn new(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Relaxed);
-        Self(count)
-    }
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
-    }
+/// What a lead agent's tools did, to be written to the session by the engine that owns it.
+pub(super) struct Note {
+    call: ToolCall,
+    result: Box<ToolResult>,
+    permissions: Vec<Value>,
 }
 
 /// What the tool needs when a vendor agent calls it, past the engine's own pipeline.
@@ -259,14 +349,16 @@ struct Lead {
 pub(super) struct TeamTool {
     config: Config,
     purse: Purse,
+    consent: Consent,
     lead: Option<Lead>,
 }
 
 impl TeamTool {
-    pub fn new(config: Config, purse: Purse) -> Self {
+    pub fn new(config: Config, purse: Purse, consent: Consent) -> Self {
         Self {
             config,
             purse,
+            consent,
             lead: None,
         }
     }
@@ -300,6 +392,7 @@ impl TeamTool {
                 agent,
                 task,
                 read_only: item.get("read_only").and_then(Value::as_bool) == Some(true),
+                after: 0,
                 context: (!rules.is_empty()).then_some(rules),
             });
         }
@@ -330,7 +423,7 @@ impl TeamTool {
             name: NAME.into(),
             arguments: json!({"tasks": jobs}),
         };
-        let output = self.start(jobs, ctx).await;
+        let output = self.start(jobs, &ctx.cancel).await;
         let result = match &output {
             Ok(output) => ToolResult {
                 data: output.data.clone(),
@@ -339,7 +432,7 @@ impl TeamTool {
             Err(error) => synthetic(&call.id, Outcome::Error, error.to_string()),
         };
         // The engine is gone only when the turn is over, and then nobody waits for this.
-        let _ = lead.notes.send(Note::Team {
+        let _ = lead.notes.send(Note {
             call,
             result: Box::new(result),
             permissions,
@@ -347,14 +440,14 @@ impl TeamTool {
         output
     }
 
-    async fn start(&self, jobs: Vec<Job>, ctx: &ToolCtx) -> Result<ToolOutput> {
+    async fn start(&self, jobs: Vec<Job>, cancel: &CancellationToken) -> Result<ToolOutput> {
         let report = run(
             jobs,
-            &ctx.workspace,
+            Audience::Lead,
             &self.config,
             &self.purse,
-            ctx.live.clone(),
-            ctx.cancel.clone(),
+            &self.consent,
+            cancel.clone(),
         )
         .await?;
         Ok(ToolOutput {
@@ -432,84 +525,47 @@ impl Tool for TeamTool {
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let Some(lead) = &self.lead else {
-            return self.start(self.jobs(&args)?, ctx).await;
+            return self.start(self.jobs(&args)?, &ctx.cancel).await;
         };
         let _running = Running::new(&lead.running);
         self.lead_run(lead, args, ctx).await
     }
 }
 
-/// Offers the team tool to the agent that leads a turn, on a connection only this user can use.
-pub(super) struct LeadServer {
-    pub offered: OfferedTools,
-    pub notes: UnboundedReceiver<Note>,
+/// Our tools for one agent, on a connection only this user can use.
+struct Server {
+    offered: OfferedTools,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
 
-impl LeadServer {
-    /// Waits for calls that are still being stopped, so no helper outlives its lead.
-    pub async fn close(mut self) -> Vec<Note> {
-        self.stop.cancel();
-        if tokio::time::timeout(CLOSE_LIMIT, &mut self.task)
-            .await
-            .is_err()
-        {
-            self.task.abort();
+impl Server {
+    /// `approves` for an agent that asks before it goes on.
+    fn open(
+        mut consent: Consent,
+        access: DelegateAccess,
+        approves: bool,
+        team: Option<TeamTool>,
+    ) -> Result<Self> {
+        consent.policy.mode = mode_for(access, consent.policy.mode);
+        let stop = CancellationToken::new();
+        let ctx = server::context(
+            consent.workspace.clone(),
+            consent.live.clone(),
+            stop.clone(),
+        );
+        let lead = team.as_ref().and_then(|team| team.lead.as_ref());
+        let running = lead.map_or_else(Arc::default, |lead| Arc::clone(&lead.running));
+        let mut registry = Registry::default();
+        if let Some(team) = team {
+            registry.register(Arc::new(team));
         }
-        let mut left = Vec::new();
-        while let Ok(note) = self.notes.try_recv() {
-            left.push(note);
+        if approves {
+            let running = Arc::clone(&running);
+            registry.register(Arc::new(Approve { consent, running }));
         }
-        left
-    }
-}
-
-impl Drop for LeadServer {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
-impl Engine {
-    pub(super) fn gate(&self) -> Gate {
-        Gate {
-            mode: self.policy.mode,
-            plan_pending: self.policy.plan_pending,
-            rules: Policy::new(Mode::AcceptEdits, self.policy.rules.clone(), false),
-            allowed: Arc::clone(&self.agents_allowed),
-            approver: Arc::clone(&self.approver),
-            live: self.live.clone(),
-            workspace: self.workspace.clone(),
-        }
-    }
-
-    pub(super) fn serve_lead(&self, access: DelegateAccess) -> Result<LeadServer> {
         let mut listener = local::Listener::open()?;
         let address = listener.address().display().to_string();
-        let running = Arc::new(AtomicUsize::new(0));
-        let (sender, notes) = unbounded_channel();
-        let mut registry = Registry::default();
-        if access == DelegateAccess::Ask {
-            registry.register(Arc::new(Consent {
-                policy: Mutex::new(self.policy.clone()),
-                approver: Arc::clone(&self.approver),
-                running: Arc::clone(&running),
-                notes: sender.clone(),
-            }));
-        }
-        registry.register(Arc::new(TeamTool {
-            config: self.config.clone(),
-            purse: self.purse.clone(),
-            lead: Some(Lead {
-                gate: self.gate(),
-                ceiling: access,
-                running: Arc::clone(&running),
-                notes: sender,
-            }),
-        }));
-        let stop = CancellationToken::new();
-        let ctx = server::context(self.workspace.clone(), self.live.clone(), stop.clone());
         let ends = stop.clone();
         let task = tokio::spawn(async move {
             let mut open = JoinSet::new();
@@ -518,7 +574,7 @@ impl Engine {
                     () = ends.cancelled() => break,
                     Ok(stream) = listener.accept() => {
                         let (from, to) = tokio::io::split(stream);
-                        // `lead_run` decides and asks, because the answer depends on the tasks.
+                        // The tools decide and ask themselves, because the answer depends on what is in the call.
                         let gate: server::Gate = Arc::new(|_, _| None);
                         open.spawn(server::serve(BufReader::new(from), to, registry.clone(), ctx.clone(), gate));
                     }
@@ -526,41 +582,94 @@ impl Engine {
             }
             while open.join_next().await.is_some() {}
         });
-        Ok(LeadServer {
+        Ok(Self {
             offered: OfferedTools {
                 command: std::env::current_exe()?,
                 args: vec!["mcp".into(), "connect".into(), address],
+                approves,
                 running,
             },
-            notes,
             stop,
             task,
         })
     }
 
+    /// Waits for calls that are still being stopped, so no helper outlives its lead.
+    async fn close(mut self) {
+        self.stop.cancel();
+        if tokio::time::timeout(CLOSE_LIMIT, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// What the agent that leads a turn is offered.
+pub(super) struct LeadServer {
+    pub offered: OfferedTools,
+    pub notes: UnboundedReceiver<Note>,
+    server: Server,
+}
+
+impl LeadServer {
+    pub async fn close(mut self) -> Vec<Note> {
+        self.server.close().await;
+        let mut left = Vec::new();
+        while let Ok(note) = self.notes.try_recv() {
+            left.push(note);
+        }
+        left
+    }
+}
+
+impl Engine {
+    pub(super) fn gate(&self) -> Gate {
+        Gate {
+            consent: self.consent(),
+            allowed: Arc::clone(&self.agents_allowed),
+        }
+    }
+
+    pub(super) fn team_tool(&self) -> TeamTool {
+        TeamTool::new(self.config.clone(), self.purse.clone(), self.consent())
+    }
+
+    /// `asks` when the agent can stop before a change and wait for the answer.
+    pub(super) fn serve_lead(&self, access: DelegateAccess, asks: bool) -> Result<LeadServer> {
+        let (sender, notes) = unbounded_channel();
+        let team = TeamTool {
+            lead: Some(Lead {
+                gate: self.gate(),
+                ceiling: access,
+                running: Arc::default(),
+                notes: sender,
+            }),
+            ..self.team_tool()
+        };
+        let server = Server::open(self.consent(), access, asks, Some(team))?;
+        Ok(LeadServer {
+            offered: server.offered.clone(),
+            notes,
+            server,
+        })
+    }
+
     /// Write what happened in a lead agent's tools to the ledger.
     pub(super) fn note(&mut self, note: Note) -> Result<()> {
-        match note {
-            Note::Team {
-                call,
-                result,
-                permissions,
-            } => {
-                for permission in permissions {
-                    self.session.append("permission", permission)?;
-                }
-                self.session.emit_call(&call)?;
-                self.session.record_result(&result)?;
-                self.bill_runs(&result.data)
-            }
-            Note::Permission { record, allowed } => {
-                if let Some(rule) = allowed {
-                    self.policy.allow_for_session(rule);
-                }
-                self.session.append("permission", record)?;
-                Ok(())
-            }
+        for permission in note.permissions {
+            self.session.append("permission", permission)?;
         }
+        self.session.emit_call(&note.call)?;
+        self.session.record_result(&note.result)?;
+        self.bill_runs(&note.result.data)
     }
 
     pub(super) fn bill_runs(&mut self, data: &Value) -> Result<()> {
@@ -615,15 +724,28 @@ impl Engine {
             arguments: json!({"tasks": jobs}),
         };
         self.session.emit_call(&call)?;
-        let report = run(
-            jobs,
-            &self.workspace,
-            &self.config,
-            &self.purse,
-            self.live.clone(),
-            cancel.clone(),
-        )
-        .await;
+        let consent = self.consent();
+        let report = {
+            let (config, purse) = (&self.config, &self.purse);
+            let mut run = pin!(run(
+                jobs,
+                Audience::User,
+                config,
+                purse,
+                &consent,
+                cancel.clone()
+            ));
+            loop {
+                tokio::select! {
+                    report = &mut run => break report,
+                    // Written down right away, so a crash does not lose what the user allowed.
+                    Some(decided) = self.decided.recv() => {
+                        self.session.append("permission", decided)?;
+                    }
+                }
+            }
+        };
+        self.record_decided()?;
         let report = match report {
             Ok(report) => report,
             Err(error) => {
@@ -632,17 +754,17 @@ impl Engine {
                 return Err(error);
             }
         };
-        let (text, data) = (report.text(), data(&report));
+        let (text, data, complete) = (report.text(), data(&report), report.complete());
         self.session.record_result(&ToolResult {
             data: data.clone(),
-            ..synthetic(&call.id, outcome(!report.complete()), text.clone())
+            ..synthetic(&call.id, outcome(!complete), text.clone())
         })?;
         self.bill_runs(&data)?;
         // The chat goes on from here, whoever answers next.
         self.push_answer(&text)?;
-        self.live.send(LiveEvent::Text {
-            text: report.answers(),
-        });
+        if let Some(text) = report.kept {
+            self.live.send(LiveEvent::Text { text });
+        }
         if cancel.is_cancelled() {
             return Ok(TurnOutcome {
                 stop: Stop::Cancelled,
@@ -651,7 +773,7 @@ impl Engine {
                 checks: Status::Inconclusive,
             });
         }
-        let mut stop = if report.complete() {
+        let mut stop = if complete {
             Stop::Done
         } else {
             Stop::AgentFailed

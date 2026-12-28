@@ -20,7 +20,7 @@ pub(super) struct Parsed {
     pub finished: bool,
     /// The model of the last request and how many tokens it carried.
     carried: Option<(String, u64)>,
-    /// Actions the vendor refused during the run.
+    /// What was refused during the run: the command, the file, or else the name of the tool.
     pub denied: Vec<String>,
 }
 
@@ -189,21 +189,16 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         }
         "result" => {
             parsed.finished = true;
-            let denials = &event["permission_denials"];
-            parsed.denied = names(denials, "tool_name");
-            for denial in denials.as_array().into_iter().flatten() {
+            let denials = event["permission_denials"].as_array();
+            let what = |denial: &Value| {
                 let input = &denial["tool_input"];
-                let keys = ["command", "file_path", "url"];
-                let what = keys
-                    .iter()
+                let mut told = ["command", "file_path", "url"]
                     .map(|key| text(input, key))
-                    .find(|t| !t.is_empty());
-                let what = what.unwrap_or_else(|| text(denial, "tool_name"));
-                live.notice(format!(
-                    "claude was not allowed to do this, so do it yourself if it is needed: {}",
-                    clip(what, 200)
-                ));
-            }
+                    .into_iter();
+                let what = told.find(|what| !what.is_empty());
+                what.unwrap_or_else(|| text(denial, "tool_name")).to_owned()
+            };
+            parsed.denied = denials.into_iter().flatten().map(what).collect();
             let errors = event["errors"].as_array().into_iter().flatten();
             let errors: Vec<&str> = errors.filter_map(Value::as_str).collect();
             let message = match text(event, "result") {

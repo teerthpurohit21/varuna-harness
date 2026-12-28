@@ -3,16 +3,19 @@
 //! Trust covers the config the user saw. If a pull changes a hook or an MCP server, it has to be given again.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::workspace::{FileLock, Workspace};
-use crate::{Error, Result};
+use super::store::Store;
+use crate::Result;
+use crate::workspace::{Workspace, real_path};
 
-const FILE: &str = "trusted.json";
-const LOCK: &str = "trusted.lock";
+const STORE: Store = Store {
+    file: "trusted.json",
+    lock: "trusted.lock",
+    mend: "trust again",
+};
 /// Files and folders that can start programs or loosen permissions here, for Varuna or for a vendor
 /// agent it runs.
 const EXECUTABLE_CONFIG: [&str; 16] = [
@@ -37,11 +40,18 @@ const EXECUTABLE_CONFIG: [&str; 16] = [
 /// Canonical directory to the fingerprint of its executable config when it was trusted.
 type Trusted = BTreeMap<PathBuf, String>;
 
-/// Whether changing this file or folder of the workspace can start a program, also when the project
-/// keeps such config behind a link.
+/// Whether changing this file or folder can start a program, also when the project keeps such config
+/// behind a link, or allow more: the user's own config and answers count wherever the project is.
 /// shortcut: links only count at the root of the workspace; look below it too if projects use them there.
 pub(super) fn starts_programs(path: &Path, ws: &Workspace) -> bool {
     let real = ws.resolve(path).unwrap_or_else(|_| path.to_path_buf());
+    let of_user = |dir: PathBuf| {
+        let dir = real_path(&dir).unwrap_or(dir);
+        real.starts_with(&dir) || (real != ws.root() && dir.starts_with(&real))
+    };
+    if of_user(crate::config::user_data_dir()) || of_user(crate::config::user_config_dir()) {
+        return true;
+    }
     let behind = |entry: &&str| {
         ws.resolve(entry).is_ok_and(|config| {
             real.starts_with(&config) || (real != ws.root() && config.starts_with(&real))
@@ -97,19 +107,10 @@ pub fn set_trusted(workspace: &Workspace, trusted: bool) -> Result<()> {
 }
 
 fn load(dir: &Path) -> Result<Trusted> {
-    match std::fs::read(dir.join(FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            Error::Config(format!(
-                "{} is corrupt ({e}). Delete it and trust again.",
-                dir.join(FILE).display()
-            ))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Trusted::new()),
-        Err(e) => Err(e.into()),
-    }
+    STORE.load(dir)
 }
 
-fn trusted_in(dir: &Path, workspace: &Workspace) -> bool {
+pub(super) fn trusted_in(dir: &Path, workspace: &Workspace) -> bool {
     // An unreadable list means untrusted.
     load(dir).is_ok_and(|all| {
         all.get(workspace.root())
@@ -161,23 +162,17 @@ fn fingerprint(root: &Path) -> String {
         .collect()
 }
 
-fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let _lock = FileLock::wait(&dir.join(LOCK))?;
-    let mut all = load(dir)?;
-    if trusted {
-        all.insert(
-            workspace.root().to_path_buf(),
-            fingerprint(workspace.root()),
-        );
-    } else {
-        all.remove(workspace.root());
-    }
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&serde_json::to_vec_pretty(&all)?)?;
-    file.persist(dir.join(FILE))
-        .map_err(|e| Error::Io(e.error))?;
-    Ok(())
+pub(super) fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
+    STORE.change(dir, |all: &mut Trusted| {
+        if trusted {
+            all.insert(
+                workspace.root().to_path_buf(),
+                fingerprint(workspace.root()),
+            );
+        } else {
+            all.remove(workspace.root());
+        }
+    })
 }
 
 #[cfg(test)]
@@ -205,7 +200,7 @@ mod tests {
         assert!(!trusted_in(&data, &Workspace::at(links.path()).unwrap()));
         set_in(&data, &ws, false).unwrap();
         assert!(!trusted_in(&data, &ws));
-        std::fs::write(data.join(FILE), "junk").unwrap();
+        std::fs::write(data.join(STORE.file), "junk").unwrap();
         assert!(!trusted_in(&data, &ws));
         assert!(set_in(&data, &ws, true).is_err());
     }

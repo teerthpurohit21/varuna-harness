@@ -1,6 +1,7 @@
 //! Three-valued permission. The model proposes; this decides.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
@@ -10,14 +11,21 @@ use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
+pub use consent::{Consent, Request};
+pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
 use shell::{Segment, program, unwrap};
+pub(crate) use state::{Place, State};
 
 pub mod checkpoint;
+mod consent;
 mod git_files;
 mod reads;
+mod saved;
 mod secrets;
 mod shell;
+mod state;
+mod store;
 pub mod trust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +39,7 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Once,
-    /// Also allow this exact rule for the rest of the session.
+    /// Also allow this exact rule from now on: for how long, `Approver::lasts` says.
     Session(String),
     Deny(String),
 }
@@ -44,6 +52,32 @@ pub trait Approver: Send + Sync {
     /// A question from the model. `None` when nobody can answer.
     async fn question(&self, _text: &str, _options: &[String]) -> Option<String> {
         None
+    }
+
+    /// Whether it asks about "always" as something for good in this project. Otherwise the user only
+    /// said yes for one session, and nothing may outlive that.
+    fn lasts(&self) -> bool {
+        false
+    }
+}
+
+/// A user of a test who was asked about "always" as something for good.
+#[cfg(test)]
+pub struct ForGood<A>(pub A);
+
+#[cfg(test)]
+#[async_trait]
+impl<A: Approver> Approver for ForGood<A> {
+    async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval {
+        self.0.approve(call, reason, suggested_rule).await
+    }
+
+    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
+        self.0.question(text, options).await
+    }
+
+    fn lasts(&self) -> bool {
+        true
     }
 }
 
@@ -65,7 +99,18 @@ pub struct Policy {
     pub rules: PermissionConfig,
     /// `require_plan` is on and no plan is approved yet.
     pub plan_pending: bool,
-    session_allow: Vec<String>,
+    /// Copies of a policy share it, so a yes to one agent counts at once for the others.
+    allowed: Arc<Mutex<Allowed>>,
+}
+
+/// What the user answered "always" to.
+#[derive(Debug, Clone, Default)]
+struct Allowed {
+    /// In this chat, about something that was on the screen.
+    session: Vec<String>,
+    /// In an earlier one. The project may have changed since, so these never answer what is asked for its
+    /// danger: config that starts programs, secrets, or a command that cannot be checked.
+    saved: Vec<String>,
 }
 
 impl Policy {
@@ -74,11 +119,16 @@ impl Policy {
             mode,
             rules,
             plan_pending,
-            session_allow: Vec::new(),
+            allowed: Arc::default(),
         }
     }
 
-    /// Precedence: built-in deny > deny rule > plan gate > plan mode > ask rule > allow rule > mode default.
+    fn allowed(&self) -> MutexGuard<'_, Allowed> {
+        self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Precedence: built-in deny > deny rule > plan gate > plan mode > ask rule > allow rule or saved
+    /// answer > mode default.
     /// A compound shell command is allowed only if every part is.
     pub fn decide(&self, tool: &str, subjects: &[Subject], workspace: &Workspace) -> Decision {
         // Nothing declared means unknown effects.
@@ -167,9 +217,10 @@ impl Policy {
         {
             return Decision::Ask(config("this file"));
         }
-        let allow: Vec<&String> = self.rules.allow.iter().chain(&self.session_allow).collect();
+        let given = self.allowed().clone();
+        let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
         if let Subject::Exec(command) = subject
-            && !exec_patterns(&allow, tool)
+            && !exec_patterns(&seen, tool)
                 .iter()
                 .flatten()
                 .any(|p| names_exactly(p, command))
@@ -191,6 +242,7 @@ impl Policy {
                 return Decision::Ask(format!("{what}, {why}"));
             }
         }
+        let allow = [seen, given.saved.iter().collect()].concat();
         let allowed = match subject {
             Subject::Exec(command) => {
                 // Only git prints files from outside that its words do not name.
@@ -204,6 +256,9 @@ impl Policy {
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
+            Subject::Read(path) if !allowed && ws.resolve(path).is_err() => {
+                return Decision::Ask(format!("{what}, which is outside the project"));
+            }
             Subject::Read(_) | Subject::Internal => true,
             Subject::Write(_) => self.mode == Mode::AcceptEdits,
             Subject::Exec(_) => !changes,
@@ -248,8 +303,55 @@ impl Policy {
         found
     }
 
-    pub fn allow_for_session(&mut self, rule: String) {
-        self.session_allow.push(rule);
+    pub fn allow_for_session(&self, rule: String) {
+        self.allowed().session.push(rule);
+    }
+
+    /// The rules that later chats of this project start with.
+    pub fn set_saved(&self, rules: Vec<String>) {
+        self.allowed().saved = rules;
+    }
+
+    /// What the user allowed until this chat ends.
+    pub fn session_rules(&self) -> Vec<String> {
+        self.allowed().session.clone()
+    }
+
+    pub fn forget(&self, rule: &str) {
+        let mut allowed = self.allowed();
+        let Allowed { session, saved } = &mut *allowed;
+        for rules in [session, saved] {
+            rules.retain(|known| known != rule);
+        }
+    }
+
+    /// Whatever the user allows for one of the two counts for both.
+    pub fn share(&mut self, with: &Policy) {
+        self.allowed = Arc::clone(&with.allowed);
+    }
+
+    /// This policy with one more rule, to see what that would change. It shares nothing.
+    pub fn with(&self, rule: String) -> Policy {
+        let mut allowed = self.allowed().clone();
+        allowed.session.push(rule);
+        self.apart(allowed)
+    }
+
+    /// As it will be once this rule is saved and the chat is over.
+    fn in_a_later_chat(&self, rule: &str) -> Policy {
+        let mut saved = self.allowed().saved.clone();
+        saved.push(rule.into());
+        self.apart(Allowed {
+            session: Vec::new(),
+            saved,
+        })
+    }
+
+    fn apart(&self, allowed: Allowed) -> Policy {
+        Policy {
+            allowed: Arc::new(Mutex::new(allowed)),
+            ..self.clone()
+        }
     }
 
     /// The narrowest rule that would allow this call next time, e.g. `bash(cargo test*)`.

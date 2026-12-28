@@ -318,6 +318,10 @@ impl View {
                 }
                 out
             }
+            LiveEvent::Answer { agent, text } => {
+                let text = format!("## {agent}\n{text}\n\n");
+                self.event(&LiveEvent::Text { text }, now)
+            }
             LiveEvent::Thinking { text } => {
                 self.lead.doing = "thinking".into();
                 if !self.details {

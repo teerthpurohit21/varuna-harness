@@ -1,5 +1,6 @@
 //! Many agents, one goal: isolated worktrees, verified results, sequential merges.
 
+mod answer;
 mod exec;
 mod journal;
 mod leftover;
@@ -20,7 +21,7 @@ use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
-pub use team::{Job, TeamReport, team};
+pub use team::{Audience, Job, TeamReport, team};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

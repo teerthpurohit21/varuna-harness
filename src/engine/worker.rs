@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::purse::Purse;
 use super::{Engine, Options, Stop, team};
 use crate::config::{Config, Mode};
-use crate::permissions::DenyAll;
+use crate::permissions::Consent;
 use crate::protocol::*;
 use crate::session::{Event, SessionStore};
 use crate::verify::Status;
@@ -22,10 +22,12 @@ pub(super) struct ModelWorker {
     sessions: std::path::PathBuf,
     /// Of the turn that this work is for.
     purse: Purse,
+    /// Of the chat that this work is for.
+    consent: Consent,
 }
 
 impl ModelWorker {
-    pub fn new(spec: &str, config: &Config, workspace: &Workspace, purse: Purse) -> Self {
+    pub fn new(spec: &str, config: &Config, purse: Purse, consent: Consent) -> Self {
         let config = Config {
             model: Some(spec.into()),
             // The user named this model, so no other one does its work.
@@ -36,8 +38,9 @@ impl ModelWorker {
         Self {
             spec: spec.into(),
             config,
-            sessions: workspace.state_dir().join("workers"),
+            sessions: consent.workspace.state_dir().join("workers"),
             purse,
+            consent,
         }
     }
 
@@ -51,6 +54,11 @@ impl ModelWorker {
         engine.registry.remove(team::NAME);
         engine.helper = true;
         engine.purse = self.purse.clone();
+        engine.policy.share(&self.consent.policy);
+        let copy = engine.workspace.root();
+        engine.consent = self
+            .consent
+            .for_helper(self.spec.clone(), copy, &engine.live)?;
         let id = engine.session.id().to_owned();
         if let Some(started) = &task.started {
             let _ = started.send(id.clone());
@@ -117,7 +125,6 @@ impl AgentBackend for ModelWorker {
         backends::model::build(&self.spec, &self.config).await?;
         let mut config = self.config.clone();
         config.mode = match task.access {
-            // It works for another agent, where nobody can be asked.
             DelegateAccess::ReadOnly | DelegateAccess::Ask => Mode::Plan,
             DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
         };
@@ -128,8 +135,8 @@ impl AgentBackend for ModelWorker {
             trusted: true,
             store: SessionStore::new(&self.sessions, auth::known_secrets()),
             resume: task.resume.clone(),
-            // Nobody watches this one closely enough to answer for it.
-            approver: Arc::new(DenyAll),
+            approver: Arc::clone(&self.consent.approver),
+            saved: self.consent.saved.clone(),
             live,
         })
         .await?;

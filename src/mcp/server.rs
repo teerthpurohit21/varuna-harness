@@ -34,10 +34,8 @@ pub async fn serve_stdio(registry: Registry, workspace: Workspace, policy: Polic
             // There is nobody to ask here, so this is a refusal too.
             Decision::Ask(why) => {
                 let rule = policy.suggest_rule(tool, subjects, &root);
-                let mut changed = policy.clone();
-                changed.allow_for_session(rule.clone());
                 // An `ask` rule, for one, stands above every `allow`.
-                let way_out = match changed.decide(tool, subjects, &root) {
+                let way_out = match policy.with(rule.clone()).decide(tool, subjects, &root) {
                     Decision::Allow => format!(
                         ". The user can allow it with permissions.allow = [\"{rule}\"] in {}; a rule in the project's own settings does not count here",
                         config::user_config_dir().join("config.toml").display()

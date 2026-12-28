@@ -1,76 +1,26 @@
-//! An agent that can stop before a change asks here. It gets the answer Varuna's own loop would get: from
-//! the same rules, and from the user in the same way.
+//! How claude asks whether a tool may run: its program calls a tool that we offer. This translates its
+//! question into ours and the answer back, and decides nothing.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
 
-use super::team::{Note, Running};
 use crate::Result;
-use crate::permissions::{Approval, Approver, Decision, Policy};
-use crate::protocol::{ToolCall, ToolSpec};
+use crate::permissions::{Consent, Request};
+use crate::protocol::{Running, ToolCall, ToolSpec};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
 use crate::workspace::Workspace;
 
-/// Offered as `mcp__varuna__approve`. The agent's program calls it; its model never sees it.
+/// The agent's program calls it; its model never sees it.
 const NAME: &str = "approve";
+/// The same as claude knows it.
+pub(super) const OFFERED_AS: &str = "mcp__varuna__approve";
 
-pub(super) struct Consent {
-    /// The engine's own is busy with the turn. What is allowed here goes back to it as a `Note`.
-    pub policy: Mutex<Policy>,
-    pub approver: Arc<dyn Approver>,
+pub struct Approve {
+    pub consent: Consent,
     pub running: Arc<AtomicUsize>,
-    pub notes: UnboundedSender<Note>,
-}
-
-impl Consent {
-    async fn decide(
-        &self,
-        call: &ToolCall,
-        subjects: &[Subject],
-        more: &str,
-        ctx: &ToolCtx,
-    ) -> Approval {
-        let (decision, rule) = {
-            let policy = self.policy.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                policy.decide(&call.name, subjects, &ctx.workspace),
-                policy.suggest_rule(&call.name, subjects, &ctx.workspace),
-            )
-        };
-        let reason = match decision {
-            Decision::Allow => return Approval::Once,
-            Decision::Deny(why) => {
-                self.note(call, "deny", &why, None);
-                return Approval::Deny(why);
-            }
-            Decision::Ask(reason) => reason + more,
-        };
-        let approval = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return Approval::Deny("Cancelled while waiting for approval.".into()),
-            approval = self.approver.approve(call, &reason, &rule) => approval,
-        };
-        match &approval {
-            Approval::Once => self.note(call, "approved_once", &reason, None),
-            Approval::Session(rule) => {
-                let mut policy = self.policy.lock().unwrap_or_else(PoisonError::into_inner);
-                policy.allow_for_session(rule.clone());
-                self.note(call, "approved_session", rule, Some(rule.clone()));
-            }
-            Approval::Deny(why) => self.note(call, "denied_by_user", why, None),
-        }
-        approval
-    }
-
-    fn note(&self, call: &ToolCall, decision: &str, reason: &str, allowed: Option<String>) {
-        let record = json!({"call_id": call.id, "decision": decision, "reason": reason});
-        // The engine is gone only when the turn is over, and then nobody waits for this.
-        let _ = self.notes.send(Note::Permission { record, allowed });
-    }
 }
 
 /// What a question about the call would not show, because our own tool has no such field.
@@ -128,15 +78,15 @@ fn ours(
             input.clone(),
             vec![Subject::Network(text("url").into())],
         ),
-        // Files here it reads without asking, so this one is somewhere else.
-        "Read" => (
-            name,
-            input.clone(),
-            vec![
-                Subject::External(format!("{name}({})", text("file_path"))),
-                Subject::Read(text("file_path").into()),
-            ],
-        ),
+        // Files here it reads without asking, so this is somewhere else.
+        "Read" => {
+            let file = workspace.place(text("file_path"));
+            (name, input.clone(), vec![Subject::Read(file)])
+        }
+        "Glob" | "Grep" => {
+            let folder = workspace.place(text("path"));
+            (name, input.clone(), vec![Subject::Read(folder)])
+        }
         _ => (name, input.clone(), vec![Subject::External(name.into())]),
     };
     let call = ToolCall {
@@ -148,7 +98,7 @@ fn ours(
 }
 
 #[async_trait]
-impl Tool for Consent {
+impl Tool for Approve {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.into(),
@@ -177,18 +127,25 @@ impl Tool for Consent {
         // The agent is silent while the user thinks, but not stuck.
         let _running = Running::new(&self.running);
         let name = args["tool_name"].as_str().unwrap_or_default();
-        let approval = match ours(name, &args["input"], &ctx.workspace) {
+        let answer = match ours(name, &args["input"], &self.consent.workspace) {
             Ok((mut call, subjects, more)) => {
                 call.id = args["tool_use_id"].as_str().unwrap_or(NAME).into();
-                self.decide(&call, &subjects, &more, ctx).await
+                let request = Request {
+                    call: &call,
+                    subjects: &subjects,
+                    more: &more,
+                };
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Err("Cancelled while waiting for approval.".into()),
+                    answer = self.consent.decide(&request) => answer,
+                }
             }
-            Err(error) => Approval::Deny(error.to_string()),
+            Err(error) => Err(error.to_string()),
         };
-        let answer = match approval {
-            Approval::Once | Approval::Session(_) => {
-                json!({"behavior": "allow", "updatedInput": args["input"]})
-            }
-            Approval::Deny(why) => json!({"behavior": "deny", "message": why}),
+        let answer = match answer {
+            Ok(()) => json!({"behavior": "allow", "updatedInput": args["input"]}),
+            Err(why) => json!({"behavior": "deny", "message": why}),
         };
         Ok(ToolOutput {
             content: answer.to_string(),
@@ -201,6 +158,7 @@ impl Tool for Consent {
 mod tests {
     use super::*;
     use crate::config::{Mode, PermissionConfig};
+    use crate::permissions::{Decision, Policy};
 
     #[test]
     fn rules_reach_the_tools_of_another_agent() {
@@ -210,7 +168,7 @@ mod tests {
             deny: vec!["edit(gen/**)".into()],
             ..Default::default()
         };
-        let mut policy = Policy::new(Mode::Ask, rules, false);
+        let policy = Policy::new(Mode::Ask, rules, false);
         let input = json!({"notebook_path": "gen/a.ipynb", "new_source": "x"});
         let (call, subjects, _) = ours("NotebookEdit", &input, &ws).unwrap();
         let decision = policy.decide(&call.name, &subjects, &ws);
