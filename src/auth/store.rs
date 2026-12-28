@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
+use super::parts::Parts;
 use super::{
     Candidate, Candidates, Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt,
     fix,
@@ -108,7 +109,11 @@ impl Store {
         static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
             Arc::new(Store {
                 dir: crate::config::user_data_dir(),
-                secrets: Box::new(Keyring),
+                secrets: if cfg!(windows) {
+                    Box::new(Parts(Keyring))
+                } else {
+                    Box::new(Keyring)
+                },
                 env: Box::new(|name| std::env::var(name).ok()),
                 // OpenRouter's login returns a plain key, so only OpenAI's has anything to renew.
                 refresh: Box::new(|provider, old| {

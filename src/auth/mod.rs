@@ -9,6 +9,7 @@ use crate::{Error, Result};
 
 mod chatgpt;
 mod login;
+mod parts;
 mod probe;
 mod store;
 
