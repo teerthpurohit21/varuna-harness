@@ -8,6 +8,10 @@ during the installation, because npm blocks that by default. The programs are
 built by `.github/workflows/release.yml` for Linux and Mac, on Intel/AMD and ARM.
 Windows on ARM has no program of its own yet.
 
+GitHub gives this repository only an Intel Mac. It builds both Mac programs, but cannot
+start the one for Apple chips. Start that one on a Mac with an Apple chip before you
+publish: download `npm` from the trial run and look for `darwin-arm64`.
+
 **Never publish a program built on your own computer.** It contains the name of
 your home folder, and it needs a Linux as new as yours.
 
