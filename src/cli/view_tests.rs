@@ -438,3 +438,63 @@ fn a_helper_that_failed_does_not_read_as_done() {
     let live = turn.view.live(turn.now).join("\n");
     assert!(live.contains("failed"), "{live}");
 }
+
+#[test]
+fn a_changed_line_that_looks_like_the_name_of_a_file_is_shown_and_counted() {
+    let mut turn = Turn::new();
+    turn.start("edit", json!({"path": "x.sql"}));
+    let diff = "--- a/x.sql\n+++ b/x.sql\n@@ -1,2 +1,2 @@\n--- never run this\n-old\n+new\n+++i";
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(diff)),
+    });
+    assert_eq!(
+        turn.end(),
+        "╭ ± x.sql\n│ --- never run this\n│ -old\n│ +new\n│ +++i\n╰ +2 -2\n"
+    );
+}
+
+#[test]
+fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "claude".into(),
+        trigger: "default".into(),
+    });
+    turn.start("agent", json!({"tasks": [{"agent": "codex", "task": "x"}]}));
+    turn.say("## codex\nIt is done.\n");
+    assert_eq!(turn.view.speaker(), "claude");
+}
+
+#[test]
+fn details_also_show_what_helpers_do() {
+    let mut turn = Turn::new();
+    turn.view.details = true;
+    let state = "started on codex".into();
+    turn.send(&LiveEvent::Task {
+        id: "a".into(),
+        state,
+    });
+    let steps = [
+        ("bash", json!({"command": "ls"}), Outcome::Success),
+        ("Read", json!({"file_path": "/work/a.rs"}), Outcome::Error),
+    ];
+    for (name, arguments, outcome) in steps {
+        let call = call(name, arguments);
+        turn.send(&from("a", LiveEvent::ToolStart { call }));
+        let result = result(outcome, "no such file\nat all", None);
+        turn.send(&from("a", LiveEvent::ToolEnd { result }));
+    }
+    let shown = "  a  started on codex\n  a  $ ls\n  a  read a.rs  no such file\n";
+    assert_eq!(turn.end(), shown);
+}
+
+#[test]
+fn a_notice_stands_below_what_was_said_before_it() {
+    let mut turn = Turn::new();
+    turn.say("one\ntwo");
+    turn.send(&LiveEvent::Notice {
+        text: "careful".into(),
+    });
+    assert_eq!(turn.end(), "● one\n  two\n\n  careful\n");
+}

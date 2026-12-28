@@ -13,6 +13,7 @@ mod parts;
 mod probe;
 mod store;
 
+pub use probe::probe;
 use store::Store;
 
 /// A usable secret. `Debug` never prints it.
@@ -187,16 +188,6 @@ async fn remove_from(store: &Arc<Store>, site: &str, id: &str) -> Result<Option<
     Ok((!signed_out).then_some(
         "OpenAI did not confirm the sign-out. To be sure, disconnect Varuna in ChatGPT's settings.",
     ))
-}
-
-/// Cheapest authenticated call that proves the key works.
-pub async fn probe(credential: &Credential) -> Result<()> {
-    probe::probe(credential, None).await
-}
-
-/// `probe` against a configured `base_url`: an OpenAI-compatible endpoint or a proxy.
-pub async fn probe_at(credential: &Credential, base_url: &str) -> Result<()> {
-    probe::probe(credential, Some(base_url)).await
 }
 
 /// Browser login where the provider offers a public flow for third-party apps: OpenRouter, and

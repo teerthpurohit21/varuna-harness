@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
-use crate::config::{self, Mode};
+use crate::config;
 use crate::permissions::{Decision, Policy};
 use crate::protocol::LiveSink;
 use crate::tools::{Registry, Subject, ToolCtx};
@@ -25,19 +25,29 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 pub(crate) type Gate = Arc<dyn Fn(&str, &[Subject]) -> Option<String> + Send + Sync>;
 
 /// Serve until stdin closes. The caller passes a read-only registry unless the user opted into more.
-pub async fn serve_stdio(registry: Registry, workspace: Workspace) -> Result<()> {
-    // Loaded as untrusted: the project can add deny rules but cannot widen what a client may do.
-    let rules = config::load(&workspace, &[], false)?.config.permissions;
-    // There is nobody to ask here, so `ask` is a refusal and `deny` stays a refusal.
-    let policy = Policy::new(Mode::AcceptEdits, rules, false);
+pub async fn serve_stdio(registry: Registry, workspace: Workspace, policy: Policy) -> Result<()> {
     let root = workspace.clone();
     let gate: Gate = Arc::new(
         move |tool, subjects| match policy.decide(tool, subjects, &root) {
             Decision::Allow => None,
             Decision::Deny(why) => Some(format!("Permission denied: {why}")),
-            Decision::Ask(why) => Some(format!(
-                "Permission denied: {why}. `mcp serve` cannot ask; add a permissions.allow rule in your user config."
-            )),
+            // There is nobody to ask here, so this is a refusal too.
+            Decision::Ask(why) => {
+                let rule = policy.suggest_rule(tool, subjects, &root);
+                let mut changed = policy.clone();
+                changed.allow_for_session(rule.clone());
+                // An `ask` rule, for one, stands above every `allow`.
+                let way_out = match changed.decide(tool, subjects, &root) {
+                    Decision::Allow => format!(
+                        ". The user can allow it with permissions.allow = [\"{rule}\"] in {}; a rule in the project's own settings does not count here",
+                        config::user_config_dir().join("config.toml").display()
+                    ),
+                    _ => String::new(),
+                };
+                Some(format!(
+                    "Permission denied: {why}. `varuna mcp serve` cannot ask{way_out}"
+                ))
+            }
         },
     );
     let input = BufReader::new(tokio::io::stdin());

@@ -150,7 +150,7 @@ pub fn restore() {
     let _ = terminal::disable_raw_mode();
 }
 
-fn size() -> (usize, usize) {
+pub fn size() -> (usize, usize) {
     match terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (columns.into(), rows.into()),
         _ => (80, 24),
@@ -158,6 +158,10 @@ fn size() -> (usize, usize) {
 }
 
 fn write(frame: &str) {
+    // The message about the crash stands where the live lines were, and must not be erased.
+    if std::thread::panicking() {
+        return;
+    }
     let mut out = std::io::stdout().lock();
     // A terminal that has gone away ends the chat through its hang-up signal.
     let _ = out.write_all(frame.as_bytes());
@@ -371,6 +375,26 @@ mod tests {
             frame.contains("abcd\r\n") && frame.contains("abc\x1b[K\r\n"),
             "{frame:?}"
         );
+    }
+
+    /// Its message stands where the live lines were, so taking those away would erase it.
+    #[test]
+    fn a_crash_leaves_its_message_on_screen() {
+        const CRASH: &str = "VARUNA_TEST_CRASH";
+        if std::env::var_os(CRASH).is_some() {
+            let mut screen = Screen::off(80, 24);
+            screen.active = true;
+            screen.draw("", &lines(&["busy", "> "]), None);
+            panic!("the message");
+        }
+        let test = "cli::screen::tests::a_crash_leaves_its_message_on_screen";
+        let crashed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CRASH, "1")
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&crashed.stdout);
+        assert_eq!(shown.matches("\x1b[?2026h").count(), 1, "{shown:?}");
     }
 
     #[test]

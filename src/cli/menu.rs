@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::text;
-use super::ui::Paint;
+use super::ui::{Paint, plain};
 
 #[derive(Debug, Clone, Default)]
 pub struct Item {
@@ -17,8 +17,8 @@ pub struct Item {
 impl Item {
     pub fn new(label: impl Into<String>, note: impl Into<String>) -> Self {
         Self {
-            label: label.into(),
-            note: note.into(),
+            label: plain(&label.into()),
+            note: plain(&note.into()),
             ..Self::default()
         }
     }

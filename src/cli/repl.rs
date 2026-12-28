@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did, or_cancelled};
-use super::commands::{self, first_words, short, signed_in};
+use super::commands::{self, ending, first_words, short, signed_in};
 use super::menu::{Item, Menu};
 use super::ui::{Format, Paint, plain, visible, yes_or_no};
 use super::{Context, OUTDATED, choose, logo, text};
@@ -16,7 +16,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, TurnOutcome, installed};
+use crate::engine::{Engine, Stop, installed};
 use crate::permissions::trust;
 use crate::session::Event;
 use crate::vcs::{forge::untrusted, git};
@@ -113,7 +113,7 @@ pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
         config::remember_model(&name)?;
         chat.say(&match set_elsewhere(&cx) {
             Some(line) => chat.paint.yellow(&line),
-            None => format!("  varuna now uses {name}"),
+            None => format!("  varuna now uses {}", plain(&name)),
         });
     }
     Ok(ExitCode::SUCCESS)
@@ -465,15 +465,6 @@ impl Session {
                     }
                 }
             }
-            "mode" => {
-                let mode = match rest {
-                    "plan" => Mode::Plan,
-                    "ask" => Mode::Ask,
-                    "accept-edits" | "edits" => Mode::AcceptEdits,
-                    _ => return Err(Error::Config("modes: plan, ask, accept-edits".into())),
-                };
-                self.engine.set_mode(mode);
-            }
             "plan" if rest.is_empty() => {
                 return Err(Error::Config(
                     "say what to plan: /plan add dark mode".into(),
@@ -510,24 +501,6 @@ impl Session {
                         .paint
                         .dim("  a fresh chat. /resume goes back to an earlier one"),
                 );
-            }
-            "details" => {
-                let shown = chat.view.toggle_details();
-                chat.say(&shown);
-                chat.hint(if chat.view.details {
-                    "showing everything"
-                } else {
-                    "showing the short form"
-                });
-            }
-            "todos" => {
-                let todos = self.engine.todos();
-                if todos.is_empty() {
-                    chat.say("  there is no list now");
-                }
-                for todo in todos {
-                    chat.say(&format!("  [{}] {}", todo.status, plain(&todo.text)));
-                }
             }
             "cost" => {
                 let session = &self.engine.session;
@@ -611,7 +584,7 @@ impl Session {
             self.last_plan = Some(outcome.text.clone());
             chat.hint("/approve carries out this plan");
         }
-        if let Some(line) = ending(chat, &self.cx, &outcome) {
+        if let Some(line) = ending(chat.paint, &self.cx, &outcome, true) {
             chat.say(&line);
         }
         Ok(true)
@@ -924,7 +897,8 @@ fn set_elsewhere(cx: &Context) -> Option<String> {
     let picked = ["default", "the model you picked last", "command line"];
     (!picked.contains(&source.as_str())).then(|| {
         format!(
-            "  only for now: {source} sets the model for the next start, so change it there too"
+            "  only for now: {} sets the model for the next start, so change it there too",
+            plain(source)
         )
     })
 }
@@ -943,52 +917,6 @@ fn way_out(error: &Error) -> Option<&'static str> {
     }
     let said = error.to_string().contains("/login");
     (signed_out(error) && !said).then_some("  /login signs in, then send the message again")
-}
-
-/// One line on what the turn did, or nothing when it only talked.
-fn ending(chat: &Chat, cx: &Context, outcome: &TurnOutcome) -> Option<String> {
-    let paint = chat.paint;
-    let mut parts = Vec::new();
-    let changed = &outcome.changed;
-    if !changed.is_empty() {
-        let names = changed.iter().take(4);
-        let names = names.map(|p| cx.workspace.relative(p).display().to_string());
-        let mut names = names.collect::<Vec<_>>().join(", ");
-        if changed.len() > 4 {
-            names += &format!(" and {} more", changed.len() - 4);
-        }
-        parts.push(plain(&names));
-        parts.push(match outcome.checks {
-            _ if outcome.stop == Stop::VerifyFailed => String::new(),
-            Status::Passed => paint.green("checks passed"),
-            Status::Failed => paint.red("checks failed"),
-            Status::Skipped => paint.yellow("nothing checked it"),
-            _ => paint.yellow("not fully checked"),
-        });
-    }
-    parts.push(match outcome.stop {
-        Stop::Done => String::new(),
-        Stop::VerifyFailed => {
-            paint.red("checks still fail. Say what to try, or pick a stronger one with /model")
-        }
-        Stop::StepLimit => paint.yellow("stopped at the step limit. Say go on to continue"),
-        Stop::Budget => paint.yellow("stopped at the spending limit for one task"),
-        Stop::Refused => {
-            paint.yellow("the model declined. Say it differently, or pick another with /model")
-        }
-        Stop::CutOff => paint.yellow("the reply was cut off. Say go on to continue"),
-        Stop::NoProgress => {
-            paint.yellow("stopped, it was going round in circles. Say what to do differently")
-        }
-        // The reason stands right above.
-        Stop::AgentFailed => String::new(),
-        Stop::Cancelled => paint.yellow("stopped"),
-    });
-    if !changed.is_empty() {
-        parts.push(paint.dim("/undo puts them back"));
-    }
-    parts.retain(|part| !part.is_empty());
-    (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
 }
 
 fn echo(chat: &Chat, message: &str) -> String {
@@ -1012,7 +940,7 @@ fn who(paint: Paint, engine: &Engine) -> Vec<String> {
     let home = account::current();
     let account = name.starts_with("claude") && home != account::Home::Default;
     let account = account.then(|| paint.dim(&plain(&home.name())));
-    [paint.agent(name, name)]
+    [paint.agent(name, &plain(name))]
         .into_iter()
         .chain(account)
         .collect()

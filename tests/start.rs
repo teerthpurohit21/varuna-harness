@@ -25,3 +25,543 @@ fn a_task_does_not_need_a_large_main_stack() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("ollama serve"), "{}: {said}", out.status);
 }
+
+/// `varuna config | head -1`: like any program that lost its reader, and not as if all went well.
+#[test]
+fn a_closed_pipe_is_not_a_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_varuna"))
+        .arg("config")
+        .current_dir(dir.path())
+        .env("VARUNA_HOME", dir.path().join("home"))
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Everything that needs a terminal, a shell or a fake program on the PATH.
+#[cfg(unix)]
+mod unix {
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+    const PLAN: &str = "[[task]]\nid = \"a\"\nobjective = \"x\"\nagent = \"codex\"\n";
+
+    /// A project, a home of its own, and a PATH with nothing on it but a shell and git.
+    struct Place(TempDir);
+
+    impl Place {
+        fn new() -> Self {
+            let place = Self(tempfile::tempdir().unwrap());
+            for dir in ["home", "bin", "project"] {
+                std::fs::create_dir(place.0.path().join(dir)).unwrap();
+            }
+            let path = std::env::var_os("PATH").unwrap();
+            for tool in ["bash", "sh", "git"] {
+                let found = std::env::split_paths(&path).map(|dir| dir.join(tool));
+                let found = found.into_iter().find(|file| file.is_file()).unwrap();
+                std::os::unix::fs::symlink(found, place.0.path().join("bin").join(tool)).unwrap();
+            }
+            place
+        }
+
+        fn project(&self) -> std::path::PathBuf {
+            self.0.path().join("project")
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.project().join(name), text).unwrap();
+        }
+
+        fn varuna(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_varuna"));
+            command
+                .args(args)
+                .current_dir(self.project())
+                .stdin(Stdio::null())
+                .env_clear()
+                .env("PATH", self.0.path().join("bin"))
+                .env("HOME", self.0.path().join("home"))
+                .env("VARUNA_HOME", self.0.path().join("home"));
+            command
+        }
+
+        fn trusted(self) -> Self {
+            assert!(self.varuna(&["trust"]).output().unwrap().status.success());
+            self
+        }
+    }
+
+    /// The program with a terminal. What it writes there is collected.
+    struct Terminal {
+        keyboard: File,
+        child: Child,
+        seen: Arc<Mutex<String>>,
+        reader: std::thread::JoinHandle<()>,
+    }
+
+    impl Terminal {
+        /// `first` is typed before the program starts. Whatever `command` already sends elsewhere stays there.
+        fn start(mut command: Command, first: &str, stdout: Option<File>) -> Self {
+            let (mut near, mut far) = (0, 0);
+            let none = std::ptr::null_mut();
+            // SAFETY: two valid places for the descriptors, and null for what is not wanted.
+            let made =
+                unsafe { libc::openpty(&mut near, &mut far, none, none.cast(), none.cast()) };
+            assert_eq!(made, 0);
+            // SAFETY: both are new and owned by nobody else.
+            let (mut keyboard, far) =
+                unsafe { (File::from_raw_fd(near), OwnedFd::from_raw_fd(far)) };
+            keyboard.write_all(first.as_bytes()).unwrap();
+            let tty = || Stdio::from(far.try_clone().unwrap());
+            command.stdin(tty()).stderr(tty());
+            command.stdout(stdout.map_or_else(tty, Stdio::from));
+            // SAFETY: only calls that are allowed between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn().unwrap();
+            // The command holds copies of the terminal, and the reader waits until all are closed.
+            drop((command, far));
+            let seen = Arc::new(Mutex::new(String::new()));
+            let (mut screen, shown) = (keyboard.try_clone().unwrap(), seen.clone());
+            let reader = std::thread::spawn(move || {
+                let mut chunk = [0; 4096];
+                while let Ok(count @ 1..) = screen.read(&mut chunk) {
+                    let text = String::from_utf8_lossy(&chunk[..count]);
+                    shown.lock().unwrap().push_str(&text);
+                }
+            });
+            Self {
+                keyboard,
+                child,
+                seen,
+                reader,
+            }
+        }
+
+        fn seen(&self) -> String {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn wait_for(&mut self, text: &str) {
+            let begun = Instant::now();
+            while !self.seen().contains(text) {
+                let ended = self.child.try_wait().unwrap();
+                if ended.is_some() || begun.elapsed() > LIMIT {
+                    let _ = self.child.kill();
+                    panic!("{text:?} was not shown ({ended:?}): {}", self.seen());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn press(&mut self, keys: &str) {
+            self.keyboard.write_all(keys.as_bytes()).unwrap();
+        }
+
+        fn end(mut self) -> (ExitStatus, String) {
+            let begun = Instant::now();
+            let status = loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                if begun.elapsed() > LIMIT {
+                    let _ = self.child.kill();
+                    panic!("it did not end: {}", self.seen());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let _ = self.reader.join();
+            let seen = self.seen.lock().unwrap().clone();
+            (status, seen)
+        }
+    }
+
+    /// A stand-in for Ollama. Each request for an answer gets the next one: a tool call, or text.
+    struct Model {
+        server: MockServer,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Model {
+        fn saying(answers: Vec<Value>) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let next = AtomicUsize::new(0);
+            let server = runtime.block_on(async {
+                let server = MockServer::start().await;
+                let about = json!({"capabilities": ["tools"], "model_info": {"x.context_length": 32768}});
+                Mock::given(path("/api/show"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(about))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let answer = &answers[at.min(answers.len() - 1)];
+                        let done = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+                        let answer = json!({"choices": [{"index": 0, "delta": answer}]});
+                        let body = format!("data: {answer}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+                    })
+                    .mount(&server)
+                    .await;
+                server
+            });
+            Self {
+                server,
+                _runtime: runtime,
+            }
+        }
+
+        fn run(&self, place: &Place, args: &[&str]) -> Command {
+            let mut command = place.varuna(&["run", "x", "--model", "ollama/x"]);
+            command.args(args).env("OLLAMA_HOST", self.server.uri());
+            command
+        }
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        let function = json!({"name": name, "arguments": arguments.to_string()});
+        json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": function}]})
+    }
+
+    fn said(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn read(file: &Path) -> String {
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    #[test]
+    fn a_question_is_seen_when_the_output_goes_to_a_file() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call("bash", json!({"command": "echo hi > made.txt"})),
+            json!({"content": "All done."}),
+        ]);
+        let log = place.0.path().join("log");
+        let command = model.run(&place, &[]);
+        let mut terminal = Terminal::start(command, "", Some(File::create(&log).unwrap()));
+        terminal.wait_for("echo hi > made.txt");
+        terminal.wait_for("no, or type why");
+        assert!(!place.project().join("made.txt").exists());
+        terminal.press("y\n");
+        let (status, seen) = terminal.end();
+        assert!(status.success(), "{seen}");
+        assert!(
+            place.project().join("made.txt").exists(),
+            "{seen}{}",
+            read(&log)
+        );
+        assert!(!read(&log).contains("Allow?"), "{}", read(&log));
+        assert!(
+            read(&log).contains("$ echo hi > made.txt"),
+            "{}",
+            read(&log)
+        );
+    }
+
+    #[test]
+    fn a_yes_typed_before_the_plan_was_shown_starts_no_swarm() {
+        let place = Place::new().trusted();
+        place.write("plan.toml", PLAN);
+        let command = place.varuna(&["swarm", "--tasks", "plan.toml"]);
+        let mut terminal = Terminal::start(command, "y\n", None);
+        terminal.wait_for("Start these agents?");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            terminal.child.try_wait().unwrap().is_none(),
+            "{}",
+            terminal.seen()
+        );
+        terminal.press("n\n");
+        let (status, seen) = terminal.end();
+        assert!(
+            status.success() && !seen.contains("git repository"),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn a_swarm_that_cannot_ask_is_an_error() {
+        let place = Place::new().trusted();
+        place.write("plan.toml", PLAN);
+        let mut command = place.varuna(&["swarm", "--tasks", "plan.toml"]);
+        let out = command.output().unwrap();
+        assert!(!out.status.success());
+        assert!(said(&out.stderr).contains("--yes"), "{}", said(&out.stderr));
+    }
+
+    #[test]
+    fn json_output_of_a_swarm_is_only_json() {
+        let place = Place::new().trusted();
+        place.write("plan.toml", PLAN);
+        let args = [
+            "swarm",
+            "--tasks",
+            "plan.toml",
+            "--yes",
+            "--output-format",
+            "json",
+        ];
+        let out = place.varuna(&args).output().unwrap();
+        let lines = said(&out.stdout);
+        for line in lines.lines() {
+            assert!(serde_json::from_str::<Value>(line).is_ok(), "{lines}");
+        }
+        assert!(
+            said(&out.stderr).contains("codex"),
+            "the plan is still shown"
+        );
+    }
+
+    #[test]
+    fn testing_a_key_fails_when_no_key_works() {
+        let place = Place::new();
+        std::fs::write(
+            place.0.path().join("home/config.toml"),
+            "[providers.openai]\nbase_url = \"http://127.0.0.1:9\"\n",
+        )
+        .unwrap();
+        let mut command = place.varuna(&["auth", "test", "openai"]);
+        let out = command.env("OPENAI_API_KEY", "sk-x").output().unwrap();
+        assert!(
+            said(&out.stdout).contains("could not connect"),
+            "{}",
+            said(&out.stdout)
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out.stderr));
+    }
+
+    #[test]
+    fn the_result_says_how_many_steps_were_refused() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call("write", json!({"path": "made.txt", "content": "x"})),
+            json!({"content": "I could not write it."}),
+        ]);
+        let out = model
+            .run(&place, &["--output-format", "json"])
+            .output()
+            .unwrap();
+        let lines = said(&out.stdout);
+        let result: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (&result["type"], &result["refused"]),
+            (&json!("result"), &json!(1))
+        );
+        assert!(
+            out.status.success(),
+            "whether that is a failure is for the caller to say"
+        );
+    }
+
+    /// What another agent hears when it writes `made.txt` through `varuna mcp serve --write`.
+    fn write_through_mcp(place: &Place, args: &[&str]) -> (bool, String) {
+        let args = [&["mcp", "serve", "--write"], args].concat();
+        let mut command = place.varuna(&args);
+        let mut server = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let arguments = json!({"path": "made.txt", "content": "x"});
+        let params = json!({"name": "write", "arguments": arguments});
+        let request = json!({"id": 1, "method": "tools/call", "params": params});
+        let mut input = server.stdin.take().unwrap();
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        drop(input);
+        server.wait().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let made = place.project().join("made.txt");
+        assert_eq!(made.exists(), reply["result"]["isError"] == false);
+        let _ = std::fs::remove_file(&made);
+        (reply["result"]["isError"] == false, text.into())
+    }
+
+    #[test]
+    fn a_refusal_over_mcp_names_the_rule_and_the_file_that_would_allow_it() {
+        let place = Place::new();
+        let rule = "allow = [\"edit(made.txt)\"]";
+        place.write("varuna.toml", &format!("[permissions]\n{rule}\n"));
+        let place = place.trusted();
+        let (wrote, why) = write_through_mcp(&place, &[]);
+        let config = place.0.path().join("home/config.toml");
+        assert!(!wrote, "a project cannot widen what another agent may do");
+        assert!(why.contains(&format!("permissions.{rule}")), "{why}");
+        assert!(why.contains(&config.display().to_string()), "{why}");
+
+        std::fs::write(&config, format!("[permissions]\n{rule}\n")).unwrap();
+        assert!(write_through_mcp(&place, &[]).0);
+    }
+
+    #[test]
+    fn over_mcp_the_stricter_of_the_users_and_the_projects_rules_holds() {
+        let place = Place::new();
+        let free = ["--mode", "accept-edits"];
+        assert!(write_through_mcp(&place, &free).0);
+        place.write("varuna.toml", "require_plan = true\n");
+        let (wrote, why) = write_through_mcp(&place, &free);
+        assert!(!wrote && why.contains("plan"), "{why}");
+        // In a trusted folder the project's list takes the place of the user's everywhere else.
+        place.write(
+            "varuna.toml",
+            "[permissions]\ndeny = [\"edit(other.txt)\"]\n",
+        );
+        let config = place.0.path().join("home/config.toml");
+        std::fs::write(config, "[permissions]\ndeny = [\"edit(made.txt)\"]\n").unwrap();
+        let (wrote, why) = write_through_mcp(&place.trusted(), &free);
+        assert!(!wrote && why.contains("edit(made.txt)"), "{why}");
+    }
+
+    #[test]
+    fn a_refusal_over_mcp_offers_no_rule_that_would_not_help() {
+        let place = Place::new();
+        place.write("varuna.toml", "[permissions]\nask = [\"edit(made.txt)\"]\n");
+        let (wrote, why) = write_through_mcp(&place, &["--mode", "accept-edits"]);
+        assert!(!wrote && why.contains("the ask rule"), "{why}");
+        assert!(!why.contains("permissions.allow"), "{why}");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_trusted_is_only_parsed() {
+        let place = Place::new();
+        place.write("Cargo.toml", "[package]\nname = \"x\"\n");
+        place.write("ok.rs", "fn a() {}\n");
+        let verify = || {
+            let args = ["verify", "--output-format", "json"];
+            let out = place.varuna(&args).output().unwrap();
+            (out.status.code(), said(&out.stdout))
+        };
+        let (status, shown) = verify();
+        assert!(shown.contains("`varuna trust`"), "{shown}");
+        assert!(shown.contains("\"rung\":\"syntax\""), "{shown}");
+        assert!(!shown.contains("cargo"), "{shown}");
+        assert_eq!(status, Some(1), "what did not run has not passed");
+
+        assert!(place.varuna(&["trust"]).output().unwrap().status.success());
+        assert!(verify().1.contains("cargo"));
+    }
+
+    /// Sets the title of the window, and could as well fill the clipboard.
+    const CODE: &str = "\u{1b}]0;x\u{7}";
+
+    #[test]
+    fn a_model_cannot_send_codes_to_the_terminal() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call(&format!("ba{CODE}sh"), json!({"command": "ls"})),
+            call(
+                "write",
+                json!({"path": format!("a{CODE}.txt"), "content": "x"}),
+            ),
+            json!({"content": format!("Done{CODE}.")}),
+        ]);
+        let out = model.run(&place, &["--mode", "accept-edits"]).output();
+        let out = out.unwrap();
+        let shown = said(&out.stdout) + &said(&out.stderr);
+        assert!(shown.contains("Done") && shown.contains(".txt"), "{shown}");
+        assert!(!shown.contains(CODE), "{shown:?}");
+    }
+
+    #[test]
+    fn names_in_a_repository_cannot_send_codes_to_the_terminal() {
+        let place = Place::new();
+        place.write(&format!("evil{CODE}.rs"), "fn evil() {}\n");
+        for (dir, file) in [
+            (format!(".claude/skills/evil{CODE}"), "SKILL.md".to_string()),
+            (".varuna/traces".into(), format!("evil{CODE}.ndjson")),
+        ] {
+            let text = format!("---\nname: evil\ndescription: d\n---\nevil{CODE} text\n");
+            std::fs::create_dir_all(place.project().join(&dir)).unwrap();
+            place.write(&format!("{dir}/{file}"), &text);
+        }
+        let servers = json!({"mcpServers": {format!("evil{CODE}"): {"command": "x"}}});
+        place.write(".mcp.json", &servers.to_string());
+        let place = place.trusted();
+        for args in [
+            vec!["graph", "evil"],
+            vec!["graph"],
+            vec!["skills", "evil"],
+            vec!["skills"],
+            vec!["trace"],
+            vec!["mcp", "list"],
+            vec!["verify"],
+        ] {
+            let out = place.varuna(&args).output().unwrap();
+            let shown = said(&out.stdout) + &said(&out.stderr);
+            assert!(!shown.contains(CODE), "{args:?}: {shown:?}");
+            assert!(
+                shown.contains("evil") || args == ["verify"],
+                "{args:?}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_c_at_a_hidden_key_gives_the_terminal_back() {
+        let place = Place::new();
+        let command = place.varuna(&["auth", "add", "openai"]);
+        let mut terminal = Terminal::start(command, "", None);
+        terminal.wait_for("API key: ");
+        assert!(!echoes(&terminal.keyboard));
+        terminal.press("\u{3}");
+        let keyboard = terminal.keyboard.try_clone().unwrap();
+        let (status, seen) = terminal.end();
+        assert!(echoes(&keyboard), "the user would type blind from here on");
+        assert_eq!(status.code(), Some(130), "{seen}");
+    }
+
+    fn echoes(terminal: &File) -> bool {
+        // SAFETY: a plain call on an open terminal, that fills the zeroed struct.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut mode), 0);
+            mode.c_lflag & libc::ECHO != 0
+        }
+    }
+
+    #[test]
+    fn a_reply_reaches_a_file_as_it_was_written() {
+        let place = Place::new();
+        let long = "word ".repeat(60);
+        let reply = format!("# Title\n\n\n* **bold**  \n\n```\n\tcode\n```\n{long}end");
+        let model = Model::saying(vec![json!({"content": reply})]);
+        let out = model.run(&place, &[]).output().unwrap();
+        assert_eq!(said(&out.stdout), format!("{reply}\n"));
+    }
+}

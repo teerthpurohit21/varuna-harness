@@ -9,7 +9,18 @@ use crate::{BackendErrorKind, Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) async fn probe(credential: &Credential, base_url: Option<&str>) -> Result<()> {
+/// Cheapest authenticated call that proves a credential works. `configured` is the provider's `base_url`
+/// from the config, if it has one.
+pub async fn probe(credential: &Credential, configured: Option<&str>) -> Result<()> {
+    ask(credential, address(credential, configured)).await
+}
+
+/// A login belongs to the provider's own service. Only a key goes to another address, such as a proxy.
+fn address<'a>(credential: &Credential, configured: Option<&'a str>) -> Option<&'a str> {
+    configured.filter(|_| matches!(credential.secret, Secret::Key(_)))
+}
+
+pub(super) async fn ask(credential: &Credential, base_url: Option<&str>) -> Result<()> {
     let provider = credential.summary.provider.as_str();
     let (default_base, path) = match provider {
         "anthropic" => ("https://api.anthropic.com", "/v1/models?limit=1"),
@@ -162,6 +173,23 @@ mod tests {
             summary,
             secret: Secret::Key(KEY.into()),
         }
+    }
+
+    #[test]
+    fn a_login_is_never_sent_to_a_configured_address() {
+        let proxy = Some("http://proxy");
+        let key = credential("openai");
+        assert_eq!(address(&key, proxy), proxy);
+        let login = Credential {
+            secret: Secret::OAuth {
+                access: "sentinel-access".into(),
+                refresh: None,
+                expires_at: None,
+                registration: None,
+            },
+            ..key
+        };
+        assert_eq!(address(&login, proxy), None);
     }
 
     async fn answer(provider: &str, response: ResponseTemplate) -> Result<()> {

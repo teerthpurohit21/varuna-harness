@@ -1,6 +1,7 @@
 //! One function per command.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,15 +9,17 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::ui::{Format, Paint, Ui, plain, visible};
-use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl};
+use super::ui::{Format, Paint, Ui, can_ask, confirm, plain, visible};
+use super::{
+    AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl, stop_signal,
+};
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{Stop, review, undo};
+use crate::engine::{Stop, TurnOutcome, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
-use crate::permissions::{Approver, checkpoint, trust};
+use crate::permissions::{Approver, Policy, checkpoint, trust};
 use crate::protocol::LiveSink;
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
@@ -49,7 +52,6 @@ deny = []
 ";
 
 pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
-    let root = cx.workspace.root();
     match command {
         Command::Run { prompt } => return run_task(prompt, cx).await,
         Command::Swarm {
@@ -58,315 +60,328 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             planner,
             dry_run,
             yes,
-        } if cx.global.resume.is_some() => {
+        } => {
+            let Some(saved) = cx.global.resume.as_deref() else {
+                return start_swarm(&cx, &goal.join(" "), tasks, planner, dry_run, yes).await;
+            };
             if !goal.is_empty() || tasks.is_some() || planner.is_some() {
                 return Err(Error::Config("--resume continues a saved swarm as it was planned; leave out the goal, --tasks and --planner".into()));
             }
-            require_trust(&cx)?;
-            let saved = swarm::interrupted(
-                cx.global.resume.as_deref().unwrap_or("latest"),
-                &cx.workspace,
-            )?;
-            // Not on stdout, which may have to be JSON.
-            eprintln!("Swarm {}:", saved.id());
-            saved
-                .describe()
-                .iter()
-                .for_each(|line| eprintln!("  {}", plain(line)));
-            if dry_run || (!yes && !confirm("Continue this swarm?")?) {
-                return Ok(ExitCode::SUCCESS);
-            }
-            let report = watch_swarm(&cx, |live, cancel| {
-                swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)
-            })
-            .await?;
-            return show_swarm(&cx, &report);
+            return resume_swarm(&cx, saved, dry_run, yes).await;
         }
-        Command::Swarm {
-            goal,
-            tasks,
-            planner,
-            dry_run,
-            yes,
-        } => {
-            let plan = match tasks {
-                Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
-                    .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?,
-                None => {
-                    let goal = goal.join(" ");
-                    if goal.trim().is_empty() {
-                        return Err(Error::Config(
-                            "say what the swarm should do, or pass --tasks FILE".into(),
-                        ));
-                    }
-                    plan_swarm(&cx, &goal, planner.as_deref()).await?
-                }
-            };
-            swarm::validate(&plan)?;
-            if dry_run {
-                print!(
-                    "{}",
-                    toml::to_string_pretty(&plan).map_err(|e| Error::Other(e.to_string()))?
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            print!("{}", plan_text(&plan));
-            if !yes && !confirm("Start these agents?")? {
-                return Ok(ExitCode::SUCCESS);
-            }
-            return show_swarm(&cx, &run_swarm(&cx, plan).await?);
-        }
-        Command::Review { by, base } => {
-            run_review(&cx, by, base.as_deref()).await?;
-        }
-        Command::Verify => {
-            let ui = Ui::start(cx.global.output_format);
-            let (cancel, _guard) = cancel_on_ctrl_c();
-            let result = verify_now(&cx, &ui.live, &cancel).await;
-            ui.settle().await;
-            if cx.global.output_format == Format::Text {
-                println!(
-                    "{}",
-                    match result {
-                        Status::Passed => "All checks passed.",
-                        Status::Failed => "Checks failed.",
-                        Status::Skipped => "There was nothing to check here.",
-                        _ => "Some checks could not run, so this is not a pass.",
-                    }
-                );
-            }
-            return Ok(code(matches!(result, Status::Passed | Status::Skipped)));
-        }
+        Command::Review { by, base } => run_review(&cx, by, base.as_deref()).await?,
+        Command::Verify => return run_checks(&cx).await,
         Command::Security => {
-            let changed = git::changed_files(root).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&shani::scan(&cx.workspace, &changed))?
-            );
+            let changed = git::changed_files(cx.workspace.root()).await?;
+            let found = shani::scan(&cx.workspace, &changed);
+            println!("{}", serde_json::to_string_pretty(&found)?);
         }
-        Command::Undo {
-            checkpoint: id,
-            list,
-        } => {
-            if list {
-                for p in checkpoint::list(&cx.workspace).await? {
-                    println!(
-                        "{}  {}  {:<8} {}",
-                        short(&p.id),
-                        p.created_at.format("%Y-%m-%d %H:%M"),
-                        p.health,
-                        plain(&p.label)
-                    );
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            let store = cx.store();
-            let latest = store
-                .latest()?
-                .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
-            let undone =
-                undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, id.as_deref()).await?;
-            println!("{}", plain(&undone.to_string()));
-        }
-        Command::Graph { question } => {
-            cx.prepare_state()?;
-            let graph = Graph::open(&cx.workspace)?;
-            let question = question.join(" ");
-            println!(
-                "{}",
-                if question.is_empty() {
-                    graph.repo_map(&[], 4_000)
-                } else {
-                    graph.query(&question, &[], 4_000)
-                }
-            );
-        }
-        Command::Commit { message, paths } => {
-            let paths = paths
-                .iter()
-                .map(|p| cx.workspace.resolve(std::path::absolute(p)?))
-                .collect::<Result<Vec<_>>>()?;
-            println!("{}", git::commit_paths(root, &paths, &message).await?);
-        }
+        Command::Undo { list: true, .. } => print_checkpoints(&cx).await?,
+        Command::Undo { checkpoint, .. } => undo_change(&cx, checkpoint.as_deref()).await?,
+        Command::Graph { question } => ask_graph(&cx, &question.join(" "))?,
+        Command::Commit { message, paths } => commit(&cx, &message, &paths).await?,
         Command::Pr {
-            number,
-            title,
+            number: Some(number),
+            ..
+        } => show_pull_request(&cx, number).await?,
+        Command::Pr {
+            title: Some(title),
             body,
             base,
             ready,
+            ..
         } => {
-            let forge = forge::github(root);
-            match (number, title) {
-                (Some(number), _) => {
-                    let pr = forge.pull_request(number).await?;
-                    println!(
-                        "#{} {} [{}]\n{}\n",
-                        pr.number,
-                        plain(&pr.title),
-                        pr.state,
-                        pr.url
-                    );
-                    for check in forge.checks(number).await? {
-                        println!("  {:<8} {}", check.status, plain(&check.name));
-                    }
-                }
-                (None, Some(title)) => {
-                    let body = body.unwrap_or_default();
-                    println!(
-                        "{}",
-                        forge
-                            .create_pull_request(&title, &body, &base, !ready)
-                            .await?
-                    );
-                }
-                (None, None) => {
-                    return Err(Error::Config(
-                        "pass a pull request number, or --title and --body to open one".into(),
-                    ));
-                }
-            }
+            let forge = forge::github(cx.workspace.root());
+            let body = body.unwrap_or_default();
+            let opened = forge.create_pull_request(&title, &body, &base, !ready);
+            println!("{}", plain(&opened.await?));
         }
-        Command::Issue { number } => {
-            let issue = forge::github(root).issue(number).await?;
-            println!(
-                "#{} {} [{}]\n{}\n\n{}",
-                issue.number,
-                plain(&issue.title),
-                issue.state,
-                issue.url,
-                plain(&issue.body)
-            );
+        Command::Pr { .. } => {
+            return Err(Error::Config(
+                "pass a pull request number, or --title and --body to open one".into(),
+            ));
         }
+        Command::Issue { number } => show_issue(&cx, number).await?,
         Command::Auth(command) => auth_command(command, &cx.config).await?,
-        Command::Models => {
-            let usable = backends::model::usable(&cx.config).await;
-            if usable.is_empty() {
-                println!(
-                    "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
-                );
-            }
-            usable.iter().for_each(|spec| println!("{spec}"));
-        }
-        Command::Agents => {
-            for agent in backends::agents() {
-                println!(
-                    "{:<8} {:<10} {}",
-                    agent.id(),
-                    agent.family(),
-                    if agent.available() {
-                        "installed"
-                    } else {
-                        "not found"
-                    }
-                );
+        Command::Models => print_models(&cx).await,
+        Command::Agents => print_agents(),
+        Command::Skills { name } => show_skills(&cx, name.as_deref())?,
+        Command::Sessions { id: Some(id) } => {
+            for event in cx.store().read(&id)? {
+                println!("{}", serde_json::to_string(&event)?);
             }
         }
-        Command::Skills { name } => {
-            let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
-            match name {
-                Some(name) => println!("{}", set.load(&name)?),
-                None => {
-                    for skill in &set.skills {
-                        println!(
-                            "{:<44} {:<24} {}",
-                            skill.name,
-                            skill.source,
-                            first_words(&skill.description, 80)
-                        );
-                    }
-                    println!("\n{} skills", set.skills.len());
-                }
-            }
-        }
-        Command::Sessions { id } => match id {
-            Some(id) => {
-                for event in cx.store().read(&id)? {
-                    println!("{}", serde_json::to_string(&event)?);
-                }
-            }
-            None => print_sessions(&cx)?,
-        },
-        Command::Trace { id } => match id {
-            Some(id) => print!(
-                "{}",
-                plain(&backends::agent::read_trace(cx.workspace.root(), &id).await?)
-            ),
-            None => backends::agent::traces(cx.workspace.root())
-                .await?
-                .iter()
-                .for_each(|id| println!("{id}")),
-        },
-        Command::Trust { revoke } => {
-            trust::set_trusted(&cx.workspace, !revoke)?;
-            println!(
-                "{} is {}.",
-                visible(&root.display().to_string()),
-                if revoke {
-                    "no longer trusted"
-                } else {
-                    "trusted: agents may work there, and its own hooks, MCP servers and settings take effect. Settings can say what runs without asking and where your API keys are sent"
-                }
-            );
-        }
+        Command::Sessions { id: None } => print_sessions(&cx)?,
+        Command::Trace { id } => show_traces(&cx, id.as_deref()).await?,
+        Command::Trust { revoke } => set_trust(&cx, !revoke)?,
         Command::Mcp(McpCommand::List) => {
             for (name, server) in mcp::client::servers(&cx.workspace, &cx.config, cx.trusted) {
-                println!(
-                    "{name:<20} {}",
-                    server.url.or(server.command).unwrap_or_default()
-                );
+                let from = server.url.or(server.command).unwrap_or_default();
+                println!("{:<20} {}", plain(&name), plain(&from));
             }
         }
         Command::Mcp(McpCommand::Connect { .. }) => {}
-        Command::Mcp(McpCommand::Serve { write }) => {
-            let registry = tools::builtin(&cx.config.permissions);
-            let registry = if write {
-                guarded(registry, &cx)
-            } else {
-                registry.read_only()
-            };
-            mcp::server::serve_stdio(registry, cx.workspace.clone()).await?;
-        }
+        Command::Mcp(McpCommand::Serve { write }) => serve_mcp(&cx, write).await?,
         Command::Acp => acp::serve_stdio(cx.global.overrides()).await?,
-        Command::Eval(args) => {
-            cx.prepare_state()?;
-            let (cancel, _guard) = cancel_on_ctrl_c();
-            let passed = eval::run(
-                args,
-                &cx.global.overrides(),
-                &cx.workspace.state_dir().join("eval"),
-                &cancel,
-            )
-            .await?;
-            return Ok(if cancel.is_cancelled() {
-                ExitCode::from(130)
-            } else {
-                code(passed)
-            });
-        }
-        Command::Init => {
-            let path = root.join(config::SHARED_FILE);
-            if path.exists() {
-                return Err(Error::Config(format!("{} already exists", path.display())));
-            }
-            std::fs::write(&path, STARTER_CONFIG)?;
-            // Our own template is no reason to ask for trust again.
-            if cx.trusted {
-                trust::set_trusted(&cx.workspace, true)?;
-            }
-            println!("Wrote {}", path.display());
-        }
-        Command::Config => {
-            let text =
-                toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
-            println!("{text}");
-            for (field, source) in &cx.provenance {
-                println!("# {field}: {source}");
-            }
-        }
+        Command::Eval(args) => return run_eval(&cx, args).await,
+        Command::Init => write_starter_config(&cx)?,
+        Command::Config => print_config(&cx)?,
         Command::Login { way } => return repl::login(cx, way.as_deref()).await,
         Command::Doctor => doctor(&cx).await?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn resume_swarm(cx: &Context, id: &str, dry_run: bool, yes: bool) -> Result<ExitCode> {
+    require_trust(cx)?;
+    let saved = swarm::interrupted(id, &cx.workspace)?;
+    // Not on stdout, which may have to be JSON.
+    eprintln!("Swarm {}:", saved.id());
+    let tasks = saved.describe();
+    tasks
+        .iter()
+        .for_each(|line| eprintln!("  {}", visible(line)));
+    if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let report = watch_swarm(cx, |live, cancel| {
+        swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)
+    });
+    show_swarm(cx, &report.await?)
+}
+
+async fn start_swarm(
+    cx: &Context,
+    goal: &str,
+    tasks: Option<PathBuf>,
+    planner: Option<String>,
+    dry_run: bool,
+    yes: bool,
+) -> Result<ExitCode> {
+    let plan = match tasks {
+        Some(file) => toml::from_str(&std::fs::read_to_string(&file)?)
+            .map_err(|e| Error::Config(format!("{}: {e}", file.display())))?,
+        None if goal.trim().is_empty() => {
+            return Err(Error::Config(
+                "say what the swarm should do, or pass --tasks FILE".into(),
+            ));
+        }
+        None => plan_swarm(cx, goal, planner.as_deref()).await?,
+    };
+    swarm::validate(&plan)?;
+    if dry_run {
+        let text = toml::to_string_pretty(&plan).map_err(|e| Error::Other(e.to_string()))?;
+        print!("{text}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprint!("{}", plan_text(&plan));
+    if !yes && !confirm("Start these agents?").await? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    show_swarm(cx, &run_swarm(cx, plan).await?)
+}
+
+async fn run_checks(cx: &Context) -> Result<ExitCode> {
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
+    let (cancel, _guard) = cancel_on_ctrl_c();
+    let result = verify_now(cx, &ui.live, &cancel).await;
+    ui.settle().await;
+    if cx.global.output_format == Format::Text {
+        println!(
+            "{}",
+            match result {
+                Status::Passed => "All checks passed.",
+                Status::Failed => "Checks failed.",
+                Status::Skipped => "There was nothing to check here.",
+                _ => "Some checks could not run, so this is not a pass.",
+            }
+        );
+    }
+    Ok(code(matches!(result, Status::Passed | Status::Skipped)))
+}
+
+async fn print_checkpoints(cx: &Context) -> Result<()> {
+    for p in checkpoint::list(&cx.workspace).await? {
+        println!(
+            "{}  {}  {:<8} {}",
+            short(&p.id),
+            p.created_at.format("%Y-%m-%d %H:%M"),
+            p.health,
+            plain(&p.label)
+        );
+    }
+    Ok(())
+}
+
+async fn undo_change(cx: &Context, checkpoint: Option<&str>) -> Result<()> {
+    let store = cx.store();
+    let latest = store
+        .latest()?
+        .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
+    let undone = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, checkpoint).await?;
+    println!("{}", plain(&undone.to_string()));
+    Ok(())
+}
+
+fn ask_graph(cx: &Context, question: &str) -> Result<()> {
+    cx.prepare_state()?;
+    let graph = Graph::open(&cx.workspace)?;
+    let found = match question {
+        "" => graph.repo_map(&[], 4_000),
+        _ => graph.query(question, &[], 4_000),
+    };
+    println!("{}", plain(&found));
+    Ok(())
+}
+
+async fn commit(cx: &Context, message: &str, paths: &[PathBuf]) -> Result<()> {
+    let paths = paths
+        .iter()
+        .map(|p| cx.workspace.resolve(std::path::absolute(p)?))
+        .collect::<Result<Vec<_>>>()?;
+    let done = git::commit_paths(cx.workspace.root(), &paths, message).await?;
+    println!("{}", plain(&done));
+    Ok(())
+}
+
+async fn show_pull_request(cx: &Context, number: u64) -> Result<()> {
+    let forge = forge::github(cx.workspace.root());
+    let pr = forge.pull_request(number).await?;
+    println!(
+        "#{} {} [{}]\n{}\n",
+        pr.number,
+        plain(&pr.title),
+        plain(&pr.state),
+        plain(&pr.url)
+    );
+    for check in forge.checks(number).await? {
+        println!("  {:<8} {}", plain(&check.status), plain(&check.name));
+    }
+    Ok(())
+}
+
+async fn show_issue(cx: &Context, number: u64) -> Result<()> {
+    let issue = forge::github(cx.workspace.root()).issue(number).await?;
+    println!(
+        "#{} {} [{}]\n{}\n\n{}",
+        issue.number,
+        plain(&issue.title),
+        plain(&issue.state),
+        plain(&issue.url),
+        plain(&issue.body)
+    );
+    Ok(())
+}
+
+async fn print_models(cx: &Context) {
+    let usable = backends::model::usable(&cx.config).await;
+    if usable.is_empty() {
+        println!(
+            "No model can run yet. Run `varuna login`, or start Ollama. The agents claude, codex and agy need no model here."
+        );
+    }
+    usable.iter().for_each(|spec| println!("{}", plain(spec)));
+}
+
+fn print_agents() {
+    for agent in backends::agents() {
+        let found = match agent.available() {
+            true => "installed",
+            false => "not found",
+        };
+        println!("{:<8} {:<10} {found}", agent.id(), agent.family());
+    }
+}
+
+fn show_skills(cx: &Context, name: Option<&str>) -> Result<()> {
+    let set = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted);
+    if let Some(name) = name {
+        println!("{}", plain(&set.load(name)?));
+        return Ok(());
+    }
+    for skill in &set.skills {
+        println!(
+            "{:<44} {:<24} {}",
+            plain(&skill.name),
+            plain(&skill.source),
+            first_words(&skill.description, 80)
+        );
+    }
+    println!("\n{} skills", set.skills.len());
+    Ok(())
+}
+
+async fn show_traces(cx: &Context, id: Option<&str>) -> Result<()> {
+    let root = cx.workspace.root();
+    match id {
+        Some(id) => print!("{}", plain(&backends::agent::read_trace(root, id).await?)),
+        None => {
+            let ids = backends::agent::traces(root).await?;
+            ids.iter().for_each(|id| println!("{}", plain(id)));
+        }
+    }
+    Ok(())
+}
+
+fn set_trust(cx: &Context, trusted: bool) -> Result<()> {
+    trust::set_trusted(&cx.workspace, trusted)?;
+    let now = match trusted {
+        true => {
+            "trusted: agents may work there, and its own hooks, MCP servers and settings take effect. Settings can say what runs without asking and where your API keys are sent"
+        }
+        false => "no longer trusted",
+    };
+    let root = visible(&cx.workspace.root().display().to_string());
+    println!("{root} is {now}.");
+    Ok(())
+}
+
+async fn serve_mcp(cx: &Context, write: bool) -> Result<()> {
+    // As if not trusted: the project's files add to the user's rules and allow nothing by themselves.
+    let strict = config::load(&cx.workspace, &cx.global.overrides(), false)?.config;
+    let registry = tools::builtin(&strict.permissions);
+    let registry = match write {
+        true => registry,
+        false => registry.read_only(),
+    };
+    // No session can approve a plan here.
+    let policy = Policy::new(cx.config.mode, strict.permissions, strict.require_plan);
+    mcp::server::serve_stdio(registry, cx.workspace.clone(), policy).await
+}
+
+async fn run_eval(cx: &Context, args: eval::Args) -> Result<ExitCode> {
+    cx.prepare_state()?;
+    let (cancel, _guard) = cancel_on_ctrl_c();
+    let results = cx.workspace.state_dir().join("eval");
+    let passed = eval::run(args, &cx.global.overrides(), &results, &cancel).await?;
+    Ok(if cancel.is_cancelled() {
+        ExitCode::from(130)
+    } else {
+        code(passed)
+    })
+}
+
+fn write_starter_config(cx: &Context) -> Result<()> {
+    let path = cx.workspace.root().join(config::SHARED_FILE);
+    if path.exists() {
+        return Err(Error::Config(format!("{} already exists", path.display())));
+    }
+    std::fs::write(&path, STARTER_CONFIG)?;
+    // Our own template is no reason to ask for trust again.
+    if cx.trusted {
+        trust::set_trusted(&cx.workspace, true)?;
+    }
+    println!("Wrote {}", visible(&path.display().to_string()));
+    Ok(())
+}
+
+fn print_config(cx: &Context) -> Result<()> {
+    let text = toml::to_string_pretty(&cx.config).map_err(|e| Error::Other(e.to_string()))?;
+    println!("{}", plain(&text));
+    for (field, source) in &cx.provenance {
+        println!("# {}: {}", plain(field), plain(source));
+    }
+    Ok(())
 }
 
 fn code(ok: bool) -> ExitCode {
@@ -390,19 +405,6 @@ pub(super) fn first_words(text: &str, max: usize) -> String {
     }
 }
 
-/// Defaults to no. Without a terminal the answer is no.
-fn confirm(question: &str) -> Result<bool> {
-    if !std::io::stdin().is_terminal() {
-        eprintln!("{question} Cannot ask here; pass --yes to go ahead.");
-        return Ok(false);
-    }
-    print!("{question} [y/N] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
-}
-
 async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let mut prompt = prompt.join(" ");
     if prompt == "-" || prompt.is_empty() {
@@ -414,10 +416,13 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         prompt.clear();
         std::io::stdin().read_to_string(&mut prompt)?;
     }
-    let ui = Ui::start(cx.global.output_format);
-    let can_ask = std::io::stdin().is_terminal() && cx.global.output_format == Format::Text;
-    let approver: Arc<dyn Approver> = if can_ask { ui.approver() } else { deny_all() };
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
+    let approver: Arc<dyn Approver> = match cx.global.output_format {
+        Format::Text if can_ask() => ui.approver(),
+        _ => deny_all(),
+    };
     let mut engine = cx.engine(ui.live.clone(), approver).await?;
+    let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c();
     let outcome = engine.turn(&prompt, &cancel).await;
     let spoke = ui.settle().await;
@@ -427,19 +432,32 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         Err(error) => return Ok(ExitCode::from(error.exit_code())),
     };
     if cx.global.output_format == Format::Json {
+        // From the ledger, because a wrapped agent reports a refused step like any other failed one.
+        let events = engine.session.events().iter().skip(earlier);
+        let decisions = events.filter(|e| e.kind == "permission");
+        let refused = decisions.filter(|e| {
+            let decision = e.payload["decision"].as_str().unwrap_or_default();
+            decision.to_lowercase().starts_with("den")
+        });
         println!(
             "{}",
             json!({
                 "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
                 "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
+                "refused": refused.count(),
             })
         );
     } else {
         // Why an agent failed is on screen already.
         if !spoke && outcome.stop != Stop::AgentFailed {
-            println!("{}", plain(&outcome.text));
+            ui.reply(&outcome.text).await;
         }
-        eprintln!("{}", summary(&outcome, &cx));
+        let paint = Paint::on_stderr();
+        let nothing = || format!("\n  {}", paint.dim("no files changed"));
+        eprintln!(
+            "{}",
+            ending(paint, &cx, &outcome, false).unwrap_or_else(nothing)
+        );
     }
     Ok(if outcome.stop == Stop::Cancelled {
         ExitCode::from(130)
@@ -448,40 +466,63 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     })
 }
 
-pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> String {
-    let paint = Paint::detect();
-    let files = match outcome.changed.len() {
-        0 => "no files changed".to_string(),
-        n if n <= 4 => outcome
-            .changed
-            .iter()
-            .map(|p| cx.workspace.relative(p).display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        n => format!("{n} files changed"),
+/// One line on what a turn did, or nothing when it only talked.
+pub(super) fn ending(
+    paint: Paint,
+    cx: &Context,
+    outcome: &TurnOutcome,
+    in_chat: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let changed = &outcome.changed;
+    if !changed.is_empty() {
+        let names = changed.iter().take(4);
+        let names = names.map(|p| cx.workspace.relative(p).display().to_string());
+        let mut names = names.collect::<Vec<_>>().join(", ");
+        if changed.len() > 4 {
+            names += &format!(" and {} more", changed.len() - 4);
+        }
+        parts.push(plain(&names));
+        parts.push(match outcome.checks {
+            _ if outcome.stop == Stop::VerifyFailed => String::new(),
+            Status::Passed => paint.green("checks passed"),
+            Status::Failed => paint.red("checks failed"),
+            Status::Skipped => paint.yellow("nothing checked it"),
+            _ => paint.yellow("not fully checked"),
+        });
+    }
+    let (stop, hint) = match outcome.stop {
+        // Why an agent failed stands right above.
+        Stop::Done | Stop::AgentFailed => ("", ""),
+        Stop::VerifyFailed => (
+            "checks still fail",
+            ". Say what to try, or pick a stronger one with /model",
+        ),
+        Stop::StepLimit => ("stopped at the step limit", ". Say go on to continue"),
+        Stop::Budget => ("stopped at the spending limit for one task", ""),
+        Stop::Refused => (
+            "the model declined",
+            ". Say it differently, or pick another with /model",
+        ),
+        Stop::CutOff => ("the reply was cut off", ". Say go on to continue"),
+        Stop::NoProgress => (
+            "stopped, it was going round in circles",
+            ". Say what to do differently",
+        ),
+        Stop::Cancelled => ("stopped", ""),
     };
-    let checks = match outcome.checks {
-        Status::Passed => paint.green("checks passed"),
-        Status::Failed => paint.red("checks FAILED"),
-        Status::Skipped => String::new(),
-        _ => paint.yellow("not fully checked"),
-    };
-    let stop = match outcome.stop {
-        Stop::Done => String::new(),
-        Stop::VerifyFailed => paint.red("stopped: still failing after every attempt"),
-        Stop::StepLimit => paint.yellow("stopped: step limit reached"),
-        Stop::Budget => paint.yellow("stopped: spending limit reached"),
-        Stop::Refused => paint.yellow("the model declined"),
-        Stop::CutOff => paint.yellow("the reply was cut off"),
-        Stop::NoProgress => paint.yellow("stopped: going round in circles"),
-        Stop::AgentFailed => paint.red("the agent did not finish"),
-        Stop::Cancelled => paint.yellow("cancelled"),
-    };
-    [paint.dim(&files), checks, stop]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ")
+    if !stop.is_empty() {
+        let line = format!("{stop}{}", if in_chat { hint } else { "" });
+        parts.push(match outcome.stop {
+            Stop::VerifyFailed => paint.red(&line),
+            _ => paint.yellow(&line),
+        });
+    }
+    if !changed.is_empty() && in_chat {
+        parts.push(paint.dim("/undo puts them back"));
+    }
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
 }
 
 pub(super) fn require_trust(cx: &Context) -> Result<()> {
@@ -525,7 +566,7 @@ async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
 ) -> Result<SwarmReport> {
     require_trust(cx)?;
     cx.prepare_state()?;
-    let ui = Ui::start(cx.global.output_format);
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let (cancel, guard) = cancel_on_ctrl_c();
     let report = start(ui.live.clone(), cancel).await;
     guard.abort();
@@ -558,7 +599,7 @@ pub(super) fn plan_text(plan: &swarm::Plan) -> String {
         out += &format!(
             "  {:<18} {:<7} {}{}\n",
             task.id,
-            task.agent.as_deref().unwrap_or("any"),
+            plain(task.agent.as_deref().unwrap_or("any")),
             first_words(&task.objective, 100),
             needs
         );
@@ -582,15 +623,15 @@ pub(super) fn swarm_text(report: &SwarmReport) -> String {
         };
         out += &format!(
             "  {:<18} {:<7} {state}  {}\n",
-            task.id,
-            task.agent,
+            plain(&task.id),
+            plain(&task.agent),
             first_words(&task.note, 140)
         );
         if !task.attempts.is_empty() {
             out += &format!("  {:<18} {}\n", "", used(task));
         }
         if let Some(branch) = &task.branch {
-            out += &format!("  {:<18} kept on branch {branch}\n", "");
+            out += &format!("  {:<18} kept on branch {}\n", "", plain(branch));
         }
         if !task.outside.is_empty() {
             out += &format!(
@@ -661,7 +702,7 @@ fn swarm_ending(report: &SwarmReport) -> String {
 async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
     let reviewer = reviewer(cx, by, &[]).await?;
     eprintln!("Checking, then {reviewer} reviews...");
-    let ui = Ui::start(cx.global.output_format);
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let (cancel, guard) = cancel_on_ctrl_c();
     let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
     guard.abort();
@@ -672,7 +713,7 @@ async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Res
         return Ok(());
     }
     if !spoke {
-        println!("{}", plain(&result.report));
+        ui.reply(&result.report).await;
     }
     println!("\n{}", review_notes(&result));
     Ok(())
@@ -791,7 +832,7 @@ fn print_sessions(cx: &Context) -> Result<()> {
     for s in sessions.iter().take(30) {
         println!(
             "{}  {}  ${:<8} {}",
-            s.id,
+            plain(&s.id),
             s.updated_at.format("%Y-%m-%d %H:%M"),
             s.cost_usd,
             first_words(&s.title, 70)
@@ -821,7 +862,7 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             }
         }
         AuthCommand::Add { provider, label } => {
-            let key = read_secret(&format!("{provider} API key: "))?;
+            let key = read_secret(&format!("{provider} API key: ")).await?;
             if key.is_empty() {
                 return Err(Error::Credential("no key was entered".into()));
             }
@@ -841,11 +882,20 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             println!("Signed in. Saved {}.", saved.id);
         }
         AuthCommand::Test { provider } => {
+            let mut works = false;
             for credential in auth::resolve(&provider, None).await? {
                 match probe(&credential, config).await {
-                    Ok(()) => println!("{}: works", credential.summary.id),
+                    Ok(()) => {
+                        works = true;
+                        println!("{}: works", credential.summary.id);
+                    }
                     Err(error) => println!("{}: {error}", credential.summary.id),
                 }
+            }
+            if !works {
+                return Err(Error::Other(format!(
+                    "no key or sign-in for {provider} works"
+                )));
             }
         }
         AuthCommand::Remove { id } => {
@@ -859,13 +909,10 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
     Ok(())
 }
 
-/// Try a key where it will be used: at the provider, or at the address the config gives for it.
+/// Try a credential where it will be used: at the provider, or a key at the address the config gives.
 pub(super) async fn probe(credential: &auth::Credential, config: &config::Config) -> Result<()> {
     let provider = config.providers.get(&credential.summary.provider);
-    match provider.and_then(|p| p.base_url.as_deref()) {
-        Some(address) => auth::probe_at(credential, address).await,
-        None => auth::probe(credential).await,
-    }
+    auth::probe(credential, provider.and_then(|p| p.base_url.as_deref())).await
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
@@ -877,48 +924,88 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 /// Read one line without echo, or from a pipe.
-fn read_secret(prompt: &str) -> Result<String> {
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    if !stdin.is_terminal() {
-        stdin.read_line(&mut line)?;
-        return Ok(line.trim().to_string());
-    }
-    eprint!("{prompt}");
-    #[cfg(unix)]
-    let read = {
-        // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
-        let read = stdin.read_line(&mut line);
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
-        read
+async fn read_secret(prompt: &str) -> Result<String> {
+    let line = || {
+        blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            Ok(line.trim().to_string())
+        })
     };
-    #[cfg(windows)]
-    let read = {
+    if !std::io::stdin().is_terminal() {
+        return line().await;
+    }
+    let hidden = async {
+        let _hidden = Hidden::start()?;
+        eprint!("{prompt}");
+        line().await
+    };
+    let read = tokio::select! {
+        // First, so that it listens before the terminal changes.
+        biased;
+        _ = stop_signal() => Err(Error::Cancelled),
+        read = hidden => read,
+    };
+    eprintln!();
+    read
+}
+
+/// The terminal does not show what is typed, until this is dropped.
+struct Hidden(
+    #[cfg(unix)] libc::termios,
+    #[cfg(windows)] windows_sys::Win32::System::Console::CONSOLE_MODE,
+);
+
+#[cfg(unix)]
+impl Hidden {
+    fn start() -> Result<Self> {
+        // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            Ok(Self(saved))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // SAFETY: a plain termios call on fd 0 with what it gave before.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
+    }
+}
+
+#[cfg(windows)]
+impl Hidden {
+    fn start() -> Result<Self> {
         use windows_sys::Win32::System::Console::{
             ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode,
         };
-        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&stdin);
+        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
         let mut saved = 0;
-        // SAFETY: the standard input is a console, checked above, and stays open. So for all three calls.
+        // SAFETY: the standard input is a console, checked before, and stays open.
         if unsafe { GetConsoleMode(console, &mut saved) } == 0
             || unsafe { SetConsoleMode(console, saved & !ENABLE_ECHO_INPUT) } == 0
         {
             return Err(std::io::Error::last_os_error().into());
         }
-        let read = stdin.read_line(&mut line);
-        unsafe { SetConsoleMode(console, saved) };
-        read
-    };
-    eprintln!();
-    read?;
-    Ok(line.trim().to_string())
+        Ok(Self(saved))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
+        // SAFETY: the standard input stays open.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(console, self.0) };
+    }
 }
 
 async fn doctor(cx: &Context) -> Result<()> {
@@ -931,7 +1018,8 @@ async fn doctor(cx: &Context) -> Result<()> {
         }
     };
     println!("varuna {}", env!("CARGO_PKG_VERSION"));
-    println!("{} workspace {}", mark(true), cx.workspace.root().display());
+    let root = visible(&cx.workspace.root().display().to_string());
+    println!("{} workspace {root}", mark(true));
     println!(
         "{} trusted {}",
         mark(cx.trusted),
@@ -951,7 +1039,7 @@ async fn doctor(cx: &Context) -> Result<()> {
         if models.is_empty() {
             "none (optional: `varuna auth add <provider>`)".into()
         } else {
-            models.join(", ")
+            plain(&models.join(", "))
         }
     );
     let skills = SkillSet::discover(&cx.workspace, &cx.config, cx.trusted)
@@ -967,77 +1055,28 @@ async fn doctor(cx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// The MCP client on the other side cannot be asked, so anything that is not already allowed is refused.
-fn guarded(registry: tools::Registry, cx: &Context) -> tools::Registry {
-    let policy =
-        crate::permissions::Policy::new(cx.config.mode, cx.config.permissions.clone(), false);
-    let policy = Arc::new(policy);
-    let mut out = tools::Registry::default();
-    for spec in registry.specs() {
-        if let Some(tool) = registry.get(&spec.name) {
-            out.register(Arc::new(Guarded {
-                tool,
-                policy: policy.clone(),
-            }));
-        }
-    }
-    out
-}
-
-struct Guarded {
-    tool: Arc<dyn tools::Tool>,
-    policy: Arc<crate::permissions::Policy>,
-}
-
-#[async_trait::async_trait]
-impl tools::Tool for Guarded {
-    fn spec(&self) -> crate::protocol::ToolSpec {
-        self.tool.spec()
-    }
-    fn subjects(
-        &self,
-        args: &serde_json::Value,
-        workspace: &crate::workspace::Workspace,
-    ) -> Result<Vec<tools::Subject>> {
-        self.tool.subjects(args, workspace)
-    }
-    fn read_only(&self) -> bool {
-        self.tool.read_only()
-    }
-    async fn run(
-        &self,
-        args: serde_json::Value,
-        ctx: &tools::ToolCtx,
-    ) -> Result<tools::ToolOutput> {
-        use crate::permissions::Decision;
-        let subjects = self.tool.subjects(&args, &ctx.workspace)?;
-        match self
-            .policy
-            .decide(&self.tool.spec().name, &subjects, &ctx.workspace)
-        {
-            Decision::Allow => self.tool.run(args, ctx).await,
-            Decision::Deny(reason) | Decision::Ask(reason) => Err(Error::Permission(format!(
-                "{reason}. Allow it in varuna.toml first"
-            ))),
-        }
-    }
-}
-
-/// Every check, shown as it ends.
+/// Every check. The others than the parser run the project's own code, so they need trust.
 pub(super) async fn verify_now(
     cx: &Context,
     live: &LiveSink,
     cancel: &CancellationToken,
 ) -> Status {
-    let evidence = Ladder::new(cx.workspace.clone(), cx.config.verify.clone())
-        .full(cancel)
-        .await;
+    let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
+    let evidence = if cx.trusted {
+        ladder.full(cancel).await
+    } else {
+        live.notice("This folder is not trusted, so only the syntax is checked. `varuna trust` turns the other checks on.");
+        vec![ladder.syntax(&[])]
+    };
     for item in &evidence {
         live.send(crate::protocol::LiveEvent::Verify {
             evidence: item.clone(),
         });
     }
-    verdict(&evidence)
+    match verdict(&evidence) {
+        Status::Passed | Status::Skipped if !cx.trusted => Status::Inconclusive,
+        result => result,
+    }
 }
 
 #[cfg(test)]

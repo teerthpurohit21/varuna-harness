@@ -1,5 +1,6 @@
 //! Command line. Parsing and dispatch only; the work lives in `commands` and `repl`.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -311,18 +312,23 @@ pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
+/// What a shell reports for a program that SIGPIPE ended.
+const CLOSED_PIPE: i32 = 141;
+
 pub async fn main() -> ExitCode {
     crate::process::guard();
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // `varuna skills | head` closes the pipe early, which is not a crash.
-        if info
-            .payload()
-            .downcast_ref::<String>()
-            .is_some_and(|m| m.starts_with("failed printing to stdout"))
-        {
+        let unwritten = info.payload().downcast_ref::<String>();
+        if let Some(why) = unwritten.filter(|m| m.starts_with("failed printing to std")) {
             crate::process::kill_all();
-            std::process::exit(0);
+            // `varuna skills | head` closes the pipe early, which is not a crash, but work is cut short too.
+            if why.contains("pipe") {
+                std::process::exit(CLOSED_PIPE);
+            }
+            // Not `eprintln`, which would crash again if that is what failed.
+            let _ = writeln!(std::io::stderr(), "{why}");
+            std::process::exit(1);
         }
         // A tool or an agent runs on another thread. The engine turns its crash into an error result
         // with the message in it, and the chat goes on, so its terminal must stay as it is.
@@ -359,6 +365,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             Context::load_with(cli.global, |workspace, overrides, trusted| {
                 let (loaded, error) = config::load_lenient(workspace, overrides, trusted);
                 error.into_iter().for_each(|e| {
+                    let e = ui::plain(&e.to_string());
                     println!("{e}\nVaruna will not run tasks here until this is fixed.\n")
                 });
                 Ok(loaded)

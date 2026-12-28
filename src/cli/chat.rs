@@ -19,7 +19,8 @@ use super::keys::{Keys, keys};
 use super::menu::{Answer, Item, Menu};
 use super::screen::Screen;
 use super::ui::{
-    Asking, Paint, Prompter, Question, approval, chosen, plain, preview, visible, yes_or_no,
+    Asking, Paint, Prompter, Question, approval, chosen, one_line, plain, preview, visible,
+    why_asked, yes_or_no,
 };
 use super::view::{MARGIN, View};
 use super::{stop_signal, text};
@@ -259,7 +260,7 @@ impl Chat {
     }
 
     pub fn hint(&mut self, text: &str) {
-        self.hint = Some((text.into(), Instant::now()));
+        self.hint = Some((plain(text), Instant::now()));
     }
 
     /// The next message: one that was waiting, or what the user sends now. `None` means leave.
@@ -455,8 +456,10 @@ impl Chat {
             tokio::select! {
                 result = &mut work, if done.is_none() => done = Some(result),
                 event = next_key(&mut self.keys) => {
-                    if let Some(Did::Sent(message)) = self.terminal(event) {
-                        self.queue.push_back(message);
+                    match self.terminal(event) {
+                        Some(Did::Sent(message)) => self.queue.push_back(message),
+                        Some(Did::Leave) => self.stop = Box::pin(std::future::ready(false)),
+                        _ => {}
                     }
                     break;
                 }
@@ -735,18 +738,16 @@ impl Chat {
     /// The question as a sentence: `claude wants to run this command`.
     fn wish(&self, question: &Question) -> String {
         let call = &question.call;
-        let command = call.arguments["command"].as_str();
-        let command = format!("run `{}`", command.unwrap_or_default());
-        let reason = question.reason.replace(&command, "run this command");
+        let reason = why_asked(call, &question.reason);
         let who = match self.view.speaker() {
             "" => "varuna",
             name => name,
         };
         // Anything else is a sentence already.
-        visible(&match reason.strip_prefix(&format!("{}: ", call.name)) {
+        match reason.strip_prefix(&format!("{}: ", call.name)) {
             Some(what) => format!("{who} wants to {what}"),
             None => reason,
-        })
+        }
     }
 
     /// What a rule allows from now on. One for a single long command only repeats what is already on
@@ -760,9 +761,9 @@ impl Chat {
                 "exactly this"
             }
             Some((_, what)) => what,
-            None => return format!("always in this chat: every use of {rule}"),
+            None => &format!("every use of {rule}"),
         };
-        format!("always in this chat: {what}")
+        format!("always in this chat: {}", one_line(what))
     }
 
     /// Whether this is what the user was last told, a moment ago.
