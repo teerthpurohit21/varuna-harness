@@ -147,15 +147,20 @@ impl Store {
         provider: &str,
         selector: Option<&str>,
     ) -> Result<Vec<Credential>> {
+        let found = self.candidates(provider, selector).await?;
         let mut usable = Vec::new();
-        for candidate in self.candidates(provider, selector).await?.usable {
-            // The first one is, so another that is not can be left out.
+        let unrenewed = usize::from(found.unrenewed.is_some());
+        for candidate in found.usable.into_iter().skip(unrenewed) {
+            // At least one is told about, so another that is not usable can be left out.
             if let Ok(secret) = self.secret(&candidate).await {
                 let summary = candidate.summary;
                 usable.push(Credential { summary, secret });
             }
         }
-        Ok(usable)
+        match found.unrenewed {
+            Some(error) if usable.is_empty() => Err(error),
+            _ => Ok(usable),
+        }
     }
 
     pub async fn candidates(
@@ -198,6 +203,24 @@ impl Store {
                     first.secret = Some(secret);
                     return Ok(Candidates {
                         usable: std::iter::once(first).chain(order).collect(),
+                        unrenewed: None,
+                        lost_login,
+                    });
+                }
+                // This passes, and says nothing against the login itself.
+                Err(
+                    error @ Error::Backend {
+                        kind:
+                            BackendErrorKind::Offline
+                            | BackendErrorKind::Transport
+                            | BackendErrorKind::Timeout
+                            | BackendErrorKind::RateLimit,
+                        ..
+                    },
+                ) => {
+                    return Ok(Candidates {
+                        usable: std::iter::once(first).chain(order).collect(),
+                        unrenewed: Some(error),
                         lost_login,
                     });
                 }

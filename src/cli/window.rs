@@ -196,7 +196,8 @@ impl Chat {
             return Vec::new();
         };
         let name = paint.agent(&member.name, &format!("● {}", member.name));
-        let time = super::step::clock(member.time(Instant::now()));
+        let now = Instant::now();
+        let time = super::step::clock(member.time(now));
         let others = if team.len() > 1 {
             "←/→ other agents   "
         } else {
@@ -204,7 +205,7 @@ impl Chat {
         };
         let keys = paint.keys(&format!("{others}esc back"));
         let doing = wide.saturating_sub(text::width(&name) + text::width(&keys) + time.len() + 8);
-        let doing = text::cut(&member.doing(), doing);
+        let doing = text::cut(&member.doing(now), doing);
         let left = format!("{name}  {}", paint.dim(&format!("{doing}  {time}")));
         let gap = wide.saturating_sub(text::width(&left) + text::width(&keys));
         let row = match gap {

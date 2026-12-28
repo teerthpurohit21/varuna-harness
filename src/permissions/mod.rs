@@ -114,6 +114,11 @@ pub trait Approver: Send + Sync {
     fn lasts(&self) -> bool {
         false
     }
+
+    /// Somebody sees what happens and can stop it.
+    fn attended(&self) -> bool {
+        true
+    }
 }
 
 /// A user of a test who was asked about "always" as something for good.
@@ -148,6 +153,10 @@ impl Approver for DenyAll {
         Approval::Deny(format!(
             "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
         ))
+    }
+
+    fn attended(&self) -> bool {
+        false
     }
 }
 

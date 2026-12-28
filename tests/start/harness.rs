@@ -40,6 +40,11 @@ impl Place {
         self.0.path().join("project")
     }
 
+    /// The settings of the user.
+    pub fn config(&self, text: &str) {
+        std::fs::write(self.0.path().join("home/config.toml"), text).unwrap();
+    }
+
     pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.project().join(name), text).unwrap();
     }
@@ -238,13 +243,21 @@ impl Terminal {
 /// A stand-in for Ollama. Each request for an answer gets the next one: a tool call, or text.
 pub struct Model {
     server: MockServer,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Model {
     pub fn saying(answers: Vec<Value>) -> Self {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let next = AtomicUsize::new(0);
+        Self::with(move |_: &wiremock::Request| {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            says(&answers[at.min(answers.len() - 1)])
+        })
+    }
+
+    /// One that looks at each request for an answer.
+    pub fn with(respond: impl wiremock::Respond + 'static) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let server = runtime.block_on(async {
             let server = MockServer::start().await;
             let about =
@@ -255,23 +268,22 @@ impl Model {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .respond_with(move |_: &wiremock::Request| {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let answer = &answers[at.min(answers.len() - 1)];
-                    let done =
-                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
-                    let answer = json!({"choices": [{"index": 0, "delta": answer}]});
-                    let body = format!("data: {answer}\n\ndata: {done}\n\ndata: [DONE]\n\n");
-                    ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
-                })
+                .respond_with(respond)
                 .mount(&server)
                 .await;
             server
         });
-        Self {
-            server,
-            _runtime: runtime,
-        }
+        Self { server, runtime }
+    }
+
+    pub fn address(&self) -> String {
+        self.server.uri()
+    }
+
+    /// Everything it was asked so far.
+    pub fn requests(&self) -> Vec<wiremock::Request> {
+        let requests = self.runtime.block_on(self.server.received_requests());
+        requests.unwrap()
     }
 
     pub fn run(&self, place: &Place, args: &[&str]) -> Command {
@@ -297,6 +309,14 @@ impl Model {
         command.env("OLLAMA_HOST", self.server.uri());
         command
     }
+}
+
+/// The answer of a provider with this in it.
+pub fn says(delta: &Value) -> ResponseTemplate {
+    let answer = json!({"choices": [{"index": 0, "delta": delta}]});
+    let done = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    let body = format!("data: {answer}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
 }
 
 pub fn call(name: &str, arguments: Value) -> Value {

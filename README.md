@@ -59,7 +59,10 @@ Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
 turn stops after 5 dollars of metered cost, helper models included; change
 `max_turn_usd` to allow more. Agents on a subscription and models without a known
-price do not count, and Varuna says so once for such a model.
+price do not count, and Varuna says so once for such a model. Without a network, or
+when a provider is busy, Varuna waits and goes on by itself: an hour at most for one
+answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
+stops it.
 
 ## The chat
 

@@ -199,6 +199,41 @@ fn openai_itself_is_asked_through_responses_and_a_gateway_through_chat() {
 }
 
 #[tokio::test]
+async fn behind_another_address_every_provider_but_anthropic_is_asked_through_chat() {
+    let answer =
+        json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]});
+    for provider in providers::ALL {
+        let server = serve(sse(std::slice::from_ref(&answer))).await;
+        let spec = format!("{}/{}", provider.id, provider.default);
+        let adapter = at(&spec, &format!("{}/v1", server.uri()), &["k"], STALL);
+        let events = adapter.stream(with_tools()).await.unwrap();
+        let events: Result<Vec<_>> = events.try_collect().await;
+        let sent = server.received_requests().await.unwrap().remove(0);
+        if provider.id == "anthropic" {
+            assert_eq!(sent.url.path(), "/v1/messages");
+            continue;
+        }
+        assert_eq!(sent.url.path(), "/v1/chat/completions", "{spec}");
+        assert_eq!(sent.headers["authorization"], "Bearer k", "{spec}");
+        let body: serde_json::Value = sent.body_json().unwrap();
+        // Plain, or as a block that OpenRouter can keep in its cache.
+        let content = body["messages"][1]["content"].to_string();
+        assert!(content.contains("\"hi\""), "{spec}: {body}");
+        assert_eq!(body["tools"][0]["type"], "function", "{spec}: {body}");
+        assert_eq!(
+            events.unwrap()[0],
+            BackendEvent::Text("hi".into()),
+            "{spec}"
+        );
+        // Some of its models have another format of their own.
+        for model in catalog::ids(provider.id) {
+            let api = Target::new(provider.id, model, None, false).api;
+            assert_eq!(api, "chat-completions", "{}/{model}", provider.id);
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_responses_api_streams_and_fails_like_the_others() {
     let through = async |events: &[serde_json::Value]| {
         let server = serve(sse(events)).await;
@@ -570,7 +605,7 @@ async fn a_plan_that_says_no_is_told_apart() {
             503,
             "subscription_sharing_usage_unavailable",
             Transport,
-            "Retry",
+            "x (",
         ),
         (
             400,
@@ -602,6 +637,26 @@ async fn a_plan_that_says_no_is_told_apart() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_plan_that_opens_again_says_when() {
+    let error = json!({"code": "subscription_sharing_usage_limit_exceeded", "message": "x",
+        "resets_in_seconds": 7200});
+    let refused = ResponseTemplate::new(429).set_body_json(json!({"error": error}));
+    let server = serve(refused).await;
+    let adapter = openai("openai/gpt-6.2-sol", &server, vec![login("access", 3600)]);
+    let (kind, message, after) = failure(collect(&adapter).await);
+    assert_eq!(
+        kind,
+        BackendErrorKind::RateLimit,
+        "it is waited for if that is soon"
+    );
+    assert_eq!(after, Some(Duration::from_secs(7200)));
+    assert!(
+        message.contains("opens again in 2 h") && message.contains("chatgpt.com/settings/usage"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -1117,7 +1172,7 @@ fn a_variable_that_happens_to_be_set_does_not_choose_the_first_model() {
             "ollama"
         ]
     );
-    assert!(stray.is_empty());
+    assert_eq!(stray, []);
 
     // Any other one comes after what runs on this machine, whatever its provider.
     for (provider, source) in [
@@ -1132,7 +1187,7 @@ fn a_variable_that_happens_to_be_set_does_not_choose_the_first_model() {
             (chosen, stray),
             (
                 local().iter().map(|id| format!("ollama/{id}")).collect(),
-                vec![spec.clone()]
+                vec![(spec.clone(), source["env:".len()..].to_owned())]
             )
         );
         // One that the user saved is a choice.
@@ -1166,8 +1221,10 @@ fn settings_override_known_limits() {
         |settings: &ProviderConfig| capabilities("anthropic", "claude-opus-5-6", settings, None);
     assert_eq!(
         (read(&settings).context_window, read(&settings).max_output),
-        (1_000_000, 128_000)
+        (1_000_000, 32_000)
     );
+    settings.max_output = Some(100_000);
+    assert_eq!(read(&settings).max_output, 100_000);
     settings.context_window = Some(50_000);
     assert_eq!(
         (read(&settings).context_window, read(&settings).max_output),

@@ -250,6 +250,18 @@ fn switching_to_a_stronger_model_is_always_shown() {
 }
 
 #[test]
+fn a_model_that_a_stray_key_speaks_for_is_no_change_of_model() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "groq/m".into(),
+        trigger: "env:GROQ_API_KEY".into(),
+    });
+    assert_eq!(turn.view.asker(None), "groq/m");
+    assert_eq!(turn.end(), "");
+}
+
+#[test]
 fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
     let mut turn = Turn::new();
     turn.send(&LiveEvent::Routing {
@@ -711,4 +723,93 @@ fn the_row_of_a_helper_says_how_far_it_is() {
         .send(&from("codex", end));
     let live = turn.view.live(turn.now, SIZE).join("\n");
     assert!(live.contains("1 of 2 done · thinking"), "{live}");
+}
+
+fn wait(reason: &str, seconds: u64, attempt: u32) -> LiveEvent {
+    LiveEvent::Waiting {
+        reason: reason.into(),
+        seconds,
+        attempt,
+    }
+}
+
+impl Turn {
+    /// The rows that move, this many seconds later.
+    fn live_after(&self, seconds: u64) -> String {
+        let now = self.now + Duration::from_secs(seconds);
+        self.view.live(now, (80, 24)).join("\n")
+    }
+}
+
+#[test]
+fn a_wait_counts_down_and_leaves_what_had_arrived() {
+    let mut turn = Turn::new();
+    turn.say("The first half");
+    turn.send(&wait("groq: no network", 12, 1));
+    assert_eq!(turn.out, "● The first half\n\n  groq: no network\n");
+    for (later, shown) in [
+        (0, "trying again in 12s · attempt 1"),
+        (9, "trying again in 3s"),
+        (13, "trying again now"),
+    ] {
+        let live = turn.live_after(later);
+        assert!(live.contains(shown), "{live}");
+    }
+}
+
+#[test]
+fn the_reason_of_a_wait_is_written_once_however_often_it_is_tried() {
+    let mut turn = Turn::new();
+    turn.send(&wait("groq: no network", 12, 1));
+    turn.send(&wait("groq: no network", 30, 2));
+    let live = turn.live_after(0);
+    assert!(live.contains("trying again in 30s · attempt 2"), "{live}");
+    turn.send(&wait("groq: overloaded", 5, 3));
+    assert_eq!(turn.end(), "  groq: no network\n  groq: overloaded\n");
+}
+
+#[test]
+fn a_wait_is_over_with_the_next_word_but_not_with_one_of_another_agent() {
+    let mut turn = Turn::new();
+    turn.send(&wait("groq: no network", 12, 1));
+    let text = LiveEvent::Text { text: "a".into() };
+    turn.send(&from("codex", text.clone()));
+    assert!(turn.live_after(0).contains("trying again"));
+    turn.send(&text);
+    assert!(!turn.live_after(0).contains("trying again"));
+}
+
+#[test]
+fn a_wait_of_unknown_length_does_not_claim_to_be_over() {
+    let mut turn = Turn::new();
+    turn.send(&wait("codex: no network", 0, 3));
+    let live = turn.live_after(0);
+    assert!(live.contains("trying again · attempt 3"), "{live}");
+}
+
+#[test]
+fn the_wait_of_a_helper_is_on_its_own_row() {
+    let mut turn = Turn::new();
+    turn.send(&from("codex", wait("codex: no network", 12, 3)));
+    turn.send(&from("codex", wait("codex: no network", 12, 4)));
+    let row = |turn: &Turn| {
+        let live = turn.live_after(2);
+        let row = live.lines().find(|line| line.starts_with("  ╰ codex"));
+        row.map(str::to_string).unwrap_or(live)
+    };
+    let shown = row(&turn);
+    assert!(shown.contains("trying again in 10s · attempt 4"), "{shown}");
+    turn.send(&from("codex", LiveEvent::Text { text: "a".into() }));
+    assert!(row(&turn).contains("writing"));
+    assert_eq!(turn.end(), "  codex  codex: no network\n");
+}
+
+#[test]
+fn a_file_has_no_live_row_so_the_reason_says_that_it_goes_on() {
+    let mut turn = Turn::new();
+    turn.view.raw = true;
+    turn.send(&wait("groq: no network", 12, 1));
+    turn.send(&from("codex", wait("codex: no network", 12, 1)));
+    let expected = "  groq: no network; trying again\n  codex  codex: no network; trying again\n";
+    assert_eq!(turn.end(), expected);
 }

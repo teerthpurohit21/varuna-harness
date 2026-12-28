@@ -8,6 +8,8 @@ mod chat;
 #[cfg(unix)]
 mod harness;
 #[cfg(unix)]
+mod models;
+#[cfg(unix)]
 mod notice;
 #[cfg(unix)]
 mod tasks;

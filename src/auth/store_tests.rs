@@ -334,6 +334,23 @@ async fn a_login_that_gives_way_says_why() {
     );
 }
 
+#[tokio::test]
+async fn a_login_that_cannot_be_renewed_without_a_network_does_not_give_way_to_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let offline: Refresh = Box::new(|_, _| {
+        let error = Error::backend("openai", BackendErrorKind::Offline, "no network");
+        Box::pin(async { Err(error) })
+    });
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = build(dir.path(), &Memory::default(), &env, offline);
+    store.save("openai", "sub", oauth("old", -10)).unwrap();
+    let found = store.candidates("openai", Some("sub")).await.unwrap();
+    let order: Vec<_> = found.usable.iter().map(|c| c.summary.id.as_str()).collect();
+    assert_eq!(order, ["openai/sub", "env:OPENAI_API_KEY"]);
+    assert!(found.usable[0].secret.is_none(), "renewed when it is used");
+    assert!(found.lost_login.is_none(), "nothing is wrong with it");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_value_is_refreshed_once_for_all_callers() {
     let dir = tempfile::tempdir().unwrap();
@@ -420,7 +437,9 @@ async fn a_dead_login_is_asked_about_once_and_only_loses_its_refresh_token() {
     });
     let store = build(dir.path(), &memory, &[], refresh);
     store.save("openai", "sub", oauth("old", -10)).unwrap();
-    for (problem, asked) in [("no network", 1), ("revoked", 2), ("expired", 2)] {
+    let error = store.resolve("openai", None).await.unwrap_err();
+    assert_eq!(error.to_string(), "openai: no network");
+    for (problem, asked) in [("revoked", 2), ("expired", 2)] {
         let error = store.resolve("openai", None).await.unwrap_err();
         assert!(matches!(error, Error::Credential(_)));
         let text = error.to_string();

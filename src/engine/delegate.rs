@@ -182,7 +182,10 @@ impl Engine {
             match result.status {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
-                DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
+                DelegateStatus::Failed
+                | DelegateStatus::TimedOut
+                | DelegateStatus::OverBudget
+                | DelegateStatus::Unreachable => {
                     self.live.send(LiveEvent::Error { message: why });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
@@ -338,8 +341,9 @@ fn outcome(status: DelegateStatus) -> Outcome {
     match status {
         DelegateStatus::Completed => Outcome::Success,
         DelegateStatus::Cancelled => Outcome::Cancelled,
-        DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
-            Outcome::Error
-        }
+        DelegateStatus::Failed
+        | DelegateStatus::TimedOut
+        | DelegateStatus::OverBudget
+        | DelegateStatus::Unreachable => Outcome::Error,
     }
 }
