@@ -23,11 +23,14 @@ mod chat;
 mod choose;
 mod clipboard;
 mod commands;
+mod consent;
 mod edge;
 mod input;
+mod install;
 mod keys;
 mod line;
 mod live;
+mod login;
 mod logo;
 mod markdown;
 mod menu;
@@ -38,6 +41,7 @@ mod question;
 mod repl;
 mod reply;
 mod screen;
+mod start;
 mod step;
 mod table;
 mod team;
@@ -99,7 +103,7 @@ impl Global {
 enum Command {
     /// Do one task and exit. Reads stdin when the prompt is "-"
     Run { prompt: Vec<String> },
-    /// Sign in: claude, openai, antigravity or api. Without a name it shows all four
+    /// Pick a way to begin: an agent, an account, a key, or a model on this computer
     Login { way: Option<String> },
     /// Split a goal across several agents, each in its own worktree. `swarm --resume` continues one that stopped
     Swarm {
@@ -233,6 +237,7 @@ enum McpCommand {
 const OUTDATED: &str = "This project's hooks, MCP servers or settings changed since you trusted it";
 
 /// Everything a command needs to know about where it runs.
+#[derive(Clone)]
 struct Context {
     global: Global,
     workspace: Workspace,

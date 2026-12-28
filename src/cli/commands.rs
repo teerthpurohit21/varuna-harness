@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::login::is_refused;
 use super::ui::{Format, Paint, Ui, can_ask, confirm, plain, visible};
 use super::{
     AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl, stop_signal,
@@ -881,20 +882,24 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             println!("Signed in. Saved {}.", saved.id);
         }
         AuthCommand::Test { provider } => {
-            let mut works = false;
+            let (mut works, mut refused) = (false, true);
             for credential in auth::resolve(&provider, None).await? {
                 match probe(&credential, config).await {
                     Ok(()) => {
                         works = true;
                         println!("{}: works", credential.summary.id);
                     }
-                    Err(error) => println!("{}: {error}", credential.summary.id),
+                    Err(error) => {
+                        refused &= is_refused(&error);
+                        println!("{}: {error}", credential.summary.id);
+                    }
                 }
             }
             if !works {
-                return Err(Error::Other(format!(
-                    "no key or sign-in for {provider} works"
-                )));
+                return Err(Error::Other(match refused {
+                    true => format!("no key or sign-in for {provider} works"),
+                    false => format!("no key or sign-in for {provider} could be shown to work"),
+                }));
             }
         }
         AuthCommand::Remove { id } => {

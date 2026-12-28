@@ -96,6 +96,28 @@ pub fn set_trusted(workspace: &Workspace, trusted: bool) -> Result<()> {
     set_in(&crate::config::user_data_dir(), workspace, trusted)
 }
 
+/// What a yes would let in, as it is at one moment.
+pub struct Seen {
+    /// The files and folders of the list above that are here.
+    pub found: Vec<&'static str>,
+    fingerprint: String,
+}
+
+/// Look at the folder before asking about it.
+pub fn look(workspace: &Workspace) -> Seen {
+    let mut names = Vec::new();
+    let fingerprint = read_config(workspace.root(), |name| names.push(PathBuf::from(name)));
+    let mut found = EXECUTABLE_CONFIG.to_vec();
+    found.retain(|entry| names.iter().any(|name| name.starts_with(entry)));
+    Seen { found, fingerprint }
+}
+
+/// Trust what was seen, and nothing that came while the user was reading.
+pub fn trust_seen(workspace: &Workspace, seen: Seen) -> Result<()> {
+    let dir = crate::config::user_data_dir();
+    save_in(&dir, workspace, Some(seen.fingerprint))
+}
+
 fn load(dir: &Path) -> Result<Trusted> {
     match std::fs::read(dir.join(FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
@@ -122,6 +144,11 @@ fn outdated_in(dir: &Path, workspace: &Workspace) -> bool {
 }
 
 fn fingerprint(root: &Path) -> String {
+    read_config(root, |_| ())
+}
+
+/// The fingerprint of all those files, whose names go to `each` as they are read.
+fn read_config(root: &Path, mut each: impl FnMut(&str)) -> String {
     let mut hasher = Sha256::new();
     let mut pending: Vec<PathBuf> = EXECUTABLE_CONFIG
         .iter()
@@ -149,6 +176,7 @@ fn fingerprint(root: &Path) -> String {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
+            each(&name);
             // Lengths keep one file's end from passing for the next one's start.
             hasher.update(format!("{}:{name}:{}:", name.len(), bytes.len()));
             hasher.update(&bytes);
@@ -162,17 +190,19 @@ fn fingerprint(root: &Path) -> String {
 }
 
 fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
+    let now = trusted.then(|| fingerprint(workspace.root()));
+    save_in(dir, workspace, now)
+}
+
+/// `None` takes the trust away.
+fn save_in(dir: &Path, workspace: &Workspace, trusted: Option<String>) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let _lock = FileLock::wait(&dir.join(LOCK))?;
     let mut all = load(dir)?;
-    if trusted {
-        all.insert(
-            workspace.root().to_path_buf(),
-            fingerprint(workspace.root()),
-        );
-    } else {
-        all.remove(workspace.root());
-    }
+    match trusted {
+        Some(fingerprint) => all.insert(workspace.root().to_path_buf(), fingerprint),
+        None => all.remove(workspace.root()),
+    };
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
     file.persist(dir.join(FILE))
@@ -246,6 +276,29 @@ mod tests {
                 &Workspace::at(project.path()).unwrap()
             ));
         }
+    }
+
+    #[test]
+    fn a_yes_covers_what_was_seen_and_not_what_came_since() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(project.path()).unwrap();
+        assert!(look(&ws).found.is_empty());
+        std::fs::create_dir_all(project.path().join(".claude/hooks")).unwrap();
+        std::fs::create_dir_all(project.path().join(".claude/skills/empty")).unwrap();
+        std::fs::write(project.path().join(".claude/hooks/run.sh"), "echo hi").unwrap();
+        let seen = look(&ws);
+        assert_eq!(
+            seen.found,
+            [".claude/hooks"],
+            "an empty folder has no effect"
+        );
+
+        std::fs::write(project.path().join(".mcp.json"), "{}").unwrap();
+        save_in(data.path(), &ws, Some(seen.fingerprint)).unwrap();
+        assert!(!trusted_in(data.path(), &ws) && outdated_in(data.path(), &ws));
+        save_in(data.path(), &ws, Some(look(&ws).fingerprint)).unwrap();
+        assert!(trusted_in(data.path(), &ws));
     }
 
     #[test]

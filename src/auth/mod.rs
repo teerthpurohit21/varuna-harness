@@ -11,6 +11,7 @@ mod chatgpt;
 mod login;
 mod parts;
 mod probe;
+pub mod providers;
 mod store;
 
 pub use probe::probe;
@@ -103,23 +104,11 @@ pub struct Candidates {
     pub lost_login: Option<String>,
 }
 
-/// Provider ids that have a well-known environment variable.
-pub const ENV_KEYS: &[(&str, &str)] = &[
-    ("anthropic", "ANTHROPIC_API_KEY"),
-    ("openai", "OPENAI_API_KEY"),
-    ("gemini", "GEMINI_API_KEY"),
-    ("deepseek", "DEEPSEEK_API_KEY"),
-    ("openrouter", "OPENROUTER_API_KEY"),
-];
-
 /// How long the user has to finish a browser login. OpenRouter's code lasts ten minutes.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn env_key(provider: &str) -> Option<&'static str> {
-    ENV_KEYS
-        .iter()
-        .find(|(id, _)| *id == provider)
-        .map(|(_, name)| *name)
+    providers::find(provider)?.env.first().copied()
 }
 
 /// The end of a credential error: the exact next step.

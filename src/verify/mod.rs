@@ -233,6 +233,13 @@ impl Ladder {
         jobs
     }
 
+    /// Whether there is a check here that starts a program.
+    pub fn has_programs(&self, changed: &[PathBuf]) -> bool {
+        let rungs = [Rung::Format, Rung::Lint, Rung::Diagnostics, Rung::Test];
+        let mut jobs = rungs.iter().flat_map(|rung| self.jobs(*rung, changed));
+        jobs.any(|job| !job.argv.is_empty())
+    }
+
     /// Parse the changed files, or every file when nothing is named.
     pub fn syntax(&self, changed: &[PathBuf]) -> Evidence {
         let start = Instant::now();

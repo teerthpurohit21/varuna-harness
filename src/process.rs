@@ -118,7 +118,8 @@ pub(crate) fn withheld() -> Vec<String> {
 
 /// The provider keys are never passed on: an agent would leave the user's plan and bill the key.
 fn never_passes(name: &str) -> bool {
-    is_session_var(name) || crate::auth::ENV_KEYS.iter().any(|(_, key)| *key == name)
+    let providers = crate::auth::providers::PROVIDERS;
+    is_session_var(name) || providers.iter().any(|one| one.env.contains(&name))
 }
 
 fn is_private(name: &str, passed: &str) -> bool {

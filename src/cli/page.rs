@@ -128,6 +128,14 @@ impl Page {
         }
     }
 
+    pub fn printed(&self, paint: Paint, columns: usize) -> String {
+        let lines = self.entries.iter().filter_map(|entry| match entry {
+            Entry::Line(line) => Some(line.printed(paint, columns)),
+            Entry::Agent { .. } => None,
+        });
+        lines.collect()
+    }
+
     /// Whether what follows needs no blank line before it.
     pub fn ends_blank(&self) -> bool {
         match self.entries.last() {

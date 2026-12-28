@@ -22,7 +22,7 @@ use super::mouse::Drag;
 use super::page::Page;
 use super::panel::{Panel, Reply};
 use super::question::{After, Asked};
-use super::screen::Screen;
+use super::screen::{self, Screen};
 use super::stop_signal;
 use super::ui::{Asking, Paint, Prompter, plain};
 use super::view::View;
@@ -198,6 +198,11 @@ impl Chat {
             self.view.shown(&line);
             self.show(vec![line]);
         }
+    }
+
+    /// Everything in the window so far, for a terminal that keeps it.
+    pub fn said(&self) -> String {
+        self.page.printed(self.paint, screen::size().0)
     }
 
     /// What the user wrote, as part of the conversation.

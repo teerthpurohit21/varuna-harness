@@ -1,0 +1,234 @@
+//! The first minutes: a computer with nothing on it, and a folder that nobody has trusted yet.
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, read};
+
+const QUESTION: &str = "Do you trust this folder?";
+
+/// A key that is on its way when a question appears answers nothing, so a person who reads is waited for.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(700));
+}
+
+/// A home without programs, keys and models.
+fn nothing(place: &Place) -> Terminal {
+    let mut command = place.varuna(&[]);
+    // Nobody listens there.
+    command.env("OLLAMA_HOST", "127.0.0.1:9");
+    Terminal::start(command, "", None)
+}
+
+/// A way to install something is `curl … | sh`, so this decides what is installed.
+fn curl(place: &Place, script: &str) {
+    let script = format!("#!/bin/sh\necho \"$@\" > \"$HOME/asked\"\ncat <<'END'\n{script}\nEND\n");
+    place.program("bin/curl", &script);
+    for tool in ["cat", "mkdir", "chmod"] {
+        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(tool))
+            .find(|file| file.is_file());
+        std::os::unix::fs::symlink(found.unwrap(), place.0.path().join("bin").join(tool)).unwrap();
+    }
+}
+
+#[test]
+fn with_nothing_installed_a_way_that_works_is_selected_and_nothing_else_is_asked() {
+    let place = Place::new();
+    let mut terminal = nothing(&place);
+    let shown = terminal.press_until("", "Not installed yet");
+    let rows: Vec<&str> = shown.lines().map(str::trim).collect();
+    let heading = rows.iter().position(|row| row.contains("Works right now"));
+    let selected = rows.iter().position(|row| row.contains("› "));
+    assert_eq!(selected, heading.map(|row| row + 1), "{shown}");
+    assert!(!terminal.seen().contains(QUESTION), "{shown}");
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+    assert!(!place.is_trusted());
+}
+
+#[test]
+fn a_missing_program_is_installed_after_a_yes_then_signed_in_and_then_needs_trust() {
+    let place = Place::new();
+    let install = format!(
+        "mkdir -p \"$HOME/.local/bin\"\ncat > \"$HOME/.local/bin/codex\" <<'IT'\n{CODEX}IT\nchmod +x \"$HOME/.local/bin/codex\"\necho installing"
+    );
+    curl(&place, &install);
+    let asked = place.0.path().join("home/asked");
+    let mut terminal = nothing(&place);
+    terminal.press_until("", "Not installed yet");
+    terminal.press("codex\r");
+    let shown = terminal.press_until("", "Codex is not installed");
+    let command = "curl -fsSL https://chatgpt.com/codex/install.sh | sh";
+    assert!(shown.contains(command) && shown.contains("github.com/openai/codex"));
+    settle();
+    assert!(!asked.exists(), "nothing runs before a yes");
+    terminal.press("y");
+    terminal.press("\r");
+    terminal.wait_for("type the code: ");
+    assert_eq!(
+        read(&asked).trim(),
+        "-fsSL https://chatgpt.com/codex/install.sh"
+    );
+    terminal.press("1234\r");
+    let shown = terminal.press_until("", QUESTION);
+    assert!(shown.contains("Codex does whole tasks"), "{shown}");
+    assert!(!place.is_trusted());
+    settle();
+    terminal.press("y");
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    assert!(place.is_trusted());
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn an_installation_that_failed_can_be_read_before_the_window_comes_back() {
+    let place = Place::new();
+    curl(&place, "echo the disk is full");
+    let mut terminal = nothing(&place);
+    terminal.press_until("", "Not installed yet");
+    terminal.press("codex\r");
+    terminal.press_until("", "Codex is not installed");
+    settle();
+    terminal.press("y\r");
+    terminal.wait_for("Press Enter to go back");
+    let lent = terminal.window(0, 80, 24).screen().contents();
+    assert!(lent.contains("the disk is full"), "{lent}");
+    terminal.press("\r");
+    let shown = terminal.press_until("", "Codex is not installed");
+    assert!(!shown.contains("the disk is full"), "{shown}");
+    // Once out of the question, and once out of the list.
+    terminal.press("\u{4}");
+    terminal.press_until("", "Not installed yet");
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn a_folder_that_brings_settings_is_asked_about_first_and_a_no_leaves_them_off() {
+    let place = Place::new();
+    place.write(
+        ".mcp.json",
+        r#"{"mcpServers": {"x": {"command": "touch", "args": ["ran"]}}}"#,
+    );
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.start(&place);
+    let shown = terminal.press_until("", QUESTION);
+    assert!(shown.contains("It brings .mcp.json"), "{shown}");
+    settle();
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    terminal.press("hi\r");
+    terminal.press_until("", "Good morning.");
+    assert!(!place.is_trusted() && !place.project().join("ran").exists());
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn a_sentence_does_not_trust_a_folder() {
+    for sentence in [
+        "please look at the currency",
+        "\u{1b}[200~yes or any\u{1b}[201~",
+    ] {
+        let place = Place::new();
+        place.write(".mcp.json", r#"{"mcpServers": {}}"#);
+        let model = Model::saying(vec![json!({"content": "Good morning."})]);
+        let mut terminal = model.start(&place);
+        terminal.press_until("", QUESTION);
+        settle();
+        terminal.press(sentence);
+        let shown = terminal.press_until("", "not an answer");
+        assert!(shown.contains("[No, go on without]"), "{shown}");
+        terminal.press("\r");
+        terminal.press_until("", "what shall we make?");
+        assert!(!place.is_trusted(), "{sentence}");
+        terminal.press("\u{4}");
+        assert!(terminal.end().0.success());
+    }
+}
+
+/// The window goes, and what it said would go with it.
+#[test]
+fn signing_in_alone_says_afterwards_what_was_done() {
+    let place = Place::new();
+    place.program("bin/codex", CODEX);
+    let mut terminal = Terminal::start(place.varuna(&["login", "codex"]), "", None);
+    terminal.wait_for("type the code: ");
+    terminal.press("1234\r");
+    terminal.press_until("", "pick a model");
+    terminal.press("\u{1b}");
+    let (status, seen) = terminal.end();
+    assert!(status.success());
+    let after = seen.rsplit("\u{1b}[?1049l").next().unwrap();
+    assert!(after.contains("codex is signed in"), "{after:?}");
+}
+
+#[test]
+fn a_message_for_an_agent_waits_for_trust_and_goes_on_after_a_yes() {
+    let place = Place::new();
+    place.program(
+        "bin/codex",
+        "#!/bin/sh\ncase \"$1\" in exec) : > \"$HOME/worked\" ;; esac\n",
+    );
+    let worked = place.0.path().join("home/worked");
+    // It works beside the model of the chat, so on a copy of the last commit.
+    place.has_git();
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.chat(&place);
+    assert!(!terminal.seen().contains(QUESTION));
+    terminal.press("@codex look around\r");
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("\r");
+    let shown = terminal.press_until("", "/model picks somebody");
+    assert!(!worked.exists() && !place.is_trusted(), "{shown}");
+
+    // The words are still there and go again.
+    terminal.press_until("\r", QUESTION);
+    settle();
+    terminal.press("y");
+    terminal.press("\r");
+    terminal.press_until("", "[Allow once]");
+    assert!(place.is_trusted() && !worked.exists());
+    settle();
+    terminal.press("\r");
+    let begun = Instant::now();
+    while !worked.exists() {
+        let shown = terminal.window(0, 80, 24).screen().contents();
+        assert!(begun.elapsed() < LIMIT, "{shown}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
+}
+
+#[test]
+fn a_change_in_a_project_with_checks_asks_once_whether_they_may_run() {
+    let place = Place::new();
+    place.write("package.json", r#"{"scripts": {"test": "x"}}"#);
+    place.program("bin/npm", "#!/bin/sh\necho \"$@\" >> \"$HOME/checked\"\n");
+    let checked = place.0.path().join("home/checked");
+    let model = Model::saying(vec![
+        call("write", json!({"path": "a.js", "content": "let a = 1;\n"})),
+        json!({"content": "All done."}),
+    ]);
+    let mut terminal = model.chat(&place);
+    terminal.press("make it\r");
+    terminal.press_until("", "[Allow once]");
+    settle();
+    terminal.press("\r");
+    let shown = terminal.press_until("", QUESTION);
+    assert!(shown.contains("checks of its own"), "{shown}");
+    assert!(!checked.exists());
+    settle();
+    terminal.press("y");
+    terminal.press("\r");
+    terminal.press_until("", "checks passed");
+    assert!(read(&checked).contains("test"));
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}

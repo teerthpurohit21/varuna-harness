@@ -9,6 +9,7 @@ use crate::session::CostRecord;
 pub mod agent;
 pub mod choices;
 pub mod effort;
+pub mod install;
 pub mod model;
 
 /// All wrapped agents, installed or not.

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::effort;
+use super::{effort, install};
 use crate::process::{self, End, Limits, clip};
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
@@ -274,8 +274,10 @@ fn signs_in(id: &str, name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// The program of the vendor `id`, without the user's API keys and with the account they picked.
-pub fn vendor(id: &str, program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = process::program(program);
+pub fn vendor(id: &str, program: impl AsRef<Path>) -> Command {
+    let program = program.as_ref();
+    let found = install::located(program);
+    let mut command = process::program(found.as_deref().unwrap_or(program));
     let ours = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
     let is_set = |name: &str| std::env::var_os(name).is_some();
     process::pass(
@@ -406,7 +408,7 @@ impl AgentBackend for CliAgent {
     }
 
     fn available(&self) -> bool {
-        process::find(&self.program).is_some()
+        install::located(&self.program).is_some()
     }
     fn prompt_limit(&self) -> usize {
         if self.cli.stdin_prompt {

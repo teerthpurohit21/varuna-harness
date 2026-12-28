@@ -11,9 +11,9 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use super::parts::Parts;
+use super::providers::PROVIDERS;
 use super::{
-    Candidate, Candidates, Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt,
-    fix,
+    Candidate, Candidates, Credential, CredentialSummary, Registration, Secret, chatgpt, fix,
 };
 use crate::{BackendErrorKind, Error, Result};
 
@@ -368,14 +368,17 @@ impl Store {
     }
 
     fn environment(&self) -> Vec<Credential> {
-        let found = ENV_KEYS.iter().filter_map(|(provider, name)| {
+        let names = PROVIDERS
+            .iter()
+            .flat_map(|provider| provider.env.iter().map(|name| (provider.id, *name)));
+        let found = names.filter_map(|(provider, name)| {
             let value = (self.env)(name)?.trim().to_owned();
             (!value.is_empty()).then(|| Credential {
                 summary: CredentialSummary {
                     id: format!("env:{name}"),
-                    provider: (*provider).into(),
+                    provider: provider.into(),
                     kind: "key".into(),
-                    label: (*name).into(),
+                    label: name.into(),
                     source: format!("env:{name}"),
                 },
                 secret: Secret::Key(value),

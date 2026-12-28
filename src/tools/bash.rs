@@ -198,7 +198,10 @@ mod tests {
                 && env.content.contains("GIT_EDITOR=")
                 && env.content.contains("TERM=dumb")
         );
-        for (_, key) in crate::auth::ENV_KEYS {
+        for key in crate::auth::providers::PROVIDERS
+            .iter()
+            .flat_map(|one| one.env)
+        {
             assert!(!env.content.contains(&format!("{key}=")));
         }
         let outside = json!({"command": "ls", "cwd": ".."});
