@@ -1792,6 +1792,27 @@ says what changed for users. Not published.
 **Not tried:** Windows and Mac (only GitHub can build those), the real agents, a real
 keyring, and typing a hidden key on Windows.
 
+## 2026-12-28 - Tests on a Windows computer that is not GitHub's
+
+**Did:** A first clone on an ordinary Windows account showed 41 failed tests, all with
+"A required privilege is not held by the client" (error 1314): Windows makes a symbolic
+link only for an administrator or with Developer Mode on, and GitHub's machine is an
+administrator. `workspace::can_link` now finds that out once. A test that needs a link
+leaves when it says no, and one line after the run says so. The setup of the permission
+tests makes its two links only when it can, so the tests that do not need them run in
+full. The README says what a Windows build needs.
+**Gotchas:**
+- A test that left this way counts as passed: Rust cannot say "skipped" while a test runs.
+  With `CI` set, a refused link is a failure instead, so GitHub never leaves one out.
+- The line is written to stderr directly. `eprintln!` is hidden when a test passes.
+- Three permission tests need the link `src/innocent` without naming it: `grep -R K src`
+  and `cat src/inno*` reach `.env` through it.
+- Not part of this, and red on GitHub's Windows machine at `59f5f5c` too: four helpers in
+  `swarm/loss_tests.rs` are unused there, which stops `cargo clippy`, and
+  `a_denial_sees_through_wrappers_and_shortened_flags` fails: `find <temporary folder>
+  -delete` is refused there. Why was not looked into.
+- On this computer only: `mcp::client::tests::timeout_notifies_and_drop_kills_the_group`
+  runs out of time. `python3` is the Microsoft Store's starter here. Not looked into.
 ## 2026-12-28 - The review fixes on Windows
 
 **Did:** Pushed the review fixes to `main`. The first run on Windows failed twice, both times

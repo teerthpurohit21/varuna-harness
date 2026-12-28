@@ -374,6 +374,9 @@ mod tests {
 
     #[tokio::test]
     async fn output_that_cannot_be_saved_is_still_shown() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("mine.txt"), "keep").unwrap();

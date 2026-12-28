@@ -679,6 +679,9 @@ mod tests {
 
     #[test]
     fn references_cannot_escape_the_skill_directory() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         put(home.path(), "real/s/SKILL.md", &md("s", "d"));
         put(home.path(), "real/s/reference/x.md", "ref text");

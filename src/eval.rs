@@ -1074,6 +1074,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_repo_is_copied_without_state_builds_or_links_that_lead_out() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         let repo = base.path().join("repo");
         for path in [

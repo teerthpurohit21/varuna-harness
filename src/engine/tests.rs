@@ -1723,6 +1723,9 @@ async fn the_grep_tool_keeps_to_the_read_rules() {
 
 #[tokio::test]
 async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
+    if !crate::workspace::can_link() {
+        return;
+    }
     struct Swap(std::path::PathBuf);
     #[async_trait]
     impl crate::permissions::Approver for Swap {

@@ -653,6 +653,9 @@ mod tests {
 
     #[test]
     fn symlinks_out_of_the_workspace_are_not_followed() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let (dir, ws) = fixture();
         let outside = tempfile::tempdir().unwrap();
         write(outside.path(), "s.rs", "fn secret_outside() {}\n");
