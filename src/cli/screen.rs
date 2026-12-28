@@ -55,21 +55,7 @@ impl Screen {
         if !self.active {
             return;
         }
-        let (columns, rows) = self.size;
-        // A live area taller than the window could not be moved back over.
-        let skip = lines.len().saturating_sub(rows.saturating_sub(1).max(1));
-        // One row each, or the count of rows to move back over would be wrong. The last column stays
-        // free, because clearing the rest of a full row takes its last character in some terminals.
-        let lines = lines[skip..].iter().map(|l| {
-            text::cut(
-                &l.replace(['\n', '\r', '\t'], " "),
-                columns.saturating_sub(1),
-            )
-        });
-        let cursor = cursor.map(|(row, column)| (row.saturating_sub(skip), column));
-        self.live.columns = columns;
-        let frame = self.live.frame(above, lines.collect(), cursor);
-        write(&frame);
+        self.live.draw(above, lines, cursor, self.size);
     }
 
     /// The user may be looking at another window.
@@ -83,11 +69,7 @@ impl Screen {
         let old = self.size;
         self.size = size();
         if old.0 != self.size.0 {
-            write(
-                &self
-                    .live
-                    .reflowed(self.size.0, rewraps(|name| std::env::var(name).ok())),
-            );
+            self.live.resized(self.size.0);
         }
     }
 
@@ -198,7 +180,7 @@ fn rewraps(env: impl Fn(&str) -> Option<String>) -> bool {
 
 /// What is on screen now, and where the cursor sits in it.
 #[derive(Default)]
-struct Live {
+pub struct Live {
     lines: Vec<String>,
     cursor: (usize, usize),
     hidden: bool,
@@ -206,6 +188,35 @@ struct Live {
 }
 
 impl Live {
+    /// Put text into the scrollback and redraw the live lines under it, in a window of `size`.
+    pub fn draw(
+        &mut self,
+        above: &str,
+        lines: &[String],
+        cursor: Option<(usize, usize)>,
+        (columns, rows): (usize, usize),
+    ) {
+        // A live area taller than the window could not be moved back over.
+        let skip = lines.len().saturating_sub(rows.saturating_sub(1).max(1));
+        // One row each, or the count of rows to move back over would be wrong. The last column stays
+        // free, because clearing the rest of a full row takes its last character in some terminals.
+        let lines = lines[skip..].iter().map(|l| {
+            text::cut(
+                &l.replace(['\n', '\r', '\t'], " "),
+                columns.saturating_sub(1),
+            )
+        });
+        let cursor = cursor.map(|(row, column)| (row.saturating_sub(skip), column));
+        self.columns = columns;
+        write(&self.frame(above, lines.collect(), cursor));
+    }
+
+    /// The window has another width now.
+    pub fn resized(&mut self, columns: usize) {
+        let rewraps = rewraps(|name| std::env::var(name).ok());
+        write(&self.reflowed(columns, rewraps));
+    }
+
     /// The bytes that turn the old live lines into `above`, followed by the new live lines. Nothing is
     /// blanked first, so nothing flickers.
     fn frame(&mut self, above: &str, lines: Vec<String>, cursor: Option<(usize, usize)>) -> String {

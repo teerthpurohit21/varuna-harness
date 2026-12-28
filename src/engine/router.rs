@@ -143,7 +143,7 @@ impl Router {
         if let Some(backend) = self.built.get(spec) {
             return Ok(backend.clone());
         }
-        let backend = backends::model(spec, &self.config).await?;
+        let backend = backends::model::build(spec, &self.config).await?;
         self.built.insert(spec.into(), backend.clone());
         Ok(backend)
     }

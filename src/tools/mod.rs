@@ -142,7 +142,7 @@ pub fn builtin(rules: &PermissionConfig) -> Registry {
         }),
         Arc::new(edit::Edit),
         Arc::new(edit::Write),
-        Arc::new(bash::Bash),
+        Arc::new(bash::Bash::default()),
         Arc::new(todo::TodoTool),
         Arc::new(fetch::Fetch::default()),
     ];

@@ -78,6 +78,8 @@ pub struct View {
     /// Tokens of the conversation, and how many fit.
     pub context: Option<(u64, u64)>,
     started: Option<Instant>,
+    /// What the user presses to stop the work.
+    pub stop_key: &'static str,
 }
 
 /// What was printed last, to know where a blank line belongs.
@@ -207,6 +209,7 @@ impl View {
             spoke: false,
             context: None,
             started: None,
+            stop_key: "esc",
         }
     }
 
@@ -504,7 +507,7 @@ impl View {
     fn busy(&self, time: Duration, width: usize) -> Vec<String> {
         let paint = self.paint;
         let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
-        let clock = paint.dim(&format!("{}   esc stops", clock(time)));
+        let clock = paint.dim(&format!("{}   {} stops", clock(time), self.stop_key));
         let parts = [self.doing(&self.lead), self.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         let doing = parts.join(" · ");

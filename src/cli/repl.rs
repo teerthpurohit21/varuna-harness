@@ -825,7 +825,7 @@ impl Session {
         // Fail now, not on the next message.
         match &target {
             Target::Model(spec) => {
-                backends::model(spec, &self.cx.config).await?;
+                backends::model::build(spec, &self.cx.config).await?;
                 self.on_this_computer(spec).await?;
             }
             Target::Agent(name) => installed(backends::split(name).0).map(drop)?,

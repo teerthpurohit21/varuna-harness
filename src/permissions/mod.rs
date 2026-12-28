@@ -143,7 +143,7 @@ impl Policy {
                 matches!(subject, Subject::Write(p) if ws.relative(p) == Path::new("plan.md"));
             if self.plan_pending && !plan_file {
                 return Decision::Deny(format!(
-                    "{what} is refused until a plan is approved. Present a plan and ask the user to approve it"
+                    "{what} is refused until a plan is approved. Present one. The user approves it in the chat, with /plan, and `varuna run --resume` goes on from there"
                 ));
             }
             if self.mode == Mode::Plan {

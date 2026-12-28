@@ -122,21 +122,31 @@ mod unix {
     }
 
     impl Terminal {
-        /// `first` is typed before the program starts. Whatever `command` already sends elsewhere stays there.
-        fn start(mut command: Command, first: &str, stdout: Option<File>) -> Self {
+        /// `first` is typed before the program starts.
+        fn start(command: Command, first: &str, stdout: Option<File>) -> Self {
+            Self::with(command, first, [stdout, None])
+        }
+
+        /// `elsewhere` is where stdout and stderr go instead of to the terminal.
+        fn with(mut command: Command, first: &str, elsewhere: [Option<File>; 2]) -> Self {
             let (mut near, mut far) = (0, 0);
             let none = std::ptr::null_mut();
             // SAFETY: two valid places for the descriptors, and null for what is not wanted.
             let made =
                 unsafe { libc::openpty(&mut near, &mut far, none, none.cast(), none.cast()) };
             assert_eq!(made, 0);
+            // Another test's child would keep this terminal open.
+            for end in [near, far] {
+                // SAFETY: a plain call on a descriptor that is open.
+                unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
             // SAFETY: both are new and owned by nobody else.
             let (mut keyboard, far) =
                 unsafe { (File::from_raw_fd(near), OwnedFd::from_raw_fd(far)) };
             keyboard.write_all(first.as_bytes()).unwrap();
             let tty = || Stdio::from(far.try_clone().unwrap());
-            command.stdin(tty()).stderr(tty());
-            command.stdout(stdout.map_or_else(tty, Stdio::from));
+            let [stdout, stderr] = elsewhere.map(|file| file.map_or_else(tty, Stdio::from));
+            command.stdin(tty()).stdout(stdout).stderr(stderr);
             // SAFETY: only calls that are allowed between fork and exec.
             unsafe {
                 command.pre_exec(|| {
@@ -291,6 +301,93 @@ mod unix {
     }
 
     #[test]
+    fn a_question_is_seen_when_the_errors_go_to_a_file() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call("bash", json!({"command": "echo hi > made.txt"})),
+            json!({"content": "All done."}),
+        ]);
+        let log = File::create(place.0.path().join("log")).unwrap();
+        let mut terminal = Terminal::with(model.run(&place, &[]), "", [None, Some(log)]);
+        terminal.wait_for("no, or type why");
+        terminal.press("y\n");
+        let (status, seen) = terminal.end();
+        assert!(status.success(), "{seen}");
+        assert!(place.project().join("made.txt").exists(), "{seen}");
+    }
+
+    #[test]
+    fn a_step_is_on_the_terminal_while_it_runs() {
+        let place = Place::new();
+        let command = "read line < fifo";
+        let allow = format!("[permissions]\nallow = [\"bash({command})\"]\n");
+        std::fs::write(place.0.path().join("home/config.toml"), allow).unwrap();
+        let fifo = place.project().join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid name that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let model = Model::saying(vec![
+            call("bash", json!({"command": command})),
+            json!({"content": "All done."}),
+        ]);
+        let mut terminal = Terminal::start(model.run(&place, &[]), "", None);
+        terminal.wait_for("running read line < fifo");
+        terminal.wait_for("ctrl-c stops");
+        std::fs::write(&fifo, "go\n").unwrap();
+        let (status, seen) = terminal.end();
+        assert!(status.success() && seen.contains("All done."), "{seen}");
+        // What was only for the moment is gone at the end.
+        let mut screen = vt100::Parser::default();
+        screen.process(seen.as_bytes());
+        let left = screen.screen().contents();
+        assert!(
+            !left.contains("stops") && !left.contains("running"),
+            "{left}"
+        );
+        assert!(left.contains("$ read line < fifo"), "{left}");
+        assert!(!screen.screen().hide_cursor());
+    }
+
+    #[test]
+    fn a_failed_command_says_once_which_variables_it_did_not_get() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call("bash", json!({"command": "exit 3"})),
+            call("bash", json!({"command": "exit 4"})),
+            json!({"content": "Both failed."}),
+        ]);
+        let allow = "[permissions]\nallow = [\"bash(exit*)\"]\n";
+        std::fs::write(place.0.path().join("home/config.toml"), allow).unwrap();
+        let mut command = model.run(&place, &["--output-format", "json"]);
+        command
+            .env("GH_TOKEN", "secret-value")
+            .env("OPENAI_API_KEY", "sk-x");
+        let shown = said(&command.output().unwrap().stdout);
+        let ends: Vec<&str> = shown.lines().filter(|l| l.contains("tool_end")).collect();
+        assert_eq!(ends.len(), 2, "{shown}");
+        assert!(ends[0].contains("GH_TOKEN") && ends[0].contains("VARUNA_PASS_ENV"));
+        // That one never passes, so naming it would send the user the wrong way.
+        assert!(!shown.contains("OPENAI_API_KEY"), "{shown}");
+        assert!(!ends[1].contains("GH_TOKEN"), "{shown}");
+    }
+
+    #[test]
+    fn a_task_that_waits_for_a_plan_says_where_one_is_approved() {
+        let place = Place::new();
+        place.write("varuna.toml", "require_plan = true\n");
+        let model = Model::saying(vec![
+            call("write", json!({"path": "made.txt", "content": "x"})),
+            json!({"content": "I need a plan first."}),
+        ]);
+        let out = model.run(&place, &["--output-format", "json"]).output();
+        let shown = said(&out.unwrap().stdout);
+        assert!(
+            shown.contains("/plan") && shown.contains("run --resume"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_yes_typed_before_the_plan_was_shown_starts_no_swarm() {
         let place = Place::new().trusted();
         place.write("plan.toml", PLAN);
@@ -423,6 +520,9 @@ mod unix {
         let config = place.0.path().join("home/config.toml");
         assert!(!wrote, "a project cannot widen what another agent may do");
         assert!(why.contains(&format!("permissions.{rule}")), "{why}");
+        place.write("varuna.toml", "mode = \"accept-edits\"\n");
+        let place = place.trusted();
+        assert!(!write_through_mcp(&place, &[]).0, "nor with its mode");
         assert!(why.contains(&config.display().to_string()), "{why}");
 
         std::fs::write(&config, format!("[permissions]\n{rule}\n")).unwrap();

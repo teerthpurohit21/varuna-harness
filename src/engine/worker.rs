@@ -114,7 +114,7 @@ impl AgentBackend for ModelWorker {
         cancel: CancellationToken,
     ) -> Result<DelegationResult> {
         // Fails here, with what to do about it, when there is no key for the provider.
-        backends::model(&self.spec, &self.config).await?;
+        backends::model::build(&self.spec, &self.config).await?;
         let mut config = self.config.clone();
         config.mode = match task.access {
             // It works for another agent, where nobody can be asked.

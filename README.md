@@ -157,7 +157,16 @@ deny = ["read(private/**)", "edit(migrations/**)"]
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
-passes the ones you name; the keys of model providers never pass.
+passes the ones you name; the keys of model providers never pass. The first
+command that fails in a session says which ones it did not get.
+
+A git command that would print such a file (`git show HEAD:.env`) is judged like
+reading it. An agent you deny with `deny = ["agent(codex)"]` also reviews nothing
+and gets no part of a swarm.
+
+With `require_plan = true` nothing is changed until you approve a plan with
+`/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp
+serve --write` writes nothing while it is on.
 
 Claude is given your deny rules. Codex and Antigravity cannot be, so Varuna names
 the rules they may not follow. If an agent changes a file that a rule protects,

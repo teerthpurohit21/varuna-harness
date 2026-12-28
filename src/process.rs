@@ -28,7 +28,7 @@ const DRAIN: Duration = Duration::from_millis(500);
 /// How often a child is asked whether it waits for us.
 const TICK: Duration = Duration::from_millis(250);
 /// Names, separated by commas, that children may see although they look like secrets.
-const PASS_ENV: &str = "VARUNA_PASS_ENV";
+pub(crate) const PASS_ENV: &str = "VARUNA_PASS_ENV";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -105,9 +105,24 @@ fn is_set(command: &Command, name: &OsStr) -> bool {
     set.any(|(have, value)| have == name && value.is_some())
 }
 
+/// The variables that `scrub` takes away and that the user can let through.
+pub(crate) fn withheld() -> Vec<String> {
+    let passed = std::env::var(PASS_ENV).unwrap_or_default();
+    let names = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    let mut names: Vec<String> = names
+        .filter(|name| !never_passes(name) && is_private(name, &passed))
+        .collect();
+    names.sort();
+    names
+}
+
 /// The provider keys are never passed on: an agent would leave the user's plan and bill the key.
+fn never_passes(name: &str) -> bool {
+    is_session_var(name) || crate::auth::ENV_KEYS.iter().any(|(_, key)| *key == name)
+}
+
 fn is_private(name: &str, passed: &str) -> bool {
-    if is_session_var(name) || crate::auth::ENV_KEYS.iter().any(|(_, key)| *key == name) {
+    if never_passes(name) {
         return true;
     }
     let upper = name.to_uppercase();

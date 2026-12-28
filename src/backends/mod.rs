@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::Result;
-use crate::config::Config;
 use crate::protocol::{AgentBackend, ModelBackend, Usage};
 use crate::session::CostRecord;
 
@@ -12,11 +10,6 @@ pub mod agent;
 pub mod choices;
 pub mod effort;
 pub mod model;
-
-/// Build the adapter for `provider/model`. Resolves the credential.
-pub async fn model(_spec: &str, _config: &Config) -> Result<Arc<dyn ModelBackend>> {
-    model::build(_spec, _config).await
-}
 
 /// All wrapped agents, installed or not.
 pub fn agents() -> Vec<Arc<dyn AgentBackend>> {

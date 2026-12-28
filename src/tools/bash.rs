@@ -1,5 +1,6 @@
 //! Shell commands in their own session. What they leave running is killed when the call ends.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,7 +24,11 @@ fn whole_characters(held: &mut Vec<u8>) -> Vec<u8> {
     std::mem::replace(held, rest)
 }
 
-pub(super) struct Bash;
+#[derive(Default)]
+pub(super) struct Bash {
+    /// Said which variables a command does not get.
+    told: AtomicBool,
+}
 
 #[async_trait]
 impl Tool for Bash {
@@ -113,11 +118,21 @@ impl Tool for Bash {
             (_, Some(signal), _) => format!("[killed by signal {signal}]"),
             (_, _, code) => format!("[exit code {}]", code.unwrap_or(-1)),
         });
+        let is_error = timed_out || !status.success();
+        // It may have failed for want of one. Once is enough, most failures have another reason.
+        let withheld = process::withheld();
+        if is_error && !withheld.is_empty() && !self.told.swap(true, Ordering::Relaxed) {
+            content.push_str(&format!(
+                "\n[Commands do not get {}, because the names look like secrets. The user can pass one on with {}=NAME]",
+                withheld.join(", "),
+                process::PASS_ENV
+            ));
+        }
         Ok(ToolOutput {
             content,
             diff: None,
             data: json!({"exit_code": exit_code, "signal": signal, "timed_out": timed_out}),
-            is_error: timed_out || !status.success(),
+            is_error,
         })
     }
 }
@@ -134,7 +149,10 @@ mod tests {
     use crate::tools::test_ctx;
 
     async fn run(ctx: &ToolCtx, command: &str) -> ToolOutput {
-        Bash.run(json!({"command": command}), ctx).await.unwrap()
+        Bash::default()
+            .run(json!({"command": command}), ctx)
+            .await
+            .unwrap()
     }
 
     fn assert_dead(pid: &str) {
@@ -158,7 +176,7 @@ mod tests {
         if cfg!(unix) {
             assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
         }
-        let slow = Bash
+        let slow = Bash::default()
             .run(json!({"command": "sleep 30", "timeout_secs": 1}), &ctx)
             .await
             .unwrap();
@@ -184,7 +202,7 @@ mod tests {
             assert!(!env.content.contains(&format!("{key}=")));
         }
         let outside = json!({"command": "ls", "cwd": ".."});
-        assert!(Bash.subjects(&outside, &ctx.workspace).is_err());
+        assert!(Bash::default().subjects(&outside, &ctx.workspace).is_err());
     }
 
     #[tokio::test]
@@ -213,7 +231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let args = json!({"command": format!("{SLEEP_IN_OWN_SESSION} & wait"), "timeout_secs": 2});
-        let out = Bash.run(args, &ctx).await.unwrap();
+        let out = Bash::default().run(args, &ctx).await.unwrap();
         assert!(out.data["timed_out"] == true);
         assert_dead(out.content.lines().next().unwrap());
     }
@@ -224,14 +242,19 @@ mod tests {
         let ctx = test_ctx(dir.path());
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let args = json!({"command": "true", "cwd": "sub"});
-        Bash.subjects(&args, &ctx.workspace).unwrap();
+        Bash::default().subjects(&args, &ctx.workspace).unwrap();
         // Removed while the user was still deciding.
         std::fs::remove_dir(dir.path().join("sub")).unwrap();
-        let error = Bash.run(args, &ctx).await.unwrap_err().to_string();
+        let error = Bash::default()
+            .run(args, &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("Could not start bash in") && error.contains("sub"));
 
         let started = Instant::now();
-        let (result, ()) = tokio::join!(Bash.run(json!({"command": "sleep 30"}), &ctx), async {
+        let bash = Bash::default();
+        let (result, ()) = tokio::join!(bash.run(json!({"command": "sleep 30"}), &ctx), async {
             ctx.cancel.cancel()
         });
         assert!(matches!(result, Err(Error::Cancelled)));
@@ -247,7 +270,7 @@ mod tests {
             ctx.live = LiveSink::new(sender);
             let cancel = ctx.cancel.clone();
             let task = tokio::spawn(async move {
-                Bash.run(
+                Bash::default().run(
                     json!({"command": format!("sleep 30 & echo $!; {SLEEP_IN_OWN_SESSION} & wait")}),
                     &ctx,
                 )

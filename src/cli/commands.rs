@@ -178,7 +178,8 @@ async fn start_swarm(
     if !yes && !confirm("Start these agents?").await? {
         return Ok(ExitCode::SUCCESS);
     }
-    show_swarm(cx, &run_swarm(cx, plan).await?)
+    let start = |live, cancel| swarm::run(plan, &cx.workspace, &cx.config, live, cancel);
+    show_swarm(cx, &watch_swarm(cx, start).await?)
 }
 
 async fn run_checks(cx: &Context) -> Result<ExitCode> {
@@ -345,7 +346,7 @@ async fn serve_mcp(cx: &Context, write: bool) -> Result<()> {
         false => registry.read_only(),
     };
     // No session can approve a plan here.
-    let policy = Policy::new(cx.config.mode, strict.permissions, strict.require_plan);
+    let policy = Policy::new(strict.mode, strict.permissions, strict.require_plan);
     mcp::server::serve_stdio(registry, cx.workspace.clone(), policy).await
 }
 
@@ -555,13 +556,6 @@ pub(super) fn swarm_planner(deny: &[String]) -> Result<String> {
     first.ok_or_else(|| {
         Error::Config("no coding agent is installed and allowed (claude, codex or agy)".into())
     })
-}
-
-async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
-    watch_swarm(cx, |live, cancel| {
-        swarm::run(plan, &cx.workspace, &cx.config, live, cancel)
-    })
-    .await
 }
 
 async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
@@ -775,7 +769,7 @@ async fn family(cx: &Context, name: &str) -> Option<String> {
             backends::agent(id).map(|a| a.family().to_string())
         }
         Target::Model(spec) => {
-            let model = backends::model(&spec, &cx.config).await.ok()?;
+            let model = backends::model::build(&spec, &cx.config).await.ok()?;
             Some(model.family().to_string())
         }
     }

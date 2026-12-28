@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 
 use super::logo::Colours;
-use super::screen::size;
+use super::screen::{Live, size};
 use super::view::View;
 use super::{stop_signal, text};
 use crate::permissions::{Approval, Approver};
@@ -45,13 +46,15 @@ impl Ui {
         let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
         let mut painter = Painter::new(format, root);
         tokio::spawn(async move {
+            let mut beat = tokio::time::interval(BEAT);
+            beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 // Biased: everything already streamed is shown before a question or a flush.
                 tokio::select! {
                     biased;
                     Some(event) = events.recv() => painter.event(&event),
                     Some(question) = asked.recv() => {
-                        show(&painter.view.pause());
+                        painter.pause();
                         let call = match &question {
                             Asking::Approval(question) => question.call.id.clone(),
                             Asking::Open { .. } => String::new(),
@@ -67,9 +70,11 @@ impl Ui {
                         painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
                     }
                     Some(done) = flushes.recv() => {
-                        show(&painter.view.end());
+                        let last = painter.view.end();
+                        painter.show(&last);
                         let _ = done.send(painter.view.spoke());
                     }
+                    _ = beat.tick(), if painter.moves() => painter.show(""),
                     else => break,
                 }
             }
@@ -141,9 +146,20 @@ impl Approver for Prompter {
     }
 }
 
-/// Whether the user can see a question and answer it. The output may go to a file meanwhile.
+/// Whether the user can see a question and answer it. The output or the errors may go to a file meanwhile.
 pub fn can_ask() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    std::io::stdin().is_terminal()
+        && (std::io::stderr().is_terminal() || std::io::stdout().is_terminal())
+}
+
+/// Write where the user looks, which is not always stdout.
+fn say(text: &str) {
+    if std::io::stderr().is_terminal() {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 /// Yes or no, outside the chat. Anything but a clear yes is a no.
@@ -165,14 +181,14 @@ pub async fn confirm(question: &str) -> Result<bool> {
     }
 }
 
-/// Ask on the terminal and read one line. Not on stdout, which may be a file. `None` when the input ended
-/// or nobody waits for the answer any more.
+/// Ask on the terminal and read one line. `None` when the input ended or nobody waits for the answer any
+/// more.
 fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String> {
     forget_typed();
-    eprint!("{question}");
+    say(question);
     let mut line = String::new();
     if !wait_for_line(answer) || !matches!(std::io::stdin().read_line(&mut line), Ok(1..)) {
-        eprintln!();
+        say("\n");
         return None;
     }
     Some(line)
@@ -181,7 +197,7 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
 fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
     let mut question = format!(
         "\n{} {}\n",
-        Paint::on_stderr().yellow("Question:"),
+        Paint::on_terminal().yellow("Question:"),
         plain(text)
     );
     for (number, option) in options.iter().enumerate() {
@@ -216,7 +232,7 @@ fn ask(question: Question) -> bool {
         rule,
         answer,
     } = question;
-    let paint = Paint::on_stderr();
+    let paint = Paint::on_terminal();
     let mut text = format!(
         "\n{} {}\n",
         paint.yellow("Allow?"),
@@ -427,6 +443,11 @@ impl Paint {
         Self::on(std::io::stderr().is_terminal())
     }
 
+    /// For what goes to a terminal whichever stream that is.
+    fn on_terminal() -> Self {
+        Self::on(true)
+    }
+
     fn on(terminal: bool) -> Self {
         let wanted = terminal && std::env::var_os("NO_COLOR").is_none();
         // Asking also turns colours on: a Windows console starts with them off.
@@ -542,10 +563,18 @@ impl Paint {
     }
 }
 
-/// Prints what the view makes of the events. Nothing moves here, so every step is shown whole.
+/// How often the line about what is going on is drawn again.
+const BEAT: Duration = Duration::from_millis(100);
+
+/// Prints what the view makes of the events. Every step is shown whole, because nothing can be opened later.
 struct Painter {
     format: Format,
     view: View,
+    /// What is going on, under the finished steps. Only a terminal can take lines back.
+    live: Option<Live>,
+    size: (usize, usize),
+    /// Before the first event others still write to the terminal.
+    begun: bool,
 }
 
 impl Painter {
@@ -558,8 +587,47 @@ impl Painter {
         let mut view = View::new(Paint::detect(), size, root);
         view.details = true;
         view.raw = !terminal;
+        view.stop_key = "ctrl-c";
         view.begin(Instant::now());
-        Self { format, view }
+        let live = format == Format::Text && terminal && redraws();
+        Self {
+            format,
+            view,
+            live: live.then(Live::default),
+            size,
+            begun: false,
+        }
+    }
+
+    fn moves(&self) -> bool {
+        self.begun && self.live.is_some()
+    }
+
+    /// Print finished lines, and what is going on under them.
+    fn show(&mut self, lines: &str) {
+        let Some(live) = &mut self.live else {
+            print!("{lines}");
+            let _ = std::io::stdout().flush();
+            return;
+        };
+        let size = size();
+        if size != self.size {
+            live.resized(size.0);
+            self.view.resize(size);
+            self.size = size;
+        }
+        let now = self.view.live(Instant::now());
+        // The cursor stays visible, so nothing has to bring it back however the program ends.
+        live.draw(lines, &now, Some((now.len().saturating_sub(1), 0)), size);
+    }
+
+    /// Finish what is open and leave the terminal to a question.
+    fn pause(&mut self) {
+        let lines = self.view.pause();
+        match &mut self.live {
+            Some(live) => live.draw(&lines, &[], None, self.size),
+            None => self.show(&lines),
+        }
     }
 
     fn event(&mut self, event: &LiveEvent) {
@@ -569,6 +637,7 @@ impl Painter {
             }
             return;
         }
+        self.begun = true;
         if matches!(event, LiveEvent::Thinking { .. }) {
             return;
         }
@@ -577,13 +646,17 @@ impl Painter {
         if matches!(event, LiveEvent::Verify { .. }) {
             lines += &self.view.pause();
         }
-        show(&lines);
+        self.show(&lines);
     }
 }
 
-fn show(lines: &str) {
-    print!("{lines}");
-    let _ = std::io::stdout().flush();
+/// Whether the terminal understands the codes that take lines back.
+fn redraws() -> bool {
+    #[cfg(windows)]
+    if !crossterm::ansi_support::supports_ansi() {
+        return false;
+    }
+    std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
 /// Who a call hands tasks to, such as "claude:opus, codex".
