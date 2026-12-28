@@ -57,8 +57,10 @@ impl Engine {
         } else {
             Role::Edit
         };
-        let (spec, backend) = self.router.for_role(role).await?;
         self.push_user(input, "user")?;
+        // Reading a key can wait for the user to unlock the keyring.
+        let ready = cancel.run_until_cancelled(self.router.for_role(role));
+        let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
         self.route(role, &spec, "default")?;
         let mut tier = Tier { spec, backend };
 
@@ -196,7 +198,8 @@ impl Engine {
             let stronger = if escalated || !escalates(&evidence) {
                 None
             } else {
-                self.router.escalation(&tier.spec).await
+                let stronger = cancel.run_until_cancelled(self.router.escalation(&tier.spec));
+                stronger.await.ok_or(Error::Cancelled)?
             };
             let Some((spec, backend)) = stronger else {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
@@ -311,7 +314,8 @@ impl Engine {
                 }
                 _ => {
                     tried.push(tier.spec.clone());
-                    let Some((spec, backend)) = self.router.fallback(&tried).await else { return Err(error) };
+                    let other = cancel.run_until_cancelled(self.router.fallback(&tried));
+                    let Some((spec, backend)) = other.await.ok_or(Error::Cancelled)? else { return Err(error) };
                     self.recovery(&format!("{error}; switching provider"))?;
                     self.route(role, &spec, "availability")?;
                     *tier = Tier { spec, backend };
@@ -379,6 +383,9 @@ impl Engine {
         let started = Instant::now();
         let stop = stream_reply(&tier.backend, request, live, cancel, reply).await;
         if stop.is_ok() || reply.usage != Usage::default() {
+            if let Some(text) = tier.backend.notice() {
+                self.live.notice(text);
+            }
             let (usage, took) = (reply.usage, started.elapsed());
             let cost = backends::request_cost(&tier.spec, tier.backend.as_ref(), usage, took);
             self.purse.pay(&cost, &self.live);
@@ -480,7 +487,8 @@ impl Engine {
     ) -> Result<String> {
         let tier = match self.config.roles.contains_key(&Role::Compact) {
             true => {
-                let (spec, backend) = self.router.for_role(Role::Compact).await?;
+                let ready = cancel.run_until_cancelled(self.router.for_role(Role::Compact));
+                let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
                 Tier { spec, backend }
             }
             false => Tier {
@@ -670,9 +678,6 @@ mod tests {
         let caps = Capabilities {
             context_window: 100_000,
             max_output: 64_000,
-            parallel_calls: true,
-            prompt_cache: false,
-            vision: false,
             local: false,
         };
         assert_eq!(room_for_reply(&caps, 10_000), 64_000);

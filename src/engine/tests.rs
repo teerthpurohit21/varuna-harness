@@ -34,9 +34,6 @@ impl ModelBackend for Fake {
         Capabilities {
             context_window: self.window,
             max_output: 1_000,
-            parallel_calls: true,
-            prompt_cache: false,
-            vision: false,
             local: true,
         }
     }
@@ -477,6 +474,18 @@ async fn cancelling_closes_every_call() {
 }
 
 #[tokio::test]
+async fn a_turn_stopped_before_its_model_is_ready_keeps_the_message() {
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let outcome = b.engine.turn("hello", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(count(&b.engine, "routing"), 0);
+    let heard = matches!(&b.engine.messages[..], [Message::User { text }] if text == "hello");
+    assert!(heard, "{:?}", b.engine.messages);
+}
+
+#[tokio::test]
 async fn resumes_from_events_alone() {
     let script = vec![call("read", json!({"path": "a.txt"})), say("It says one.")];
     let b = {
@@ -729,9 +738,6 @@ async fn cancelling_stops_a_summary_too() {
             Capabilities {
                 context_window: 8_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }
@@ -796,6 +802,46 @@ fn count(engine: &Engine, kind: &str) -> usize {
         .iter()
         .filter(|e| e.kind == kind)
         .count()
+}
+
+#[tokio::test]
+async fn the_user_hears_who_pays_for_the_answer() {
+    struct Pays;
+    #[async_trait]
+    impl ModelBackend for Pays {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "main"
+        }
+        fn family(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                context_window: 100_000,
+                max_output: 1_000,
+                local: true,
+            }
+        }
+        fn notice(&self) -> Option<String> {
+            Some("your key pays".into())
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            Ok(futures::stream::iter(say("hello")).boxed())
+        }
+    }
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    b.engine.router.insert("fake/main", Arc::new(Pays));
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.live = LiveSink::new(send);
+    let stop = CancellationToken::new();
+    b.engine.turn("hello", &stop).await.unwrap();
+    let mut told = std::iter::from_fn(|| events.try_recv().ok());
+    assert!(
+        told.any(|event| matches!(event, LiveEvent::Notice { text } if text == "your key pays"))
+    );
 }
 
 #[tokio::test]
@@ -963,9 +1009,6 @@ async fn an_interrupted_reply_is_kept_and_marked() {
             Capabilities {
                 context_window: 100_000,
                 max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
                 local: true,
             }
         }
@@ -1101,9 +1144,6 @@ impl ModelBackend for Same {
         Capabilities {
             context_window: 1_000_000,
             max_output: 1_000,
-            parallel_calls: true,
-            prompt_cache: false,
-            vision: false,
             local: false,
         }
     }

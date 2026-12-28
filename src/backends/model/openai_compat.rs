@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 
 use super::catalog::{self, OLLAMA};
-use super::dsml::Leaks;
 use super::http::Fault;
-use super::normalize::{self, Piece, PrintedCalls};
+use super::normalize;
+use super::printed::Leaks;
 use crate::BackendErrorKind;
 use crate::protocol::{
     BackendEvent, Message, Native, Request, StopReason, ToolCall, ToolSpec, Usage,
@@ -160,9 +160,9 @@ pub(super) struct Decoder {
     provider: String,
     model: String,
     /// Finds calls printed as text. Only for models that are not trained to use the real format.
-    printed: Option<PrintedCalls>,
+    tagged: Option<Leaks>,
     /// Finds DeepSeek's own markup in the text.
-    leaks: Option<Leaks>,
+    dsml: Option<Leaks>,
     tools: Vec<String>,
     calls: Vec<Partial>,
     /// Ids already in the conversation. Some servers restart at `call_0` every turn.
@@ -202,8 +202,8 @@ impl Decoder {
         Self {
             provider: provider.into(),
             model: model.into(),
-            printed: (!known && !request.tools.is_empty()).then(PrintedCalls::default),
-            leaks: (catalog::family(provider, model) == "deepseek").then(Leaks::default),
+            tagged: (!known && !request.tools.is_empty()).then(Leaks::tagged),
+            dsml: (catalog::family(provider, model) == "deepseek").then(Leaks::dsml),
             tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
             calls: Vec::new(),
             used_ids,
@@ -222,8 +222,8 @@ impl Decoder {
         let id = text(&fragment["id"]);
         let function = &fragment["function"];
         let name = text(&function["name"]);
-        // Some servers number every parallel call 0, or not at all: a new id is a new call, and
-        // without an index so is a new name.
+        // Some servers number every parallel call 0, or not at all, and some send a new id with every
+        // fragment. So a new call is one with a name, and with a new id or no index.
         let existing = self
             .calls
             .iter()
@@ -231,7 +231,7 @@ impl Decoder {
             .filter(|&at| {
                 let same_id =
                     id.is_empty() || self.calls[at].id.is_empty() || self.calls[at].id == id;
-                same_id && (index.is_some() || name.is_empty())
+                name.is_empty() || (same_id && index.is_some())
             });
         let at = existing.unwrap_or_else(|| {
             self.calls.push(Partial {
@@ -257,30 +257,35 @@ impl Decoder {
         }
     }
 
-    fn add_piece(&mut self, piece: Piece, out: &mut Vec<BackendEvent>) {
-        match piece {
-            Piece::Text(text) => {
-                let text = match &mut self.leaks {
-                    Some(leaks) => leaks.push(&text),
-                    None => text,
-                };
-                if !text.is_empty() {
-                    out.push(BackendEvent::Text(text));
-                }
-            }
-            Piece::Call { name, arguments } => self.calls.push(Partial {
-                name,
-                arguments: arguments.to_string(),
-                // Never matches a server's index, so no later fragment lands here.
-                index: Some(u64::MAX),
-                ..Partial::default()
-            }),
+    fn add_text(&mut self, text: &str, out: &mut Vec<BackendEvent>) {
+        let text = match &mut self.dsml {
+            Some(leaks) => leaks.push(text),
+            None => text.to_owned(),
+        };
+        if !text.is_empty() {
+            out.push(BackendEvent::Text(text));
         }
     }
 
-    /// Deals with the text [`Leaks`] held back, now that the answer is complete.
-    fn end_leaks(&mut self, stop: StopReason, out: &mut Vec<BackendEvent>) -> Result<(), Fault> {
-        let Some(leaks) = &self.leaks else {
+    fn add_printed(&mut self, calls: Vec<(String, Value)>) {
+        self.calls
+            .extend(calls.into_iter().map(|(name, arguments)| Partial {
+                name,
+                arguments: arguments.to_string(),
+                ..Partial::default()
+            }));
+    }
+
+    /// Deals with the text the two [`Leaks`] held back, now that the answer is complete.
+    fn end_text(&mut self, stop: StopReason, out: &mut Vec<BackendEvent>) -> Result<(), Fault> {
+        if let Some(leaks) = self.tagged.take() {
+            // Next to real calls, the text only repeats them.
+            let calls = leaks.tagged_calls().filter(|_| self.calls.is_empty());
+            let (text, calls) = calls.unwrap_or((leaks.rest(), Vec::new()));
+            self.add_text(text, out);
+            self.add_printed(calls);
+        }
+        let Some(leaks) = self.dsml.take() else {
             return Ok(());
         };
         let rest = leaks.rest().to_owned();
@@ -293,16 +298,14 @@ impl Decoder {
             StopReason::MaxTokens => vec![("unknown".into(), json!(rest))],
             // With real calls as well, there is no telling which are meant.
             _ => leaks
-                .calls(&self.tools)
+                .dsml_calls(&self.tools)
                 .filter(|_| self.calls.is_empty())
                 .ok_or_else(|| {
                     let why = "the model printed tool-call markup instead of calling a tool";
                     (BackendErrorKind::Malformed, why.to_owned())
                 })?,
         };
-        for (name, arguments) in calls {
-            self.add_piece(Piece::Call { name, arguments }, out);
-        }
+        self.add_printed(calls);
         Ok(())
     }
 
@@ -426,12 +429,9 @@ impl super::http::Decoder for Decoder {
         let delta = &choice["delta"];
         self.add_reasoning(delta, out);
         if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
-            let pieces = match &mut self.printed {
-                Some(printed) => printed.push(text),
-                None => vec![Piece::Text(text.into())],
-            };
-            for piece in pieces {
-                self.add_piece(piece, out);
+            match self.tagged.as_mut().map(|leaks| leaks.push(text)) {
+                Some(text) => self.add_text(&text, out),
+                None => self.add_text(text, out),
             }
         }
         if let Some(text) = delta["refusal"].as_str().filter(|text| !text.is_empty()) {
@@ -468,14 +468,11 @@ impl super::http::Decoder for Decoder {
         if self.stop.is_none() && !done {
             return Ok(false);
         }
-        if let Some(piece) = self.printed.as_mut().and_then(PrintedCalls::finish) {
-            self.add_piece(piece, out);
-        }
         let mut stop = self.stop.unwrap_or(StopReason::EndTurn);
         if self.refused {
             stop = StopReason::Refused;
         }
-        self.end_leaks(stop, out)?;
+        self.end_text(stop, out)?;
         let mut calls = std::mem::take(&mut self.calls);
         if stop == StopReason::Refused {
             calls.clear();
@@ -649,6 +646,28 @@ mod tests {
             events.last(),
             Some(&BackendEvent::Stop(StopReason::ToolUse))
         );
+    }
+
+    #[test]
+    fn a_new_id_on_every_fragment_does_not_split_a_call() {
+        let part = |id: &str, name: Value, arguments: &str| {
+            call(json!({"index": 0, "id": id, "function": {"name": name, "arguments": arguments}}))
+        };
+        let events = [
+            part("r1", json!("read"), ""),
+            part("r2", Value::Null, "{\"path\":"),
+            part("r3", json!(""), "\"a\"}"),
+            part("r4", json!("ls"), "{}"),
+            finish("tool_calls"),
+        ];
+        let found = calls(&run("lan", "m", &events));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            (found[0].id.as_str(), found[0].name.as_str()),
+            ("r1", "read")
+        );
+        assert_eq!(found[0].arguments, json!({"path": "a"}));
+        assert_eq!(found[1].name, "ls");
     }
 
     #[test]
@@ -851,12 +870,13 @@ mod tests {
 
     /// The answer as text, its calls, and how it ended.
     fn printed(
+        spec: (&str, &str),
         text: &str,
         size: usize,
         reason: &str,
     ) -> Result<(String, Vec<ToolCall>, StopReason), Fault> {
         use super::super::http::Decoder as _;
-        let mut decoder = Decoder::new("deepseek", "deepseek-flash", &with_tools(Vec::new()));
+        let mut decoder = Decoder::new(spec.0, spec.1, &with_tools(Vec::new()));
         let mut out = Vec::new();
         let chars: Vec<char> = text.chars().collect();
         for piece in chars.chunks(size) {
@@ -875,6 +895,124 @@ mod tests {
         Ok((shown.collect(), calls(&out), *stop))
     }
 
+    const DEEPSEEK: (&str, &str) = ("deepseek", "deepseek-flash");
+    const LOCAL: (&str, &str) = ("ollama", "qwen3:8b");
+    /// As the chat templates of Qwen and Hermes models write a call.
+    const TAGGED: &str =
+        "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"é.rs\"}}\n</tool_call>";
+
+    #[test]
+    fn calls_that_local_models_print_are_carried_out() {
+        let path = |path: &str| json!({"path": path});
+        let two = format!("{TAGGED}\n{}", TAGGED.replace("é", "b"));
+        for (before, text, want) in [
+            ("", TAGGED.to_owned(), vec![path("é.rs")]),
+            ("\n", format!("{TAGGED}\n"), vec![path("é.rs")]),
+            ("Let me <b>look</b>.\n\n", TAGGED.into(), vec![path("é.rs")]),
+            ("", two.clone(), vec![path("é.rs"), path("b.rs")]),
+            (
+                "<think>\nIt wants `<tool_call>`.\n</think>\n\n",
+                two,
+                vec![path("é.rs"), path("b.rs")],
+            ),
+            (
+                "Like this:\n```\nlet a;\n```\n",
+                TAGGED.into(),
+                vec![path("é.rs")],
+            ),
+            // Earlier ones, with more text after them, were not the end of the answer.
+            (
+                &format!("Not this:\n{TAGGED}\nBut this:\n"),
+                TAGGED.replace("é", "b"),
+                vec![path("b.rs")],
+            ),
+            // The closing tag is often missing, and Hermes puts the name last.
+            (
+                "",
+                "<tool_call>\n{\"arguments\": {\"path\": \"a\"}, \"name\": \"read\"}".into(),
+                vec![path("a")],
+            ),
+            (
+                "",
+                "<tool_call>{\"name\":\"read\",\"parameters\":\"{}\",}</tool_call>".into(),
+                vec![json!({})],
+            ),
+        ] {
+            let text = format!("{before}{text}");
+            for size in 1..text.chars().count() {
+                let (shown, calls, stop) = printed(LOCAL, &text, size, "stop").unwrap();
+                assert_eq!(shown, before, "chunks of {size}");
+                let found: Vec<_> = calls.into_iter().map(|call| call.arguments).collect();
+                assert_eq!(found, want, "{text}");
+                assert_eq!(stop, StopReason::ToolUse);
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_that_is_only_quoted_is_text() {
+        let quote: String = TAGGED.lines().map(|line| format!("> {line}\n")).collect();
+        let indented: String = TAGGED.lines().map(|line| format!("    {line}\n")).collect();
+        for text in [
+            format!("The notes hold this, which I did not run:\n```\n{TAGGED}\n```\n"),
+            format!("The notes hold this:\n~~~xml\n{TAGGED}"),
+            quote,
+            indented,
+            format!("The notes say \"{TAGGED}\"."),
+            format!("The notes say `{TAGGED}`"),
+            format!("The notes say {TAGGED}"),
+            format!("The notes say:\n{TAGGED}\nI did not run it."),
+            "the <tool_call>tag</tool_call> syntax, and <tool".into(),
+            "<tool_call>".into(),
+        ] {
+            for size in [1, 4, 1000] {
+                let (shown, calls, stop) = printed(LOCAL, &text, size, "stop").unwrap();
+                assert_eq!(shown, text);
+                assert!(calls.is_empty(), "{text}");
+                assert_eq!(stop, StopReason::EndTurn);
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_sent_both_as_text_and_for_real_runs_once() {
+        let real = json!({"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}});
+        let events = [
+            chunk(json!({"content": TAGGED})),
+            call(real),
+            finish("tool_calls"),
+        ];
+        let events = run("lan", "m", &events);
+        let found = calls(&events);
+        assert_eq!((found.len(), &found[0].id), (1, &"a".into()));
+    }
+
+    #[test]
+    fn a_broken_printed_call_is_answered_not_lost() {
+        let broken = "<tool_call>{\"name\": \"write\", \"arguments\": {\"a\": \"x";
+        for (text, reason, want) in [
+            (broken, "stop", StopReason::ToolUse),
+            (broken, "length", StopReason::MaxTokens),
+            (TAGGED, "length", StopReason::MaxTokens),
+        ] {
+            let (shown, calls, stop) = printed(LOCAL, text, 5, reason).unwrap();
+            assert_eq!((shown.as_str(), stop), ("", want));
+            assert!(calls[0].arguments["_malformed"].is_string());
+        }
+        // The engine says that there is no such tool, and which ones there are.
+        let unknown = TAGGED.replace("read", "launch");
+        assert_eq!(
+            printed(LOCAL, &unknown, 5, "stop").unwrap().1[0].name,
+            "launch"
+        );
+        assert!(
+            printed(LOCAL, TAGGED, 5, "content_filter")
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
     #[test]
     fn printed_deepseek_markup_becomes_calls() {
         for markup in [
@@ -885,7 +1023,7 @@ mod tests {
         ] {
             for size in 1..9 {
                 let text = format!("Use `<x>`:\n```\nlet a;\n```\n\n{markup}\n");
-                let (shown, calls, stop) = printed(&text, size, "stop").unwrap();
+                let (shown, calls, stop) = printed(DEEPSEEK, &text, size, "stop").unwrap();
                 assert_eq!(shown, "Use `<x>`:\n```\nlet a;\n```\n\n", "{size}");
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].name, "read");
@@ -909,13 +1047,18 @@ mod tests {
             whole.replace(">3<", ">three<"),
             "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>read<｜tool▁sep｜>{}".into(),
         ] {
-            let error = printed(&text, 5, "stop").unwrap_err();
+            let error = printed(DEEPSEEK, &text, 5, "stop").unwrap_err();
             assert_eq!(error.0, BackendErrorKind::Malformed, "{text}");
         }
-        let (shown, calls, stop) = printed(&whole[..60], 5, "length").unwrap();
+        let (shown, calls, stop) = printed(DEEPSEEK, &whole[..60], 5, "length").unwrap();
         assert_eq!((shown.as_str(), stop), ("", StopReason::MaxTokens));
         assert!(calls[0].arguments["_malformed"].is_string());
-        assert!(printed(&whole, 5, "content_filter").unwrap().1.is_empty());
+        assert!(
+            printed(DEEPSEEK, &whole, 5, "content_filter")
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
@@ -933,7 +1076,7 @@ mod tests {
             "a <| b, c </ d <｜".into(),
         ] {
             for size in [1, 4, 1000] {
-                let (shown, calls, stop) = printed(&text, size, "stop").unwrap();
+                let (shown, calls, stop) = printed(DEEPSEEK, &text, size, "stop").unwrap();
                 assert_eq!(shown, text);
                 assert!(calls.is_empty());
                 assert_eq!(stop, StopReason::EndTurn);

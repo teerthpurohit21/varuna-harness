@@ -59,6 +59,37 @@ impl SecretBackend for Memory {
     }
 }
 
+/// The Windows Credential Manager: 2,560 bytes of UTF-16 in an entry, and here only so many entries.
+struct Small {
+    memory: Memory,
+    room: usize,
+}
+
+impl SecretBackend for Small {
+    fn get(&self, id: &str) -> Result<Option<String>> {
+        self.memory.get(id)
+    }
+
+    fn set(&self, id: &str, value: &str) -> Result<()> {
+        let is_new = !self.memory.held().values.contains_key(id);
+        if value.encode_utf16().count() * 2 > 2560
+            || (is_new && self.memory.held().values.len() == self.room)
+        {
+            return Err(Error::Credential("the OS keyring failed: too long".into()));
+        }
+        self.memory.set(id, value)
+    }
+
+    fn delete(&self, id: &str) -> Result<()> {
+        self.memory.delete(id)
+    }
+}
+
+fn on_windows(memory: &Memory, room: usize) -> Box<dyn SecretBackend> {
+    let memory = memory.clone();
+    Box::new(Parts(Small { memory, room }))
+}
+
 pub(in crate::auth) fn build(
     dir: &Path,
     memory: &Memory,
@@ -165,6 +196,24 @@ async fn order_is_selector_then_environment_then_label() {
 }
 
 #[tokio::test]
+async fn the_keyring_is_asked_only_for_the_credential_whose_turn_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = store(dir.path(), &memory, &env);
+    for label in ["home", "work"] {
+        store.save("openai", label, key("saved-key")).unwrap();
+    }
+    for (selector, first, reads) in [(None, "from-env", 0), (Some("work"), "saved-key", 1)] {
+        memory.held().reads = 0;
+        let found = store.candidates("openai", selector).await.unwrap().usable;
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].secret.as_ref().unwrap().bearer(), first);
+        assert_eq!(memory.held().reads, reads);
+    }
+}
+
+#[tokio::test]
 async fn revoked_and_unreadable_credentials_fall_through_to_the_next() {
     let dir = tempfile::tempdir().unwrap();
     let memory = Memory::default();
@@ -233,6 +282,28 @@ async fn a_key_works_with_every_oauth_credential_revoked() {
     assert_eq!(
         ids(&store, "openai", Some("sub")).await,
         ["env:OPENAI_API_KEY"]
+    );
+}
+
+#[tokio::test]
+async fn a_login_that_gives_way_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = store(dir.path(), &memory, &env);
+    store.save("openai", "sub", oauth("revoked", -10)).unwrap();
+    store.save("openai", "lost", key("lost-key")).unwrap();
+    memory.held().values.remove("openai/lost");
+    let lost = async |selector| {
+        let found = store.candidates("openai", selector).await.unwrap();
+        found.lost_login.unwrap_or_default()
+    };
+    assert_eq!(lost(None).await, "", "the key comes first");
+    assert_eq!(lost(Some("lost")).await, "", "one key for another");
+    let why = lost(Some("sub")).await;
+    assert!(
+        why.contains("openai/sub") && why.contains("revoked"),
+        "{why}"
     );
 }
 
@@ -345,6 +416,110 @@ async fn a_login_stored_by_an_older_version_still_loads() {
     memory.held().values.insert("openai/sub".into(), old.into());
     let found = store.resolve("openai", None).await.unwrap();
     assert_eq!(found[0].secret.bearer(), "old-access");
+}
+
+#[tokio::test]
+async fn a_login_too_long_for_one_windows_entry_is_saved_renewed_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let long = |start: &str| format!("{start}{}", "x".repeat(4000));
+    let store = Store {
+        dir: dir.path().into(),
+        secrets: on_windows(&memory, 99),
+        env: Box::new(|_| None),
+        refresh: Box::new(move |_, _| Box::pin(async move { Ok(oauth(&long("new"), 3600)) })),
+        seen: Mutex::default(),
+        reading: Mutex::default(),
+    };
+    let store = Arc::new(store);
+    store
+        .save("openai", "sub", oauth(&long("old"), -10))
+        .unwrap();
+    let entries = memory.held().values.len();
+    assert!(entries > 1);
+    // Renewed on the way, and later read as it was stored.
+    for _ in 0..2 {
+        let found = store.resolve("openai", None).await.unwrap();
+        assert_eq!(found[0].secret.bearer(), long("new"));
+        assert_eq!(memory.held().values.len(), entries, "old parts are left");
+    }
+    store.save("openai", "sub", key("short-key")).unwrap();
+    assert_eq!(memory.held().values.len(), 1);
+    assert_eq!(memory.held().values["openai/sub"], "short-key");
+
+    store
+        .save("openai", "sub", oauth(&long("last"), 3600))
+        .unwrap();
+    store.remove("openai/sub").unwrap();
+    assert!(memory.held().values.is_empty());
+}
+
+#[test]
+fn a_long_value_is_replaced_whole_or_not_at_all() {
+    let memory = Memory::default();
+    let (old, new) = ("ö".repeat(1500), "n".repeat(3000));
+    on_windows(&memory, 99).set("openai/sub", &old).unwrap();
+    let entries = memory.held().values.len();
+    let full = on_windows(&memory, entries + 1);
+    assert!(full.set("openai/sub", &new).is_err());
+    assert_eq!(full.get("openai/sub").unwrap(), Some(old));
+    assert_eq!(memory.held().values.len(), entries, "new parts are left");
+
+    // A crash can leave them, and can lose one. That is as good as no value.
+    on_windows(&memory, 99).set("openai/sub", &new).unwrap();
+    let ids: Vec<String> = memory.held().values.keys().cloned().collect();
+    let part = ids.iter().find(|id| *id != "openai/sub").unwrap();
+    memory.held().values.remove(part);
+    assert_eq!(full.get("openai/sub").unwrap(), None);
+}
+
+#[test]
+fn a_value_that_older_versions_saved_in_one_windows_entry_still_loads() {
+    let memory = Memory::default();
+    for old in [
+        "sk-key".to_owned(),
+        format!(r#"{{"access":"{}"}}"#, "x".repeat(1200)),
+    ] {
+        let saved = (String::from("openai/sub"), old.clone());
+        memory.held().values.extend([saved]);
+        assert_eq!(
+            on_windows(&memory, 99).get("openai/sub").unwrap(),
+            Some(old)
+        );
+    }
+}
+
+#[test]
+fn a_value_replaced_while_it_is_read_is_the_old_or_the_new_one_but_no_mixture() {
+    /// Another Varuna, which saves `new` once the first entry was read.
+    struct Busy {
+        memory: Memory,
+        new: Mutex<Option<String>>,
+    }
+    impl SecretBackend for Busy {
+        fn get(&self, id: &str) -> Result<Option<String>> {
+            if id != "openai/sub"
+                && let Some(new) = self.new.lock().unwrap().take()
+            {
+                Parts(self.memory.clone()).set("openai/sub", &new)?;
+            }
+            self.memory.get(id)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+    let memory = Memory::default();
+    let (old, new) = ("o".repeat(3000), "n".repeat(3000));
+    Parts(memory.clone()).set("openai/sub", &old).unwrap();
+    let busy = Parts(Busy {
+        memory,
+        new: Mutex::new(Some(new.clone())),
+    });
+    assert_eq!(busy.get("openai/sub").unwrap(), Some(new));
 }
 
 #[test]

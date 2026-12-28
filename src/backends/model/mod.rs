@@ -6,19 +6,19 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::effort;
-use crate::auth::{Credential, CredentialSummary, Secret};
+use crate::auth::{Candidate, Candidates, CredentialSummary};
 use crate::config::{Config, ProviderConfig};
 use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
 use crate::{Error, Result};
 
 mod anthropic;
 mod catalog;
-mod dsml;
 mod http;
 mod normalize;
 mod ollama;
 mod openai_compat;
 mod phrases;
+mod printed;
 mod responses;
 mod sse;
 
@@ -46,23 +46,22 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
             &root,
         )?));
     }
-    let credentials = match crate::auth::resolve(provider, settings.credential.as_deref()).await {
+    let credentials = match crate::auth::candidates(provider, settings.credential.as_deref()).await
+    {
         Ok(found) => found,
         // A self-hosted server often needs no key. If this one does, it will say so.
         Err(Error::Credential(_))
             if settings.base_url.is_some() && settings.credential.is_none() =>
         {
-            Vec::new()
+            Candidates::default()
         }
         Err(error) => return Err(error),
     };
-    Ok(Arc::new(adapter(
-        spec,
-        &settings,
-        credentials,
-        None,
-        &root,
-    )?))
+    let mut adapter = adapter(spec, &settings, credentials.usable, None, &root)?;
+    if adapter.direct {
+        adapter.endpoint.lost_login = credentials.lost_login.into();
+    }
+    Ok(Arc::new(adapter))
 }
 
 /// Built in, or given an address in the config.
@@ -134,7 +133,7 @@ struct Adapter {
 fn adapter(
     spec: &str,
     settings: &ProviderConfig,
-    credentials: Vec<Credential>,
+    credentials: Vec<Candidate>,
     installed: Option<ollama::Installed>,
     ollama_root: &str,
 ) -> Result<Adapter> {
@@ -156,13 +155,12 @@ fn adapter(
     let mut url =
         url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
     let direct = settings.base_url.is_none();
-    let login = |credential: &Credential| matches!(credential.secret, Secret::OAuth { .. });
     // A login is for its own provider only, never for a proxy.
     let credentials: Vec<_> = credentials
         .into_iter()
-        .filter(|credential| direct || !login(credential))
+        .filter(|credential| direct || !credential.summary.is_login())
         .collect();
-    let plan = provider == "openai" && credentials.iter().any(login);
+    let plan = provider == "openai" && credentials.iter().any(|held| held.summary.is_login());
     // Several models take an effort together with tools only through Responses.
     let responses =
         direct && provider == "openai" && (responses::needed(model) || effort.is_some());
@@ -190,20 +188,17 @@ fn capabilities(
 ) -> Capabilities {
     let local = catalog::on_this_machine(provider, model);
     let remote = PROVIDERS.iter().any(|(id, ..)| *id == provider);
-    let (window, output, vision) = match (catalog::find(provider, model), installed) {
-        (Some(known), _) => (known.context_window, known.max_output, known.vision),
-        (None, Some(found)) => (found.context_window, found.context_window / 4, found.vision),
+    let (window, output) = match (catalog::find(provider, model), installed) {
+        (Some(known), _) => (known.context_window, known.max_output),
+        (None, Some(found)) => (found.context_window, found.context_window / 4),
         // Low enough for any model still served; `[providers.<id>]` raises it.
-        (None, None) if remote => (128_000, 32_000, false),
-        (None, None) => (32_768, 8192, false),
+        (None, None) if remote => (128_000, 32_000),
+        (None, None) => (32_768, 8192),
     };
     let context_window = settings.context_window.unwrap_or(window);
     Capabilities {
         context_window,
         max_output: settings.max_output.unwrap_or(output).min(context_window),
-        parallel_calls: true,
-        prompt_cache: remote,
-        vision,
         local,
     }
 }
@@ -244,6 +239,10 @@ impl ModelBackend for Adapter {
 
     fn on_plan(&self) -> bool {
         self.plan && self.endpoint.on_login()
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.endpoint.notice()
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream> {

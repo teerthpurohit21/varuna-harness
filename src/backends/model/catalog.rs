@@ -57,7 +57,6 @@ pub(super) struct Model {
     id: &'static str,
     pub(super) context_window: u32,
     pub(super) max_output: u32,
-    pub(super) vision: bool,
     rates: Rates,
     /// Above this many prompt tokens the whole request is billed at these rates.
     long: Option<(u64, Rates)>,
@@ -67,7 +66,6 @@ const fn model(
     provider: &'static str,
     id: &'static str,
     (context_window, max_output): (u32, u32),
-    vision: bool,
     rates: Rates,
     long: Option<(u64, Rates)>,
 ) -> Model {
@@ -76,7 +74,6 @@ const fn model(
         id,
         context_window,
         max_output,
-        vision,
         rates,
         long,
     }
@@ -90,7 +87,6 @@ static MODELS: &[Model] = &[
         "anthropic",
         "claude-opus-5-6",
         CLAUDE,
-        true,
         rates(4000, 200, 5000, 20_000),
         None,
     ),
@@ -98,7 +94,6 @@ static MODELS: &[Model] = &[
         "anthropic",
         "claude-opus-5-5",
         CLAUDE,
-        true,
         rates(4000, 200, 5000, 20_000),
         None,
     ),
@@ -106,7 +101,6 @@ static MODELS: &[Model] = &[
         "anthropic",
         "claude-sonnet-5-6",
         CLAUDE,
-        true,
         rates(2000, 100, 2500, 10_000),
         None,
     ),
@@ -114,7 +108,6 @@ static MODELS: &[Model] = &[
         "anthropic",
         "claude-haiku-5-5",
         CLAUDE,
-        true,
         rates(100, 10, 125, 500),
         Some((100_000, rates(500, 50, 625, 2500))),
     ),
@@ -122,7 +115,6 @@ static MODELS: &[Model] = &[
         "anthropic",
         "claude-fable-5-2",
         CLAUDE,
-        true,
         rates(8000, 200, 10_000, 40_000),
         None,
     ),
@@ -130,7 +122,6 @@ static MODELS: &[Model] = &[
         "openai",
         "gpt-6-sol",
         GPT,
-        true,
         rates(2000, 200, 2500, 10_000),
         Some((272_000, rates(4000, 400, 5000, 15_000))),
     ),
@@ -138,7 +129,6 @@ static MODELS: &[Model] = &[
         "openai",
         "gpt-6-luna",
         GPT,
-        true,
         rates(100, 10, 125, 500),
         Some((272_000, rates(200, 20, 250, 750))),
     ),
@@ -146,7 +136,6 @@ static MODELS: &[Model] = &[
         "openai",
         "gpt-6.3-astra",
         GPT,
-        true,
         rates(8000, 400, 10_000, 40_000),
         Some((272_000, rates(16_000, 800, 20_000, 60_000))),
     ),
@@ -154,7 +143,6 @@ static MODELS: &[Model] = &[
         "openai",
         "gpt-6.2-sol",
         GPT,
-        true,
         rates(2000, 100, 2500, 10_000),
         Some((272_000, rates(4000, 200, 5000, 15_000))),
     ),
@@ -162,7 +150,6 @@ static MODELS: &[Model] = &[
         "openai",
         "gpt-6.1-terra",
         GPT,
-        true,
         rates(1000, 50, 1250, 5000),
         Some((272_000, rates(2000, 100, 2500, 7500))),
     ),
@@ -171,7 +158,6 @@ static MODELS: &[Model] = &[
         "gemini",
         "gemini-4-neon",
         (1_048_576, 65_536),
-        true,
         rates(3000, 150, 3000, 15_000),
         None,
     ),
@@ -180,7 +166,6 @@ static MODELS: &[Model] = &[
         "deepseek",
         "deepseek-flash",
         (1_000_000, 393_216),
-        true,
         rates(150, 3, 150, 600),
         None,
     ),
@@ -188,7 +173,6 @@ static MODELS: &[Model] = &[
         "deepseek",
         "deepseek-v4-pro",
         (1_000_000, 393_216),
-        false,
         rates(660, 22, 660, 1980),
         None,
     ),
@@ -196,7 +180,6 @@ static MODELS: &[Model] = &[
         "openrouter",
         "anthropic/claude-opus-5.6",
         CLAUDE,
-        true,
         rates(4000, 200, 5000, 20_000),
         None,
     ),
@@ -391,9 +374,7 @@ mod tests {
 
     #[test]
     fn deepseek_models_match_its_model_page() {
-        let flash = find("deepseek", "deepseek-flash").unwrap();
         let pro = find("deepseek", "deepseek-v4-pro").unwrap();
-        assert!(flash.vision && !pro.vision);
         assert_eq!((pro.context_window, pro.max_output), (1_000_000, 393_216));
         let million = usage(1_000_000, 1_000_000, 0, 1_000_000);
         assert_eq!(

@@ -17,7 +17,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::sse::Sse;
 use super::{phrases, responses};
-use crate::auth::{Credential, CredentialSummary, Secret};
+use crate::auth::{Candidate, Credential, CredentialSummary, Secret};
 use crate::protocol::{BackendEvent, EventStream, StopReason};
 use crate::redaction::MARKER;
 use crate::{BackendErrorKind, Error, Result};
@@ -264,6 +264,14 @@ impl Detail {
 }
 
 impl Failures {
+    /// Never shows this one in an error. As it is sent: a stray newline is not echoed.
+    fn hide(&self, secret: &Secret) {
+        let secret = secret.bearer().trim();
+        if !secret.is_empty() {
+            lock(&self.secrets).push(secret.into());
+        }
+    }
+
     /// Without credentials, and short.
     fn clean(&self, message: &str) -> String {
         let mut message = message.to_owned();
@@ -431,67 +439,87 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Renew = fn(CredentialSummary) -> BoxFuture<'static, Result<Secret>>;
+pub(super) type Load = fn(CredentialSummary) -> BoxFuture<'static, Result<Secret>>;
 
 pub(super) struct Endpoint {
     client: Client,
     pub(super) url: String,
     pub(super) limits: Limits,
-    credentials: Vec<Mutex<Credential>>,
-    /// Gets a login's new access token. One lasts an hour, less than a session can.
-    pub(super) renew: Renew,
+    credentials: Vec<Mutex<Candidate>>,
+    /// Reads a secret, or gets a login's new access token. One lasts an hour, less than a session can.
+    pub(super) load: Load,
+    /// Why a login could not be used. Told once, when a key answers in its place.
+    pub(super) lost_login: Mutex<Option<String>>,
     /// The credential that worked last, so a dead one costs one extra round trip, not one per step.
     preferred: AtomicUsize,
     failures: Arc<Failures>,
 }
 
 impl Endpoint {
-    pub(super) fn new(provider: &str, url: String, credentials: Vec<Credential>) -> Result<Self> {
+    pub(super) fn new(provider: &str, url: String, credentials: Vec<Candidate>) -> Result<Self> {
         let local = is_loopback(&url);
         let limits = Limits::of(&url);
-        let secrets = credentials
-            .iter()
-            .map(|credential| credential.secret.bearer().trim().to_owned())
-            .filter(|secret| !secret.is_empty())
-            .collect();
+        let failures = Failures {
+            provider: provider.into(),
+            secrets: Mutex::default(),
+            local,
+        };
+        for secret in credentials.iter().filter_map(|held| held.secret.as_ref()) {
+            failures.hide(secret);
+        }
         Ok(Self {
             client: client(limits.whole, local)?,
             url,
             limits,
             credentials: credentials.into_iter().map(Mutex::new).collect(),
-            renew: |summary| Box::pin(crate::auth::renew(summary)),
+            load: |summary| Box::pin(crate::auth::load(summary)),
+            lost_login: Mutex::default(),
             preferred: AtomicUsize::new(0),
-            failures: Arc::new(Failures {
-                provider: provider.into(),
-                secrets: Mutex::new(secrets),
-                local,
-            }),
+            failures: Arc::new(failures),
         })
     }
 
     /// The credential in use is a login, not a key.
     pub(super) fn on_login(&self) -> bool {
-        let at = self.preferred.load(Ordering::Relaxed);
-        self.credentials
-            .get(at)
-            .is_some_and(|held| matches!(lock(held).secret, Secret::OAuth { .. }))
+        self.used().is_some_and(|used| used.is_login())
+    }
+
+    fn used(&self) -> Option<CredentialSummary> {
+        let held = self
+            .credentials
+            .get(self.preferred.load(Ordering::Relaxed))?;
+        Some(lock(held).summary.clone())
+    }
+
+    /// A key took over from a login, so from now on the user pays.
+    pub(super) fn notice(&self) -> Option<String> {
+        let key = self.used().filter(|used| !used.is_login())?;
+        let why = lock(&self.lost_login).take()?;
+        Some(format!(
+            "Your login could not be used, so {} pays from now on. Reason: {why}",
+            key.id
+        ))
     }
 
     async fn credential(&self, at: usize) -> Result<Option<Credential>> {
         let Some(held) = self.credentials.get(at) else {
             return Ok(None);
         };
-        let mut credential = lock(held).clone();
-        if credential.secret.expired() {
-            credential.secret = (self.renew)(credential.summary.clone()).await?;
-            lock(&self.failures.secrets).push(credential.secret.bearer().into());
-            *lock(held) = credential.clone();
-        }
-        Ok(Some(credential))
+        let Candidate { summary, secret } = lock(held).clone();
+        let secret = match secret.filter(|secret| !secret.expired()) {
+            Some(secret) => secret,
+            None => {
+                let secret = (self.load)(summary.clone()).await?;
+                self.failures.hide(&secret);
+                lock(held).secret = Some(secret.clone());
+                secret
+            }
+        };
+        Ok(Some(Credential { summary, secret }))
     }
 
-    /// Sends the request, moving to the next credential when one is rejected. A login sends `plan`
-    /// instead of `body`, to the Responses API.
+    /// Sends the request, moving to the next credential when one is rejected. When all are, the error
+    /// is that of the one in use. A login sends `plan` instead of `body`, to the Responses API.
     pub(super) async fn stream(
         &self,
         body: &Value,
@@ -503,14 +531,15 @@ impl Endpoint {
         let deadline = Instant::now() + self.limits.whole;
         let count = self.credentials.len().max(1);
         let mut at = self.preferred.load(Ordering::Relaxed) % count;
-        let mut tried = 1;
+        let mut tried = 0;
+        let mut rejected = None;
         loop {
             let attempt = async {
                 let credential = self.credential(at).await?;
-                let login = |held: &Credential| matches!(held.secret, Secret::OAuth { .. });
-                let plan = plan
+                let login = credential
                     .as_ref()
-                    .filter(|_| credential.as_ref().is_some_and(login));
+                    .is_some_and(|used| used.summary.is_login());
+                let plan = plan.as_ref().filter(|_| login);
                 let (url, body) = plan.map_or((&self.url, body), |plan| (&plan_url, plan));
                 let answer = self
                     .attempt(url, body, headers, credential.as_ref())
@@ -522,14 +551,20 @@ impl Endpoint {
                 .unwrap_or_else(|_| Err(self.failures.late("did not answer in", self.limits.first)))
             {
                 Err(
-                    Error::Credential(_)
+                    error @ (Error::Credential(_)
                     | Error::Backend {
                         kind: BackendErrorKind::Auth,
                         ..
-                    },
-                ) if tried < count => {
-                    at = (at + 1) % count;
+                    }),
+                ) => {
+                    self.note_lost(at, &error);
+                    let first = rejected.take().unwrap_or(error);
                     tried += 1;
+                    if tried == count {
+                        return Err(first);
+                    }
+                    rejected = Some(first);
+                    at = (at + 1) % count;
                 }
                 Err(error) => return Err(error),
                 Ok((answer, planned)) => {
@@ -548,6 +583,16 @@ impl Endpoint {
                     });
                 }
             }
+        }
+    }
+
+    fn note_lost(&self, at: usize, error: &Error) {
+        let held = self.credentials.get(at);
+        if held.is_some_and(|held| lock(held).summary.is_login()) {
+            *lock(&self.lost_login) = Some(match error {
+                Error::Credential(reason) => reason.clone(),
+                error => error.to_string(),
+            });
         }
     }
 

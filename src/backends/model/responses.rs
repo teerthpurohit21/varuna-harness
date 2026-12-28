@@ -154,7 +154,8 @@ impl Decoder {
             let text = |key: &str| item[key].as_str().unwrap_or_default();
             let raw = text("arguments");
             let call = ToolCall {
-                id: normalize::call_id(text("call_id")),
+                // As its result will carry it, because a replayed item goes back as it is stored here.
+                id: normalize::wire_id(&normalize::call_id(text("call_id")), false),
                 name: text("name").into(),
                 arguments: if stop == StopReason::MaxTokens {
                     // Shows the engine that a call was cut off, in a form that cannot run.
@@ -359,6 +360,46 @@ mod tests {
                 output,
             ]
         );
+    }
+
+    #[test]
+    fn a_replayed_call_and_its_result_have_the_same_id() {
+        let mut read = call("{}");
+        read["call_id"] = json!(format!("call.{}", "x".repeat(60)));
+        let events = decode(Decoder::default(), &[item(0, &read), ended(None)]);
+        let [
+            BackendEvent::ToolCall(call),
+            BackendEvent::Native(native),
+            ..,
+        ] = &events[..]
+        else {
+            panic!("{events:?}")
+        };
+        let result = ToolResult {
+            call_id: call.id.clone(),
+            outcome: Outcome::Success,
+            content: "fn main".into(),
+            diff: None,
+            data: Value::Null,
+        };
+        let answer = Message::Assistant {
+            text: String::new(),
+            calls: vec![call.clone()],
+            native: Some(native.clone()),
+        };
+        let messages = vec![
+            answer,
+            Message::Tool {
+                results: vec![result],
+            },
+        ];
+        let request = Request {
+            messages,
+            ..Request::default()
+        };
+        let input = &body("gpt-6.2-sol", &request, 7)["input"];
+        assert_eq!(input[0]["type"], "function_call");
+        assert_eq!(input[0]["call_id"], input[1]["call_id"]);
     }
 
     #[test]

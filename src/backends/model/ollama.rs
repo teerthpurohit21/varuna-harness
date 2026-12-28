@@ -62,7 +62,6 @@ fn root_from(host: Option<&str>) -> String {
 pub(super) struct Installed {
     pub(super) name: String,
     pub(super) context_window: u32,
-    pub(super) vision: bool,
     tools: bool,
 }
 
@@ -79,18 +78,13 @@ async fn show(client: &Client, root: &str, name: String) -> Option<Installed> {
         .json()
         .await
         .ok()?;
-    let can = |what: &str| {
-        shown["capabilities"]
-            .as_array()
-            .is_some_and(|all| all.iter().any(|one| one == what))
-    };
+    let capabilities = shown["capabilities"].as_array();
     let env = std::env::var("OLLAMA_CONTEXT_LENGTH")
         .ok()
         .and_then(|value| value.parse().ok());
     Some(Installed {
         context_window: window(&shown, env),
-        vision: can("vision"),
-        tools: can("tools"),
+        tools: capabilities.is_some_and(|all| all.iter().any(|one| one == "tools")),
         name,
     })
 }
@@ -219,7 +213,7 @@ mod tests {
                 .await;
         }
         assert_eq!(with_tools(&server.uri()).await, ["qwen3:8b", "llama3.3"]);
-        assert!(describe(&server.uri(), "qwen3:8b").await.unwrap().vision);
+        assert!(describe(&server.uri(), "qwen3:8b").await.is_some());
         assert!(describe(&server.uri(), "missing").await.is_none());
     }
 

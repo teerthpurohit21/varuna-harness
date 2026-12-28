@@ -10,7 +10,11 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
-use super::{Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt, fix};
+use super::parts::Parts;
+use super::{
+    Candidate, Candidates, Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt,
+    fix,
+};
 use crate::{BackendErrorKind, Error, Result};
 
 const SERVICE: &str = "varuna";
@@ -105,7 +109,11 @@ impl Store {
         static STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
             Arc::new(Store {
                 dir: crate::config::user_data_dir(),
-                secrets: Box::new(Keyring),
+                secrets: if cfg!(windows) {
+                    Box::new(Parts(Keyring))
+                } else {
+                    Box::new(Keyring)
+                },
                 env: Box::new(|name| std::env::var(name).ok()),
                 // OpenRouter's login returns a plain key, so only OpenAI's has anything to renew.
                 refresh: Box::new(|provider, old| {
@@ -139,6 +147,22 @@ impl Store {
         provider: &str,
         selector: Option<&str>,
     ) -> Result<Vec<Credential>> {
+        let mut usable = Vec::new();
+        for candidate in self.candidates(provider, selector).await?.usable {
+            // The first one is, so another that is not can be left out.
+            if let Ok(secret) = self.secret(&candidate).await {
+                let summary = candidate.summary;
+                usable.push(Credential { summary, secret });
+            }
+        }
+        Ok(usable)
+    }
+
+    pub async fn candidates(
+        self: &Arc<Self>,
+        provider: &str,
+        selector: Option<&str>,
+    ) -> Result<Candidates> {
         let provider = provider.trim().to_lowercase();
         let environment = self.environment();
         let stored = match self.catalog() {
@@ -148,43 +172,63 @@ impl Store {
             }
             catalog => catalog.unwrap_or_default(),
         };
-        let mut order: Vec<(CredentialSummary, Option<Secret>)> = environment
+        let mut order: Vec<Candidate> = environment
             .into_iter()
-            .map(|credential| (credential.summary, Some(credential.secret)))
-            .chain(stored.into_iter().map(|summary| (summary, None)))
-            .filter(|(summary, _)| summary.provider == provider)
+            .map(|credential| Candidate {
+                summary: credential.summary,
+                secret: Some(credential.secret),
+            })
+            .chain(stored.into_iter().map(|summary| Candidate {
+                summary,
+                secret: None,
+            }))
+            .filter(|candidate| candidate.summary.provider == provider)
             .collect();
-        order.sort_by_key(|(summary, in_env)| {
+        order.sort_by_key(|Candidate { summary, secret }| {
             let selected = selector.is_some_and(|s| s == summary.id || s == summary.label);
-            (!selected, in_env.is_none(), summary.label.clone())
+            (!selected, secret.is_none(), summary.label.clone())
         });
 
-        let mut usable = Vec::new();
+        let mut order = order.into_iter();
         let mut problems = Vec::new();
-        for (summary, in_env) in order {
-            let secret = match in_env {
-                Some(secret) => Ok(secret),
-                None => self.load(&summary).await,
-            };
-            match secret {
-                Ok(secret) => usable.push(Credential { summary, secret }),
-                Err(Error::Credential(reason)) => {
-                    problems.push(format!("{}: {reason}", summary.id))
+        let mut lost_login = None;
+        while let Some(mut first) = order.next() {
+            match self.secret(&first).await {
+                Ok(secret) => {
+                    first.secret = Some(secret);
+                    return Ok(Candidates {
+                        usable: std::iter::once(first).chain(order).collect(),
+                        lost_login,
+                    });
                 }
-                Err(error) => problems.push(format!("{}: {error}", summary.id)),
+                Err(error) => {
+                    let reason = match error {
+                        Error::Credential(reason) => reason,
+                        error => error.to_string(),
+                    };
+                    let problem = format!("{}: {reason}", first.summary.id);
+                    if first.summary.is_login() {
+                        lost_login.get_or_insert_with(|| problem.clone());
+                    }
+                    problems.push(problem);
+                }
             }
         }
-        if usable.is_empty() {
-            let detail = match problems.is_empty() {
-                true => String::new(),
-                false => format!(" ({})", problems.join("; ")),
-            };
-            return Err(Error::Credential(format!(
-                "no usable {provider} credential{detail}; {}",
-                fix(&provider)
-            )));
+        let detail = match problems.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", problems.join("; ")),
+        };
+        Err(Error::Credential(format!(
+            "no usable {provider} credential{detail}; {}",
+            fix(&provider)
+        )))
+    }
+
+    async fn secret(self: &Arc<Self>, candidate: &Candidate) -> Result<Secret> {
+        match &candidate.secret {
+            Some(secret) => Ok(secret.clone()),
+            None => self.load(&candidate.summary).await,
         }
-        Ok(usable)
     }
 
     pub fn known_secrets(self: &Arc<Self>) -> Vec<String> {

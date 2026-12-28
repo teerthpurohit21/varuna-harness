@@ -131,9 +131,6 @@ pub enum BackendEvent {
 pub struct Capabilities {
     pub context_window: u32,
     pub max_output: u32,
-    pub parallel_calls: bool,
-    pub prompt_cache: bool,
-    pub vision: bool,
     /// Runs on this machine: needs no credential and costs nothing.
     pub local: bool,
 }
@@ -166,6 +163,10 @@ pub trait ModelBackend: Send + Sync {
     /// another credential takes over.
     fn on_plan(&self) -> bool {
         false
+    }
+    /// What the user has to know about how the last answer was paid for. Given once.
+    fn notice(&self) -> Option<String> {
+        None
     }
     /// Dropping the stream cancels the request.
     async fn stream(&self, request: Request) -> Result<EventStream>;

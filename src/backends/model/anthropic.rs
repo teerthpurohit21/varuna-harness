@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::http::Fault;
 use super::normalize;
+use crate::BackendErrorKind;
 use crate::protocol::{
     BackendEvent, Message, Native, Outcome, Request, StopReason, ToolCall, Usage,
 };
@@ -205,7 +206,9 @@ impl Block {
         } else if !sent_whole || !self.input.is_empty() {
             self.value["input"] = normalize::arguments(&self.input);
         }
+        // As its result will carry it, because a replayed block goes back as it is stored here.
         let id = normalize::call_id(self.value["id"].as_str().unwrap_or_default());
+        let id = normalize::wire_name(&id);
         self.value["id"] = json!(id);
         ToolCall {
             id,
@@ -324,7 +327,12 @@ impl super::http::Decoder for Decoder {
                         Some(StopReason::MaxTokens)
                     }
                     Some("refusal") => Some(StopReason::Refused),
-                    Some(_) => Some(StopReason::EndTurn),
+                    Some("end_turn" | "stop_sequence") => Some(StopReason::EndTurn),
+                    // Success has a known name.
+                    Some(reason) => {
+                        let why = format!("the answer ended for an unknown reason ({reason})");
+                        return Err((BackendErrorKind::Malformed, why));
+                    }
                 };
             }
             "message_stop" => {
@@ -639,6 +647,31 @@ mod tests {
             let events = decode(Decoder::default(), &end(reason));
             assert_eq!(events.last(), Some(&BackendEvent::Stop(want)), "{reason}");
         }
+    }
+
+    #[test]
+    fn an_answer_that_ended_for_an_unknown_reason_is_not_finished() {
+        use super::super::http::Decoder as _;
+        let [reason, _] = end("pause_turn");
+        let error = Decoder::default().event(&reason, &mut Vec::new());
+        assert_eq!(error.unwrap_err().0, BackendErrorKind::Malformed);
+    }
+
+    #[test]
+    fn a_replayed_call_and_its_result_have_the_same_id() {
+        let thought = json!({"type": "thinking", "thinking": "hm", "signature": "c2ln"});
+        let call = json!({"type": "tool_use", "id": "functions.ls:0", "name": "ls", "input": {}});
+        let mut events = vec![start(0, thought), start(1, call)];
+        events.extend(end("tool_use"));
+        let answer = assistant(decode(Decoder::default(), &events));
+        let Message::Assistant { calls, .. } = &answer else {
+            panic!("{answer:?}")
+        };
+        let results = vec![result(&calls[0].id, Outcome::Success)];
+        let wire = messages(&[answer.clone(), Message::Tool { results }]);
+        assert_eq!(wire[0]["content"][0]["type"], "thinking");
+        assert_eq!(wire[0]["content"][1]["id"], "functions_ls_0");
+        assert_eq!(wire[1]["content"][0]["tool_use_id"], "functions_ls_0");
     }
 
     #[test]
