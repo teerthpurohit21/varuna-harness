@@ -482,6 +482,9 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_files_are_counted() {
+        if !crate::workspace::can_link() {
+            return;
+        }
         let (dir, ctx) = tree(&[("a.txt", "needle\n"), ("zero", "needle\0")]);
         std::fs::write(dir.path().join("latin1.txt"), b"needle \xe9\n").unwrap();
         let big = std::fs::File::create(dir.path().join("big.txt")).unwrap();

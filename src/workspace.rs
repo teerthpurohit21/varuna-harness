@@ -174,6 +174,41 @@ pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::
     }
 }
 
+/// Windows' `ERROR_PRIVILEGE_NOT_HELD`.
+#[cfg(test)]
+const LINKS_NEED_A_RIGHT: i32 = 1314;
+
+#[cfg(test)]
+fn is_refused(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(LINKS_NEED_A_RIGHT)
+}
+
+/// Whether a test can make a link here. Windows lets only an administrator, or anyone with
+/// Developer Mode on. A test that needs a link leaves when this says no. On CI that is a failure
+/// instead, so that no test is left out there unseen.
+#[cfg(test)]
+pub(crate) fn can_link() -> bool {
+    static CAN_LINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN_LINK.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        match symlink("nothing", dir.path().join("link")) {
+            Ok(()) => true,
+            Err(error) if is_refused(&error) && std::env::var_os("CI").is_none() => {
+                use std::io::Write;
+                // Not `eprintln!`: the test harness hides that when a test passes. Nothing can be
+                // done if this cannot be written either.
+                let _ = std::io::stderr().write_all(NO_LINKS.as_bytes());
+                false
+            }
+            Err(error) => panic!("a test could not make a link: {error}"),
+        }
+    })
+}
+
+#[cfg(test)]
+const NO_LINKS: &str = "\nnote: Windows made no symbolic link, so the tests that need one checked nothing. \
+Turn on Developer Mode (Settings, System, For developers) or run as administrator.\n";
+
 /// An exclusive lock on a file. Excludes other processes and other handles in this one.
 pub(crate) struct FileLock(pub(crate) File);
 
@@ -213,7 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_missing_right_to_link_counts_as_refused() {
+        let no_right = std::io::Error::from_raw_os_error(LINKS_NEED_A_RIGHT);
+        assert_eq!(is_refused(&no_right), cfg!(windows));
+        assert!(!is_refused(&std::io::Error::from_raw_os_error(2)));
+    }
+
+    #[test]
     fn refuses_escapes_and_allows_new_files() {
+        if !can_link() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
