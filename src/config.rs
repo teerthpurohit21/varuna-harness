@@ -61,6 +61,8 @@ pub struct VerifyConfig {
 pub struct McpServerConfig {
     pub command: Option<String>,
     pub args: Vec<String>,
+    /// Never shown, like `headers`.
+    #[serde(serialize_with = "names_only")]
     pub env: BTreeMap<String, String>,
     /// Streamable HTTP endpoint, instead of `command`.
     pub url: Option<String>,
@@ -72,10 +74,10 @@ pub struct McpServerConfig {
 }
 
 fn names_only<S: serde::Serializer>(
-    headers: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
-    serializer.collect_map(headers.keys().map(|name| (name, MARKER)))
+    serializer.collect_map(values.keys().map(|name| (name, MARKER)))
 }
 
 // Hand-written so that `{:?}` cannot print a header or an environment value.
@@ -742,8 +744,8 @@ mod tests {
     }
 
     #[test]
-    fn header_values_are_never_shown() {
-        let text = "[mcp.x]\nurl = 'http://x'\n[mcp.x.headers]\nAuthorization = 'sentinel-value'";
+    fn header_and_environment_values_are_never_shown() {
+        let text = "[mcp.x]\nurl = 'http://x'\n[mcp.x.headers]\nAuthorization = 'sentinel-value'\n[mcp.x.env]\nAPP_KEY = 'sentinel-value'";
         let config = Dirs::new(text, "", "")
             .load(&[], &[], false)
             .unwrap()
@@ -754,7 +756,9 @@ mod tests {
             format!("{config:?}"),
         ] {
             assert!(
-                shown.contains("Authorization") && !shown.contains("sentinel"),
+                shown.contains("Authorization")
+                    && shown.contains("APP_KEY")
+                    && !shown.contains("sentinel"),
                 "{shown}"
             );
         }
@@ -779,3 +783,4 @@ mod tests {
         assert_eq!(std::fs::read_dir(dirs.project.path()).unwrap().count(), 0);
     }
 }
+        assert_eq!(config.mcp["x"].env["APP_KEY"], "sentinel-value");
