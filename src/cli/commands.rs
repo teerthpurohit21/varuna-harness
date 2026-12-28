@@ -864,13 +864,10 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
     Ok(())
 }
 
-/// Try a key where it will be used: at the provider, or at the address the config gives for it.
+/// Try a credential where it will be used: at the provider, or a key at the address the config gives.
 pub(super) async fn probe(credential: &auth::Credential, config: &config::Config) -> Result<()> {
     let provider = config.providers.get(&credential.summary.provider);
-    match provider.and_then(|p| p.base_url.as_deref()) {
-        Some(address) => auth::probe_at(credential, address).await,
-        None => auth::probe(credential).await,
-    }
+    auth::probe(credential, provider.and_then(|p| p.base_url.as_deref())).await
 }
 
 pub(super) async fn blocking<T: Send + 'static>(

@@ -419,6 +419,6 @@ async fn the_model_list_of_a_login_passes_the_test() {
             registration: None,
         },
     };
-    let tested = crate::auth::probe_at(&credential, &server.uri()).await;
+    let tested = crate::auth::probe::ask(&credential, Some(&server.uri())).await;
     tested.unwrap();
 }
