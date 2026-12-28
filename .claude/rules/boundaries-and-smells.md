@@ -5,61 +5,41 @@ paths:
 
 # Boundaries and general code smells
 
-## Wrapping third-party and external code
-Varuna leans on external boundaries constantly — the `claude`/`codex`/
-`agy`/`ollama` CLIs, HTTP clients for backend APIs, the eventual
-SQLite session store. Don't let a third-party API's shape leak through
-your whole codebase:
+## Wrapping outside code
+Varuna leans on outside programs and services: the `claude`, `codex`, `agy` and
+`gh` programs, the providers' HTTP APIs, git, SQLite, the OS keyring. Their
+shape must not leak through the code.
 
-- Wrap it behind a narrow interface shaped for what Varuna actually
-  needs, not the vendor's full surface. `BackendAdapter` exists so the
-  rest of the system never imports an `openai`/`anthropic`/vendor SDK
-  type directly.
-- This makes swapping or upgrading a dependency a one-file change, and
-  makes it possible to substitute a fake in tests without touching
-  business logic.
-- When you're not yet sure how a third-party library behaves, write a
-  small throwaway script or test that pins down your understanding
-  before wiring it into production code — cheaper to learn its quirks in
-  isolation than while debugging integrated failures.
+- Wrap each behind a narrow interface shaped for what Varuna needs, not for all
+  the vendor offers. `ModelBackend` and `AgentBackend` exist so that the engine
+  never sees a vendor's JSON; `Forge` does the same for GitHub.
+- Changing or upgrading a dependency is then a one-file change, and a test can
+  use a fake.
+- Not sure how a library or program behaves? Pin it down with a small throwaway
+  test or a recorded real reply before building on it.
 
-## Law of Demeter — talk to friends, not strangers
-A method should only call methods on: itself, an object it created, an
-object passed to it, or an object it holds as a field. Avoid reaching
-through a chain (`ctx.get_options().get_backend().get_config().timeout`)
-— it couples you to the internal shape of objects you don't own. If you
-need something buried three objects deep, ask the object you actually
-hold for it directly and let it fetch the rest.
+## Talk to friends, not strangers
+Call methods on `self`, on what you created, on your parameters and on your own
+fields. A chain such as `cx.options.backend.config.timeout` ties you to the
+inside of things you do not own. Ask what you hold for the answer.
 
 ## Feature envy
-If a function in module A spends most of its body calling accessors on
-an object from module B to compute something, that logic probably
-belongs as a method on B's class, not as a free function in A poking at
-B's internals.
+A function in module A that mostly reads fields of a type from module B belongs
+on that type, in B.
 
-## Prefer polymorphism to repeated type-branching
-A single `if backend_type == "claude": ... elif backend_type == "codex":
-...` chain repeated in multiple places is a sign the branching should
-collapse into one factory that returns the right `BackendAdapter`
-subclass, with each subclass implementing its own behavior. One
-switch/branch point per concern, not the same branch copy-pasted
-everywhere it's needed.
+## One place for each distinction
+The same `match` on a backend, provider or agent repeated in several places
+belongs in one table or one method (`CLIS` in `backends/agent/mod.rs` is the
+pattern). Outside `src/backends/` nothing asks which vendor it is talking to.
 
 ## Structure over convention
-Where possible, make an invariant impossible to violate rather than
-merely documenting it. A base class with an abstract method that
-subclasses must implement is stronger than a comment saying "remember to
-implement this." A Pydantic model with validation is stronger than a
-docstring saying "this field must be positive."
+Make a broken rule impossible to write instead of documenting it. A trait method
+without a default, an enum in place of two flags, a typed struct with
+`deny_unknown_fields`: each is stronger than a comment saying "remember to".
 
-## Don't be arbitrary
-When you make a structural choice (where a helper lives, which module
-owns a constant), have and be able to state a reason. An unexplained
-placement invites the next person to move it somewhere equally arbitrary,
-and the codebase drifts toward disorder one small unprincipled decision
-at a time.
+## Do not be arbitrary
+Have a reason you can say aloud for where a helper lives and which module owns a
+constant. The next person copies the placement.
 
-## Encapsulate boundary conditions
-Off-by-one-prone arithmetic (`index + 1`, `len(x) - 1`) that appears more
-than once should be named and computed in one place, not repeated inline
-at every call site.
+## Name boundary arithmetic
+An `index + 1` or `len - 1` that appears twice gets a name and one home.

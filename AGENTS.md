@@ -9,9 +9,8 @@ Claude and Codex work from the same decisions rather than copies that drift.
 Read `CLAUDE.md` in full before planning or editing. It is the project
 constitution and takes precedence over generic habits. Then load selectively:
 
-- `project_context.md`, `plan.md`, and the tail of `decisions.md` by default.
-- `backend.md` or `frontend.md` for that area; `flow.md` and full
-  `specifications.md` only for architecture or spec work.
+- `plan.md` and the tail of `decisions.md` by default.
+- Full `specifications.md` only for architecture or spec work.
 - The `varuna-rust-rules` project skill is required for Rust changes. It
   loads the matching canonical `.claude/rules/*.md` files for style, error
   handling, testing, runtime safety, and boundaries guidance.

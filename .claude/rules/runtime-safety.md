@@ -20,7 +20,8 @@ mechanical form, and it loads only when Rust is being touched.
   can ship.
 - **Scrub the child environment.** Subprocesses must not inherit variables
   matching key/secret/token/password patterns unless a rule explicitly
-  passes one through. A test runner does not need a provider API key, and
+  passes one through. `src/process.rs` does this for every child: start
+  programs through it. A test runner does not need a provider API key, and
   anything the child prints may end up in a transcript.
 - **Temp files are private and unpredictable.** Owner-only directory,
   random names, exclusive open so an existing path is an error rather than
@@ -30,8 +31,7 @@ mechanical form, and it loads only when Rust is being touched.
   unlink removes only the link and refuses a real directory. Reserve
   recursive deletion for paths known to be real directories. Windows
   junction semantics differ from POSIX symlinks and the naive recursive
-  call is the dangerous one; this is the primary dev platform, so assume
-  it.
+  call is the dangerous one.
 
 ## Lifecycle and teardown
 
@@ -42,11 +42,10 @@ mechanical form, and it loads only when Rust is being touched.
 - **Close listener and notification registries before killing.** Late
   completions from dying children then stay silent instead of firing
   handlers against torn-down state.
-- **Contain callback exceptions at the dispatcher.** A user-supplied hook
-  that raises must not propagate into the promise it runs inside, nor
-  starve the handlers queued after it. Wrap the dispatch loop and log. We
-  import hooks from other agents' project configs, so a throwing
-  third-party handler is expected input, not an edge case.
+- **Contain a failing hook at the dispatcher.** A hook that crashes, hangs or
+  answers nonsense must not end the turn, nor starve the hooks after it. We
+  import hooks from other agents' project configs, so a broken one is
+  expected input, not an edge case.
 - **Async state is not synchronous state.** "Idle" is not the completion
   of the specific request you sent — queued follow-ups, steering and
   injected work can share one busy interval. Define the interval you mean
@@ -56,14 +55,13 @@ mechanical form, and it loads only when Rust is being touched.
 ## Error surfaces
 
 - **Normalize at the public boundary.** Backend adapters signal failure in
-  different ways — raising, returning an error result, emitting a
-  malformed chunk. The normalizer exposes exactly one form so callers
-  never guess whether a caught exception came from the provider, the
-  transport, or our own parsing. Adapter-internal defects still raise;
-  provider failures always arrive as a terminal result.
-- **No exception escapes the tool pipeline.** A raise at any stage — hook,
+  different ways — an HTTP status, an error event in the stream, a
+  malformed chunk. Each adapter turns them into one form,
+  `Error::Backend` with a `BackendErrorKind`, so callers never guess
+  whether the provider, the transport or our own parsing failed.
+- **No error escapes the tool pipeline.** A failure at any stage — hook,
   guard, approval, tool body, result snapshot — becomes an error result
-  for that call. An escaped exception is how a tool call ends up with no
+  for that call. An escaped error is how a tool call ends up with no
   result at all, which breaks the ledger rule, resume, and the eval
   trajectory.
 - **Fail closed.** An approval that cannot be obtained is a denial, never

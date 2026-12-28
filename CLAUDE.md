@@ -179,11 +179,11 @@ even on an unrelated task.
 - Named non-goals, already decided — don't re-propose: desktop/GUI control,
   TTS, image generation, an in-process shell. Browser automation arrives as
   an MCP server, not as built-in code.
-- Two doc-file kinds. **State** (overwritten): `project_context.md`,
-  `plan.md`, `flow.md`, `backend.md`, `frontend.md`. **Log** (append-only):
+- Two doc-file kinds. **State** (overwritten): `plan.md`. The others the
+  build plan names (`project_context.md`, `flow.md`, `backend.md`,
+  `frontend.md`) do not exist yet. **Log** (append-only):
   `specifications.md`, `decisions.md`, `memory.md`. Load selectively —
-  default is `project_context.md` + tail of `decisions.md` + whichever of
-  `backend.md`/`frontend.md` fits; pull `flow.md` or full
+  default is the tails of `decisions.md` and `memory.md`; pull full
   `specifications.md` only when the task touches architecture or a spec.
 - `decisions.md` entries are new architectural calls — route through the
   user before writing. State files only reflect already-accepted work, so

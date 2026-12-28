@@ -17,11 +17,11 @@ own — never a substitute for writing the code clearly in the first place.
   quirk, a reason an easier-looking approach was rejected. If removing
   the comment wouldn't confuse a future reader, don't write it.
 - Never leave a comment that just restates the line under it
-  (`retries += 1  # increment retries`). It adds nothing and is one more
+  (`retries += 1; // increment retries`). It adds nothing and is one more
   thing to go stale.
 - No commented-out code, ever (covered in `rust-style.md`) — and no
-  comments that narrate history (`# changed this on 2026-09-10`,
-  `# was previously X`). History belongs in git and `memory.md`.
+  comments that narrate history (`// changed this on 2026-09-10`,
+  `// was previously X`). History belongs in git and `memory.md`.
 - A comment describing a *warning* or *consequence* is worth keeping —
   e.g. noting that a retry loop must stay bounded because the backend
   it's calling has no server-side timeout. That's exactly the kind of

@@ -5,28 +5,21 @@ paths:
 
 # Testing
 
-- Practice TDD on non-trivial logic: write the test, watch it fail, write
-  the code that passes it, then refactor with the test as a safety net.
-  This mirrors the project's own "mandatory verification" thesis — its
-  own build should follow the rule it's built to enforce.
-- Test the contract, not the internals. A test suite that has to be
-  rewritten every time you refactor internals without changing behavior
-  is coupled to the wrong layer. Don't expose private methods or
-  internal data structures just to make them testable.
-- Test each unit in isolation — mock or fake its dependencies (the
-  backend adapters, subprocess calls, the filesystem) rather than
-  hitting them for real, except in explicit integration tests.
-- One behavior per test, named for what it verifies
-  (`test_escalates_after_max_retries`, not `test_loop_2`), and prefer one
-  assertion per test — multiple asserts usually mean the test is covering
-  more than one concept and should be split.
-- F.I.R.S.T.: tests should be Fast (a slow suite stops getting run),
-  Independent (no test depends on another's side effects or run order),
-  Repeatable (same result in any environment, no flaky network/timing
-  dependence), Self-validating (pass/fail, no reading log output to
-  decide), Timely (written just before the code that makes it pass, per
-  TDD above — not bolted on afterward).
-- Unit tests sit in the module they cover (`#[cfg(test)] mod tests`). A model
-  is faked by implementing `ModelBackend`; see `src/engine/tests.rs`.
-- Tests never touch the real home directory, keyring or network, and never
-  make a paid call.
+- Test first on anything with a branch, a loop or a parser: write the test, see
+  it fail for the right reason, write the code, then tidy up.
+- Test what callers rely on, not how it is done inside. A test that breaks on
+  every refactoring tests the wrong layer. Do not make something public only for
+  a test.
+- One behaviour per test, named after it: `undo_keeps_later_edits`, not
+  `test_undo_2`.
+- Fast, independent of order and of each other, the same result on every
+  machine, and pass or fail without reading output. No fixed sleeps: wait for the
+  thing itself, with a limit.
+- Unit tests sit in the module they cover (`#[cfg(test)] mod tests`), long ones
+  in a `tests.rs` beside it. `tests/start.rs` runs the program itself.
+- Fake a model by implementing `ModelBackend` (`src/engine/tests.rs`) and an
+  agent by implementing `AgentBackend` or with a small script as its program.
+- Never block a runtime thread in an async test: no `std::sync::Barrier`, no
+  `thread::sleep`. It hangs at random. `tokio::sync` has both.
+- Tests never touch the real home folder, the keyring or the network, never
+  change the process environment, and never make a paid call.
