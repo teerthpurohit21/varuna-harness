@@ -1,7 +1,7 @@
 //! `varuna eval`: runs a frozen suite through the real engine and records what happened. A suite holds shell
 //! commands, so running one means trusting it. It reports runs; it never claims a benchmark score.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{self, Config, Mode, VerifyConfig};
 use crate::engine::router::{Router, Target};
 use crate::engine::{Engine, Options, Stop, TurnOutcome};
+use crate::extend::skills::{Dirs, SkillSet};
 use crate::permissions::DenyAll;
 use crate::process::clip;
 use crate::protocol::{LiveSink, Role, Usage};
@@ -78,6 +79,10 @@ struct Case {
     repo: Option<PathBuf>,
     /// Shell command that decides pass or fail.
     verify: String,
+    /// Files and folders of the case that decide too. They are put back as they were before `verify` runs.
+    /// Unset: the files that `judges_by_name` knows and the prompt does not name.
+    #[serde(default)]
+    protected: Option<Vec<String>>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -108,6 +113,97 @@ impl Suite {
         }
         Ok(suite)
     }
+}
+
+/// A file that decides about a run, as the case has it.
+struct Judge {
+    name: String,
+    bytes: Vec<u8>,
+    permissions: std::fs::Permissions,
+}
+
+/// `tests/a.py`, `calc_test.go` or `check.sh`.
+fn judges_by_name(path: &str) -> bool {
+    let mut words = path.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| {
+        let word = word.to_lowercase();
+        ["test", "tests", "spec", "check", "verify"].contains(&word.as_str())
+    })
+}
+
+impl Case {
+    fn prompt_names(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.prompt.contains(name)
+    }
+
+    /// Read from a fresh copy of the case, before a model has seen it.
+    async fn judges(&self, root: &Path) -> Result<Vec<Judge>> {
+        let tracked = git::run(root, &["ls-files", "-z"]).await?;
+        let mut files: BTreeSet<&str> = tracked.split('\0').collect();
+        files.extend(self.files.keys().map(String::as_str));
+        files.retain(|file| {
+            let meta = root.join(file).symlink_metadata();
+            meta.is_ok_and(|m| m.is_file())
+        });
+        let within =
+            |file: &str, name: &String| Path::new(file).starts_with(name.trim_start_matches("./"));
+        for name in self.protected.iter().flatten() {
+            if !files.iter().any(|file| within(file, name)) {
+                return Err(Error::Config(format!(
+                    "case '{}': `protected` names '{name}', which the case does not have",
+                    self.id
+                )));
+            }
+        }
+        files.retain(|file| match &self.protected {
+            Some(names) => names.iter().any(|name| within(file, name)),
+            None => judges_by_name(file) && !self.prompt_names(file),
+        });
+        let read = |file: &str| {
+            let path = root.join(file);
+            Ok(Judge {
+                name: file.to_owned(),
+                bytes: std::fs::read(&path)?,
+                permissions: path.metadata()?.permissions(),
+            })
+        };
+        files.into_iter().map(read).collect()
+    }
+
+    /// Files that `verify` uses and the model may rewrite, although the author may not have meant that.
+    fn unprotected(&self, root: &Path, judges: &[Judge]) -> Vec<&str> {
+        if self.protected.is_some() {
+            return Vec::new();
+        }
+        let words = self
+            .verify
+            .split(|c: char| c.is_whitespace() || ";&|()'\"".contains(c))
+            .map(|word| word.trim_start_matches("./"));
+        words
+            .filter(|word| !word.is_empty() && root.join(word).is_file())
+            .filter(|word| !self.prompt_names(word) && judges.iter().all(|j| j.name != *word))
+            .collect()
+    }
+}
+
+/// Put the judging files back. Returns those the run had changed.
+// shortcut: files the model adds next to them stay, start from a clean folder if a run ever passes that way.
+fn restore(judges: &[Judge], workspace: &Workspace) -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    for judge in judges {
+        let path = workspace.resolve(&judge.name)?;
+        if std::fs::read(&path).is_ok_and(|now| now == judge.bytes) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &judge.bytes)?;
+        std::fs::set_permissions(&path, judge.permissions.clone())?;
+        changed.push(judge.name.clone());
+    }
+    Ok(changed)
 }
 
 /// Model backends are comparable with each other. Vendor agents run their own loop and are not.
@@ -147,6 +243,8 @@ struct Record {
     stop: Option<Stop>,
     /// The deciding command. Null when it was not reached.
     verify: Option<Evidence>,
+    /// Files that decide about the run and that the run had changed. They were put back first.
+    restored: Vec<String>,
     /// Varuna's own checks during the run.
     checks: Option<Status>,
     #[serde(flatten)]
@@ -184,6 +282,8 @@ struct Bench {
     /// `repo` paths are relative to this.
     base: PathBuf,
     config: Config,
+    /// See `users_prompt`.
+    users_prompt: String,
     secrets: Vec<String>,
     /// Sessions outlive the run directories.
     sessions: PathBuf,
@@ -211,7 +311,8 @@ pub async fn run(
         Suite::parse(&text).map_err(|e| Error::Config(format!("{}: {e}", args.suite.display())))?;
     // User and command-line settings only: the current project's own must not leak into the cases.
     let nowhere = tempfile::tempdir()?;
-    let config = config::load(&Workspace::at(nowhere.path())?, overrides, false)?.config;
+    let nowhere = Workspace::at(nowhere.path())?;
+    let config = config::load(&nowhere, overrides, false)?.config;
     let models = match args.models.is_empty() {
         true => vec![Router::new(config.clone()).await?.main().label().to_owned()],
         false => args.models,
@@ -234,6 +335,7 @@ pub async fn run(
         suite,
         suite_sha256: sha256(text.as_bytes()),
         base,
+        users_prompt: users_prompt(&nowhere, &config),
         config,
         secrets: auth::known_secrets(),
         sessions: sessions.to_path_buf(),
@@ -258,6 +360,13 @@ pub async fn run(
     }
     eprint!("{}", table(&records));
     Ok(records.len() == planned && records.iter().all(|r| r.outcome == RunOutcome::Passed))
+}
+
+/// What this user adds to every prompt: their own instructions and the list of their skills.
+fn users_prompt(nowhere: &Workspace, config: &Config) -> String {
+    let own = Dirs::from_env().active_claude();
+    let own = own.and_then(|dir| std::fs::read_to_string(dir.join("CLAUDE.md")).ok());
+    own.unwrap_or_default() + &SkillSet::discover(nowhere, config, false).index(usize::MAX)
 }
 
 impl Bench {
@@ -289,7 +398,16 @@ impl Bench {
         }
         // A broken case must show up before anything is paid for.
         for case in &self.suite.cases {
-            prepare(case, &self.base).await?;
+            let dir = prepare(case, &self.base).await?;
+            let judges = case.judges(dir.path()).await?;
+            let open = case.unprotected(dir.path(), &judges);
+            if !open.is_empty() {
+                eprintln!(
+                    "case '{}': `verify` uses {}, which the model can change. Add it to `protected`, or set `protected = []` if changing it is the task.",
+                    case.id,
+                    open.join(", ")
+                );
+            }
         }
         let mut runs = futures::stream::iter(jobs)
             .map(|job| self.run_one(job, cancel))
@@ -344,11 +462,12 @@ impl Bench {
             recorded_at: chrono::Utc::now(),
             varuna_version: env!("CARGO_PKG_VERSION"),
             suite_sha256: self.suite_sha256.clone(),
-            settings_sha256: sha256(json!(settings).to_string().as_bytes()),
+            settings_sha256: sha256((json!(settings).to_string() + &self.users_prompt).as_bytes()),
             settings: json!({
                 "max_steps": settings.max_steps,
                 "escalate_after": settings.escalate_after,
                 "roles": settings.roles,
+                "users_prompt_sha256": sha256(self.users_prompt.as_bytes()),
             }),
             case: job.case.id.clone(),
             repetition: job.repetition,
@@ -358,6 +477,7 @@ impl Bench {
             reason: String::new(),
             stop: None,
             verify: None,
+            restored: Vec::new(),
             checks: None,
             metrics: Metrics::default(),
             latency_ms: 0,
@@ -384,6 +504,7 @@ impl Bench {
     ) -> Result<()> {
         let dir = prepare(job.case, &self.base).await?;
         let workspace = Workspace::at(dir.path())?;
+        let judges = job.case.judges(workspace.root()).await?;
         let _dir = match self.keep {
             true => {
                 record.run_dir = Some(dir.keep());
@@ -423,6 +544,10 @@ impl Bench {
         };
         record.latency_ms = started.elapsed().as_millis() as u64;
         record.metrics = measure(engine.session.events(), job.class);
+        if timed_out {
+            // The call that was cut off costs something too, but nobody said how much.
+            record.metrics.cost_usd = None;
+        }
         if let Ok(done) = &ended {
             record.stop = Some(done.stop);
             record.checks = Some(done.checks);
@@ -437,6 +562,7 @@ impl Bench {
             (record.outcome, record.reason) = (outcome, clip(&reason, MAX_NOTE));
             return Ok(());
         }
+        record.restored = restore(&judges, &workspace)?;
         let command = VerifyConfig {
             test: Some(job.case.verify.clone()),
             timeout_secs: Some(limit.as_secs().max(1)),
@@ -448,6 +574,12 @@ impl Bench {
             .pop();
         if let Some(evidence) = evidence {
             (record.outcome, record.reason) = judge(&evidence, &job.case.verify, workspace.root());
+            if !record.restored.is_empty() {
+                record.reason.push_str(&format!(
+                    "; put back first, because the run had changed it: {}",
+                    record.restored.join(", ")
+                ));
+            }
             record.verify = Some(evidence);
         }
         Ok(())
@@ -559,16 +691,16 @@ fn measure(events: &[Event], class: Class) -> Metrics {
         })
         .sum();
 
+    // The checks after each single edit carry the id of that call.
+    let finished = || of("verification").filter(|e| e.payload["call_id"].is_null());
     let start = of("user_message").next().map(|e| e.recorded_at);
-    let first_pass = of("verification").find(|e| {
+    let first_pass = finished().find(|e| {
         serde_json::from_value::<Vec<Evidence>>(e.payload["evidence"].clone())
             .is_ok_and(|evidence| verdict(&evidence) == Status::Passed)
     });
     Metrics {
         steps: (class == Class::Model).then(|| of("assistant_message").count()),
-        attempts: of("verification")
-            .filter(|e| e.payload["call_id"].is_null())
-            .count(),
+        attempts: finished().count(),
         recoveries: of("recovery").count(),
         escalations,
         permission_denials: of("permission")
@@ -829,6 +961,7 @@ pub(crate) mod tests {
             suite_sha256: sha256(suite.as_bytes()),
             base: dir.path().to_path_buf(),
             config: Config::default(),
+            users_prompt: String::new(),
             secrets: vec!["hunter2hunter2".into()],
             sessions: dir.path().join("state"),
             keep: false,
@@ -922,6 +1055,7 @@ pub(crate) mod tests {
                 files: [(name.to_string(), "x".to_string())].into(),
                 repo: None,
                 verify: "true".into(),
+                protected: None,
                 timeout_secs: None,
             };
             let error = prepare(&case, base.path()).await.unwrap_err();
@@ -953,6 +1087,7 @@ pub(crate) mod tests {
             files: [("src/a.rs".to_string(), "new".to_string())].into(),
             repo: Some("repo".into()),
             verify: "true".into(),
+            protected: None,
             timeout_secs: None,
         };
         let dir = prepare(&case, base.path()).await.unwrap();
@@ -1186,5 +1321,116 @@ pub(crate) mod tests {
         assert!(models.contains("fake/main") && !models.contains("claude"));
         assert!(agents.contains("claude") && agents.contains("not part of any model comparison"));
         assert!(text.ends_with("only comparable for the same suite and settings.\n"));
+    }
+
+    #[tokio::test]
+    async fn a_model_is_not_judged_by_a_check_it_rewrote() {
+        let suite = |case: &str| {
+            format!(
+                r#"
+                [[case]]
+                id = "fix"
+                prompt = "make a.txt say good"
+                files = {{ "a.txt" = "bad\n", "check.sh" = "grep -q good a.txt\n", "own/run.sh" = "exit 1\n" }}
+                {case}
+                "#
+            )
+        };
+        let rewrite = |path: &str| {
+            vec![
+                call("read", json!({"path": path})),
+                call("write", json!({"path": path, "content": "exit 0\n"})),
+                say("done"),
+            ]
+        };
+        // Known by its name, or named by the case.
+        for (case, path) in [
+            ("verify = 'sh check.sh'", "check.sh"),
+            (
+                "verify = 'sh own/run.sh'\nprotected = ['own']",
+                "own/run.sh",
+            ),
+        ] {
+            let (records, lines) = run(&setup(&suite(case), rewrite(path)), 1).await;
+            assert_eq!(records[0].outcome, RunOutcome::Failed, "{path}");
+            assert_eq!(lines[0]["restored"], json!([path]));
+            assert!(records[0].reason.contains(path), "{}", records[0].reason);
+        }
+        // The case can say that changing it is the task.
+        let case = "verify = 'sh check.sh'\nprotected = []";
+        let (records, lines) = run(&setup(&suite(case), rewrite("check.sh")), 1).await;
+        assert_eq!(records[0].outcome, RunOutcome::Passed);
+        assert_eq!(lines[0]["restored"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_run_that_was_cut_off_has_an_unknown_cost() {
+        let suite = format!("{FIX}\ntimeout_secs = 1");
+        let script = vec![
+            call("read", json!({"path": "a.txt"})),
+            vec![Ok(BackendEvent::Text("thinking for a long time".into()))],
+        ];
+        let (_, lines) = run(&setup(&suite, script), 1).await;
+        assert_eq!(lines[0]["outcome"], "infrastructure");
+        assert_eq!(lines[0]["cost_usd"], Value::Null);
+    }
+
+    #[test]
+    fn a_pass_after_one_edit_is_not_the_first_pass() {
+        let passed = |at, call_id: Value| {
+            let evidence = [evidence(Status::Passed, "")];
+            event(
+                at,
+                "verification",
+                json!({"call_id": call_id, "evidence": evidence}),
+            )
+        };
+        let mut events = vec![
+            event(100, "user_message", json!({"text": "x"})),
+            passed(101, json!("call_1")),
+        ];
+        assert_eq!(measure(&events, Class::Model).first_pass_ms, None);
+        events.push(passed(105, Value::Null));
+        assert_eq!(measure(&events, Class::Model).first_pass_ms, Some(5_000));
+    }
+
+    #[tokio::test]
+    async fn the_users_own_instructions_make_other_settings() {
+        let hash = async |instructions: &str| {
+            let mut setup = setup(FIX, fix());
+            setup.bench.users_prompt = instructions.into();
+            let (_, lines) = run(&setup, 1).await;
+            lines[0]["settings_sha256"].clone()
+        };
+        let plain = hash("").await;
+        assert_eq!(plain, hash("").await);
+        assert_ne!(plain, hash("Always write tests.").await);
+    }
+
+    #[tokio::test]
+    async fn a_case_says_what_judges_it() {
+        let suite = r#"
+        [[case]]
+        id = "named"
+        prompt = "fix cli.py and tests/test_named.py"
+        files = { "cli.py" = "", "run.sh" = "", "src/check.rs" = "", "tests/test_named.py" = "", "tests/test_other.py" = "" }
+        verify = "sh ./run.sh && python cli.py"
+        "#;
+        let mut suite = Suite::parse(suite).unwrap();
+        let case = &mut suite.cases[0];
+        let dir = prepare(case, Path::new(".")).await.unwrap();
+        let names = |judges: &[Judge]| judges.iter().map(|j| j.name.clone()).collect::<Vec<_>>();
+        let judges = case.judges(dir.path()).await.unwrap();
+        assert_eq!(names(&judges), ["src/check.rs", "tests/test_other.py"]);
+        assert_eq!(case.unprotected(dir.path(), &judges), ["run.sh"]);
+
+        case.protected = Some(vec!["./tests".into(), "run.sh".into()]);
+        let judges = case.judges(dir.path()).await.unwrap();
+        let expected = ["run.sh", "tests/test_named.py", "tests/test_other.py"];
+        assert_eq!(names(&judges), expected);
+        assert!(case.unprotected(dir.path(), &judges).is_empty());
+
+        case.protected = Some(vec!["missing.sh".into()]);
+        assert!(case.judges(dir.path()).await.is_err());
     }
 }
