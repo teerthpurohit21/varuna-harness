@@ -588,3 +588,52 @@ fn changes_that_a_deny_rule_forbids_are_found_afterwards() {
     assert_eq!(files, [&changed[1], &changed[2]]);
     assert!(refused[0].1.contains("edit(migrations/**)"), "{refused:?}");
 }
+
+#[test]
+fn a_joined_line_and_a_file_behind_a_number_are_seen() {
+    let f = fixture();
+    let ask = policy(Mode::Ask, &[], &[], &[]);
+    for command in [
+        "echo \"$\\\n(touch pwned)\"",
+        "echo \"$\\\n\\\n(touch pwned)\"",
+        "echo $\\\n(touch pwned)",
+        "cat $\\\nHOME/.bash_history",
+        "cat \"$\\\nHOME/.bash_history\"",
+        "echo $\\\n{X}",
+        "echo evil >&1.txt",
+        "echo evil >&\\\n1.txt",
+        "echo evil >&1\\\n.txt",
+        "echo evil >&2'x'",
+        "cat a >&2024.sql",
+        "echo evil 1>&2-x",
+        "echo \"$[1+1]\"",
+        "echo \"$\\\r\n(touch pwned)\"",
+        "ls &\\\n> f",
+        "cat <\\\n<EOF\nEOF",
+    ] {
+        let decision = exec(&ask, &f.ws, command);
+        assert!(asks(&decision), "{command:?}: {decision:?}");
+    }
+    let open = policy(Mode::Ask, &["bash"], &["edit(src/gen/**)"], &[]);
+    for command in [
+        "echo \"$\\\n(rm -rf /)\"",
+        "echo $\\\n(rm -rf /)",
+        "echo x >&2/../src/gen/a",
+        "echo x >&1/../../.git/config",
+    ] {
+        assert!(denied(&exec(&open, &f.ws, command)), "{command:?}");
+    }
+    for command in [
+        "ls 2>&1",
+        "ls 2>&1 | head",
+        "ls >&2",
+        "ls 2>&1;ls",
+        "ls 2>&-",
+        "ls \\\n -la",
+        "grep 'a$\\|b' src/a",
+        "grep \"a$\\|b\" src/a",
+        "grep \"a$\" src/a",
+    ] {
+        assert_eq!(exec(&ask, &f.ws, command), Decision::Allow, "{command:?}");
+    }
+}

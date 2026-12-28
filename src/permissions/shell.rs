@@ -1,7 +1,9 @@
 //! Just enough shell parsing to judge a command. When in doubt it says `opaque`, which means Ask.
 
 use std::borrow::Cow;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::str::Chars;
 
 use super::{FOLD_CASE, fold};
 
@@ -12,6 +14,8 @@ pub(super) struct Segment {
     pub writes: Vec<String>,
     /// Has an unquoted `*`, `?` or `[`, so the real arguments are not these.
     pub glob: bool,
+    /// Reads what the command before it prints.
+    pub piped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -66,16 +70,48 @@ impl Builder {
 }
 
 fn expands(next: Option<&char>) -> bool {
-    next.is_some_and(|c| c.is_ascii_alphanumeric() || "_{('\"@*#?!$-".contains(*c))
+    next.is_some_and(|c| c.is_ascii_alphanumeric() || "_{(['\"@*#?!$-".contains(*c))
+}
+
+/// Bash joins lines before it reads on: `$`, a backslash at the end of the line and then `(` is `$(`.
+fn join_lines(chars: &mut Peekable<Chars>) {
+    while chars.clone().take(2).eq(['\\', '\n']) {
+        chars.nth(1);
+    }
+}
+
+/// After `>&`: whether a stream is meant, as in `>&2`, and not the file `2.txt`.
+fn copies_stream(chars: &mut Peekable<Chars>) -> bool {
+    let mut rest = chars.clone();
+    let mut found = false;
+    while rest.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {
+        found = true;
+    }
+    found &= rest.peek().is_none_or(|c| " \t\n;|&()<>".contains(*c));
+    if found {
+        *chars = rest;
+    }
+    found
 }
 
 pub(super) fn parse(command: &str) -> Parsed {
     let mut b = Builder::default();
+    // Some builds of bash on Windows drop it, the others keep it as a letter.
+    if command.contains('\r') {
+        b.unclear();
+    }
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
+        if "$&<>".contains(c) {
+            join_lines(&mut chars);
+        }
         match c {
             ' ' | '\t' | '\r' => b.end_word(),
-            '\n' | ';' | '|' => b.end_segment(),
+            '|' => {
+                b.end_segment();
+                b.segment.piped = chars.next_if_eq(&'|').is_none();
+            }
+            '\n' | ';' => b.end_segment(),
             '&' if chars.peek() == Some(&'>') => b.end_word(),
             '&' => b.end_segment(),
             '#' if b.word.is_none() => while chars.next_if(|c| *c != '\n').is_some() {},
@@ -114,6 +150,9 @@ pub(super) fn parse(command: &str) -> Parsed {
                             None => b.unclear(),
                         },
                         Some(c) => {
+                            if c == '$' {
+                                join_lines(&mut chars);
+                            }
                             if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
                                 substitutes = true;
                                 b.unclear();
@@ -186,14 +225,10 @@ pub(super) fn parse(command: &str) -> Parsed {
                 }
                 b.end_word();
                 while chars.next_if(|c| *c == '>' || *c == '|').is_some() {}
+                b.redirect = true;
                 if chars.next_if_eq(&'&').is_some() {
-                    let mut duplicated = false;
-                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {
-                        duplicated = true;
-                    }
-                    b.redirect = !duplicated;
-                } else {
-                    b.redirect = true;
+                    join_lines(&mut chars);
+                    b.redirect = !copies_stream(&mut chars);
                 }
             }
             '*' | '?' | '[' => {
