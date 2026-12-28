@@ -13,12 +13,12 @@ use crate::{Error, Result};
 
 mod anthropic;
 mod catalog;
-mod dsml;
 mod http;
 mod normalize;
 mod ollama;
 mod openai_compat;
 mod phrases;
+mod printed;
 mod responses;
 mod sse;
 
