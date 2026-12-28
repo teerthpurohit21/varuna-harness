@@ -94,10 +94,11 @@ impl AgentBackend for ModelWorker {
         let status = match done.stop {
             Stop::Done | Stop::VerifyFailed => DelegateStatus::Completed,
             Stop::Cancelled => DelegateStatus::Cancelled,
+            Stop::Budget => DelegateStatus::OverBudget,
             _ => DelegateStatus::Failed,
         };
         let mut summary = done.text;
-        if status == DelegateStatus::Failed {
+        if matches!(status, DelegateStatus::Failed | DelegateStatus::OverBudget) {
             summary = format!("{} stopped early ({:?}). {summary}", self.spec, done.stop);
         }
         if done.checks == Status::Failed {

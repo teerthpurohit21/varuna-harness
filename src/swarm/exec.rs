@@ -402,9 +402,10 @@ impl Swarm {
                 None
             }
             DelegateStatus::Cancelled => Some(failed(TaskState::Cancelled, "cancelled", false)),
-            DelegateStatus::Failed | DelegateStatus::TimedOut => {
+            DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
                 let why = format!("agent {status:?}: {summary}");
-                Some(failed(TaskState::AgentFailed, why, true))
+                let retry = status != DelegateStatus::OverBudget;
+                Some(failed(TaskState::AgentFailed, why, retry))
             }
         })
     }
