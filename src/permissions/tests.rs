@@ -935,3 +935,69 @@ fn config_that_starts_programs_is_never_changed_silently() {
     seen.allow_for_session("bash(cp x .mcp.json)".into());
     assert_eq!(exec(&seen, &f.ws, "cp x .mcp.json"), Decision::Allow);
 }
+
+#[test]
+fn a_rule_for_always_allows_no_more_than_was_shown() {
+    let f = fixture();
+    for (seen, later) in [
+        ("git clean -n", "git clean -fdx"),
+        ("git config user.name", "git config core.fsmonitor ./evil"),
+        ("git checkout -b x", "git checkout -- ."),
+        ("git stash list", "git stash clear"),
+        ("git branch new", "git branch -D main"),
+        ("gh repo view", "gh repo delete me/x --yes"),
+        ("gh pr view 1", "gh pr merge 1 --admin"),
+        ("gh api user", "gh api -X DELETE repos/me/x"),
+        ("npm unpublish --dry-run x", "npm unpublish x --force"),
+        ("npm run release -- --dry-run", "npm run release"),
+        ("npm install", "npm install evil"),
+        ("docker system df", "docker system prune -af"),
+        ("kubectl delete pod a", "kubectl delete namespace prod"),
+        ("pnpm dlx a", "pnpm dlx evil"),
+        ("pnpm exec node a.js", "pnpm exec node -e x"),
+        ("uv run python a.py", "uv run python -c x"),
+        ("make test", "make deploy"),
+    ] {
+        let mut p = policy(Mode::Ask, &[], &[], &[]);
+        let rule = p.suggest_rule("bash", &[Subject::Exec(seen.into())], &f.ws);
+        p.allow_for_session(rule.clone());
+        assert_eq!(exec(&p, &f.ws, seen), Decision::Allow, "{seen}: {rule}");
+        assert!(asks(&exec(&p, &f.ws, later)), "{rule} allows {later}");
+    }
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    for (command, rule) in [
+        ("git add src", "bash(git add*)"),
+        ("git commit -m x", "bash(git commit*)"),
+        ("go test ./...", "bash(go test*)"),
+        ("gh pr view 1", "bash(gh pr view*)"),
+        ("npm run test:unit -- -w", "bash(npm run test:unit*)"),
+        ("uv run pytest -k x", "bash(uv run pytest*)"),
+    ] {
+        let subjects = [Subject::Exec(command.into())];
+        assert_eq!(p.suggest_rule("bash", &subjects, &f.ws), rule);
+    }
+}
+
+#[test]
+fn a_fetch_rule_covers_every_spelling_of_the_host() {
+    let f = fixture();
+    let deny = [
+        "fetch(evil.com)",
+        "fetch(Evil.org)",
+        "fetch(https://bad.net/x*)",
+    ];
+    let p = policy(Mode::Ask, &["fetch"], &deny, &[]);
+    for url in [
+        "https://evil.com/",
+        "https://evil.com./",
+        "https://EVIL.com./a",
+        "https://evil.org/",
+        "https://bad.net/x/y",
+        "https://bad.net./x/y",
+    ] {
+        let url = [Subject::Network(url.into())];
+        assert!(denied(&p.decide("fetch", &url, &f.ws)), "{url:?}");
+    }
+    let fine = [Subject::Network("https://notevil.com/".into())];
+    assert_eq!(p.decide("fetch", &fine, &f.ws), Decision::Allow);
+}

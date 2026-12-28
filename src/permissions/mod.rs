@@ -256,8 +256,12 @@ impl Policy {
             Some(Subject::Network(url)) => {
                 format!("{tool}({})", host_of(url).unwrap_or_else(|| url.clone()))
             }
+            // `agent(claude)`. Of several, one alone would not be enough.
             Some(Subject::External(name))
-                if subjects.len() == 1 && split_rule(name).1.is_some() =>
+                if split_rule(name).1.is_some()
+                    && !subjects[1..]
+                        .iter()
+                        .any(|s| matches!(s, Subject::External(_))) =>
             {
                 name.clone()
             }
@@ -827,8 +831,22 @@ fn names(name: &str, tool: &str, subject: &Subject) -> bool {
         }
 }
 
+/// `evil.com.` is `evil.com` to DNS, so it is to the rules.
+pub(crate) fn without_final_dot(mut url: reqwest::Url) -> reqwest::Url {
+    let host = url.host_str().and_then(|host| host.strip_suffix('.'));
+    if let Some(host) = host.map(String::from) {
+        // Fails only for addresses without a host.
+        let _ = url.set_host(Some(&host));
+    }
+    url
+}
+
+fn plain_url(url: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(url).ok().map(without_final_dot)
+}
+
 fn host_of(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok()?.host_str().map(String::from)
+    plain_url(url)?.host_str().map(String::from)
 }
 
 /// Deny and ask rules: match generously and fail closed.
@@ -885,8 +903,12 @@ fn grants(rule: &str, tool: &str, subject: &Subject, ws: &Workspace) -> bool {
     let Some(pattern) = pattern else { return true };
     match subject {
         Subject::Read(path) | Subject::Write(path) => path_matches(pattern, path, ws, false),
-        Subject::Network(url) if pattern.contains('/') => wildcard(pattern, url),
-        Subject::Network(url) => host_of(url).is_some_and(|host| wildcard(pattern, &host)),
+        Subject::Network(url) if pattern.contains('/') => {
+            wildcard(pattern, url) || plain_url(url).is_some_and(|u| wildcard(pattern, u.as_str()))
+        }
+        Subject::Network(url) => {
+            host_of(url).is_some_and(|host| wildcard(&pattern.to_lowercase(), &host))
+        }
         // `agent(claude)` is both the rule and what the call asks for.
         Subject::External(external) => split_rule(external)
             .1
@@ -938,37 +960,55 @@ fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &
         })
 }
 
-/// Program plus subcommand when that is what the command is; otherwise exactly the command.
+/// Where whatever follows does no more harm than the command somebody has just allowed.
+const WIDE: &[&str] = &[
+    "git add",
+    "git commit",
+    "cargo test",
+    "cargo build",
+    "cargo check",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo doc",
+    "cargo bench",
+    "go test",
+    "go build",
+    "go vet",
+    "npm test",
+    "pnpm test",
+    "yarn test",
+    "bun test",
+    "uv run pytest",
+    "gh pr view",
+    "gh pr list",
+    "gh pr diff",
+    "gh pr checks",
+    "gh issue view",
+    "gh issue list",
+    "gh run view",
+    "gh run list",
+];
+
+/// The start of the command when that is on the list, or a script of the project; otherwise exactly
+/// the command.
 fn exec_pattern(command: &str) -> String {
-    const MULTI: &[&str] = &[
-        "git", "cargo", "npm", "pnpm", "yarn", "bun", "go", "docker", "kubectl", "gh", "pip", "uv",
-        "make",
-    ];
     let parsed = shell::parse(command);
-    let subword = |w: &String| {
-        w.starts_with(|c: char| c.is_ascii_lowercase())
-            && w.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
-    };
     if let [segment] = parsed.segments.as_slice()
         && !parsed.opaque
-        && let [program, sub, rest @ ..] = segment.words.as_slice()
-        && MULTI.contains(&program.as_str())
-        && subword(sub)
     {
-        // Seen by others and hard to take back, so a dry run must not allow the real thing.
-        if ["push", "publish", "deploy", "release"].contains(&sub.as_str()) {
-            return command.trim().replace('*', "\\*");
+        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
+        let starts = |wide: &&&str| words.starts_with(&wide.split(' ').collect::<Vec<_>>());
+        if let Some(wide) = WIDE.iter().find(starts) {
+            return format!("{wide}*");
         }
-        // `npm run` or `docker exec` alone would allow any script.
-        if sub != "run" && sub != "exec" {
-            return format!("{program} {sub}*");
-        }
-        if let Some(script) = rest
-            .first()
-            .filter(|w| subword(w) && program != "cargo" && program != "docker")
+        if let ["npm" | "pnpm" | "yarn" | "bun", "run", script, ..] = words[..]
+            && script
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+            // Seen by others and hard to take back, so a dry run must not allow the real thing.
+            && !["push", "publish", "deploy", "release"].iter().any(|w| script.contains(w))
         {
-            return format!("{program} {sub} {script}*");
+            return format!("{} run {script}*", words[0]);
         }
     }
     command.trim().replace('*', "\\*")
