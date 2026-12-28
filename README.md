@@ -37,7 +37,7 @@ varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna swarm "add CSV export with tests and docs"
 varuna review              # a different vendor's agent reviews your changes
-varuna undo                # put the files back
+varuna undo                # take the last message back, with what it did to the files
 ```
 
 | You want to | Command |
@@ -108,6 +108,17 @@ Warp, iTerm2, Konsole, Windows Terminal and some others. In tmux it needs
 `set -g focus-events on` and `set -g allow-passthrough all`. The terminal's bell
 rings everywhere when something is asked, and after more than 20 seconds of work.
 
+`/undo` takes your last message back: the conversation and the files are as they
+were before it, and your words are in the box again, to change and send. It also
+works while something still runs, and after a restart. `/redo` cancels it, step by
+step, until you send something new. What you wrote in the middle of the work goes
+back alone, with what followed it, and the next `/undo` takes the message before
+it. `/back` lists all your messages, to go back to an earlier one, with its files
+or only in the conversation. What you or another program changed in the meantime
+is never overwritten: such a file stays as it is, and Varuna names it. What the
+work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+same for the last one here.
+
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
 `/login` opens the list of all ways in. With several Claude accounts on one
@@ -118,8 +129,9 @@ message is sent again afterwards.
 What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
-  says so, and is never counted as passed. What already failed before the change
-  is shown, but not held against it.
+  says so, and is never counted as passed. "Failed before this change too" means
+  that the check was already failing, so nobody is blamed for it. Say "repair
+  them" and an agent works on them; from then on they count as its own.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
@@ -153,6 +165,11 @@ included. What they change is then put into your files and checked once, and
 `/undo` takes it all back. If two changes collide, the second agent redoes its
 part. If your files changed meanwhile and the result no longer fits, it stays
 on a branch and Varuna says which.
+
+One question before they start says who starts and what a yes covers. Edits in
+the copies need no more questions. Commands other than ordinary builds and tests
+still do, one by one; an agent that cannot ask runs them without, and the
+question says so.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
@@ -197,15 +214,19 @@ deny = ["read(private/**)", "edit(migrations/**)"]
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
-passes the ones you name; the keys of model providers never pass. The first
-command that fails in a session says which ones it did not get.
+passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
+OpenRouter never pass, because an agent could then bill the key instead of using
+your plan. The first command that fails in a session says which ones it did not
+get.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
 when it cannot tell which files a git command prints, as with `git archive`.
 
 An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
-part of a swarm.
+part of a swarm. `allow = ["agent(claude)"]` lets Claude start in a team without
+the question before it. It does not change how Claude works alone in a chat: there
+it asks before each change, unless you let it edit freely.
 
 With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp

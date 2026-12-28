@@ -100,7 +100,7 @@ impl Engine {
             let (read, mut messages) = unbounded_channel();
             // Its answer about old failures decides whose they are, so nothing else may come in between.
             let reader = reader.as_ref().filter(|_| !self.old.is_open());
-            let inbox = reader.map(|reader| reader.inbox(self.live.clone(), read));
+            let inbox = reader.map(|reader| reader.inbox(read));
             let task = Delegation {
                 objective: objective.clone(),
                 inputs: std::mem::take(&mut inputs),
@@ -119,21 +119,24 @@ impl Engine {
             let mut run = agent.run(task, self.live.clone(), cancel.clone());
             let result = loop {
                 tokio::select! {
-                    result = &mut run => break result,
+                    // The agent goes on only when all it has said so far is recorded: what it changes after
+                    // a message of the user belongs to that message.
+                    biased;
                     // Saved right away, so a crash does not lose the vendor's conversation.
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
-                    Some(message) = messages.recv() => self.said(&message)?,
+                    Some(message) = messages.recv() => self.said(&message).await?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    result = &mut run => break result,
                 }
             };
             drop(run);
             while let Ok(message) = messages.try_recv() {
-                self.said(&message)?;
+                self.said(&message).await?;
             }
             if let Some(lead) = lead {
                 for note in lead.close().await {
@@ -287,9 +290,15 @@ impl Engine {
 
     /// The skills this agent's conversation has already, and those that the user's message calls for on top.
     pub(super) fn skills_for(&self, id: &str) -> (BTreeSet<String>, Vec<&'static str>) {
-        let known = self.agent_sessions.get(id).and(self.agent_skills.get(id));
-        let known = known.cloned().unwrap_or_default();
+        let mut known = self.agent_skills.get(id).cloned().unwrap_or_default();
         let mut new = prompt::skills_for(&self.goal);
+        // One that starts anew has lost them, and they are for the whole chat.
+        if !self.agent_sessions.contains_key(id) {
+            let lost = std::mem::take(&mut known);
+            let all = builtin::SKILLS.iter().map(|(name, _)| *name);
+            let lost = all.filter(|name| lost.contains(*name) && !new.contains(name));
+            new = lost.chain(new.iter().copied()).collect();
+        }
         new.retain(|name| !known.contains(*name));
         (known, new)
     }

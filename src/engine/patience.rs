@@ -74,7 +74,9 @@ impl Patience {
             RateLimit | Transport => (self.tries, TRIES, LONGEST),
             Malformed => (self.tries, GARBLED, LONGEST),
             Timeout => (self.timeouts, TIMEOUTS, LONGEST),
-            Auth | ContextOverflow | InvalidRequest | Unavailable => return None,
+            Auth | ContextOverflow | InvalidRequest | NoAccess | TooDear | Unavailable => {
+                return None;
+            }
         };
         let left = self.limit.saturating_sub(self.waited);
         let asked = asked.unwrap_or_default();

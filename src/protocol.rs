@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Result;
 pub use crate::pending::Inbox;
+use crate::process::Family;
 use crate::verify::Evidence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +225,8 @@ pub struct OfferedTools {
     pub approves: bool,
     /// Calls being worked on. The agent is silent meanwhile, but not stuck.
     pub running: Arc<AtomicUsize>,
+    /// The agent, once it runs. Only its own processes are answered.
+    pub family: Family,
 }
 
 /// One more of those calls, until this is dropped.
@@ -372,6 +375,8 @@ pub enum LiveEvent {
     /// The user said this in the middle of the work, and whoever works has read it now.
     Message {
         text: String,
+        /// How many events the session had before it.
+        events: u64,
     },
     Error {
         message: String,

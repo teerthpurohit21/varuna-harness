@@ -67,7 +67,8 @@ impl Consent {
         let reason = self.named(call, &reason) + request.more;
         let rule = self
             .policy
-            .suggest_rule(&call.name, request.subjects, &self.workspace);
+            .useful_rule(&call.name, request.subjects, &self.workspace)
+            .unwrap_or_default();
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),

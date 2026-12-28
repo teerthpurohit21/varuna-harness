@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::detect::Kind;
 use super::findings::{Findings, Output};
+use super::guard::Guard;
 use super::{Evidence, Rung, Status};
 use crate::process::{self, End, Ends, Limits, Pipe};
 
@@ -48,6 +49,19 @@ impl Job {
     pub fn command(&self) -> String {
         let words = || [&self.argv[..], &self.targets].concat().join(" ");
         self.script().map_or_else(words, str::to_owned)
+    }
+
+    /// The command without the folder of its program, which a copy of the project has its own of.
+    pub fn command_anywhere(&self) -> String {
+        let mut named = self.clone();
+        if let Some(program) = named.argv.first_mut()
+            && let Some(name) = Path::new(program)
+                .file_name()
+                .filter(|_| Path::new(program).is_absolute())
+        {
+            *program = name.to_string_lossy().into_owned();
+        }
+        named.command()
     }
 
     /// The command line, when the user wrote one for the shell.
@@ -109,6 +123,16 @@ impl Ran {
 }
 
 pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) -> Ran {
+    held(job, None, limit, cancel).await
+}
+
+/// The same, kept by `guard` to what that allows.
+pub(super) async fn held(
+    job: &Job,
+    guard: Option<&Guard>,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Ran {
     let unstarted = |status, why: String| Ran::only(job.evidence(status, why));
     let Some((program, args)) = job.argv.split_first() else {
         return unstarted(Status::Skipped, "no command".into());
@@ -128,6 +152,9 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
         Ok(command) => command,
         Err(e) => return unstarted(Status::Unavailable, e.to_string()),
     };
+    if let Some(guard) = guard {
+        command = guard.hold(command);
+    }
     command
         .current_dir(&job.dir)
         // No colour codes: a model and a report read this output.

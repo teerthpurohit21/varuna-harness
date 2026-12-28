@@ -104,33 +104,39 @@ impl Answer {
             StreamEvent::ReasoningDelta(delta) if !delta.text.is_empty() => {
                 out.push(BackendEvent::Thinking(delta.text));
             }
-            StreamEvent::ToolInputStart(start) => {
-                self.call(start.id, start.name);
-            }
+            StreamEvent::ToolInputStart(start) => self.calls.push(Call {
+                id: start.id,
+                name: start.name,
+                ..Call::default()
+            }),
             StreamEvent::ToolInputDelta(delta) => {
-                self.call(delta.id, delta.name).raw.push_str(&delta.text);
+                self.open(delta.id, delta.name).raw.push_str(&delta.text);
             }
             StreamEvent::ToolInputError(error) => {
-                self.call(error.id, error.name).raw = error.raw;
+                self.open(error.id, error.name).raw = error.raw;
             }
             StreamEvent::ToolCall(call) => {
-                self.call(call.id, call.name).input = Some(call.input);
+                self.open(call.id, call.name).input = Some(call.input);
             }
             _ => {}
         }
     }
 
-    fn call(&mut self, id: String, name: String) -> &mut Call {
-        let at = self.calls.iter().position(|call| call.id == id);
-        let at = at.unwrap_or_else(|| {
+    /// The call that an event is about. A server may give several calls one id, so it is the newest that
+    /// has no arguments yet. Not every format announces a call first.
+    fn open(&mut self, id: String, name: String) -> &mut Call {
+        let open = |call: &Call| call.id == id && call.input.is_none();
+        let at = self.calls.iter().rposition(open).unwrap_or_else(|| {
             self.calls.push(Call {
                 id,
-                name,
                 ..Call::default()
             });
             self.calls.len() - 1
         });
-        &mut self.calls[at]
+        let call = &mut self.calls[at];
+        // The arguments belong to the name that comes with them.
+        call.name = name;
+        call
     }
 
     fn add_text(&mut self, text: &str, out: &mut Vec<BackendEvent>) {

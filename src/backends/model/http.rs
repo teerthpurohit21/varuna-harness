@@ -201,7 +201,7 @@ impl Endpoint {
                 Err(
                     error @ (Error::Credential(_)
                     | Error::Backend {
-                        kind: BackendErrorKind::Auth,
+                        kind: BackendErrorKind::Auth | BackendErrorKind::NoAccess,
                         ..
                     }),
                 ) => {

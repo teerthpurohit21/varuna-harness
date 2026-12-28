@@ -24,11 +24,17 @@ pub struct Approve {
     pub running: Arc<AtomicUsize>,
 }
 
+/// Fields that do no more than the rest of the call: how long it may take, or which part is read.
+const HARMLESS: &[&str] = &["timeout", "run_in_background", "offset", "limit", "pages"];
+
 /// What a question about the call would not show, because our own tool has no such field.
 fn unshown(input: &Value, shown: &[&str]) -> String {
     let fields = input.as_object().into_iter().flatten();
+    let says_nothing = |key: &str, value: &Value| {
+        key == "description" || key == "dangerouslyDisableSandbox" && *value == json!(false)
+    };
     fields
-        .filter(|(key, _)| *key != "description" && !shown.contains(&key.as_str()))
+        .filter(|(key, value)| !says_nothing(key, value) && !shown.contains(&key.as_str()))
         .map(|(key, value)| format!(", with {key}: {value}"))
         .collect()
 }
@@ -73,13 +79,13 @@ fn ours(
     input: &Value,
     workspace: &Workspace,
 ) -> Result<(ToolCall, Vec<Subject>, String)> {
-    let mut more = String::new();
+    // The fields that the question shows. `None` when it shows all of them.
+    let mut shown: Option<&[&str]> = None;
     let text = |key: &str| input[key].as_str().unwrap_or_default();
-    let (name, arguments, subjects) = match name {
+    let (name, arguments, mut subjects) = match name {
         "Edit" | "Write" => {
             let file = workspace.resolve(text("file_path"))?;
             let path = workspace.relative(&file).display().to_string();
-            let shown = ["file_path", "old_string", "new_string", "replace_all"];
             let (name, arguments) = match name {
                 "Edit" => (
                     "edit",
@@ -92,10 +98,10 @@ fn ours(
                 ),
                 _ => ("write", json!({"path": path, "content": input["content"]})),
             };
-            more = match name {
-                "edit" => unshown(input, &shown),
-                _ => unshown(input, &["file_path", "content"]),
-            };
+            shown = Some(match name {
+                "edit" => &["file_path", "old_string", "new_string", "replace_all"],
+                _ => &["file_path", "content"],
+            });
             (name, arguments, vec![Subject::Write(file)])
         }
         // Shown whole, as it came: we have no tool like it.
@@ -104,7 +110,7 @@ fn ours(
             (name, input.clone(), vec![Subject::Write(file)])
         }
         "Bash" => {
-            more = unshown(input, &["command"]);
+            shown = Some(&["command"]);
             let command = Subject::Exec(text("command").into());
             ("bash", input.clone(), vec![command])
         }
@@ -116,7 +122,7 @@ fn ours(
         // Files here it reads without asking, so this is mostly somewhere else.
         "Read" => {
             let file = workspace.place(text("file_path"));
-            more = unshown(input, &["file_path"]);
+            shown = Some(&["file_path"]);
             let path = workspace.relative(&file).display().to_string();
             ("read", json!({"path": path}), vec![Subject::Read(file)])
         }
@@ -136,6 +142,12 @@ fn ours(
         }
         _ => (name, input.clone(), vec![Subject::External(name.into())]),
     };
+    let more = shown.map_or(String::new(), |shown| unshown(input, shown));
+    let matters = |shown| !unshown(input, &[shown, HARMLESS].concat()).is_empty();
+    // A rule for a command, or an earlier yes to it, says nothing of such a field.
+    if shown.is_some_and(matters) {
+        subjects.push(Subject::External("more than a rule can allow".into()));
+    }
     let call = ToolCall {
         id: String::new(),
         name: name.into(),

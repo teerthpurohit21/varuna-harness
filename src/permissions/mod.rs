@@ -26,6 +26,7 @@ mod secrets;
 mod shell;
 mod state;
 mod store;
+pub mod take_back;
 pub mod trust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +65,7 @@ pub struct Wish {
     pub call: ToolCall,
     /// `run x`, or a whole sentence.
     pub reason: String,
-    /// What "always" would allow.
+    /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
     pub lasts: Lasts,
 }
@@ -150,9 +151,11 @@ pub struct DenyAll;
 #[async_trait]
 impl Approver for DenyAll {
     async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
-        Approval::Deny(format!(
-            "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
-        ))
+        let way_out = match rule.as_str() {
+            "" => String::new(),
+            rule => format!("; allow it with permissions.allow = [\"{rule}\"]"),
+        };
+        Approval::Deny(format!("{reason}. This run cannot ask{way_out}"))
     }
 
     fn attended(&self) -> bool {
@@ -389,7 +392,7 @@ impl Policy {
             if found.secret.is_none() && is_secret(&ws.relative(&path)) {
                 found.secret = Some(shown());
             }
-            if found.outside.is_none() && !path.starts_with(ws.root()) {
+            if found.outside.is_none() && !path.starts_with(ws.root()) && !ws.has(&path) {
                 found.outside = Some(shown());
             }
             found.denied.is_none()
@@ -447,6 +450,19 @@ impl Policy {
             allowed: Arc::new(Mutex::new(allowed)),
             ..self.clone()
         }
+    }
+
+    /// `suggest_rule`, unless this call is asked about all the same: an `ask` rule, for one, stands
+    /// above every `allow`.
+    pub fn useful_rule(
+        &self,
+        tool: &str,
+        subjects: &[Subject],
+        workspace: &Workspace,
+    ) -> Option<String> {
+        let rule = self.suggest_rule(tool, subjects, workspace);
+        let then = self.with(rule.clone()).decide(tool, subjects, workspace);
+        (then == Decision::Allow).then_some(rule)
     }
 
     /// The narrowest rule that would allow this call next time, e.g. `bash(cargo test*)`.

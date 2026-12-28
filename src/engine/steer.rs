@@ -22,7 +22,7 @@ impl Engine {
     }
 
     /// Before a step of a model: what was written since the last one, also added to its `task`.
-    pub(super) fn hear(
+    pub(super) async fn hear(
         &mut self,
         reader: &Reader,
         task: &mut String,
@@ -34,22 +34,33 @@ impl Engine {
             return Ok(());
         }
         while let Some(text) = reader.next() {
-            self.said(&text)?;
+            self.said(&text).await?;
             append(task, &text);
-            self.live.send(LiveEvent::Message { text });
         }
         Ok(())
     }
 
-    /// Whoever works has read this. It goes into the conversation here.
-    pub(super) fn said(&mut self, text: &str) -> Result<()> {
-        if let Err(error) = self.push_user(text, "user") {
-            self.pending.put_back(text);
-            return Err(error);
-        }
+    /// Whoever works has read this. It goes into the conversation here, and what is done from now on can
+    /// be taken back without what was done before.
+    pub(super) async fn said(&mut self, text: &str) -> Result<()> {
+        // At once, because the snapshot below takes a moment.
+        self.live.send(LiveEvent::Message {
+            text: text.into(),
+            events: self.session.events().len() as u64,
+        });
+        let changes = self.note_changes().await;
+        let recorded = changes.and_then(|now| self.push_user(text, "user").map(|()| now));
+        let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
         append(&mut self.goal, text);
         self.unanswered.push(text.into());
-        Ok(())
+        match now {
+            Some(snapshot) => self.begin_changes(snapshot).await,
+            // An agent goes on changing files without asking for a snapshot again.
+            None if self.checkpoint.is_some() || self.unsnapshotted => {
+                self.ensure_checkpoint(text).await
+            }
+            None => Ok(()),
+        }
     }
 
     /// After an error, words that got no answer wait again, in front of all that was written later. What

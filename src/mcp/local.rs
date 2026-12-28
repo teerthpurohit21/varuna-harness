@@ -29,8 +29,11 @@ impl Listener {
         self.dir.path().join(SOCKET)
     }
 
-    pub async fn accept(&mut self) -> Result<impl AsyncRead + AsyncWrite + use<>> {
-        Ok(self.listener.accept().await?.0)
+    /// The connection, and the process that made it, if the system tells.
+    pub async fn accept(&mut self) -> Result<(impl AsyncRead + AsyncWrite + use<>, Option<u32>)> {
+        let (stream, _) = self.listener.accept().await?;
+        let peer = stream.peer_cred().ok().and_then(|peer| peer.pid());
+        Ok((stream, peer.and_then(|pid| pid.try_into().ok())))
     }
 }
 
@@ -65,10 +68,17 @@ impl Listener {
         self.address.clone()
     }
 
-    pub async fn accept(&mut self) -> Result<impl AsyncRead + AsyncWrite + use<>> {
+    /// The connection, and the process that made it, if the system tells.
+    pub async fn accept(&mut self) -> Result<(impl AsyncRead + AsyncWrite + use<>, Option<u32>)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
         self.next.connect().await?;
         let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&self.address)?;
-        Ok(std::mem::replace(&mut self.next, next))
+        let stream = std::mem::replace(&mut self.next, next);
+        let mut peer = 0;
+        // SAFETY: the pipe is open for the whole call, and `peer` outlives it.
+        let told = unsafe { GetNamedPipeClientProcessId(stream.as_raw_handle(), &raw mut peer) };
+        Ok((stream, (told != 0).then_some(peer)))
     }
 }
 
@@ -102,7 +112,9 @@ mod tests {
         let address = listener.address();
         for word in [b"one", b"two"] {
             let (client, server) = tokio::join!(connect(&address), listener.accept());
-            let (mut client, mut server) = (Box::pin(client.unwrap()), Box::pin(server.unwrap()));
+            let (server, peer) = server.unwrap();
+            assert_eq!(peer, Some(std::process::id()));
+            let (mut client, mut server) = (Box::pin(client.unwrap()), Box::pin(server));
             client.write_all(word).await.unwrap();
             let mut heard = [0; 3];
             server.read_exact(&mut heard).await.unwrap();

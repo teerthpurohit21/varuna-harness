@@ -1,159 +1,356 @@
-//! Undo by whole turns. It follows the session's own events, so it also works after a restart or a crash.
+//! Going back in a conversation: a message of the user and all that came of it, in the chat and in the
+//! files, and forward again. The history keeps everything; `session::back` says what of it counts.
+//!
+//! What a user can do here is modelled on opencode (MIT, `licenses/opencode.txt`):
+//! `packages/core/src/session/revert.ts` and `packages/tui/src/routes/session/index.tsx`.
 
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::text;
 use crate::permissions::checkpoint;
+use crate::permissions::take_back::{Change, TakenBack, Why, short, take_back};
+use crate::session::back::{CAME_AGAIN, WENT_BACK};
 use crate::session::{Event, Session};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
-pub(super) const NOTE: &str =
-    "[I undid your last changes. Files are back to how they were before them.]";
+/// The conversation after files were put back to a checkpoint that the user chose.
+const NOTE: &str =
+    "[I put the files back to an earlier state. Read a file again before you rely on it.]";
+/// How many names a line gives before it only counts.
+const MAX_NAMES: usize = 20;
 
-#[derive(Debug)]
+/// A turn could not save how the files were.
+pub(super) const NO_CHECKPOINT: &str = "no_checkpoint";
+
+/// What came of `undo` and `redo`.
+#[derive(Debug, Default)]
 pub struct Undone {
+    way: Way,
+    /// What the user had written, to be changed and sent again. Only after going back to it.
+    pub message: Option<Earlier>,
+    /// How many messages went or came.
+    pub messages: usize,
     pub changed: Vec<PathBuf>,
-    /// Could not be saved, so still as the last turn left them.
-    pub not_restored: Vec<PathBuf>,
+    pub left: Vec<(PathBuf, Why)>,
+    /// A message whose files nobody knows, because they could not be saved before it.
+    unknown: bool,
 }
 
-impl std::fmt::Display for Undone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.changed.len();
-        write!(
-            f,
-            "{count} file{} put back.",
-            if count == 1 { "" } else { "s" }
-        )?;
-        if self.not_restored.is_empty() {
-            return Ok(());
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    #[default]
+    Back,
+    /// The same, and the files stay as they are.
+    ChatOnly,
+    Again,
+    /// To a checkpoint, with the conversation as it is.
+    Files,
+}
+
+impl Undone {
+    /// For the user. `undo` is what they write here to undo something.
+    pub fn told(&self, undo: &str) -> String {
+        let count = |n: usize, what: &str| match n {
+            1 => format!("1 {what}"),
+            n => format!("{n} {what}s"),
+        };
+        let files = count(self.changed.len(), "file");
+        let messages = count(self.messages, "message");
+        let mut said = match (self.way, self.changed.len()) {
+            (Way::Files, _) => format!("{files} put back."),
+            (Way::ChatOnly, _) => format!("{messages} taken back. The files stay as they are."),
+            (Way::Back, 0) => format!("{messages} taken back."),
+            (Way::Back, _) => format!("{messages} taken back, {files} put back."),
+            (Way::Again, 0) => format!("{messages} brought back."),
+            (Way::Again, _) => format!("{messages} brought back, {files} changed again."),
+        };
+        if self.unknown {
+            said += "\nThere was no undo point, so nobody knows which files were changed. They stay as they are.";
         }
-        let names: Vec<_> = self
-            .not_restored
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        write!(
-            f,
-            "\nNot covered by undo, because they are unreadable, a repository of their own or too large: {}",
-            names.join(", ")
-        )
+        let mut reasons: Vec<&Why> = self.left.iter().map(|(_, why)| why).collect();
+        reasons.sort();
+        reasons.dedup();
+        for why in reasons {
+            let left = self.left.iter().filter(|(_, other)| other == why);
+            let mut names: Vec<_> = left.map(|(path, _)| path.display().to_string()).collect();
+            let more = names.len().saturating_sub(MAX_NAMES);
+            names.truncate(MAX_NAMES);
+            let mut list = names.join(", ");
+            if more > 0 {
+                list += &format!(" and {more} more");
+            }
+            said += &match why {
+                Why::ChangedSince => {
+                    format!("\nChanged by you or another program since, so that stays: {list}")
+                }
+                Why::CutOff(before) => format!(
+                    "\nThe work was cut off, so nobody knows whether these changes are yours. They stay: {list}\n\
+                     To take them back too: {undo} {}",
+                    short(before)
+                ),
+                Why::NotSaved => format!(
+                    "\nNot covered by undo, because they are unreadable, a repository of their own or too large: {list}"
+                ),
+            };
+        }
+        said
     }
 }
 
-struct Change {
-    before: String,
-    /// Missing when the process died during the turn.
-    after: Option<String>,
+/// A message of the user, and what was done for it.
+struct Turn {
+    message: Earlier,
+    /// The message as the model gets it.
+    text: Option<String>,
+    /// Where going back to it begins. The yes to a plan goes with the message that carries it out.
+    from: u64,
+    /// It is part of the conversation. One that failed at once was dropped from it.
+    counts: bool,
+    changes: Vec<Change>,
+    /// It may have changed files that were not saved before.
+    unknown: bool,
 }
 
-/// Turns that changed files and were not undone yet, oldest first.
-fn undoable(events: &[Event]) -> Vec<Change> {
-    let mut done: Vec<Change> = Vec::new();
+/// A message to go back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    /// Its number in the session.
+    pub at: u64,
+    pub said: String,
+    pub when: chrono::DateTime<chrono::Utc>,
+    /// Files changed because of it.
+    pub changed: bool,
+}
+
+/// What the user wrote, without what a hook or a skill added.
+pub fn typed(message: &Event) -> Option<String> {
+    text(&message.payload, "typed").or_else(|| text(&message.payload, "text"))
+}
+
+/// All that can be taken back, from the first message to the last.
+fn turns(events: &[&Event]) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    // The checkpoint of a turn that has not ended.
     let mut open: Option<String> = None;
-    let cut_off = |before| Change {
-        before,
-        after: None,
+    let mut approved = None;
+    let cut_off = |turns: &mut Vec<Turn>, before: Option<String>| {
+        if let (Some(turn), Some(before)) = (turns.last_mut(), before) {
+            turn.changes.push(Change {
+                before,
+                after: None,
+            });
+        }
     };
     for event in events {
         let get = |key| text(&event.payload, key);
+        let yes = std::mem::take(&mut approved);
         match event.kind.as_str() {
-            // A turn that is still open when the next one begins never ended. `model` is what the
-            // first turn after a restart writes, before anything in it can fail.
-            "checkpoint" | "model" => {
-                done.extend(open.take().map(cut_off));
+            super::PLAN_APPROVED => approved = Some(event.sequence),
+            // Written between the two when the model is another one.
+            "model" => approved = yes,
+            "user_message" if get("source").as_deref() == Some("user") => {
+                // A turn that is still open when the next one begins never ended.
+                cut_off(&mut turns, open.take());
+                turns.push(Turn {
+                    message: Earlier {
+                        at: event.sequence,
+                        said: typed(event).unwrap_or_default(),
+                        when: event.recorded_at,
+                        changed: false,
+                    },
+                    text: get("text"),
+                    from: yes.unwrap_or(event.sequence),
+                    counts: true,
+                    changes: Vec::new(),
+                    unknown: false,
+                });
+            }
+            // Also written for a question of Varuna's own.
+            "message_dropped" => {
+                // Several can go one after the other, the last one first.
+                let last = turns.iter_mut().rfind(|turn| turn.counts);
+                if let Some(turn) = last.filter(|turn| turn.text == get("text")) {
+                    turn.counts = false;
+                }
+            }
+            "checkpoint" => {
+                cut_off(&mut turns, open.take());
                 open = get("id");
             }
             "turn_changed" => {
                 open = None;
-                done.extend(get("before").map(|before| Change {
-                    before,
-                    after: get("after"),
-                }));
+                if let (Some(turn), Some(before)) = (turns.last_mut(), get("before")) {
+                    let after = get("after");
+                    // The same snapshot twice says that nothing was changed.
+                    if after.as_ref() != Some(&before) {
+                        turn.changes.push(Change { before, after });
+                    }
+                }
             }
+            NO_CHECKPOINT => turns
+                .iter_mut()
+                .rev()
+                .take(1)
+                .for_each(|t| t.unknown = true),
             "turn_ended" | "error" => open = None,
-            "undo" => {
-                done.extend(open.take().map(cut_off));
-                // Back to before one of these turns undoes that turn and every later one. After any
-                // other checkpoint their order no longer holds.
-                let target = get("checkpoint").unwrap_or_default();
-                let at = done.iter().rposition(|c| c.before.starts_with(&target));
-                done.truncate(at.unwrap_or(0));
-            }
             _ => {}
         }
     }
-    done.extend(open.map(cut_off));
-    done
+    cut_off(&mut turns, open);
+    turns.retain(|turn| turn.counts || !turn.changes.is_empty());
+    for turn in &mut turns {
+        turn.message.changed = !turn.changes.is_empty();
+    }
+    turns
 }
 
-/// Put files back to before the last turn that changed them, or to a chosen checkpoint.
+/// The messages that the user can go back to, from the first to the last.
+pub fn earlier(session: &Session) -> Vec<Earlier> {
+    let turns = turns(&session.now().events).into_iter();
+    turns.map(|turn| turn.message).collect()
+}
+
+/// Take the last message back, or put all files back to a chosen checkpoint.
 pub async fn undo(
     workspace: &Workspace,
     session: &mut Session,
     id: Option<&str>,
 ) -> Result<Undone> {
-    let target = match id {
-        Some(id) => id.to_string(),
-        None => last(workspace, undoable(session.events())).await?,
+    if let Some(id) = id {
+        return to_checkpoint(workspace, session, id).await;
+    }
+    let last = earlier(session).pop().ok_or_else(|| {
+        Error::Other(
+            "there is no message to take back. `varuna undo --list` shows every checkpoint".into(),
+        )
+    })?;
+    back_to(workspace, session, last.at, true).await
+}
+
+/// Go back to before the message with this number.
+pub async fn back_to(
+    workspace: &Workspace,
+    session: &mut Session,
+    at: u64,
+    with_files: bool,
+) -> Result<Undone> {
+    let mut turns = turns(&session.now().events);
+    let place = turns.iter().position(|turn| turn.message.at == at);
+    let gone =
+        turns.split_off(place.ok_or_else(|| {
+            Error::Other("that message is not in the conversation any more".into())
+        })?);
+    let Some(first) = gone.first() else {
+        return Ok(Undone::default());
     };
-    let changed = checkpoint::restore(workspace, &target).await?;
-    let not_restored = checkpoint::uncovered(workspace, &target).await?;
-    session.append(
-        "undo",
-        json!({"checkpoint": target, "files": changed, "chosen": id.is_some()}),
-    )?;
-    session.append("user_message", json!({"text": NOTE, "source": "undo"}))?;
+    let changes = gone.iter().flat_map(|turn| turn.changes.iter().cloned());
+    let changes: Vec<Change> = changes.filter(|_| with_files).collect();
+    let taken = take_back(workspace, &changes, None).await?;
+    let mut event = files(&taken);
+    event["to"] = first.from.into();
+    event["message"] = first.message.at.into();
+    event["with_files"] = with_files.into();
+    session.append(WENT_BACK, event)?;
     Ok(Undone {
-        changed,
-        not_restored,
+        way: if with_files { Way::Back } else { Way::ChatOnly },
+        message: Some(first.message.clone()),
+        messages: gone.iter().filter(|turn| turn.counts).count().max(1),
+        changed: taken.files,
+        left: taken.left,
+        unknown: with_files && gone.iter().any(|turn| turn.unknown),
     })
 }
 
-/// Where the newest of these turns began. Restoring brings back whole files, so it is refused when it
-/// would also throw away what the user did since.
-async fn last(workspace: &Workspace, mut turns: Vec<Change>) -> Result<String> {
-    while let Some(Change { before, after }) = turns.pop() {
-        let now = checkpoint::create(workspace, "before undo", "unknown").await?;
-        let known = after.as_ref().unwrap_or(&before);
-        let edited = checkpoint::changed(workspace, known, &now.id).await?;
-        if edited.is_empty() {
-            if after.is_some() {
-                return Ok(before);
-            }
-            // Cut off before it changed anything, so there is an older one to undo.
-            continue;
-        }
-        let count = match edited.len() {
-            1 => "A file".into(),
-            n => format!("{n} files"),
-        };
-        let why = match after {
-            Some(_) => "changed after that turn, so undo would lose those edits",
-            None => {
-                "changed since that turn began. It was cut off, so nothing shows which changes are yours"
-            }
-        };
-        let names: Vec<String> = edited
-            .iter()
-            .take(if after.is_some() { 5 } else { 20 })
-            .map(|p| workspace.relative(p).display().to_string())
-            .collect();
-        return Err(Error::Other(format!(
-            "{count} {why}: {}{}. To go back anyway: undo {}",
-            names.join(", "),
-            if names.len() < edited.len() {
-                " and more"
-            } else {
-                ""
-            },
-            before.get(..12).unwrap_or(&before)
-        )));
+/// Cancel the last going back, as long as nothing new was said.
+pub async fn redo(workspace: &Workspace, session: &mut Session) -> Result<Undone> {
+    let there = count(session);
+    let now = session.now();
+    let Some(last) = now.open.last() else {
+        return Err(Error::Other(
+            "there is nothing to bring back. That ends with the next message".into(),
+        ));
+    };
+    let undone = &last.payload;
+    let change = text(undone, "before").map(|before| Change {
+        before,
+        after: text(undone, "after"),
+    });
+    let only: Vec<PathBuf> = serde_json::from_value(undone["files"].clone())?;
+    let changes: Vec<Change> = change.into_iter().collect();
+    let mut taken = take_back(workspace, &changes, Some(&only)).await?;
+    // Undo has named them already, and they are as they were.
+    taken.left.retain(|(_, why)| *why != Why::NotSaved);
+    session.append(CAME_AGAIN, files(&taken))?;
+    Ok(Undone {
+        way: Way::Again,
+        messages: count(session).saturating_sub(there).max(1),
+        changed: taken.files,
+        left: taken.left,
+        ..Undone::default()
+    })
+}
+
+/// The messages in the conversation.
+fn count(session: &Session) -> usize {
+    let turns = turns(&session.now().events);
+    turns.iter().filter(|turn| turn.counts).count()
+}
+
+fn files(taken: &TakenBack) -> Value {
+    let left: Vec<&PathBuf> = taken.left.iter().map(|(path, _)| path).collect();
+    let mut event = json!({"files": taken.files, "left": left});
+    if let Some((before, after)) = &taken.around {
+        event["before"] = before.as_str().into();
+        event["after"] = after.as_str().into();
     }
-    Err(Error::Other(
-        "nothing to undo in this session. `varuna undo --list` shows every checkpoint".into(),
-    ))
+    event
+}
+
+/// All files as they were then, whoever changed them since. The conversation stays, and is told.
+async fn to_checkpoint(workspace: &Workspace, session: &mut Session, id: &str) -> Result<Undone> {
+    let changed = checkpoint::restore(workspace, id).await?;
+    let unsaved = checkpoint::uncovered(workspace, id).await?.into_iter();
+    session.append(
+        "undo",
+        json!({"checkpoint": id, "files": changed, "chosen": true}),
+    )?;
+    session.append("user_message", json!({"text": NOTE, "source": "undo"}))?;
+    Ok(Undone {
+        way: Way::Files,
+        changed,
+        left: unsaved.map(|path| (path, Why::NotSaved)).collect(),
+        ..Undone::default()
+    })
+}
+
+impl super::Engine {
+    /// `undo`, and everything here that goes by the conversation follows.
+    pub async fn undo(&mut self, id: Option<&str>) -> Result<Undone> {
+        self.close_interrupted()?;
+        let undone = undo(&self.workspace, &mut self.session, id).await?;
+        self.begin_from(super::past::Past::of(self.session.events()));
+        Ok(undone)
+    }
+
+    pub async fn back_to(&mut self, at: u64, with_files: bool) -> Result<Undone> {
+        self.close_interrupted()?;
+        let undone = back_to(&self.workspace, &mut self.session, at, with_files).await?;
+        self.begin_from(super::past::Past::of(self.session.events()));
+        Ok(undone)
+    }
+
+    pub async fn redo(&mut self) -> Result<Undone> {
+        self.close_interrupted()?;
+        let undone = redo(&self.workspace, &mut self.session).await?;
+        self.begin_from(super::past::Past::of(self.session.events()));
+        Ok(undone)
+    }
+
+    /// The messages that the user can go back to, from the first to the last.
+    pub fn earlier(&self) -> Vec<Earlier> {
+        earlier(&self.session)
+    }
 }

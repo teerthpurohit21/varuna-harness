@@ -245,7 +245,7 @@ impl Asked {
         let next = match (reply, std::mem::replace(step, Step::May), &wish.lasts) {
             (Reply::Said(why), ..) => return self.denied(&why, paint),
             (Reply::Picked(0), Step::May, _) => return self.allowed(Approval::Once, paint),
-            (Reply::Picked(1), Step::May, _) => Step::Always,
+            (Reply::Picked(1), Step::May, _) if !wish.rule.is_empty() => Step::Always,
             (Reply::Picked(0), Step::Always, _) => {
                 let always = wish.always();
                 return self.allowed(always, paint);
@@ -342,20 +342,28 @@ impl Asked {
 }
 
 fn permission(question: &Question, who: &str, careful: bool, paint: Paint) -> Panel {
-    let choices = vec![
+    let mut choices = vec![
         Choice::new("Allow once", "y yes"),
         Choice::new("Always allow", "a always"),
         Choice::new("Reject", "n no").or_say("what should it do instead? enter alone only says no"),
     ];
+    let every_time = question.wish.rule.is_empty().then(|| {
+        choices.remove(1);
+        Line::words(paint.dim("This is asked every time."))
+    });
+    let reject = choices.len() - 1;
     let sentence = wish(question);
     // The command says it all.
     let sentence = (sentence != "run this command").then(|| Line::said(&paint.bold(&sentence)));
-    let lines = sentence.into_iter().chain(subject(question, paint));
+    let lines = sentence
+        .into_iter()
+        .chain(subject(question, paint))
+        .chain(every_time);
     Panel::new("△ Permission required", choices)
         .from(who)
         .about(lines.collect())
         .at((!careful).then_some(0))
-        .escaping_to(2)
+        .escaping_to(reject)
 }
 
 /// `trouble` is why the last answer to it did not work.

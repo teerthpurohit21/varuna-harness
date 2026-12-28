@@ -1,6 +1,7 @@
 //! What the user writes in the middle of a turn, against a scripted model and a scripted agent.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
@@ -53,7 +54,7 @@ struct Turn {
     engine: Engine,
     outcome: Result<TurnOutcome>,
     seen: Vec<Request>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 const NOTHING: Act = |_, _| {};
@@ -79,7 +80,7 @@ async fn turn(config: Config, script: Vec<(Act, Script)>, strong: Vec<Script>) -
         engine: b.engine,
         outcome,
         seen,
-        _dir: b.dir,
+        dir: b.dir,
     }
 }
 
@@ -117,7 +118,7 @@ async fn a_message_reaches_the_model_right_after_the_results_of_the_running_call
     assert!(waiting(&turn.engine).is_empty());
     assert_eq!(users_words(&turn.engine), ["look at a.txt", "no, b.txt"]);
     // A chat that is opened again has it at the same place.
-    let again = rebuild(turn.engine.session.events());
+    let again = rebuild(&turn.engine.session.now().events);
     assert_eq!(as_json(&again), as_json(&turn.engine.messages));
 }
 
@@ -131,7 +132,7 @@ async fn the_chat_is_told_where_the_message_was_read() {
     b.engine.turn("look at a.txt", &never).await.unwrap();
     let mut read = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let LiveEvent::Message { text } = event {
+        if let LiveEvent::Message { text, .. } = event {
             read.push(text);
         }
     }
@@ -210,7 +211,7 @@ async fn words_that_no_model_has_answered_go_back_to_the_user() {
     assert_eq!(waiting(&turn.engine), ["no, b.txt", "and c.txt", "quick"]);
     let last = turn.engine.messages.last();
     assert!(matches!(last, Some(Message::Tool { .. })), "{last:?}");
-    let again = rebuild(turn.engine.session.events());
+    let again = rebuild(&turn.engine.session.now().events);
     assert_eq!(as_json(&again), as_json(&turn.engine.messages));
 }
 
@@ -295,10 +296,13 @@ impl AgentBackend for Agent {
     ) -> Result<DelegationResult> {
         next_step(&self.pending, "no, b.txt");
         next_step(&self.pending, "and c.txt");
+        std::fs::write(task.workdir.join("b.txt"), "red")?;
         let told = match task.messages {
             Some(inbox) => {
                 let told = inbox.next().await;
                 inbox.taken();
+                tokio::task::yield_now().await;
+                std::fs::write(task.workdir.join("b.txt"), "blue")?;
                 // The program ends before it takes the second one.
                 inbox.next().await;
                 told
@@ -317,21 +321,26 @@ impl AgentBackend for Agent {
     }
 }
 
-async fn agent(reads: bool) -> (Engine, String) {
+async fn agent(reads: bool) -> (Engine, String, tempfile::TempDir) {
+    agent_in(|_| {}, reads).await
+}
+
+async fn agent_in(prepare: fn(&Path), reads: bool) -> (Engine, String, tempfile::TempDir) {
     let mut config = test_config();
     config.permissions.allow = vec!["agent".into()];
     let mut b = bench(config, vec![], vec![]).await;
+    prepare(b.dir.path());
     let pending = b.engine.pending.clone();
     let agent = Arc::new(Agent { reads, pending });
     let never = CancellationToken::new();
     let work = b.engine.work_of(agent, "codex", "look at a.txt", &never);
     let text = work.await.unwrap().text;
-    (b.engine, text)
+    (b.engine, text, b.dir)
 }
 
 #[tokio::test]
 async fn an_agent_that_takes_messages_is_told_and_what_it_did_not_take_waits() {
-    let (engine, answer) = agent(true).await;
+    let (engine, answer, _dir) = agent(true).await;
     assert_eq!(answer, "I was told: no, b.txt");
     assert_eq!(users_words(&engine), ["look at a.txt", "no, b.txt"]);
     assert_eq!(waiting(&engine), ["and c.txt"]);
@@ -343,7 +352,165 @@ async fn an_agent_that_takes_messages_is_told_and_what_it_did_not_take_waits() {
 
 #[tokio::test]
 async fn an_agent_that_cannot_take_messages_leaves_them_waiting() {
-    let (engine, answer) = agent(false).await;
+    let (engine, answer, _dir) = agent(false).await;
     assert_eq!(answer, "I was told: nothing");
     assert_eq!(waiting(&engine), ["no, b.txt", "and c.txt"]);
+}
+
+fn write(content: &str) -> Script {
+    call("write", json!({"path": "b.txt", "content": content}))
+}
+
+fn edit(old: &str, new: &str) -> Script {
+    call("edit", json!({"path": "b.txt", "old": old, "new": new}))
+}
+
+/// Takes the last message back. Which one it was, what the file is now, and what the model still knows.
+async fn undo(turn: &mut Turn) -> (String, String, String) {
+    let undone = turn.engine.undo(None).await.unwrap();
+    let file = std::fs::read_to_string(turn.dir.path().join("b.txt")).unwrap_or_default();
+    let chat = context::transcript(&turn.engine.messages, 100_000);
+    (undone.message.unwrap().said, file, chat)
+}
+
+#[tokio::test]
+async fn undo_takes_back_the_correction_first_and_then_the_message_before_it() {
+    let script: Vec<(Act, Script)> = vec![
+        (|p, _| next_step(p, "no, blue"), write("red")),
+        (NOTHING, edit("red", "blue")),
+        (NOTHING, say("It is BLUE.")),
+    ];
+    let mut turn = turn(test_config(), script, vec![]).await;
+    assert_eq!(turn.outcome.as_ref().unwrap().changed.len(), 1);
+
+    let (said, file, chat) = undo(&mut turn).await;
+    assert_eq!((said.as_str(), file.as_str()), ("no, blue", "red"));
+    assert!(
+        chat.contains("look at a.txt") && !chat.contains("BLUE"),
+        "{chat}"
+    );
+    let (said, file, chat) = undo(&mut turn).await;
+    assert_eq!((said.as_str(), file.as_str()), ("look at a.txt", ""));
+    assert!(chat.is_empty(), "{chat}");
+
+    for expected in ["red", "blue"] {
+        turn.engine.redo().await.unwrap();
+        let file = std::fs::read_to_string(turn.dir.path().join("b.txt"));
+        assert_eq!(file.unwrap(), expected);
+    }
+}
+
+/// The correction changed nothing itself, and the change before it is not the correction's.
+#[tokio::test]
+async fn a_correction_without_changes_is_taken_back_alone() {
+    let script: Vec<(Act, Script)> = vec![
+        (|p, _| next_step(p, "is that all?"), write("red")),
+        (|p, _| next_step(p, "really?"), read()),
+        (NOTHING, say("Yes.")),
+    ];
+    let mut turn = turn(test_config(), script, vec![]).await;
+    for (message, file) in [
+        ("really?", "red"),
+        ("is that all?", "red"),
+        ("look at a.txt", ""),
+    ] {
+        let (said, now, _) = undo(&mut turn).await;
+        assert_eq!((said.as_str(), now.as_str()), (message, file));
+    }
+}
+
+/// A snapshot is taken before every command, also before one that changes nothing.
+#[tokio::test]
+async fn work_that_changed_nothing_before_a_correction_does_not_count_as_cut_off() {
+    let mut config = test_config();
+    config.permissions.allow.push("bash".into());
+    let script: Vec<(Act, Script)> = vec![
+        (
+            |p, _| next_step(p, "is that all?"),
+            call("bash", json!({"command": "true"})),
+        ),
+        (NOTHING, write("red")),
+        (NOTHING, say("Yes.")),
+    ];
+    let mut turn = turn(config, script, vec![]).await;
+    let changed =
+        |engine: &Engine| -> Vec<bool> { engine.earlier().iter().map(|m| m.changed).collect() };
+    assert_eq!(changed(&turn.engine), [false, true]);
+    undo(&mut turn).await;
+    assert_eq!(changed(&turn.engine), [false]);
+}
+
+/// The checks look at the whole turn, whatever undo can take back alone.
+#[tokio::test]
+async fn a_correction_hides_no_change_from_the_checks() {
+    let mut config = test_config();
+    config.verify.test = Some("grep -q good b.txt".into());
+    let script: Vec<(Act, Script)> = vec![
+        (|p, _| next_step(p, "is that all?"), write("good")),
+        (NOTHING, say("Yes.")),
+    ];
+    let outcome = turn(config, script, vec![]).await.outcome.unwrap();
+    assert_eq!((outcome.changed.len(), outcome.checks), (1, Status::Passed));
+}
+
+#[tokio::test]
+async fn messages_that_got_no_answer_are_none_to_take_back() {
+    let script: Vec<(Act, Script)> = vec![
+        (
+            |p, _| {
+                next_step(p, "no, b.txt");
+                next_step(p, "and c.txt");
+            },
+            write("red"),
+        ),
+        (NOTHING, fails(BackendErrorKind::InvalidRequest)),
+    ];
+    let mut turn = turn(test_config(), script, vec![]).await;
+    let (said, file, _) = undo(&mut turn).await;
+    assert_eq!((said.as_str(), file.as_str()), ("look at a.txt", ""));
+}
+
+#[tokio::test]
+async fn what_an_agent_did_after_a_correction_is_taken_back_alone() {
+    let (mut engine, _, dir) = agent(true).await;
+    engine.note_changes().await.unwrap();
+    let file = || std::fs::read_to_string(dir.path().join("b.txt")).unwrap_or_default();
+    assert_eq!(file(), "blue");
+    for (message, left) in [("no, b.txt", "red"), ("look at a.txt", "")] {
+        let undone = engine.undo(None).await.unwrap();
+        assert_eq!(undone.message.unwrap().said, message);
+        assert_eq!(file(), left);
+    }
+}
+
+#[tokio::test]
+async fn a_correction_says_too_that_an_agents_changes_could_not_be_saved() {
+    // Git cannot make its repository there.
+    let no_repository = |dir: &Path| std::fs::write(dir.join(".varuna/checkpoints"), "").unwrap();
+    let (mut engine, _, dir) = agent_in(no_repository, true).await;
+    engine.note_changes().await.unwrap();
+    for message in ["no, b.txt", "look at a.txt"] {
+        let undone = engine.undo(None).await.unwrap();
+        let told = undone.told("/undo");
+        assert!(told.contains("no undo point"), "{message}: {told}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "blue"
+    );
+}
+
+/// `typed` is what the user wrote to begin the turn, for example the command of a skill.
+#[tokio::test]
+async fn a_correction_keeps_its_own_words_when_the_turn_began_with_a_command() {
+    let mut b = bench(test_config(), vec![read(), say("Done.")], vec![]).await;
+    next_step(&b.engine.pending, "and b.txt");
+    b.engine.typed("/look");
+    let never = CancellationToken::new();
+    b.engine
+        .turn("the text of the skill", &never)
+        .await
+        .unwrap();
+    let said: Vec<String> = b.engine.earlier().into_iter().map(|m| m.said).collect();
+    assert_eq!(said, ["/look", "and b.txt"]);
 }

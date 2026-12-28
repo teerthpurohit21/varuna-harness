@@ -346,7 +346,10 @@ impl View {
             }
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
-            LiveEvent::Message { text } => self.heard(text),
+            LiveEvent::Message { text, .. } => {
+                let (before, said) = self.heard(text);
+                before.into_iter().chain(said).collect()
+            }
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
             LiveEvent::Answer { agent, text } => {
                 let before = self.pause();
@@ -502,14 +505,15 @@ impl View {
         self.remark(&self.paint.yellow(&line))
     }
 
-    /// The user's own words, at the place where whoever works has read them.
-    fn heard(&mut self, message: &str) -> Lines {
+    /// The user's own words, at the place where whoever works has read them, and what was still to be
+    /// shown before them.
+    pub fn heard(&mut self, message: &str) -> (Lines, Lines) {
         let before = self.pause();
         let gap = self.reply.apart().then(Line::blank);
         let message = Line::message(message);
         self.shown(&message);
         self.next_reply();
-        before.into_iter().chain(gap).chain([message]).collect()
+        (before, gap.into_iter().chain([message]).collect())
     }
 
     /// Why a model is not answering. Without a live row this has to say that it goes on by itself.
@@ -754,6 +758,21 @@ impl View {
                 out.push(self.close_frame(Rail::Failed, &joined(&[&command, &more])));
                 out
             }
+            // Both ran, so "not checked" would be wrong. The first line says what is known.
+            Status::FailedBefore => {
+                let how = "failed before this change too";
+                let (body, more) = self.body(Rail::Quiet, &evidence.output, 1);
+                self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
+            }
+            Status::Inconclusive if evidence.is_unclear() => {
+                let how = "fail, unclear whether before this change too";
+                let output = evidence.output.as_str();
+                let (why, said) = output.split_once('\n').unwrap_or((output, ""));
+                let (mut body, _) = self.body(Rail::Quiet, why, 1);
+                let (end, more) = self.ending(Rail::Quiet, said);
+                body.extend(end);
+                self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
+            }
             other => {
                 let why = match other {
                     Status::Unavailable if evidence.command.contains("varuna trust") => {
@@ -767,6 +786,17 @@ impl View {
                 Lines::new()
             }
         }
+    }
+
+    /// A failed check that is not held against the change.
+    fn unblamed(&mut self, what: &str, body: Lines, command: &str, more: &str) -> Lines {
+        let paint = self.paint;
+        let mut out = self.close_words();
+        out.extend(self.open_frame(Rail::Quiet, &paint.yellow(&format!("! {what}"))));
+        out.extend(body);
+        let command = paint.dim(&plain(command));
+        out.push(self.close_frame(Rail::Quiet, &joined(&[&command, more])));
+        out
     }
 
     /// One agent of the team goes on. All of it is on its own page; here stands what changed and what
@@ -943,7 +973,10 @@ impl View {
 
     fn shorten(&mut self, whole: &str, left_out: usize) -> String {
         self.hidden = plain(whole).replace('\t', "    ");
-        let more = format!("{left_out} more lines, ctrl-o shows them");
+        let more = match left_out {
+            1 => "1 more line, ctrl-o shows it".into(),
+            _ => format!("{left_out} more lines, ctrl-o shows them"),
+        };
         self.paint.dim(&more)
     }
 

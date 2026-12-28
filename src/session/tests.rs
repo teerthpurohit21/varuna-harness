@@ -334,6 +334,22 @@ fn state_is_private_to_the_user() {
 }
 
 #[test]
+fn a_session_is_named_after_what_still_counts_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let mut session = store.create().unwrap();
+    let mut told = |kind: &str, payload| {
+        session.append(kind, payload).unwrap();
+        store.list().unwrap()[0].title.clone()
+    };
+    let first = json!({"text": "a long text of a skill", "typed": "/fix it"});
+    assert_eq!(told("user_message", first), "/fix it");
+    // Until something else is said, that is still what the chat was about.
+    assert_eq!(told("went_back", json!({"to": 1})), "/fix it");
+    assert_eq!(told("user_message", json!({"text": "other"})), "other");
+}
+
+#[test]
 fn listing_follows_jsonl_and_survives_a_bad_cache() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(&dir, &[]);

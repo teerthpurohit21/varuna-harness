@@ -150,7 +150,6 @@ pub async fn review(
     })
 }
 
-/// The diff and the changed paths, new files included.
 /// Every check, with what was wrong before the change told apart.
 async fn check(
     workspace: &Workspace,
@@ -183,6 +182,7 @@ async fn fork_point(root: &Path, base: &str) -> Result<String> {
     })
 }
 
+/// The diff and the changed paths, new files included.
 async fn changes(root: &Path, base: Option<&str>) -> Result<(String, Vec<PathBuf>)> {
     let Some(base) = base else {
         return Ok((git::diff(root).await?, git::changed_files(root).await?));

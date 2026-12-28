@@ -22,6 +22,7 @@ const MAX_MESSAGE: usize = 500;
 const PLAN: &str = "subscription_sharing";
 const LIMIT: &str = "limit_exceeded";
 const CERTIFICATE: &str = "the certificate of";
+const NOT_THERE: &str = "could not connect";
 /// What usually is behind a certificate that is not accepted.
 pub(crate) const CLOCK: &str = "Check this computer's clock, and whether a proxy or the login page of a \
                                 public network is in between.";
@@ -62,6 +63,7 @@ impl Detail {
             &error["status"],
             &error["details"]["error_code"],
             &error["metadata"]["error_type"],
+            &error["metadata"]["limit_source"],
         ]
         .into_iter()
         .filter_map(|tag| {
@@ -152,8 +154,22 @@ impl Detail {
         self.has(phrases::POLICY_CODES) || (status != 429 && phrases::policy(&self.message))
     }
 
+    /// The model is the problem, not the credential.
+    fn closes_model(&self) -> bool {
+        self.has(&["model_not_found"])
+            || self
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("model_permission"))
+            || phrases::no_access(&self.message)
+    }
+
     fn kind(&self, status: u16) -> BackendErrorKind {
         use BackendErrorKind::*;
+        // OpenRouter reserves the price of the longest answer. What it says in prose is what it sends
+        // for a balance or a key that is nearly used up.
+        let too_dear =
+            self.has(&["openrouter_credits"]) || self.message.contains("fewer max_tokens");
         // Neither waiting nor reconnecting helps until somebody pays; another provider does.
         let unpaid = status == 402
             || self.has(&[
@@ -180,8 +196,12 @@ impl Detail {
                 .contains("incorrect api key provided");
         match status {
             _ if opens_again => RateLimit,
+            402 if too_dear => TooDear,
+            // Earlier requests are still being settled, and `retry-after` says for how long.
+            402 if self.has(&["openrouter_in_flight_budget"]) => RateLimit,
             _ if unpaid || plan_closed => Unavailable,
             _ if self.has(&["subscription_sharing_route_not_supported"]) => InvalidRequest,
+            403 if self.closes_model() => NoAccess,
             401 | 403 => Auth,
             400 if bad_key => Auth,
             _ if self.has(&["context_length_exceeded", "model_context_window_exceeded"]) => {
@@ -198,7 +218,8 @@ impl Detail {
             _ if self.has(&["tool_use_failed"]) => Malformed,
             408 | 504 => Timeout,
             _ if self.has(&["timeout_error"]) => Timeout,
-            500.. => Transport,
+            // Two requests at once got in each other's way. The makers' own libraries ask again too.
+            409 | 500.. => Transport,
             _ => InvalidRequest,
         }
     }
@@ -265,8 +286,13 @@ impl Failures {
             }
             InvalidRequest => "Check the model name and the provider's settings.",
             Unavailable if message.contains(CERTIFICATE) => CLOCK,
-            Unavailable if self.local => "Start the local server (for Ollama: `ollama serve`).",
-            Unavailable => "Check this account's credit and limits, or use another provider.",
+            Unavailable if self.local && message.starts_with(NOT_THERE) => {
+                "Start the local server (for Ollama: `ollama serve`)."
+            }
+            NoAccess => "Use another model, or ask the provider for access to this one.",
+            Unavailable | TooDear => {
+                "Check this account's credit and limits, or use another provider."
+            }
         };
         Error::Backend {
             provider: self.provider.clone(),
@@ -292,10 +318,10 @@ impl Failures {
                 "the request could not be built".into(),
             ),
             None if error.is_connect() && self.local => {
-                (BackendErrorKind::Unavailable, "could not connect".into())
+                (BackendErrorKind::Unavailable, NOT_THERE.into())
             }
             // Also one that timed out: no answer was lost, so it is worth more tries than a slow one.
-            None if error.is_connect() => (BackendErrorKind::Transport, "could not connect".into()),
+            None if error.is_connect() => (BackendErrorKind::Transport, NOT_THERE.into()),
             None if error.is_timeout() => (BackendErrorKind::Timeout, "stopped responding".into()),
             None => (BackendErrorKind::Transport, "the connection broke".into()),
         };
@@ -487,6 +513,20 @@ mod tests {
                 Auth,
             ),
             (403, error("permission_error", "no"), Auth),
+            // OpenAI, for a key whose project may not use the model.
+            (
+                403,
+                json!({"error": {"code": "model_not_found", "type": "invalid_request_error",
+                    "message": "Project `p` does not have access to model `gpt-6-sol`"}}),
+                NoAccess,
+            ),
+            // Groq, when an administrator has switched the model off.
+            (
+                403,
+                json!({"error": {"code": "model_permission_blocked_org", "message": "x"}}),
+                NoAccess,
+            ),
+            (409, error("conflict", "x"), Transport),
             (
                 400,
                 error("invalid_request_error", "max_tokens: Field required"),
@@ -596,6 +636,26 @@ mod tests {
             (429, "token_quota_exceeded: tokens per minute", RateLimit),
             (429, "rate limit exhausted", RateLimit),
             (400, "Incorrect API key provided: xai-1", Auth),
+            (
+                403,
+                "The model m does not exist or your team t does not have access to it.",
+                NoAccess,
+            ),
+            (403, "You do not have access to this model.", NoAccess),
+            (403, "This model is not available in your region.", NoAccess),
+            (
+                403,
+                "You are not allowed to sample from this model",
+                NoAccess,
+            ),
+            // About the key, although it names a model.
+            (
+                403,
+                "You have insufficient permissions for this operation. Missing scopes: model.request.",
+                Auth,
+            ),
+            (401, "This key has no access to model m", Auth),
+            (409, "The request was aborted, please try again.", Transport),
         ] {
             let body = json!({"error": {"message": message}});
             assert_eq!(kind(status, body), want, "{status} {message}");
@@ -609,6 +669,60 @@ mod tests {
         ] {
             let body = json!({"error": {"code": code, "message": "x"}});
             assert_eq!(kind(status, body), want, "{status} {code}");
+        }
+    }
+
+    /// As https://openrouter.ai/docs/api/reference/limits describes them, and the prose that its users
+    /// report.
+    #[test]
+    fn openrouter_says_what_would_help_when_credit_is_low() {
+        use BackendErrorKind::*;
+        let from = |source: &str| json!({"error": {"code": 402, "message": "x", "metadata": {"limit_source": source}}});
+        let prose = "This request requires more credits, or fewer max_tokens. You requested up to \
+                     65536 tokens, but can only afford 51722.";
+        for (body, want) in [
+            (from("openrouter_credits"), TooDear),
+            (json!({"error": {"code": 402, "message": prose}}), TooDear),
+            // Earlier requests are still being counted. It says when to come back.
+            (from("openrouter_in_flight_budget"), RateLimit),
+            (from("openrouter_key_limit"), Unavailable),
+            (
+                json!({"error": {"code": 402, "message": "Insufficient credits."}}),
+                Unavailable,
+            ),
+        ] {
+            assert_eq!(kind(402, body.clone()), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_advice_fits_the_failure() {
+        use BackendErrorKind::*;
+        let certificate = format!("{CERTIFICATE} localhost was not accepted");
+        for (local, kind, message, want) in [
+            (
+                true,
+                Unavailable,
+                "could not connect: refused",
+                "ollama serve",
+            ),
+            (
+                true,
+                Unavailable,
+                "HTTP 402: no credit",
+                "credit and limits",
+            ),
+            (true, Unavailable, certificate.as_str(), "clock"),
+            (false, Unavailable, certificate.as_str(), "clock"),
+            (false, TooDear, "HTTP 402: x", "credit and limits"),
+            (false, NoAccess, "HTTP 403: x", "another model"),
+            (false, Transport, "HTTP 409: x", "HTTP 409: x"),
+        ] {
+            let error = Failures::new("p", local).error(kind, message, None);
+            let error = error.to_string();
+            assert!(error.contains(want), "{error}");
+            assert_eq!(error.contains("ollama serve"), want == "ollama serve");
+            assert!(!error.contains("Reconnect") && !error.contains("model name"));
         }
     }
 

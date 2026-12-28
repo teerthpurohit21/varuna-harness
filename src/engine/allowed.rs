@@ -1,6 +1,7 @@
 //! What the user has allowed: for the questions of a chat, for the later ones, and for `/permissions`.
 
 use super::Engine;
+use super::team::Gate;
 use crate::Result;
 use crate::permissions::{Consent, Holds};
 
@@ -32,6 +33,17 @@ impl Engine {
         self.policy.set_saved(rules);
     }
 
+    /// Into the session with what was asked and answered since the last time.
+    pub(super) fn record_decided(&mut self) -> Result<()> {
+        while let Ok(decided) = self.decided.try_recv() {
+            self.session.append("permission", decided)?;
+        }
+        Ok(())
+    }
+}
+
+/// Copies share what the user allowed, so one can be kept for `/permissions` while a turn has the engine.
+impl Gate {
     /// What the user answered "always" to.
     pub fn allowed(&self) -> Result<Vec<(String, Holds)>> {
         let mut allowed = Vec::new();
@@ -43,12 +55,8 @@ impl Engine {
             };
             allowed.extend(saved.rules()?.into_iter().map(|rule| (rule, holds)));
         }
-        for rule in self
-            .policy
-            .session_rules()
-            .into_iter()
-            .chain(self.gate().rules())
-        {
+        let in_this_chat = self.consent.policy.session_rules();
+        for rule in in_this_chat.into_iter().chain(self.rules()) {
             // One that is kept but does not count now can still hold in this chat.
             if !allowed
                 .iter()
@@ -60,21 +68,13 @@ impl Engine {
         Ok(allowed)
     }
 
-    /// Ask about this again, in this chat and in later ones.
+    /// Ask about this again, in this chat and in later ones, and from now on also for agents at work.
     pub fn forget_allowed(&self, rule: &str) -> Result<()> {
         if let Some(saved) = &self.consent.saved {
             saved.remove(rule)?;
         }
-        self.policy.forget(rule);
-        self.gate().forget(rule);
-        Ok(())
-    }
-
-    /// Into the session with what was asked and answered since the last time.
-    pub(super) fn record_decided(&mut self) -> Result<()> {
-        while let Ok(decided) = self.decided.try_recv() {
-            self.session.append("permission", decided)?;
-        }
+        self.consent.policy.forget(rule);
+        self.forget(rule);
         Ok(())
     }
 }

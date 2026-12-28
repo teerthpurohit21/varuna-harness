@@ -263,8 +263,12 @@ fn decide(
         Lasts::ForGood => "in this project",
         _ => "until this chat ends",
     };
+    let always = match question.wish.rule.as_str() {
+        "" => String::new(),
+        _ => format!("[a] always {how_long}   "),
+    };
     let asked = format!(
-        "\n{}\n{}  [y] once   [a] always {how_long}   [n] no, or type why: ",
+        "\n{}\n{}  [y] once   {always}[n] no, or type why: ",
         paint.yellow("Permission required"),
         indented(about(question, who, paint), paint),
     );
@@ -307,7 +311,11 @@ fn approval(line: &str, wish: &Wish) -> Approval {
     match (yes_or_no(line), line.trim()) {
         (Some(true), _) => Approval::Once,
         (Some(false), _) => Approval::Deny("The user said no.".into()),
-        (None, word) if ["a", "always"].contains(&word.to_lowercase().as_str()) => wish.always(),
+        (None, word)
+            if !wish.rule.is_empty() && ["a", "always"].contains(&word.to_lowercase().as_str()) =>
+        {
+            wish.always()
+        }
         (None, why) => Approval::Deny(format!("The user said no: {why}")),
     }
 }
@@ -815,16 +823,16 @@ mod tests {
 
     /// What was asked, and what the typed lines lead to.
     fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
-        typed_for(Lasts::ForGood, lines)
+        typed_for("bash(echo hi)", Lasts::ForGood, lines)
     }
 
-    fn typed_for(lasts: Lasts, lines: &[&str]) -> (Vec<String>, Approval) {
+    fn typed_for(rule: &str, lasts: Lasts, lines: &[&str]) -> (Vec<String>, Approval) {
         let call = ToolCall {
             id: "1".into(),
             name: "bash".into(),
             arguments: json!({"command": "echo hi"}),
         };
-        let wish = Wish::new(&call, "bash: run this command", "bash(echo hi)");
+        let wish = Wish::new(&call, "bash: run this command", rule);
         let question = Question {
             wish: Wish { lasts, ..wish },
             answer: oneshot::channel().0,
@@ -858,11 +866,19 @@ mod tests {
     }
 
     #[test]
+    fn what_is_asked_every_time_has_no_always_outside_the_chat_either() {
+        let (asked, reply) = typed_for("", Lasts::ForGood, &["a"]);
+        assert!(!asked[0].contains("always"), "{}", asked[0]);
+        assert!(matches!(reply, Approval::Deny(_)));
+        assert_eq!(typed_for("", Lasts::ForGood, &["y"]).1, Approval::Once);
+    }
+
+    #[test]
     fn outside_the_chat_a_folder_without_trust_keeps_no_always_and_says_how_it_would() {
         let files = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let project = crate::workspace::Workspace::at(files[0].path()).unwrap();
         let project = crate::permissions::Saved::in_folder(files[1].path(), &project, false);
-        let (asked, reply) = typed_for(Lasts::OnceTrusted(project), &["a", "y"]);
+        let (asked, reply) = typed_for("bash(echo hi)", Lasts::OnceTrusted(project), &["a", "y"]);
         assert!(asked[0].contains("always until this chat ends"));
         assert!(
             asked[1].contains("Until this chat ends") && asked[1].contains("`varuna trust`"),

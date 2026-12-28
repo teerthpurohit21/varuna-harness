@@ -191,6 +191,41 @@ fn a_failed_test_run_shows_its_end() {
 }
 
 #[test]
+fn a_check_that_failed_before_the_change_too_says_so_and_what_became_of_it() {
+    let mut turn = Turn::new();
+    let mut event = verified(Rung::Test, Status::FailedBefore);
+    let LiveEvent::Verify { evidence } = &mut event else {
+        unreachable!()
+    };
+    evidence.output =
+        "1 problem, which was there before this change. No longer there: t2\nlong".into();
+    turn.send(&event);
+    assert_eq!(
+        turn.end(),
+        "╭ ! tests failed before this change too\n│ 1 problem, which was there before this change. No longer there: t2\n╰ cargo test  1 more line, ctrl-o shows it\n"
+    );
+}
+
+#[test]
+fn a_failed_check_that_nobody_can_place_shows_what_it_said_and_why_it_is_unclear() {
+    let mut turn = Turn::new();
+    let mut event = verified(Rung::Test, Status::Inconclusive);
+    let LiveEvent::Verify { evidence } = &mut event else {
+        unreachable!()
+    };
+    evidence.exit_code = Some(1);
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    let why = "It fails, and nobody knows whether it did before this change: no snapshot.";
+    evidence.output = format!("{why}\n{}", lines.join("\n"));
+    turn.send(&event);
+    let out = turn.end();
+    let start = format!("╭ ! tests fail, unclear whether before this change too\n│ {why}\n│ line ");
+    assert!(out.starts_with(&start), "{out}");
+    let end = "│ line 30\n╰ cargo test  20 more lines, ctrl-o shows them\n";
+    assert!(out.ends_with(end), "{out}");
+}
+
+#[test]
 fn an_address_is_never_broken_over_lines() {
     let mut turn = Turn::new();
     let address = format!("https://example.com/{}", "a".repeat(90));
@@ -821,6 +856,7 @@ fn what_the_user_says_in_the_middle_stands_where_it_was_read() {
     turn.step("read", json!({"path": "a"}), Outcome::Success, "");
     turn.send(&LiveEvent::Message {
         text: "no, the shop".into(),
+        events: 0,
     });
     turn.say("Then the shop.\n");
     let expected = [

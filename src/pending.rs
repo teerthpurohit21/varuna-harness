@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::protocol::{LiveEvent, LiveSink};
-
 /// The messages that wait, in the order they were written. The chat and the engine hold the same list.
 #[derive(Clone, Default)]
 pub struct Pending(Arc<Shared>);
@@ -97,6 +95,15 @@ impl Pending {
         self.list().messages.pop_front().map(|m| m.text)
     }
 
+    /// The first one with these words is no message any more: the user has it in the box again.
+    pub fn forget(&self, text: &str) {
+        let mut list = self.list();
+        let same = |m: &Message| !m.on_its_way && m.text == text;
+        if let Some(at) = list.messages.iter().position(same) {
+            list.messages.remove(at);
+        }
+    }
+
     /// The newest one that nobody has read yet.
     pub fn take_back(&self) -> Option<String> {
         let mut list = self.list();
@@ -164,12 +171,9 @@ impl Reader {
     }
 
     /// The same for an agent, which reads by itself while it works. `read` is told what it has read.
-    pub fn inbox(&self, live: LiveSink, read: UnboundedSender<String>) -> Inbox {
-        Inbox(Arc::new(Reading {
-            pending: self.0.clone(),
-            live,
-            read,
-        }))
+    pub fn inbox(&self, read: UnboundedSender<String>) -> Inbox {
+        let pending = self.0.clone();
+        Inbox(Arc::new(Reading { pending, read }))
     }
 }
 
@@ -185,7 +189,6 @@ pub struct Inbox(Arc<Reading>);
 
 struct Reading {
     pending: Pending,
-    live: LiveSink,
     read: UnboundedSender<String>,
 }
 
@@ -214,11 +217,7 @@ impl Inbox {
     /// The agent's program has accepted the message that `next` gave. Call it before anything that the
     /// agent says in return is passed on, because this puts the message into the conversation.
     pub fn taken(&self) {
-        let Reading {
-            pending,
-            live,
-            read,
-        } = &*self.0;
+        let Reading { pending, read } = &*self.0;
         let mut list = pending.list();
         let Some(at) = list.on_its_way() else {
             return;
@@ -232,7 +231,6 @@ impl Inbox {
             return;
         };
         drop(list);
-        live.send(LiveEvent::Message { text: text.clone() });
         // Open a moment ago, and the engine reads what is left in there after the run.
         let _ = read.send(text);
         pending.0.changed.notify_waiters();
@@ -334,16 +332,14 @@ mod tests {
         let pending = pending(&[("one", NextStep), ("two", NextStep)]);
         let reader = pending.read_by(|_| true);
         let (read, mut told) = unbounded_channel();
-        let (live, mut shown) = unbounded_channel();
-        let inbox = reader.inbox(LiveSink::new(live), read);
+        let inbox = reader.inbox(read);
         assert_eq!(inbox.next().await, "one");
         assert_eq!(inbox.next().now_or_never(), None, "one after the other");
-        assert!(told.try_recv().is_err() && shown.try_recv().is_err());
+        assert!(told.try_recv().is_err());
         assert_eq!(pending.take_back().as_deref(), Some("two"));
         assert_eq!(pending.take_back(), None, "one is on its way");
         inbox.taken();
         assert_eq!(told.try_recv().unwrap(), "one");
-        assert!(matches!(shown.try_recv(), Ok(LiveEvent::Message { text }) if text == "one"));
         assert!(pending.is_empty());
     }
 
@@ -351,17 +347,30 @@ mod tests {
     async fn a_message_that_an_agent_did_not_take_stays_with_the_user() {
         let pending = pending(&[("one", NextStep)]);
         let reader = pending.read_by(|_| true);
-        let inbox = reader.inbox(LiveSink::null(), unbounded_channel().0);
+        let inbox = reader.inbox(unbounded_channel().0);
         inbox.next().await;
         drop(inbox);
         assert_eq!(pending.take_back().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_message_that_is_in_the_box_again_does_not_wait_as_well() {
+        let pending = pending(&[("one", Afterwards), ("two", NextStep), ("one", Afterwards)]);
+        pending.forget("one");
+        pending.forget("not there");
+        let waits = pending.all().into_iter().map(|(text, _)| text);
+        assert_eq!(
+            waits.collect::<Vec<_>>(),
+            ["two", "one"],
+            "the user wrote it twice"
+        );
     }
 
     #[tokio::test]
     async fn a_refused_message_waits_for_the_end_and_the_next_one_is_offered() {
         let pending = pending(&[("one", NextStep), ("two", NextStep)]);
         let reader = pending.read_by(|_| true);
-        let inbox = reader.inbox(LiveSink::null(), unbounded_channel().0);
+        let inbox = reader.inbox(unbounded_channel().0);
         inbox.next().await;
         inbox.refused();
         let waits = [("one".to_owned(), Afterwards), ("two".to_owned(), NextStep)];
@@ -375,12 +384,10 @@ mod tests {
         let pending = pending(&[("one", NextStep)]);
         let reader = pending.read_by(|_| true);
         let (read, turn) = unbounded_channel();
-        let (live, mut shown) = unbounded_channel();
-        let inbox = reader.inbox(LiveSink::new(live), read);
+        let inbox = reader.inbox(read);
         inbox.next().await;
         drop(turn);
         inbox.taken();
-        assert!(shown.try_recv().is_err());
         assert_eq!(pending.take_back().as_deref(), Some("one"));
     }
 
@@ -388,7 +395,7 @@ mod tests {
     async fn an_agent_that_waits_is_told_as_soon_as_something_is_written() {
         let pending = Pending::default();
         let reader = pending.read_by(|_| true);
-        let inbox = reader.inbox(LiveSink::null(), unbounded_channel().0);
+        let inbox = reader.inbox(unbounded_channel().0);
         let mut next = Box::pin(inbox.next());
         assert_eq!((&mut next).now_or_never(), None);
         pending.add("one", NextStep);

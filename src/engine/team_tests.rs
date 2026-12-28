@@ -127,8 +127,17 @@ async fn models_named_in_a_message_each_do_their_part() {
     // The next one to answer knows what happened.
     assert!(engine.chat_since(None).unwrap().contains("two is finished"));
 
-    engine.undo(None).await.unwrap();
+    // The whole team's work goes with the message, and comes again with it.
+    let undone = engine.undo(None).await.unwrap();
+    assert_eq!(undone.message.unwrap().said, message);
     assert!(!dir.path().join("one.txt").exists() && !dir.path().join("two.txt").exists());
+    assert!(engine.chat_since(None).is_none());
+    engine.redo().await.unwrap();
+    assert_eq!(
+        read(dir.path(), "one.txt") + &read(dir.path(), "two.txt"),
+        "onetwo"
+    );
+    assert!(engine.chat_since(None).unwrap().contains("two is finished"));
 }
 
 /// What the agents of a team said to the screen, in order. An answer is `agent = text`.
@@ -256,17 +265,21 @@ async fn call_lead(lead: &team::LeadServer, tool: &str, arguments: Value) -> Val
 }
 
 async fn call_offered(offered: &OfferedTools, tool: &str, arguments: Value) -> Value {
+    offered.family.set(std::process::id());
+    let line = answer_from(offered, tool, arguments).await;
+    serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+}
+
+async fn answer_from(offered: &OfferedTools, tool: &str, arguments: Value) -> String {
     let socket = offered.args.last().unwrap();
     let mut stream = crate::mcp::local::connect(socket.as_ref()).await.unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}});
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await.unwrap();
-    serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    // A connection that is refused can end with an error in both.
+    let _ = stream.write_all(format!("{request}\n").as_bytes()).await;
+    let _ = BufReader::new(stream).read_line(&mut line).await;
+    line
 }
 
 #[tokio::test]
@@ -307,7 +320,7 @@ struct Answer(Approval, Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Approver for Answer {
     async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
-        self.1.lock().unwrap().push(reason.into());
+        self.1.lock().unwrap().push(reason);
         self.0.clone()
     }
 }
@@ -428,7 +441,7 @@ struct Always(Arc<Mutex<Vec<String>>>);
 impl Approver for Always {
     async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
         self.0.lock().unwrap().push(format!("{reason} | {rule}"));
-        Approval::Session(rule.into())
+        Approval::Session(rule)
     }
 }
 
@@ -505,7 +518,7 @@ async fn a_resumed_agent_is_told_only_what_it_missed() {
     engine.push_answer("by claude").unwrap();
     engine.push_user("second", "user").unwrap();
     engine.push_answer("by codex").unwrap();
-    engine.agents_seen = agents_seen(engine.session.events());
+    engine.agents_seen = agents_seen(&engine.session.now().events);
     let missed = engine.chat_since(Some("claude")).unwrap();
     // One that was stopped back then is not one that works now.
     assert!(missed.contains("Those turns are over"), "{missed}");
@@ -532,7 +545,7 @@ async fn an_agent_gets_each_skill_once_whenever_it_first_fits() {
         engine
             .agent_sessions
             .insert("claude".into(), session.into());
-        engine.agent_skills = agent_skills(engine.session.events());
+        engine.agent_skills = agent_skills(&engine.session.now().events);
     };
     assert!(needs(&mut engine, "claude", "heyy").is_empty());
     told(&mut engine, "s", json!([]));
@@ -836,7 +849,7 @@ async fn an_agent_is_told_the_summary_that_took_the_place_of_the_chat() {
     engine.push_user("later", "user").unwrap();
 
     let live = engine.chat_since(Some("claude")).unwrap();
-    engine.agents_seen = agents_seen(engine.session.events());
+    engine.agents_seen = agents_seen(&engine.session.now().events);
     let resumed = engine.chat_since(Some("claude")).unwrap();
     for told in [live, resumed] {
         assert!(
@@ -892,6 +905,60 @@ async fn nothing_an_agent_asks_for_is_left_out_of_the_question() {
         "{asked}"
     );
     assert!(!asked.contains("Builds it"), "{asked}");
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn nobody_can_ask_in_the_name_of_another_agent() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let (sender, mut told) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
+    let mut agent = crate::process::shell("sh", "sleep 30").unwrap();
+    let mut agent = agent.kill_on_drop(true).spawn().unwrap();
+    lead.offered.family.set(agent.id().unwrap());
+    let input = json!({"tool_name": "Bash", "input": {"command": "touch x"}, "tool_use_id": "t"});
+    assert_eq!(answer_from(&lead.offered, "approve", input).await, "");
+    assert!(asked.lock().unwrap().is_empty());
+    let refused =
+        |event| matches!(event, LiveEvent::Notice { text } if text.contains("in its name"));
+    assert!(std::iter::from_fn(|| told.try_recv().ok()).any(refused));
+    agent.kill().await.unwrap();
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn an_always_does_not_cover_a_field_that_it_did_not_show() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Always(asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
+    let unboxed = "dangerouslyDisableSandbox";
+    let plain = json!({"command": "touch k.txt"});
+    let slow =
+        json!({"command": "touch k.txt", "timeout": 9, "run_in_background": true, unboxed: false});
+    let free = json!({"command": "touch k.txt", unboxed: true});
+    for (input, questions) in [
+        (plain.clone(), 1),
+        (plain, 1),
+        (slow, 1),
+        (free.clone(), 2),
+        // Its own "always" cannot say this either, so it stays a question.
+        (free, 3),
+    ] {
+        assert_eq!(may(&lead, "Bash", input.clone()).await["behavior"], "allow");
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), questions, "{input}: {asked:?}");
+        let unboxed: Vec<_> = asked.iter().filter(|a| a.contains(unboxed)).collect();
+        assert_eq!(unboxed.len(), questions - 1);
+        // No rule would help, so none is offered.
+        assert!(unboxed.iter().all(|a| a.ends_with("| ")), "{asked:?}");
+    }
     lead.close().await;
 }
 
@@ -1154,6 +1221,9 @@ async fn a_team_can_be_stopped_while_it_waits_for_an_answer() {
     assert_eq!(done.unwrap().stop, Stop::Cancelled);
     assert!(!dir.path().join("one.txt").exists());
     assert_ledger_closed(&engine);
+    let undone = engine.undo(None).await.unwrap();
+    assert_eq!(undone.message.unwrap().said, message);
+    assert!(undone.left.is_empty() && engine.messages.is_empty());
 }
 
 /// Another vendor's agent: asks about each of these and answers with what it was told.
@@ -1308,7 +1378,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
     engine.set_mode(Mode::Ask);
     engine.consent.saved = Some(saved.clone());
     engine.load_saved();
-    engine.forget_allowed("agent(codex)").unwrap();
+    engine.gate().forget_allowed("agent(codex)").unwrap();
     let access = writers(&engine, &names).await.unwrap();
     assert_eq!(access, DelegateAccess::ReadOnly, "nobody was there to ask");
     assert_eq!(saved.rules().unwrap(), ["agent(claude)"]);
@@ -1326,6 +1396,9 @@ async fn what_failed_before_a_teams_work_is_blamed_on_nobody() {
         (done.stop, done.checks),
         (Stop::Done, crate::verify::Status::FailedBefore)
     );
+    // Enough for a "repair them" as the next message.
+    let last = format!("{:?}", engine.messages.last());
+    assert!(last.contains("fails as it did before"), "{last}");
     assert_eq!(read(dir.path(), "one.txt"), "one");
 }
 

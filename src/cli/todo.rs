@@ -75,7 +75,7 @@ pub struct Todos {
 
 impl Todos {
     /// The list as an earlier chat left it.
-    pub fn of(events: &[Event]) -> Self {
+    pub fn of<'a>(events: impl IntoIterator<Item = &'a Event>) -> Self {
         let mut list = Self::default();
         let mut calls: HashMap<String, ToolCall> = HashMap::new();
         for event in events {

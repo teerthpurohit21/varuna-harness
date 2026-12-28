@@ -53,6 +53,19 @@ async fn enter_is_for_the_next_step_and_ctrl_x_enter_for_afterwards() {
     assert_eq!(all_that_wait(&mut chat), ["then the tests"]);
 }
 
+/// Sent with Enter alone, the first stops the turn and the second takes effect in the middle of it.
+#[tokio::test(start_paused = true)]
+async fn a_command_that_is_kept_for_afterwards_does_nothing_now() {
+    let (mut chat, keys) = chat();
+    chat.begin_turn(0);
+    for command in ["/undo", "/permissions"] {
+        write(&keys, command);
+        keep(&keys);
+    }
+    assert!(during(&mut chat, true).await.is_empty());
+    assert_eq!(all_that_wait(&mut chat), ["/undo", "/permissions"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_nobody_read_is_sent_in_the_order_it_was_written() {
     let (mut chat, keys) = chat();

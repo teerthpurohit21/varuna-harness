@@ -152,7 +152,13 @@ fn tidy(text: &str) -> &str {
 /// The text in front of an agent's name without the `then` that makes the agent wait, if it ends in one.
 fn without_then(text: &str) -> Option<&str> {
     let joint = |c: char| c.is_whitespace() || ",:(".contains(c);
-    without_last_word(text.trim_end_matches(joint), "then")
+    let before = without_last_word(text.trim_end_matches(joint), "then")?;
+    // "what it did back then" is a time, not an order.
+    let is_time = |word: &&str| without_last_word(before.trim_end(), word).is_some();
+    let times = [
+        "back", "since", "until", "till", "by", "from", "before", "even", "just",
+    ];
+    (!times.iter().any(is_time)).then_some(before)
 }
 
 fn without_last_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
@@ -298,11 +304,25 @@ mod tests {
             "@claude explain `then` @codex write the tests",
             "fix the bug, then @claude review it @codex test it",
             "@claude fix it @codex if it is slow then say so",
+            "@claude look at what it did back then, @codex write the tests",
+            "@claude list what changed since then @codex write the tests",
         ] {
             let stages = stages(message);
             assert_eq!(stages.len(), 2, "{message}");
             assert!(stages.iter().all(|(_, _, after)| *after == 0), "{message}");
         }
+    }
+
+    #[test]
+    fn a_then_that_is_a_time_stays_in_the_task() {
+        let message = "@claude say what it did back then, @codex write the tests";
+        assert_eq!(
+            stages(message),
+            staged(&[
+                ("claude", "say what it did back then", 0),
+                ("codex", "write the tests", 0),
+            ])
+        );
     }
 
     #[test]
