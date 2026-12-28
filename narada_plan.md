@@ -82,7 +82,10 @@ cost/usage evidence separately from retrieval.
    ask-user, in that order. Retrievers: native, then Crawl4AI. A research
    result always identifies its search provider, capability path, tier,
    fetched URL, retrieval time, usage/cost evidence and truncation/citation
-   locations. `web_fetch` grows out of `src/tools/fetch.rs`.
+   locations. `web_fetch` is the existing `fetch` tool, kept under that
+   name: permission rules, hooks and the agent deny list are written
+   against it. *Done on the native tier; a failure is a result whose
+   `outcome` names its kind.*
 4. Add the Crawl4AI container as the rendered tier: an image pinned by digest
    after an advisory and release review, no host Python, and a network
    profile that enforces the preflight's address rules, because Narada cannot
@@ -170,10 +173,10 @@ executing code supplied by crawled content.
 ## Sequencing
 
 1. Shared preflight and its policy tests. *Done 2026-12-28.*
-2. Typed requests and results, the content envelope, budgets and the ledger
-   result for every outcome.
-3. `web_search` with SearXNG and provider grounding; `web_fetch` on the
-   native tier.
+2. Typed results, the content envelope, budgets and a named outcome for
+   every ending of a fetch. *Done 2026-12-28.*
+3. `fetch` on the native tier, with HTML reduced to Markdown. *Done
+   2026-12-28.* `web_search` with SearXNG, then provider grounding.
 4. `domain_map` for an approved scope.
 5. The Crawl4AI container tier, after the advisory and release review.
 6. Authenticated and proxy profiles.
