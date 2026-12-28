@@ -18,6 +18,7 @@ use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
+use crate::vcs::forge::untrusted;
 use crate::verify::{Evidence, Ladder, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
@@ -29,8 +30,8 @@ mod graph_tool;
 mod mention;
 mod model;
 mod pipeline;
-pub mod plan;
 pub mod prompt;
+mod purse;
 pub mod review;
 pub mod router;
 mod team;
@@ -48,6 +49,7 @@ const MAX_LESSONS: usize = 5;
 const MAX_CHAT: usize = 16_000;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
+const PLAN_APPROVED: &str = "plan_approved";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,8 +110,8 @@ pub struct Engine {
     agent_skills: HashMap<String, BTreeSet<String>>,
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
-    /// Agents the user let write for the rest of this session.
-    agents_allowed: Arc<Mutex<HashSet<String>>>,
+    /// Agents the user allowed for the rest of this session, and whether to write too.
+    agents_allowed: Arc<Mutex<HashSet<(String, bool)>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// Snapshot taken before the first change of this turn.
@@ -130,6 +132,9 @@ pub struct Engine {
     measured: Option<(usize, usize)>,
     /// The model last written to the log, so a resumed session keeps using it.
     logged_model: String,
+    purse: purse::Purse,
+    /// This engine does a task for another one, whose turn pays for it.
+    helper: bool,
 }
 
 fn lesson_store(workspace: &Workspace) -> PathBuf {
@@ -197,15 +202,21 @@ impl Engine {
                 registry.register(tool);
             }
         }
+        let purse = purse::Purse::default();
         if trusted {
-            registry.register(Arc::new(team::TeamTool::new(config.clone())));
+            let tool = team::TeamTool::new(config.clone(), purse.clone());
+            registry.register(Arc::new(tool));
         }
 
-        let plan_pending = config.require_plan && !plan::approved(&workspace);
+        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
+        let plan_pending = config.require_plan && !approved;
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
         let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
-        prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
+        // They can come with the project, and the model takes them for its instructions.
+        if trusted {
+            prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
+        }
         let schemas: usize = registry
             .specs()
             .iter()
@@ -226,6 +237,8 @@ impl Engine {
             failed_tests: Vec::new(),
             measured: None,
             logged_model: String::new(),
+            purse,
+            helper: false,
             workspace,
             config,
             session,
@@ -275,14 +288,17 @@ impl Engine {
         };
         let known = |name: &str| team::knows(name, &self.config) && !file(name);
         let jobs = mention::jobs(input, &known);
+        self.purse.refill(self.config.max_turn_usd);
         self.turn_with(input, jobs, cancel).await
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.purse.refill(self.config.max_turn_usd);
         self.turn_with(text, Ok(Vec::new()), cancel).await
     }
 
+    /// Does not fill the purse: a helper gets here with that of the turn it belongs to.
     async fn turn_with(
         &mut self,
         input: &str,
@@ -298,6 +314,7 @@ impl Engine {
             .take_warnings()
             .into_iter()
             .for_each(|warning| self.live.notice(warning));
+        let jobs = self.close_interrupted().and(jobs);
         let model = self.router.main().label().to_string();
         if model != self.logged_model {
             self.session.append("model", json!({"spec": model}))?;
@@ -323,7 +340,8 @@ impl Engine {
             }),
             other => other,
         };
-        self.note_changes().await?;
+        let outcome = self.note_changes().await.and(outcome);
+        let outcome = self.record_owed().and(outcome);
         match &outcome {
             Ok(done) => {
                 self.session.append(
@@ -332,6 +350,10 @@ impl Engine {
                 )?;
             }
             Err(error) => {
+                // Before anything that needs a session which can still be written.
+                self.live.send(LiveEvent::Error {
+                    message: error.to_string(),
+                });
                 self.session
                     .append("error", json!({"message": error.to_string()}))?;
                 // Nobody has read it, and the user sends it again or drops it.
@@ -343,17 +365,42 @@ impl Engine {
                 if is_sign_in(error) {
                     self.router.forget();
                 }
-                self.live.send(LiveEvent::Error {
-                    message: error.to_string(),
-                });
             }
         }
         self.live.send(LiveEvent::TurnEnd);
         outcome
     }
 
+    /// A result that could not be saved leaves a call without an answer, and providers refuse such a
+    /// chat. It is put right here in the way it would be when the session is resumed.
+    fn close_interrupted(&mut self) -> Result<()> {
+        if close_dangling(&mut self.messages) || !self.session.pending_calls().is_empty() {
+            self.session.close_interrupted()?;
+            self.messages = rebuild(self.session.events());
+            self.measured = None;
+        }
+        Ok(())
+    }
+
+    /// Write down what helpers used since the last time. They share the purse, and leave this to its owner.
+    fn record_owed(&mut self) -> Result<()> {
+        if self.helper {
+            return Ok(());
+        }
+        let mut owed = self.purse.take_owed().into_iter();
+        owed.try_for_each(|cost| self.session.record_cost(&cost))
+    }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.policy.mode = mode;
+    }
+
+    /// The user's yes to a plan, which is what `require_plan` waits for. It holds for this session, also
+    /// after it was resumed, and ends with it: a new session needs its own.
+    pub fn approve_plan(&mut self, text: &str) -> Result<()> {
+        self.session.append(PLAN_APPROVED, json!({"text": text}))?;
+        self.policy.plan_pending = false;
+        Ok(())
     }
 
     /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
@@ -408,12 +455,12 @@ impl Engine {
     /// What was said since this agent last had a turn, or in the whole chat.
     fn chat_since(&self, agent: Option<&str>) -> Option<String> {
         let seen = agent.and_then(|id| self.agents_seen.get(id)).copied();
-        // Compaction can leave fewer messages than there were; then all of them are new.
         let start = seen.filter(|n| *n <= self.messages.len()).unwrap_or(0);
         let chat = context::transcript(&self.messages[start..], MAX_CHAT);
         (!chat.is_empty()).then(|| {
             format!(
-                "What was said in this chat before your task, for background. Other agents and models wrote parts of it.\n<chat>\n{chat}\n</chat>"
+                "What was said in this chat before your task, for background. Other agents and models wrote parts of it.\n{}",
+                untrusted("chat", &chat)
             )
         })
     }
@@ -541,17 +588,17 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
     fn checking(&self, what: &str) {
         self.live.send(LiveEvent::Checking { what: what.into() });
     }
 
+    /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
     async fn check_edit(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
         self.checking("checking the changes");
         if self.trusted {
             self.ladder.after_edit(changed, cancel).await
         } else {
-            parse_only(changed)
+            vec![self.ladder.syntax(changed)]
         }
     }
 
@@ -578,7 +625,11 @@ impl Engine {
         changed: &[PathBuf],
         cancel: &CancellationToken,
     ) -> Result<Vec<Evidence>> {
-        let mut evidence = self.check_edit(changed, cancel).await;
+        let mut evidence = Vec::new();
+        // With no names the ladder reads every file there is. In a home folder that is far too many.
+        if !changed.is_empty() || !self.workspace.is_wide() {
+            evidence = self.check_edit(changed, cancel).await;
+        }
         if verdict(&evidence) != Status::Failed {
             evidence.extend(self.check_tests(changed, cancel).await);
         }
@@ -770,7 +821,6 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
     messages
 }
 
-/// Every agent has read the chat up to its own last answer.
 fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
     let told = events.iter().filter(|e| e.kind == "delegation");
     told.filter_map(|e| {
@@ -783,9 +833,13 @@ fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
     .collect()
 }
 
+/// Every agent has read the chat up to its own last answer, unless a summary took its place since.
 fn agents_seen(events: &[Event]) -> HashMap<String, usize> {
     let mut ends = HashMap::new();
     for (at, event) in events.iter().enumerate() {
+        if event.kind == "context_reset" {
+            ends.clear();
+        }
         if event.kind == "delegation"
             && let Some(agent) = text(&event.payload, "agent")
         {
@@ -812,7 +866,9 @@ fn asked_for(messages: &[Message], id: &str) -> bool {
 }
 
 /// A crash between "the model asked" and "the call was emitted" leaves a call with no result.
-fn close_dangling(messages: &mut Vec<Message>) {
+/// Whether there was one.
+fn close_dangling(messages: &mut Vec<Message>) -> bool {
+    let mut found = false;
     let mut index = 0;
     while index < messages.len() {
         if let Message::Assistant { calls, .. } = &messages[index]
@@ -830,6 +886,7 @@ fn close_dangling(messages: &mut Vec<Message>) {
             if let Some(Message::Tool { results }) = messages.get_mut(index + 1) {
                 for id in wanted {
                     if !results.iter().any(|r| r.call_id == id) {
+                        found = true;
                         results.push(synthetic(
                             &id,
                             Outcome::Interrupted,
@@ -841,6 +898,7 @@ fn close_dangling(messages: &mut Vec<Message>) {
         }
         index += 1;
     }
+    found
 }
 
 fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResult {
@@ -851,44 +909,6 @@ fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResu
         diff: None,
         data: Value::Null,
     }
-}
-
-fn parse_only(changed: &[PathBuf]) -> Vec<Evidence> {
-    let mut checked = false;
-    let mut output = String::new();
-    for path in changed {
-        let Ok(source) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Some(errors) = crate::graph::syntax::check(path, &source) else {
-            continue;
-        };
-        checked = true;
-        for error in errors {
-            output.push_str(&format!(
-                "{}:{}:{}: {}\n",
-                path.display(),
-                error.line,
-                error.column,
-                error.message
-            ));
-        }
-    }
-    let status = match (checked, output.is_empty()) {
-        (false, _) => Status::Skipped,
-        (true, true) => Status::Passed,
-        (true, false) => Status::Failed,
-    };
-    vec![Evidence {
-        rung: Rung::Syntax,
-        status,
-        command: "parse".into(),
-        exit_code: None,
-        signal: None,
-        duration_ms: 0,
-        scope: changed.to_vec(),
-        output,
-    }]
 }
 
 /// Only a failing test is a reason to try a stronger model. Earlier rungs retry at the same tier.

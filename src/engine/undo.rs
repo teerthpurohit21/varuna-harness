@@ -52,27 +52,41 @@ struct Change {
 
 /// Turns that changed files and were not undone yet, oldest first.
 fn undoable(events: &[Event]) -> Vec<Change> {
-    let mut done = Vec::new();
+    let mut done: Vec<Change> = Vec::new();
     let mut open: Option<String> = None;
+    let cut_off = |before| Change {
+        before,
+        after: None,
+    };
     for event in events {
         let get = |key| text(&event.payload, key);
         match event.kind.as_str() {
-            "checkpoint" => open = get("id"),
-            "turn_changed" => done.extend(get("before").map(|before| Change {
-                before,
-                after: get("after"),
-            })),
+            // A turn that is still open when the next one begins never ended. `model` is what the
+            // first turn after a restart writes, before anything in it can fail.
+            "checkpoint" | "model" => {
+                done.extend(open.take().map(cut_off));
+                open = get("id");
+            }
+            "turn_changed" => {
+                open = None;
+                done.extend(get("before").map(|before| Change {
+                    before,
+                    after: get("after"),
+                }));
+            }
             "turn_ended" | "error" => open = None,
-            // Going to a chosen checkpoint skips turns, so the order below it no longer holds.
-            "undo" if event.payload["chosen"] == true => done.clear(),
-            "undo" => drop(done.pop()),
+            "undo" => {
+                done.extend(open.take().map(cut_off));
+                // Back to before one of these turns undoes that turn and every later one. After any
+                // other checkpoint their order no longer holds.
+                let target = get("checkpoint").unwrap_or_default();
+                let at = done.iter().rposition(|c| c.before.starts_with(&target));
+                done.truncate(at.unwrap_or(0));
+            }
             _ => {}
         }
     }
-    done.extend(open.map(|before| Change {
-        before,
-        after: None,
-    }));
+    done.extend(open.map(cut_off));
     done
 }
 
@@ -84,18 +98,7 @@ pub async fn undo(
 ) -> Result<Undone> {
     let target = match id {
         Some(id) => id.to_string(),
-        None => {
-            let Some(change) = undoable(session.events()).pop() else {
-                return Err(Error::Other(
-                    "nothing to undo in this session. `varuna undo --list` shows every checkpoint"
-                        .into(),
-                ));
-            };
-            if let Some(after) = &change.after {
-                refuse_later_edits(workspace, after, &change.before).await?;
-            }
-            change.before
-        }
+        None => last(workspace, undoable(session.events())).await?,
     };
     let changed = checkpoint::restore(workspace, &target).await?;
     let not_restored = checkpoint::uncovered(workspace, &target).await?;
@@ -110,26 +113,47 @@ pub async fn undo(
     })
 }
 
-/// Restoring brings back whole files, so it would also throw away what the user did since.
-async fn refuse_later_edits(workspace: &Workspace, after: &str, before: &str) -> Result<()> {
-    let now = checkpoint::create(workspace, "before undo", "unknown").await?;
-    let edited = checkpoint::changed(workspace, after, &now.id).await?;
-    if edited.is_empty() {
-        return Ok(());
+/// Where the newest of these turns began. Restoring brings back whole files, so it is refused when it
+/// would also throw away what the user did since.
+async fn last(workspace: &Workspace, mut turns: Vec<Change>) -> Result<String> {
+    while let Some(Change { before, after }) = turns.pop() {
+        let now = checkpoint::create(workspace, "before undo", "unknown").await?;
+        let known = after.as_ref().unwrap_or(&before);
+        let edited = checkpoint::changed(workspace, known, &now.id).await?;
+        if edited.is_empty() {
+            if after.is_some() {
+                return Ok(before);
+            }
+            // Cut off before it changed anything, so there is an older one to undo.
+            continue;
+        }
+        let count = match edited.len() {
+            1 => "A file".into(),
+            n => format!("{n} files"),
+        };
+        let why = match after {
+            Some(_) => "changed after that turn, so undo would lose those edits",
+            None => {
+                "changed since that turn began. It was cut off, so nothing shows which changes are yours"
+            }
+        };
+        let names: Vec<String> = edited
+            .iter()
+            .take(if after.is_some() { 5 } else { 20 })
+            .map(|p| workspace.relative(p).display().to_string())
+            .collect();
+        return Err(Error::Other(format!(
+            "{count} {why}: {}{}. To go back anyway: undo {}",
+            names.join(", "),
+            if names.len() < edited.len() {
+                " and more"
+            } else {
+                ""
+            },
+            before.get(..12).unwrap_or(&before)
+        )));
     }
-    let names: Vec<String> = edited
-        .iter()
-        .take(5)
-        .map(|p| workspace.relative(p).display().to_string())
-        .collect();
-    Err(Error::Other(format!(
-        "{} changed after that turn, so undo would lose those edits: {}. To go back anyway: undo {}",
-        if edited.len() == 1 {
-            "A file".into()
-        } else {
-            format!("{} files", edited.len())
-        },
-        names.join(", "),
-        before.get(..12).unwrap_or(before)
-    )))
+    Err(Error::Other(
+        "nothing to undo in this session. `varuna undo --list` shows every checkpoint".into(),
+    ))
 }

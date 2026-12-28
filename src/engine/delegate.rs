@@ -11,8 +11,12 @@ use super::team::{LeadServer, Note};
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
+#[cfg(not(test))]
+use crate::permissions::trust;
+use crate::permissions::{self, checkpoint};
 use crate::protocol::*;
 use crate::verify::{Status, verdict};
+use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -35,6 +39,7 @@ impl Engine {
                 "{id} loads this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it"
             )));
         }
+        still_trusted(&self.workspace)?;
         let agent = installed(id)?;
         let mut inputs: Vec<String> = self.chat_since(Some(id)).into_iter().collect();
         let (mut skills, new) = self.skills_for(id);
@@ -110,6 +115,10 @@ impl Engine {
                     self.note(note)?;
                 }
             }
+            let undone = match access {
+                DelegateAccess::ReadOnly => None,
+                _ => self.put_back_refused(id).await?,
+            };
             let result = match result {
                 Ok(result) => result,
                 Err(error) => {
@@ -146,6 +155,11 @@ impl Engine {
             }
             self.push_answer(&result.summary)?;
             self.agents_seen.insert(id.into(), self.messages.len());
+            if let Some(undone) = undone {
+                // The agent believes that its change is there. So does everyone who reads its answer.
+                self.push_user(&undone, "rules")?;
+                inputs.push(undone);
+            }
 
             let text = result.summary;
             match result.status {
@@ -190,7 +204,48 @@ impl Engine {
                 describe(&evidence)
             );
             self.push_user(&objective, "verify")?;
+            still_trusted(&self.workspace)?;
         }
+    }
+
+    /// An agent is not asked before each change, so what it did against a deny rule goes back here.
+    /// Returns what the user, and whoever works on this next, has to know.
+    pub(super) async fn put_back_refused(&mut self, who: &str) -> Result<Option<String>> {
+        self.tested = None;
+        let changed = self.changed_this_turn().await;
+        let rules = &self.policy.rules;
+        let Some((before, kept)) = self.checkpoint.clone().zip(self.tested.clone()) else {
+            if !rules.deny.is_empty() {
+                self.live.notice(format!(
+                    "Without an undo point nothing shows whether {who} kept to your deny rules: {}",
+                    rules.deny.join(", ")
+                ));
+            }
+            return Ok(None);
+        };
+        let refused = permissions::refused(rules, &changed, &self.workspace);
+        let Some((first, _)) = refused.first() else {
+            return Ok(None);
+        };
+        let kept = kept.get(..12).unwrap_or(&kept);
+        let example = self.workspace.relative(first).display().to_string();
+        let reasons: Vec<&str> = refused.iter().map(|(_, why)| why.as_str()).collect();
+        let paths: Vec<_> = refused.iter().map(|(path, _)| path.clone()).collect();
+        let back = checkpoint::restore_only(&self.workspace, &before, &paths).await;
+        let done = match &back {
+            Ok(_) => "They were put back".to_owned(),
+            Err(error) => format!("They could NOT be put back ({error})"),
+        };
+        let text = format!(
+            "{who} changed files that a rule protects. {done}:\n- {}\nIts version is kept. To see it: git --git-dir=.varuna/checkpoints show \"{kept}:{example}\"",
+            reasons.join("\n- ")
+        );
+        self.session.append(
+            "changes_refused",
+            json!({"agent": who, "files": paths, "restored": back.is_ok(), "kept": kept}),
+        )?;
+        self.live.notice(text.clone());
+        Ok(Some(text))
     }
 
     /// The skills this agent's conversation has already, and those that the user's message calls for on top.
@@ -212,6 +267,21 @@ impl Engine {
         let cost = backends::agent_cost(id, usage, elapsed);
         self.session.record_cost(&cost)
     }
+}
+
+/// Asked before every start, because a turn can change a file that starts programs.
+pub(super) fn still_trusted(workspace: &Workspace) -> Result<()> {
+    // Tests must not read the list of whoever runs them.
+    #[cfg(test)]
+    let outdated = |workspace: &Workspace| workspace.state_dir().join("outdated").exists();
+    #[cfg(not(test))]
+    let outdated = trust::is_outdated;
+    if outdated(workspace) {
+        return Err(Error::Trust(
+            "its hooks, MCP servers or settings changed since you trusted it, so no agent is started now. Look at the change, then run `varuna trust` here".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn noted(lead: &mut Option<LeadServer>) -> Option<Note> {

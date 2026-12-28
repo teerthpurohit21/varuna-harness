@@ -27,7 +27,13 @@ pub(super) struct Consent {
 }
 
 impl Consent {
-    async fn decide(&self, call: &ToolCall, subjects: &[Subject], ctx: &ToolCtx) -> Approval {
+    async fn decide(
+        &self,
+        call: &ToolCall,
+        subjects: &[Subject],
+        more: &str,
+        ctx: &ToolCtx,
+    ) -> Approval {
         let (decision, rule) = {
             let policy = self.policy.lock().unwrap_or_else(PoisonError::into_inner);
             (
@@ -41,7 +47,7 @@ impl Consent {
                 self.note(call, "deny", &why, None);
                 return Approval::Deny(why);
             }
-            Decision::Ask(reason) => reason,
+            Decision::Ask(reason) => reason + more,
         };
         let approval = tokio::select! {
             biased;
@@ -67,13 +73,28 @@ impl Consent {
     }
 }
 
-/// The agent's call as the one of ours that does the same, and what it would touch.
-fn ours(name: &str, input: &Value, workspace: &Workspace) -> Result<(ToolCall, Vec<Subject>)> {
+/// What a question about the call would not show, because our own tool has no such field.
+fn unshown(input: &Value, shown: &[&str]) -> String {
+    let fields = input.as_object().into_iter().flatten();
+    fields
+        .filter(|(key, _)| *key != "description" && !shown.contains(&key.as_str()))
+        .map(|(key, value)| format!(", with {key}: {value}"))
+        .collect()
+}
+
+/// The agent's call as the one of ours that does the same, what it would touch, and what else to show.
+fn ours(
+    name: &str,
+    input: &Value,
+    workspace: &Workspace,
+) -> Result<(ToolCall, Vec<Subject>, String)> {
+    let mut more = String::new();
     let text = |key: &str| input[key].as_str().unwrap_or_default();
     let (name, arguments, subjects) = match name {
         "Edit" | "Write" => {
             let file = workspace.resolve(text("file_path"))?;
             let path = workspace.relative(&file).display().to_string();
+            let shown = ["file_path", "old_string", "new_string", "replace_all"];
             let (name, arguments) = match name {
                 "Edit" => (
                     "edit",
@@ -86,13 +107,22 @@ fn ours(name: &str, input: &Value, workspace: &Workspace) -> Result<(ToolCall, V
                 ),
                 _ => ("write", json!({"path": path, "content": input["content"]})),
             };
+            more = match name {
+                "edit" => unshown(input, &shown),
+                _ => unshown(input, &["file_path", "content"]),
+            };
             (name, arguments, vec![Subject::Write(file)])
         }
-        "Bash" => (
-            "bash",
-            json!({"command": input["command"]}),
-            vec![Subject::Exec(text("command").into())],
-        ),
+        // Shown whole, as it came: we have no tool like it.
+        "NotebookEdit" => {
+            let file = workspace.resolve(text("notebook_path"))?;
+            (name, input.clone(), vec![Subject::Write(file)])
+        }
+        "Bash" => {
+            more = unshown(input, &["command"]);
+            let command = Subject::Exec(text("command").into());
+            ("bash", input.clone(), vec![command])
+        }
         "WebFetch" => (
             "fetch",
             input.clone(),
@@ -114,7 +144,7 @@ fn ours(name: &str, input: &Value, workspace: &Workspace) -> Result<(ToolCall, V
         name: name.into(),
         arguments,
     };
-    Ok((call, subjects))
+    Ok((call, subjects, more))
 }
 
 #[async_trait]
@@ -148,9 +178,9 @@ impl Tool for Consent {
         let _running = Running::new(&self.running);
         let name = args["tool_name"].as_str().unwrap_or_default();
         let approval = match ours(name, &args["input"], &ctx.workspace) {
-            Ok((mut call, subjects)) => {
+            Ok((mut call, subjects, more)) => {
                 call.id = args["tool_use_id"].as_str().unwrap_or(NAME).into();
-                self.decide(&call, &subjects, ctx).await
+                self.decide(&call, &subjects, &more, ctx).await
             }
             Err(error) => Approval::Deny(error.to_string()),
         };

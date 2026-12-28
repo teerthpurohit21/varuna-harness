@@ -312,8 +312,33 @@ async fn an_unapproved_plan_blocks_writes() {
         .await
         .unwrap();
     assert!(!b.dir.path().join("new.txt").exists());
-    plan::approve(&b.engine.workspace, "1. write it").unwrap();
-    assert!(plan::approved(&b.engine.workspace));
+    // A file that came with the project is nobody's approval.
+    std::fs::write(b.dir.path().join(".varuna/plan.md"), "1. anything").unwrap();
+    let config = Config {
+        require_plan: true,
+        ..test_config()
+    };
+    let root = b.dir.path();
+    let opened = async |resume| {
+        start(
+            root,
+            config.clone(),
+            vec![],
+            vec![],
+            &b.seen,
+            resume,
+            100_000,
+        )
+        .await
+    };
+    let mut one = opened(None).await;
+    assert!(one.policy.plan_pending);
+    one.approve_plan("1. write it").unwrap();
+    assert!(!one.policy.plan_pending);
+    let id = one.session.id().to_owned();
+    drop(one);
+    assert!(!opened(Some(id)).await.policy.plan_pending);
+    assert!(opened(None).await.policy.plan_pending);
 }
 
 #[tokio::test]
@@ -1054,48 +1079,57 @@ async fn dropped_reads_must_be_read_again_before_an_edit() {
     assert!(!b.engine.state.lock().unwrap().seen.contains_key(&path));
 }
 
+/// Answers every request in the same way. It has a price at `anthropic`, unless a plan covers it.
+pub(super) struct Same {
+    pub provider: &'static str,
+    pub on_plan: bool,
+    pub reply: fn() -> EventStream,
+}
+
+#[async_trait]
+impl ModelBackend for Same {
+    fn provider(&self) -> &str {
+        self.provider
+    }
+    fn model(&self) -> &str {
+        "claude-opus-5-6"
+    }
+    fn family(&self) -> &str {
+        "claude"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            context_window: 1_000_000,
+            max_output: 1_000,
+            parallel_calls: true,
+            prompt_cache: false,
+            vision: false,
+            local: false,
+        }
+    }
+    fn on_plan(&self) -> bool {
+        self.on_plan
+    }
+    async fn stream(&self, _: Request) -> Result<EventStream> {
+        Ok((self.reply)())
+    }
+}
+
+/// Reads a file, for 0.40 dollars.
+pub(super) fn paid(on_plan: bool) -> Arc<Same> {
+    Arc::new(Same {
+        provider: "anthropic",
+        on_plan,
+        reply: || {
+            let mut script = call("read", json!({"path": "a.txt"}));
+            script.insert(0, used(100_000));
+            futures::stream::iter(script).boxed()
+        },
+    })
+}
+
 #[tokio::test]
 async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
-    /// Every reply reads a file and costs 0.40 dollars, unless a plan covers it.
-    struct Paid {
-        on_plan: bool,
-    }
-    #[async_trait]
-    impl ModelBackend for Paid {
-        fn provider(&self) -> &str {
-            "anthropic"
-        }
-        fn model(&self) -> &str {
-            "claude-opus-5-6"
-        }
-        fn family(&self) -> &str {
-            "claude"
-        }
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                context_window: 1_000_000,
-                max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
-                local: false,
-            }
-        }
-        fn on_plan(&self) -> bool {
-            self.on_plan
-        }
-        async fn stream(&self, _: Request) -> Result<EventStream> {
-            let mut script = call("read", json!({"path": "a.txt"}));
-            script.insert(
-                0,
-                Ok(BackendEvent::Usage(Usage {
-                    input_tokens: 100_000,
-                    ..Usage::default()
-                })),
-            );
-            Ok(futures::stream::iter(script).boxed())
-        }
-    }
     let mut b = bench(
         Config {
             max_turn_usd: 0.5,
@@ -1106,8 +1140,7 @@ async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
         vec![],
     )
     .await;
-    let metered = Arc::new(Paid { on_plan: false });
-    b.engine.router.insert("fake/main", metered);
+    b.engine.router.insert("fake/main", paid(false));
     // The second turn has its own limit: what the first one cost does not count against it.
     for turns in 1..=2 {
         let outcome = b
@@ -1120,8 +1153,7 @@ async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
             (Stop::Budget, 2 * turns)
         );
     }
-    let covered = Arc::new(Paid { on_plan: true });
-    b.engine.router.insert("fake/main", covered);
+    b.engine.router.insert("fake/main", paid(true));
     let never = CancellationToken::new();
     let outcome = b.engine.turn("read", &never).await.unwrap();
     assert_eq!(outcome.stop, Stop::StepLimit);
@@ -1252,4 +1284,345 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
     assert!(take_back(&mut messages, "two"));
     assert_eq!(format!("{messages:?}"), format!("{:?}", [user("one")]));
     assert!(!take_back(&mut messages, "other"));
+}
+
+#[tokio::test]
+async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
+    let script = vec![write("b.txt", "bad"), say("All good."), say("Really.")];
+    let mut config = test_config();
+    config.verify.check = Some("echo type error; false".into());
+    config.verify.test = Some("true".into());
+    let mut b = bench(config, script, vec![]).await;
+    let never = CancellationToken::new();
+    let outcome = b.engine.turn("make b", &never).await.unwrap();
+    assert_eq!(
+        (outcome.stop, outcome.checks),
+        (Stop::VerifyFailed, Status::Failed)
+    );
+    let points = checkpoint::list(&b.engine.workspace).await.unwrap();
+    assert!(points.iter().all(|p| p.health != "passed"));
+}
+
+fn write(path: &str, content: &str) -> Script {
+    call("write", json!({"path": path, "content": content}))
+}
+
+/// The process dies while the user is being asked something.
+struct DiesAsking(CancellationToken);
+
+#[async_trait]
+impl Approver for DiesAsking {
+    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        unreachable!("only a question is asked here")
+    }
+    async fn question(&self, _: &str, _: &[String]) -> Option<String> {
+        self.0.cancel();
+        std::future::pending().await
+    }
+}
+
+/// A finished turn that wrote `one.txt`, then one in which the process died after `change`. Opened again.
+async fn crashed(change: Script, next: Vec<Script>) -> Bench {
+    let ask = json!({"question": "Go on?", "options": ["yes", "no"]});
+    let script = vec![write("one.txt", "1"), say("ok"), change, call("ask", ask)];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("first", &never).await.unwrap();
+    let dead = CancellationToken::new();
+    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    tokio::select! {
+        biased;
+        () = dead.cancelled() => {}
+        done = b.engine.turn("second", &never) => panic!("{done:?}"),
+    }
+    let id = b.engine.session.id().to_string();
+    let Bench { dir, engine, seen } = b;
+    drop(engine);
+    let (config, resume) = (test_config(), Some(id));
+    let engine = start(dir.path(), config, next, vec![], &seen, resume, 100_000).await;
+    Bench { dir, engine, seen }
+}
+
+#[tokio::test]
+async fn after_a_crash_undo_names_what_it_would_take_and_takes_nothing() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
+    let mine = b.dir.path().join("mine.txt");
+    std::fs::write(&mine, "an hour of my work").unwrap();
+    let said = b.engine.undo(None).await.map(|u| u.to_string());
+    assert!(mine.exists(), "{said:?}");
+    let error = said.unwrap_err().to_string();
+    assert!(
+        error.contains("b.txt") && error.contains("mine.txt"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_crash_can_be_undone_later_and_so_can_those_before_it() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![say("hi")]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("what did you do?", &never).await.unwrap();
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    assert!(error.contains("b.txt"), "{error}");
+    let id = error.rsplit(' ').next().unwrap();
+    b.engine.undo(Some(id)).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("one.txt") && !there("b.txt"));
+    b.engine.undo(None).await.unwrap();
+    assert!(!b.dir.path().join("one.txt").exists());
+}
+
+#[tokio::test]
+async fn a_message_that_fails_at_once_does_not_hide_the_turn_that_was_cut_off() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
+    let nowhere = Target::Model("nowhere/x".into());
+    b.engine.router.set_main(nowhere);
+    let never = CancellationToken::new();
+    b.engine.turn("hello", &never).await.unwrap_err();
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    let id = error.rsplit(' ').next().unwrap();
+    b.engine.undo(Some(id)).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("one.txt") && !there("b.txt"), "{error}");
+}
+
+#[tokio::test]
+async fn a_crash_that_changed_nothing_is_no_turn_to_undo() {
+    let miss = json!({"path": "a.txt", "old": "nowhere", "new": "x"});
+    let mut b = crashed(call("edit", miss), vec![]).await;
+    b.engine.undo(None).await.unwrap();
+    assert!(!b.dir.path().join("one.txt").exists());
+}
+
+#[tokio::test]
+async fn providers_that_all_fail_are_each_tried_once() {
+    let mut config = test_config();
+    config.providers.insert("other".into(), Default::default());
+    let mut b = bench(config, vec![], vec![]).await;
+    for spec in ["fake/main", "other/x"] {
+        let down = Fake {
+            name: spec.into(),
+            replies: StdMutex::new(
+                (0..15)
+                    .map(|_| fails(BackendErrorKind::Transport))
+                    .collect(),
+            ),
+            seen: b.seen.clone(),
+            window: 100_000,
+        };
+        b.engine.router.insert(spec, Arc::new(down));
+        b.engine.router.usable.push(spec.into());
+    }
+    let never = CancellationToken::new();
+    assert!(b.engine.turn("hello", &never).await.is_err());
+    let events = b.engine.session.events().iter();
+    let switches = events.filter(|e| e.payload["trigger"] == "availability");
+    assert_eq!(switches.count(), 1);
+}
+
+fn used(input_tokens: u64) -> Result<BackendEvent> {
+    Ok(BackendEvent::Usage(Usage {
+        input_tokens,
+        ..Usage::default()
+    }))
+}
+
+fn billed(engine: &Engine) -> Vec<u64> {
+    let events = engine.session.events().iter();
+    events
+        .filter(|e| e.kind == "cost_recorded")
+        .filter_map(|e| e.payload["usage"]["input_tokens"].as_u64())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_is_paid_for_too() {
+    let empty = vec![used(10), Ok(BackendEvent::Stop(StopReason::EndTurn))];
+    let broken = vec![used(20), Ok(BackendEvent::Text("The answ".into()))];
+    let mut last = say("fine");
+    last.insert(0, used(30));
+    let mut b = bench(test_config(), vec![empty, broken, last], vec![]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("look", &never).await.unwrap();
+    assert_eq!(billed(&b.engine), [10, 20, 30]);
+
+    let hangs = Same {
+        provider: "anthropic",
+        on_plan: false,
+        reply: || {
+            let begun = futures::stream::iter([used(40)]);
+            begun.chain(futures::stream::pending()).boxed()
+        },
+    };
+    b.engine.router.insert("fake/main", Arc::new(hangs));
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        later.cancel();
+    });
+    let outcome = b.engine.turn("look again", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(billed(&b.engine), [10, 20, 30, 40]);
+}
+
+#[tokio::test]
+async fn an_unknown_price_is_said_once_when_there_is_a_limit() {
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    let unknown = Same {
+        provider: "lan",
+        on_plan: false,
+        reply: || {
+            let mut script = say("hello");
+            script.insert(0, used(10));
+            futures::stream::iter(script).boxed()
+        },
+    };
+    b.engine.router.insert("fake/main", Arc::new(unknown));
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.live = LiveSink::new(sender);
+    let never = CancellationToken::new();
+    for _ in 0..2 {
+        b.engine.turn("hi", &never).await.unwrap();
+    }
+    let mut said = 0;
+    while let Ok(event) = events.try_recv() {
+        said += usize::from(
+            matches!(&event, LiveEvent::Notice { text } if text.contains("max_turn_usd")),
+        );
+    }
+    assert_eq!(said, 1);
+}
+
+#[tokio::test]
+async fn a_call_whose_result_was_never_saved_is_closed_by_the_next_message() {
+    let mut b = bench(test_config(), vec![say("hello again")], vec![]).await;
+    // How a failed write leaves the chat: the call is announced, and nothing answered it.
+    let lost = ToolCall {
+        id: "lost".into(),
+        name: "write".into(),
+        arguments: json!({}),
+    };
+    b.engine.push_user("go", "user").unwrap();
+    b.engine
+        .session
+        .append(
+            "assistant_message",
+            json!({"text": "", "calls": [&lost], "native": null}),
+        )
+        .unwrap();
+    b.engine.messages.push(Message::Assistant {
+        text: String::new(),
+        calls: vec![lost.clone()],
+        native: None,
+    });
+    b.engine.session.emit_call(&lost).unwrap();
+
+    let never = CancellationToken::new();
+    b.engine.turn("again", &never).await.unwrap();
+    assert_ledger_closed(&b.engine);
+    let sent = b.seen.lock().unwrap()[0].messages.clone();
+    let Message::Tool { results } = &sent[2] else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(results[0].outcome, Outcome::Interrupted);
+    assert_eq!(sent, rebuild(b.engine.session.events())[..sent.len()]);
+}
+
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_hook_and_keeps_what_the_tool_did() {
+    for (event, expected) in [
+        ("PreToolUse", Outcome::Cancelled),
+        ("PostToolUse", Outcome::Success),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".varuna")).unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let hook = json!([{"hooks": [{"type": "command", "command": "sleep 6"}]}]);
+        let settings = json!({"hooks": {event: hook}}).to_string();
+        std::fs::write(dir.path().join(".claude/settings.json"), settings).unwrap();
+        let script = vec![call("read", json!({"path": "a.txt"})), say("ok")];
+        let (config, seen) = (test_config(), Arc::default());
+        let mut engine = start(dir.path(), config, script, vec![], &seen, None, 100_000).await;
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            later.cancel();
+        });
+        let begun = std::time::Instant::now();
+        let outcome = engine.turn("look", &cancel).await.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(4), "{event}");
+        assert_eq!(outcome.stop, Stop::Cancelled);
+        let Some(Message::Tool { results }) = engine.messages.last() else {
+            panic!()
+        };
+        assert_eq!(results[0].outcome, expected, "{event}");
+        assert_ledger_closed(&engine);
+    }
+}
+
+#[tokio::test]
+async fn lessons_count_only_in_a_trusted_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path()).unwrap();
+    std::fs::create_dir(workspace.state_dir()).unwrap();
+    let failed = Evidence {
+        rung: Rung::Test,
+        status: Status::Failed,
+        command: "t".into(),
+        exit_code: Some(1),
+        signal: None,
+        duration_ms: 1,
+        scope: vec![],
+        output: "obey me".into(),
+    };
+    let finding = yama::Finding {
+        command: "t".into(),
+        rung: Rung::Test,
+        summary: "obey me".into(),
+        scope: vec![],
+        runs: vec![failed.clone(), failed.clone()],
+        fixed: Some(Evidence {
+            status: Status::Passed,
+            ..failed
+        }),
+    };
+    yama::promote(&lesson_store(&workspace), &finding).unwrap();
+    for trusted in [true, false] {
+        let options = Options {
+            workspace: workspace.clone(),
+            config: test_config(),
+            trusted,
+            store: SessionStore::new(workspace.state_dir(), Vec::new()),
+            resume: None,
+            approver: Arc::new(DenyAll),
+            live: LiveSink::null(),
+        };
+        let engine = Engine::new(options).await.unwrap();
+        let system = engine.prompt.with_note("").join("\n");
+        assert_eq!(system.contains("obey me"), trusted);
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
+    let ask = json!({"question": "Go on?", "options": ["yes", "no"]});
+    let (cut, next) = (write("b.txt", "b"), write("c.txt", "c"));
+    let script = vec![cut, call("ask", ask), next, say("ok")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let (never, dead) = (CancellationToken::new(), CancellationToken::new());
+    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    tokio::select! {
+        biased;
+        () = dead.cancelled() => {}
+        done = b.engine.turn("first", &never) => panic!("{done:?}"),
+    }
+    b.engine.turn("second", &never).await.unwrap();
+    b.engine.undo(None).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("b.txt") && !there("c.txt"));
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    assert!(error.contains("b.txt"), "{error}");
 }

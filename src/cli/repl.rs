@@ -16,7 +16,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, TurnOutcome, installed, plan};
+use crate::engine::{Engine, Stop, TurnOutcome, installed};
 use crate::permissions::trust;
 use crate::session::Event;
 use crate::vcs::{forge::untrusted, git};
@@ -663,8 +663,7 @@ impl Session {
             .last_plan
             .take()
             .ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
-        plan::approve(&self.cx.workspace, &text)?;
-        self.engine.policy.plan_pending = false;
+        self.engine.approve_plan(&text)?;
         if self.engine.policy.mode == Mode::Plan {
             self.set_mode(chat, Mode::Ask);
         }
