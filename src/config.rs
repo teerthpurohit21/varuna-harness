@@ -287,9 +287,9 @@ fn load_from(
                     continue;
                 }
             } else {
-                set(&mut merged, &path, value);
+                put(&mut merged, &path, value);
             }
-            provenance.insert(dotted, source.clone());
+            note_source(&mut provenance, dotted, &source);
         }
     }
 
@@ -326,8 +326,8 @@ fn load_from(
         let path: Vec<String> = key.trim().split('.').map(str::to_owned).collect();
         let value = typed("command line", &path, raw)?;
         for (path, value) in leaves(&nest(&path, value)) {
-            provenance.insert(path.join("."), "command line".to_owned());
-            set(&mut merged, &path, value);
+            note_source(&mut provenance, path.join("."), "command line");
+            put(&mut merged, &path, value);
         }
     }
 
@@ -338,7 +338,28 @@ fn load_from(
                 "the combined layers are inconsistent; check `key=value` overrides".into(),
             )
         })?;
+    for role in config.roles.keys() {
+        let name = match role {
+            Role::Search => "search",
+            Role::Review => "review",
+            Role::Commit => "commit",
+            Role::Vision => "vision",
+            Role::Plan | Role::Edit | Role::Compact | Role::Escalate => continue,
+        };
+        let note = "this role is not used yet".to_owned();
+        provenance.insert(format!("ignored.roles.{name}"), note);
+    }
     Ok(Loaded { config, provenance })
+}
+
+/// Rules that restrict come from every layer that has some; anything else from the last one.
+fn note_source(provenance: &mut BTreeMap<String, String>, dotted: String, source: &str) {
+    let before = provenance.get(&dotted).filter(|old| *old != "default");
+    let source = match before {
+        Some(before) if ADDED.contains(&dotted.as_str()) => format!("{before}, {source}"),
+        _ => source.to_owned(),
+    };
+    provenance.insert(dotted, source);
 }
 
 fn read_layer(file: &Path) -> Result<Vec<(Vec<String>, toml::Value)>> {
@@ -388,6 +409,26 @@ fn nest(path: &[String], value: toml::Value) -> toml::Table {
     table
 }
 
+/// Rules that restrict. Every layer adds to them, because replacing would drop the user's own.
+const ADDED: [&str; 2] = ["permissions.deny", "permissions.ask"];
+
+fn put(table: &mut toml::Table, path: &[String], value: toml::Value) {
+    let dotted = path.join(".");
+    let rules = (path.last())
+        .filter(|_| ADDED.contains(&dotted.as_str()))
+        .and_then(|list| table.get_mut("permissions")?.get_mut(list)?.as_array_mut());
+    match (rules, value) {
+        (Some(rules), toml::Value::Array(more)) => {
+            for rule in more {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        (_, value) => set(table, path, value),
+    }
+}
+
 /// Lists and scalars replace; an empty table never wipes an existing one.
 fn set(table: &mut toml::Table, path: &[String], value: toml::Value) {
     let Some((key, rest)) = path.split_first() else {
@@ -422,21 +463,12 @@ fn tighten(merged: &mut toml::Table, path: &[String], value: toml::Value) -> boo
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["mode"] if rank(Some(&value)) <= rank(merged.get("mode")) => set(merged, path, value),
-        ["require_plan"] if value.as_bool() == Some(true) => set(merged, path, value),
-        // Appended, not replaced: replacing would drop the user's own rules.
-        ["permissions", list @ ("deny" | "ask")] => {
-            let rules = merged
-                .get_mut("permissions")
-                .and_then(|p| p.get_mut(*list))
-                .and_then(toml::Value::as_array_mut);
-            match (rules, value) {
-                (Some(rules), toml::Value::Array(more)) => rules.extend(more),
-                _ => return false,
-            }
-        }
+        ["mode"] if rank(Some(&value)) <= rank(merged.get("mode")) => {}
+        ["require_plan"] if value.as_bool() == Some(true) => {}
+        ["permissions", "deny" | "ask"] => {}
         _ => return false,
     }
+    put(merged, path, value);
     true
 }
 
@@ -751,6 +783,7 @@ mod tests {
             .unwrap()
             .config;
         assert_eq!(config.mcp["x"].headers["Authorization"], "sentinel-value");
+        assert_eq!(config.mcp["x"].env["APP_KEY"], "sentinel-value");
         for shown in [
             toml::to_string_pretty(&config).unwrap(),
             format!("{config:?}"),
@@ -782,5 +815,34 @@ mod tests {
         assert!(!absent.exists());
         assert_eq!(std::fs::read_dir(dirs.project.path()).unwrap().count(), 0);
     }
+
+    #[test]
+    fn rules_that_restrict_add_up_and_never_replace_each_other() {
+        let rules = |own: &str| {
+            format!("[permissions]\nallow = ['{own}']\ndeny = ['all', '{own}']\nask = ['{own}?']")
+        };
+        let dirs = Dirs::new(&rules("user"), &rules("shared"), &rules("local"));
+        let loaded = dirs.load(&[], &["permissions.deny=['cli']"], true).unwrap();
+        let permissions = loaded.config.permissions;
+        assert_eq!(permissions.deny, ["all", "user", "shared", "local", "cli"]);
+        assert_eq!(permissions.ask, ["user?", "shared?", "local?"]);
+        assert_eq!(permissions.allow, ["local"]);
+        let source = &loaded.provenance["permissions.deny"];
+        assert!(
+            source.contains("config.toml") && source.contains("command line"),
+            "{source}"
+        );
+
+        let untrusted = dirs.load(&[], &[], false).unwrap().config.permissions;
+        assert_eq!(untrusted.deny, ["all", "user", "shared", "local"]);
+        assert_eq!(untrusted.allow, ["user"]);
+    }
+
+    #[test]
+    fn a_role_that_nothing_uses_yet_is_noted() {
+        let dirs = Dirs::new("[roles]\nsearch = 'a/b'\nplan = 'a/b'", "", "");
+        let notes = dirs.load(&[], &[], true).unwrap().provenance;
+        assert!(notes["ignored.roles.search"].contains("not used yet"));
+        assert!(!notes.contains_key("ignored.roles.plan"));
+    }
 }
-        assert_eq!(config.mcp["x"].env["APP_KEY"], "sentinel-value");
