@@ -9,7 +9,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::ui::{Format, Paint, Ui, can_ask, confirm, plain, visible};
-use super::{AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl};
+use super::{
+    AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl, stop_signal,
+};
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
@@ -819,7 +821,7 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             }
         }
         AuthCommand::Add { provider, label } => {
-            let key = read_secret(&format!("{provider} API key: "))?;
+            let key = read_secret(&format!("{provider} API key: ")).await?;
             if key.is_empty() {
                 return Err(Error::Credential("no key was entered".into()));
             }
@@ -881,48 +883,88 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 /// Read one line without echo, or from a pipe.
-fn read_secret(prompt: &str) -> Result<String> {
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    if !stdin.is_terminal() {
-        stdin.read_line(&mut line)?;
-        return Ok(line.trim().to_string());
-    }
-    eprint!("{prompt}");
-    #[cfg(unix)]
-    let read = {
-        // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
-        let read = stdin.read_line(&mut line);
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
-        read
+async fn read_secret(prompt: &str) -> Result<String> {
+    let line = || {
+        blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            Ok(line.trim().to_string())
+        })
     };
-    #[cfg(windows)]
-    let read = {
+    if !std::io::stdin().is_terminal() {
+        return line().await;
+    }
+    let hidden = async {
+        let _hidden = Hidden::start()?;
+        eprint!("{prompt}");
+        line().await
+    };
+    let read = tokio::select! {
+        // First, so that it listens before the terminal changes.
+        biased;
+        _ = stop_signal() => Err(Error::Cancelled),
+        read = hidden => read,
+    };
+    eprintln!();
+    read
+}
+
+/// The terminal does not show what is typed, until this is dropped.
+struct Hidden(
+    #[cfg(unix)] libc::termios,
+    #[cfg(windows)] windows_sys::Win32::System::Console::CONSOLE_MODE,
+);
+
+#[cfg(unix)]
+impl Hidden {
+    fn start() -> Result<Self> {
+        // SAFETY: plain termios calls on fd 0 with a zeroed, then kernel-filled, struct.
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            Ok(Self(saved))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // SAFETY: a plain termios call on fd 0 with what it gave before.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
+    }
+}
+
+#[cfg(windows)]
+impl Hidden {
+    fn start() -> Result<Self> {
         use windows_sys::Win32::System::Console::{
             ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode,
         };
-        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&stdin);
+        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
         let mut saved = 0;
-        // SAFETY: the standard input is a console, checked above, and stays open. So for all three calls.
+        // SAFETY: the standard input is a console, checked before, and stays open.
         if unsafe { GetConsoleMode(console, &mut saved) } == 0
             || unsafe { SetConsoleMode(console, saved & !ENABLE_ECHO_INPUT) } == 0
         {
             return Err(std::io::Error::last_os_error().into());
         }
-        let read = stdin.read_line(&mut line);
-        unsafe { SetConsoleMode(console, saved) };
-        read
-    };
-    eprintln!();
-    read?;
-    Ok(line.trim().to_string())
+        Ok(Self(saved))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
+        // SAFETY: the standard input stays open.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(console, self.0) };
+    }
 }
 
 async fn doctor(cx: &Context) -> Result<()> {

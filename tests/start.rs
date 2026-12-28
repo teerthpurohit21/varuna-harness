@@ -52,7 +52,7 @@ fn a_closed_pipe_is_not_a_success() {
 mod unix {
     use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -450,5 +450,28 @@ mod unix {
         let (wrote, why) = write_through_mcp(&place, &["--mode", "accept-edits"]);
         assert!(!wrote && why.contains("the ask rule"), "{why}");
         assert!(!why.contains("permissions.allow"), "{why}");
+    }
+
+    #[test]
+    fn ctrl_c_at_a_hidden_key_gives_the_terminal_back() {
+        let place = Place::new();
+        let command = place.varuna(&["auth", "add", "openai"]);
+        let mut terminal = Terminal::start(command, "", None);
+        terminal.wait_for("API key: ");
+        assert!(!echoes(&terminal.keyboard));
+        terminal.press("\u{3}");
+        let keyboard = terminal.keyboard.try_clone().unwrap();
+        let (status, seen) = terminal.end();
+        assert!(echoes(&keyboard), "the user would type blind from here on");
+        assert_eq!(status.code(), Some(130), "{seen}");
+    }
+
+    fn echoes(terminal: &File) -> bool {
+        // SAFETY: a plain call on an open terminal, that fills the zeroed struct.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut mode), 0);
+            mode.c_lflag & libc::ECHO != 0
+        }
     }
 }
