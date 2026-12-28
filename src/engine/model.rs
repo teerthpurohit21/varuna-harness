@@ -252,6 +252,7 @@ impl Engine {
         self.free_context(tier, false, cancel).await?;
         let mut retries = 0;
         let mut compactions = 0;
+        let mut tried = Vec::new();
         loop {
             let started = Instant::now();
             let request = self.request(&tier.backend, role);
@@ -323,7 +324,8 @@ impl Engine {
                     }
                 }
                 _ => {
-                    let Some((spec, backend)) = self.router.fallback(&tier.spec).await else { return Err(error) };
+                    tried.push(tier.spec.clone());
+                    let Some((spec, backend)) = self.router.fallback(&tried).await else { return Err(error) };
                     self.recovery(&format!("{error}; switching provider"))?;
                     self.route(role, &spec, "availability")?;
                     *tier = Tier { spec, backend };

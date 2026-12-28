@@ -1371,6 +1371,32 @@ async fn a_crash_that_changed_nothing_is_no_turn_to_undo() {
 }
 
 #[tokio::test]
+async fn providers_that_all_fail_are_each_tried_once() {
+    let mut config = test_config();
+    config.providers.insert("other".into(), Default::default());
+    let mut b = bench(config, vec![], vec![]).await;
+    for spec in ["fake/main", "other/x"] {
+        let down = Fake {
+            name: spec.into(),
+            replies: StdMutex::new(
+                (0..15)
+                    .map(|_| fails(BackendErrorKind::Transport))
+                    .collect(),
+            ),
+            seen: b.seen.clone(),
+            window: 100_000,
+        };
+        b.engine.router.insert(spec, Arc::new(down));
+        b.engine.router.usable.push(spec.into());
+    }
+    let never = CancellationToken::new();
+    assert!(b.engine.turn("hello", &never).await.is_err());
+    let events = b.engine.session.events().iter();
+    let switches = events.filter(|e| e.payload["trigger"] == "availability");
+    assert_eq!(switches.count(), 1);
+}
+
+#[tokio::test]
 async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
     let ask = json!({"question": "Go on?", "options": ["yes", "no"]});
     let (cut, next) = (write("b.txt", "b"), write("c.txt", "c"));

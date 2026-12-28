@@ -45,6 +45,9 @@ pub struct Router {
     config: Config,
     main: Target,
     built: HashMap<String, Arc<dyn ModelBackend>>,
+    /// Stands in for the providers of whoever runs the tests.
+    #[cfg(test)]
+    pub(super) usable: Vec<String>,
 }
 
 impl Router {
@@ -58,6 +61,8 @@ impl Router {
             config,
             main,
             built: HashMap::new(),
+            #[cfg(test)]
+            usable: Vec::new(),
         })
     }
 
@@ -111,17 +116,21 @@ impl Router {
         self.get(&spec).await.ok().map(|b| (spec, b))
     }
 
-    /// Another provider that can run now, after the current one stayed unavailable. Only a local model or a
-    /// provider the user named in the config: a key lying around is not permission to spend on it.
-    pub async fn fallback(&mut self, current: &str) -> Option<(String, Arc<dyn ModelBackend>)> {
-        let provider = current.split('/').next().unwrap_or(current);
-        for spec in backends::model::usable(&self.config).await {
-            let other = spec.split('/').next().unwrap_or(&spec);
-            if other == provider {
+    /// Another provider that can run now, after those of the `tried` models stayed unavailable. Only a local
+    /// model or a provider the user named in the config: a key lying around is not permission to spend on it.
+    pub async fn fallback(&mut self, tried: &[String]) -> Option<(String, Arc<dyn ModelBackend>)> {
+        let provider = |spec: &str| spec.split('/').next().unwrap_or(spec).to_owned();
+        #[cfg(not(test))]
+        let usable = backends::model::usable(&self.config).await;
+        #[cfg(test)]
+        let usable = self.usable.clone();
+        for spec in usable {
+            let other = provider(&spec);
+            if tried.iter().any(|spec| provider(spec) == other) {
                 continue;
             }
             if let Ok(backend) = self.get(&spec).await
-                && (backend.capabilities().local || names_provider(&self.config, other))
+                && (backend.capabilities().local || names_provider(&self.config, &other))
             {
                 return Some((spec, backend));
             }
