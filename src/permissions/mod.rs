@@ -618,7 +618,7 @@ fn stays_inside(arg: &str, base: &Path, ws: &Workspace) -> bool {
             .is_ok_and(|p| !is_secret(&ws.relative(&p)))
 }
 
-fn split_rule(rule: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_rule(rule: &str) -> (&str, Option<&str>) {
     match rule.split_once('(') {
         Some((name, rest)) => (name.trim(), Some(rest.strip_suffix(')').unwrap_or(rest))),
         None => (rule.trim(), None),
@@ -626,7 +626,7 @@ fn split_rule(rule: &str) -> (&str, Option<&str>) {
 }
 
 /// `*` matches anything, `\*` is a literal star.
-fn wildcard(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
     let regex = pattern
         .split("\\*")
         .map(|literal| {

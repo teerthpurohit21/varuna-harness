@@ -1,6 +1,7 @@
 //! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
 
 pub mod account;
+mod deny;
 mod parse;
 
 use std::ffi::OsString;
@@ -110,6 +111,7 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     }
     let mut allowed = Vec::new();
     if task.access == DelegateAccess::WorkspaceWrite {
+    args.extend(deny::claude_args(&task.deny, &task.workdir));
         allowed.push(CLAUDE_COMMANDS);
     }
     if let Some(tools) = &task.tools {
@@ -445,6 +447,14 @@ impl AgentBackend for CliAgent {
         let finished = process::lines(
             command,
             input,
+        let untold = deny::untold(id, &task.deny, &task.workdir);
+        // A conversation that goes on has been through this.
+        if task.resume.is_none() && !untold.is_empty() {
+            live.notice(format!(
+                "{id} cannot be told about these deny rules, so it may not follow them: {}",
+                untold.join(", ")
+            ));
+        }
             Limits {
                 total: task.timeout,
                 idle: Some(self.idle),

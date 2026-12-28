@@ -610,3 +610,142 @@ fn an_edit_by_claude_comes_with_its_diff() {
     assert_eq!(diff(created).as_deref(), Some("+a\n+b"));
     assert_eq!(diff(json!("Error: no")), None);
 }
+
+/// A stand-in for `id` whose script ends by printing these lines.
+fn printing(id: &str, dir: &Path, output: &str) -> CliAgent {
+    CliAgent {
+        cli: CLIS.iter().find(|c| c.id == id).unwrap(),
+        ..fake(dir, &format!("cat <<'END'\n{output}\nEND"))
+    }
+}
+
+/// The rules in `--disallowedTools`. None of the ones here has a comma inside.
+fn refused(deny: &[&str], access: DelegateAccess) -> (Vec<String>, String) {
+    let args = claude_args(&Delegation {
+        deny: deny.iter().map(|rule| rule.to_string()).collect(),
+        tools: Some(offered(0)),
+        ..task(Path::new("/w"), access)
+    });
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    let rules = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--disallowedTools="));
+    let rules = rules.unwrap_or_default().split(',').map(String::from);
+    (rules.collect(), args.join("\n"))
+}
+
+#[test]
+fn claude_gets_the_users_deny_rules_in_its_own_words() {
+    use DelegateAccess::{Ask, ReadOnly, WorkspaceWrite};
+    for (ours, its) in [
+        ("edit(migrations/**)", &["Edit(//w/migrations/**)"][..]),
+        ("write(./a.sql)", &["Edit(//w/a.sql)"]),
+        ("read(/etc/**)", &["Read(//etc/**)"]),
+        ("read(~/notes/**)", &["Read(~/notes/**)"]),
+        ("bash(make*)", &["Bash(make*)"]),
+        ("bash", &["Bash"]),
+        ("edit", &["Edit", "Write", "NotebookEdit", "MultiEdit"]),
+        ("fetch(*.evil.com)", &["WebFetch(domain:*.evil.com)"]),
+        ("fetch", &["WebFetch"]),
+        ("mcp__github__*", &["mcp__github__*"]),
+        ("edit(app/(auth)/**)", &[r"Edit(//w/app/\(auth\)/**)"]),
+        // Read as letters to choose from, and as the name of a folder.
+        (
+            "edit(app/[id])",
+            &["Edit(//w/app/[id])", r"Edit(//w/app/\[id\])"],
+        ),
+        (
+            "read(k/*.{pub,{a,b}})",
+            &["Read(//w/k/*.pub)", "Read(//w/k/*.a)", "Read(//w/k/*.b)"],
+        ),
+    ] {
+        for access in [ReadOnly, Ask, WorkspaceWrite] {
+            let (rules, line) = refused(&[ours], access);
+            for rule in its {
+                assert!(rules.iter().any(|r| r == rule), "{ours}: {rule}\n{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_may_not_read_files_that_hold_secrets() {
+    let (rules, _) = refused(&[], DelegateAccess::WorkspaceWrite);
+    for file in [
+        ".env",
+        ".env.production",
+        "id_ed25519",
+        "*.pem",
+        ".aws/credentials",
+    ] {
+        for rule in [format!("Read(**/{file})"), format!("Read(//**/{file})")] {
+            assert!(rules.contains(&rule), "{rule}: {rules:?}");
+        }
+    }
+    // Nothing else, or everyday files such as `.env.example` would be refused as well.
+    for rule in &rules {
+        let file = rule.trim_start_matches("Read(").trim_start_matches("//");
+        let file = file.trim_end_matches(')').replace('*', "x");
+        assert!(crate::permissions::is_secret(Path::new(&file)), "{rule}");
+    }
+}
+
+#[test]
+fn a_deny_on_every_mcp_server_spares_the_tool_that_asks_the_user() {
+    for rule in ["mcp__*", "mcp_call"] {
+        let (rules, line) = refused(&[rule], DelegateAccess::Ask);
+        assert!(line.contains("--strict-mcp-config"), "{line}");
+        assert!(!rules.iter().any(|r| r.starts_with("mcp")), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn deny_rules_that_an_agent_cannot_be_told_are_named_when_it_starts() {
+    let claude = r#"{"type":"result","result":"done"}"#;
+    let codex = include_str!("fixtures/codex.jsonl");
+    let ours = [
+        "bash(make*)",
+        "edit(migrations/**)",
+        "agent(agy)",
+        "fetch(https://x.y/z*)",
+    ];
+    let run = |id: &'static str, output: &'static str, resume: Option<&'static str>| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let task = Delegation {
+            deny: ours.map(String::from).into(),
+            resume: resume.map(String::from),
+            ..task(dir.path(), DelegateAccess::WorkspaceWrite)
+        };
+        let agent = printing(id, dir.path(), output);
+        let run = agent.run(task, LiveSink::new(tx), CancellationToken::new());
+        run.await.unwrap();
+        let events = std::iter::from_fn(|| rx.try_recv().ok());
+        let notices = events.filter_map(|event| match event {
+            LiveEvent::Notice { text } => Some(text),
+            _ => None,
+        });
+        notices.collect::<Vec<_>>()
+    };
+    let told = run("codex", codex, None).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("bash(make*)") && told[0].contains("fetch("),
+        "{told:?}"
+    );
+    // Edits are checked afterwards, and other agents are started by Varuna alone.
+    assert!(
+        !told[0].contains("edit(") && !told[0].contains("agent("),
+        "{told:?}"
+    );
+    assert!(
+        run("codex", codex, Some("thread-1")).await.is_empty(),
+        "said before"
+    );
+    let told = run("claude", claude, None).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("fetch(") && !told[0].contains("bash("),
+        "{told:?}"
+    );
+}
