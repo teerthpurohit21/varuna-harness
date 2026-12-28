@@ -2,6 +2,7 @@
 
 mod exec;
 mod journal;
+mod leftover;
 mod planner;
 mod team;
 #[cfg(test)]
@@ -67,6 +68,7 @@ pub enum TaskState {
     /// Finished without changing anything.
     NoChange,
     AgentFailed,
+    /// Its checks failed, or it changed a file that a rule forbids.
     VerifyFailed,
     /// The reviewing agent turned it down.
     Rejected,
@@ -105,6 +107,9 @@ pub struct TaskReport {
     pub evidence: Vec<Evidence>,
     /// Changed in the user's own checkout while this task ran, by it or by anyone else.
     pub outside: Vec<String>,
+    /// Made by the agent, but git does not record it. The worktree of a merged task is kept for these.
+    #[serde(default)]
+    pub unrecorded: Vec<String>,
     pub note: String,
 }
 
@@ -149,6 +154,12 @@ pub fn validate(plan: &Plan) -> Result<()> {
         if task.objective.trim().is_empty() {
             return refuse(format!("task '{id}' needs an objective"));
         }
+        // The shell would call an empty command a success.
+        if task.verify.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return refuse(format!(
+                "task '{id}' has an empty `verify`; leave it out to use the project's own checks"
+            ));
+        }
         if needs.insert(id, &task.needs).is_some() {
             return refuse(format!("task id '{id}' is used twice"));
         }
@@ -186,13 +197,14 @@ pub async fn plan(
     goal: &str,
     agent: &str,
     workspace: &Workspace,
+    config: &Config,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Plan> {
     let backend = backends::agent(agent).ok_or_else(|| {
         Error::Config(format!("unknown agent '{agent}'; use claude, codex or agy"))
     })?;
-    planner::plan(goal, backend.as_ref(), workspace, live, cancel).await
+    planner::plan(goal, backend.as_ref(), workspace, config, live, cancel).await
 }
 
 /// Run every task in its own worktree and merge verified work into a new `varuna/swarm-*` branch.

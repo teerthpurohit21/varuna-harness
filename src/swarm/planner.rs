@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Plan, Task, validate};
+use crate::config::Config;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation, LiveSink};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -31,6 +32,7 @@ pub(super) async fn plan(
     goal: &str,
     backend: &dyn AgentBackend,
     workspace: &Workspace,
+    config: &Config,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Plan> {
@@ -44,7 +46,7 @@ pub(super) async fn plan(
         objective: format!("{INSTRUCTIONS}{goal}"),
         inputs: Vec::new(),
         scope: Vec::new(),
-        deny: Vec::new(),
+        deny: config.permissions.deny.clone(),
         workdir: workspace.root().to_path_buf(),
         access: DelegateAccess::ReadOnly,
         timeout: TIMEOUT,
@@ -92,6 +94,7 @@ pub(super) async fn plan(
 /// The first JSON object or array in `text` that reads as a list of tasks.
 fn parse(text: &str) -> std::result::Result<Plan, String> {
     let mut why = "the reply contained no JSON".to_owned();
+    let mut refused = false;
     for (start, _) in text.char_indices().filter(|(_, c)| matches!(c, '{' | '[')) {
         let Some(Ok(value)) = serde_json::Deserializer::from_str(&text[start..])
             .into_iter::<Value>()
@@ -99,12 +102,18 @@ fn parse(text: &str) -> std::result::Result<Plan, String> {
         else {
             continue;
         };
-        let Some(items) = value.get("tasks").unwrap_or(&value).as_array() else {
+        let named = value.get("tasks");
+        let Some(items) = named.unwrap_or(&value).as_array() else {
             continue;
         };
         match tasks(items) {
             Ok(plan) => return Ok(plan),
-            Err(error) => why = error,
+            // The lists inside a refused plan are read next, and say nothing about it.
+            Err(error) if !refused => {
+                why = error;
+                refused = named.is_some();
+            }
+            Err(_) => {}
         }
     }
     Err(why)
@@ -117,8 +126,10 @@ fn tasks(items: &[Value]) -> std::result::Result<Plan, String> {
             let mut item = item.clone();
             // Models add fields such as "title"; `agent` stays the user's choice.
             if let Some(map) = item.as_object_mut() {
-                map.retain(|key, _| {
+                map.retain(|key, value| {
+                    let empty = value.as_str().is_some_and(|text| text.trim().is_empty());
                     ["id", "objective", "scope", "needs", "verify"].contains(&key.as_str())
+                        && !(key == "verify" && empty)
                 });
             }
             serde_json::from_value::<Task>(item).map_err(|e| format!("bad task: {e}"))
@@ -147,5 +158,20 @@ mod tests {
                 .unwrap_err()
                 .contains("at least one")
         );
+    }
+
+    #[test]
+    fn a_refused_plan_is_sent_back_with_its_own_error() {
+        let cycle = r#"{"tasks":[{"id":"a","objective":"o","needs":["b"]},{"id":"b","objective":"o","needs":["a"]}]}"#;
+        assert!(parse(cycle).unwrap_err().contains("cycle"));
+        let bad_id =
+            r#"[1] {"tasks":[{"id":"Add_CSV","objective":"o","scope":["src/a"],"needs":[]}]}"#;
+        assert!(parse(bad_id).unwrap_err().contains("Add_CSV"));
+    }
+
+    #[test]
+    fn an_empty_check_is_no_check() {
+        let plan = parse(r#"{"tasks":[{"id":"a","objective":"o","verify":" "}]}"#).unwrap();
+        assert_eq!(plan.tasks[0].verify, None);
     }
 }

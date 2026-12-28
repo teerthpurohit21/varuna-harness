@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::exec::{assign, check_repo, crew, drive, ignore_state_dir};
 use super::journal::{Journal, forget};
+use super::leftover::unrecorded;
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
+use crate::process::clip;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
 use crate::workspace::{Workspace, slashed};
@@ -39,7 +41,7 @@ pub struct TeamReport {
 }
 
 impl TeamReport {
-    /// Every agent did its part and all of it is in the user's files.
+    /// Every agent did its part and all that git records of it is in the user's files.
     pub fn complete(&self) -> bool {
         let done = |state| matches!(state, TaskState::Merged | TaskState::NoChange);
         self.kept.is_none() && self.swarm.tasks.iter().all(|t| done(t.state))
@@ -66,7 +68,20 @@ impl TeamReport {
             let said = task.result.as_ref().map_or("", |r| r.summary.trim());
             out.push_str(&format!("## {}\n", task.agent));
             match task.state {
-                TaskState::Merged | TaskState::NoChange => out.push_str(said),
+                TaskState::Merged | TaskState::NoChange => {
+                    out.push_str(said);
+                    if let Some(copy) = task
+                        .worktree
+                        .as_ref()
+                        .filter(|_| !task.unrecorded.is_empty())
+                    {
+                        out.push_str(&format!(
+                            "\n\nNOT in your files, because git does not record it: {}. It is in {}",
+                            task.unrecorded.join(", "),
+                            copy.display()
+                        ));
+                    }
+                }
                 _ => {
                     out.push_str(&format!(
                         "NOT DONE ({:?}): {}",
@@ -104,8 +119,18 @@ pub async fn team(
     let crew = crew(&records, agents, config)?;
     ignore_state_dir(repo).await?;
 
-    let base = git::snapshot(repo).await?;
-    let journal = Journal::create(workspace, records)?;
+    let (base, left_out) = git::snapshot(repo).await?;
+    if !left_out.is_empty() {
+        let files: Vec<String> = left_out
+            .iter()
+            .map(|(file, why)| format!("{} ({why})", file.display()))
+            .collect();
+        live.notice(format!(
+            "The agents do not get these files as they are now: {}",
+            clip(&files.join(", "), 2 << 10)
+        ));
+    }
+    let journal = Journal::create(workspace, records, true)?;
     let branch = journal.state().integration_branch;
     git::run(repo, &["branch", "--no-track", "--", &branch, &base]).await?;
     // The checks run once, on the user's own files: a fresh copy has no build cache and no
@@ -127,7 +152,7 @@ pub async fn team(
     }
 
     // Agents name files by their path in a copy that is gone now.
-    let copies = workspace.state_dir().join("worktrees").join(&swarm.id);
+    let copies = workspace.state_dir().join(git::COPIES).join(&swarm.id);
     let top = git::run(repo, &["rev-parse", "--show-toplevel"]).await?;
     let top: PathBuf = Path::new(&top).components().collect();
     for task in swarm.tasks.iter_mut().filter(|t| t.worktree.is_none()) {
@@ -179,8 +204,10 @@ async fn drop_empty(repo: &Path, base: &str, task: &mut TaskReport) {
     let range = format!("{base}..{branch}");
     let commits = git::run(repo, &["rev-list", "--count", &range]).await;
     let changed = git::changed_files(worktree).await;
+    let made = unrecorded(worktree, &format!("{base}...HEAD")).await;
     if commits.is_ok_and(|n| n == "0")
         && changed.is_ok_and(|files| files.is_empty())
+        && made.is_ok_and(|files| files.is_empty())
         && git::worktree_remove(repo, worktree, true).await.is_ok()
         && git::run(repo, &["branch", "-D", "--", branch])
             .await

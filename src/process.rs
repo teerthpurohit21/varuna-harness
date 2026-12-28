@@ -9,6 +9,7 @@ mod os;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -146,6 +147,12 @@ pub(crate) fn detach(command: &mut Command) {
     }
     // It names the user's terminal, where a password prompt would draw over the chat.
     command.env_remove("GPG_TTY");
+    let dir = command.as_std().get_current_dir();
+    let copy = dir.and_then(crate::vcs::git::copy_of);
+    if let Some(above) = copy.and_then(Path::parent).map(Path::to_path_buf) {
+        // Whatever runs in an agent's copy must not find the user's repository around it.
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
     os::own_session(command);
 }
 

@@ -226,6 +226,8 @@ pub enum DelegateStatus {
     Failed,
     Cancelled,
     TimedOut,
+    /// It spent as much as one task may. Another try would spend the same again.
+    OverBudget,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

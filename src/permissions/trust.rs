@@ -37,6 +37,22 @@ pub fn is_trusted(workspace: &Workspace) -> bool {
     trusted_in(&crate::config::user_data_dir(), workspace)
 }
 
+/// Whether the project that the user trusted is this checkout, or a folder of it.
+pub(crate) fn is_trusted_checkout(top: &Path) -> bool {
+    checkout_in(&crate::config::user_data_dir(), top)
+}
+
+fn checkout_in(dir: &Path, top: &Path) -> bool {
+    let here = |root: &Path| {
+        let mut above = root.ancestors();
+        above.find(|at| at.join(".git").exists()) == Some(top)
+    };
+    load(dir).is_ok_and(|all| {
+        all.iter()
+            .any(|(root, saved)| here(root) && *saved == fingerprint(root))
+    })
+}
+
 /// Trusted once, but its hooks, servers or settings are different now.
 pub fn is_outdated(workspace: &Workspace) -> bool {
     outdated_in(&crate::config::user_data_dir(), workspace)
@@ -151,6 +167,22 @@ mod tests {
         std::fs::write(data.join(FILE), "junk").unwrap();
         assert!(!trusted_in(&data, &ws));
         assert!(set_in(&data, &ws, true).is_err());
+    }
+
+    #[test]
+    fn a_checkout_is_trusted_through_a_folder_in_it_but_not_through_one_around_it() {
+        let data = tempfile::tempdir().unwrap();
+        let around = tempfile::tempdir().unwrap();
+        let around = Workspace::at(around.path()).unwrap();
+        let top = around.root().join("unpacked");
+        std::fs::create_dir_all(top.join("pkg")).unwrap();
+        std::fs::create_dir(top.join(".git")).unwrap();
+        std::fs::create_dir(around.root().join(".git")).unwrap();
+        set_in(data.path(), &around, true).unwrap();
+        assert!(!checkout_in(data.path(), &top));
+        let package = Workspace::at(top.join("pkg")).unwrap();
+        set_in(data.path(), &package, true).unwrap();
+        assert!(checkout_in(data.path(), &top));
     }
 
     #[test]

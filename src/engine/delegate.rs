@@ -151,7 +151,7 @@ impl Engine {
             match result.status {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
-                DelegateStatus::Failed | DelegateStatus::TimedOut => {
+                DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
                     // What the agent said before is on screen already, so only the reason follows.
                     let why = match result.status {
                         DelegateStatus::TimedOut => text.lines().next().unwrap_or_default(),
@@ -246,6 +246,8 @@ fn outcome(status: DelegateStatus) -> Outcome {
     match status {
         DelegateStatus::Completed => Outcome::Success,
         DelegateStatus::Cancelled => Outcome::Cancelled,
-        DelegateStatus::Failed | DelegateStatus::TimedOut => Outcome::Error,
+        DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
+            Outcome::Error
+        }
     }
 }

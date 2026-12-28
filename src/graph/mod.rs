@@ -22,6 +22,8 @@ const SCHEMA: u32 = 1;
 /// Code files in one index. Past this, startup, memory and the index file grow without helping a search.
 const MAX_FILES: usize = 20_000;
 pub(crate) const MAX_FILE_BYTES: u64 = 1_000_000;
+/// Characters kept free to say how many matches did not fit.
+const CUT_NOTE: usize = 60;
 /// A name defined in more files than this says nothing about who depends on whom.
 const COMMON_NAME: usize = 5;
 
@@ -377,10 +379,18 @@ impl Graph {
         if hits.is_empty() {
             out.line("No symbols match. Search the text with grep instead.");
         }
-        for (_, file, def) in hits {
-            if !out.line(&format!("{file}:{} {}", def.line, def.signature)) {
-                break;
-            }
+        let reserve = out.left.min(CUT_NOTE);
+        out.left -= reserve;
+        let fits = |(_, file, def): &&(f64, &String, &Def)| {
+            out.line(&format!("{file}:{} {}", def.line, def.signature))
+        };
+        let shown = hits.iter().take_while(fits).count();
+        out.left += reserve;
+        if shown < hits.len() {
+            let missing = hits.len() - shown;
+            out.line(&format!(
+                "({missing} more matches did not fit; ask for less)"
+            ));
         }
         out.text
     }
@@ -662,5 +672,27 @@ mod tests {
             graph.query("parse http request headers", &[], 1000);
             println!("query: {:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_says_how_much_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (0..400)
+            .map(|i| format!("pub fn parse_thing_{i}() {{}}\n"))
+            .collect();
+        write(dir.path(), "a.rs", &text);
+        let graph = Graph::open(&Workspace::at(dir.path()).unwrap()).unwrap();
+        let answer = graph.query("parse", &[], 100);
+        let shown = answer.matches("a.rs:").count();
+        assert!(shown > 5 && answer.len() <= 400, "{answer}");
+        assert!(
+            answer.contains(&format!("{} more matches", 400 - shown)),
+            "{answer}"
+        );
+        assert!(
+            !graph
+                .query("parse_thing_7", &[], 100_000)
+                .contains("more matches")
+        );
     }
 }

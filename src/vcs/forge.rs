@@ -10,7 +10,6 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::process::{self, End, clip};
-use crate::verify::{Evidence, Rung, Status};
 use crate::{Error, Result};
 
 const MAX_BODY: usize = 32 << 10;
@@ -54,34 +53,6 @@ pub fn untrusted(source: &str, text: &str) -> String {
     // The closing tag cannot be forged from inside.
     let safe = text.replace("</untrusted", "&lt;/untrusted");
     format!("<untrusted source=\"{source}\">\n{safe}\n</untrusted>")
-}
-
-/// CI results as verification evidence. Data only: it authorises nothing.
-pub fn check_evidence(checks: &[Check]) -> Evidence {
-    let any = |status| checks.iter().any(|c| c.status == status);
-    let status = if any("failed") {
-        Status::Failed
-    } else if any("pending") {
-        Status::Inconclusive
-    } else if any("passed") {
-        Status::Passed
-    } else {
-        Status::Skipped
-    };
-    let lines: Vec<String> = checks
-        .iter()
-        .map(|c| format!("{}: {} {}", c.status, c.name, c.url))
-        .collect();
-    Evidence {
-        rung: Rung::Test,
-        status,
-        command: "gh pr checks".into(),
-        exit_code: None,
-        signal: None,
-        duration_ms: 0,
-        scope: Vec::new(),
-        output: untrusted("ci", &clip(&lines.join("\n"), MAX_BODY)),
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -304,8 +275,6 @@ mod tests {
         let checks = forge.checks(1).await.unwrap();
         let statuses: Vec<_> = checks.iter().map(|c| c.status.as_str()).collect();
         assert_eq!(statuses, ["passed", "failed", "pending", "skipped"]);
-        assert_eq!(check_evidence(&checks).status, Status::Failed);
-        assert_eq!(check_evidence(&[]).status, Status::Skipped);
     }
 
     #[tokio::test]
