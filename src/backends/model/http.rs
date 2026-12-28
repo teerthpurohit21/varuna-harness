@@ -3,7 +3,7 @@
 //! The library builds the request and reads the answer. It never holds a key, and it cannot send
 //! anything twice: retries, fallback and escalation belong to the engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,10 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// The ChatGPT endpoint refuses a plain request of more than about 1 MiB. opencode packs these too:
 /// `packages/core/src/plugin/provider/chatgpt.ts`.
 const ZSTD_LEVEL: i32 = 3;
+
+/// Where the user knows that a key travels unprotected. For the whole program, so that a new chat, another
+/// model or a helper does not say it again.
+static EXPOSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// How long to wait, so that a dead provider is noticed and a slow one is not cut off.
 #[derive(Clone, Copy)]
@@ -96,10 +100,13 @@ pub(super) struct Endpoint {
     credentials: Vec<Mutex<Candidate>>,
     /// Reads a secret, or gets a login's new access token. One lasts an hour, less than a session can.
     pub(super) load: Load,
-    /// Why a login could not be used. Told once, when a key answers in its place.
+    /// Why a login could not be used. Told once, when a key takes its place.
     pub(super) lost_login: Mutex<Option<String>>,
     /// The credential that worked last, so a dead one costs one extra round trip, not one per step.
     preferred: AtomicUsize,
+    /// The longest answers that credentials with little credit could pay for. `None` after a refusal, until
+    /// a shorter one was accepted.
+    affordable: Mutex<HashMap<usize, Option<u32>>>,
     failures: Arc<Failures>,
     /// Names this conversation to a ChatGPT plan, so that it finds what it cached.
     session: String,
@@ -128,6 +135,7 @@ impl Endpoint {
             load: |summary| Box::pin(crate::auth::load(summary)),
             lost_login: Mutex::default(),
             preferred: AtomicUsize::new(0),
+            affordable: Mutex::default(),
             failures: Arc::new(failures),
             session: uuid::Uuid::new_v4().to_string(),
         })
@@ -145,8 +153,37 @@ impl Endpoint {
         Some(lock(held).summary.clone())
     }
 
-    /// A key took over from a login, so from now on the user pays.
+    /// The longest answer to ask for, if the credit of the credential in use does not cover every length.
+    pub(super) fn affordable(&self) -> Option<u32> {
+        let at = self.preferred.load(Ordering::Relaxed);
+        *lock(&self.affordable).get(&at)?
+    }
+
     pub(super) fn notice(&self) -> Option<String> {
+        self.exposed().or_else(|| self.pays())
+    }
+
+    /// The key is about to travel in a form that others can read.
+    fn exposed(&self) -> Option<String> {
+        let url = Url::parse(&self.base).ok()?;
+        if url.scheme() != "http" || is_loopback(&self.base) {
+            return None;
+        }
+        let key = self.used()?;
+        // Without a name and a password that the address may hold.
+        let port = url.port().map(|port| format!(":{port}"));
+        let place = format!("{}{}", url.host_str()?, port.unwrap_or_default());
+        lock(&EXPOSED).insert(place.clone()).then(|| {
+            format!(
+                "Your key {} goes to {place} without encryption, so others on the way can read it. If that \
+                 server also has an https:// address, use that one as its base_url.",
+                key.id
+            )
+        })
+    }
+
+    /// A key took over from a login, so from now on the user pays.
+    fn pays(&self) -> Option<String> {
         let key = self.used().filter(|used| !used.is_login())?;
         let why = lock(&self.lost_login).take()?;
         Some(format!(
@@ -173,10 +210,12 @@ impl Endpoint {
     }
 
     /// Sends the request, moving to the next credential when one is rejected. When all are, the error
-    /// is that of the one in use. `ask` builds the request, for a login or for a key.
+    /// is that of the one in use. `ask` builds the request, for a login or for a key, and `max_tokens` is
+    /// the length it asks for.
     pub(super) async fn stream(
         &self,
         ask: impl Fn(&str, bool) -> ai::Result<ai::Request>,
+        max_tokens: u32,
         answer: Answer,
     ) -> Result<EventStream> {
         let deadline = Instant::now() + self.limits.whole;
@@ -201,7 +240,10 @@ impl Endpoint {
                 Err(
                     error @ (Error::Credential(_)
                     | Error::Backend {
-                        kind: BackendErrorKind::Auth | BackendErrorKind::NoAccess,
+                        kind:
+                            BackendErrorKind::Auth
+                            | BackendErrorKind::NoAccess
+                            | BackendErrorKind::Spent,
                         ..
                     }),
                 ) => {
@@ -214,9 +256,21 @@ impl Endpoint {
                     rejected = Some(first);
                     at = (at + 1) % count;
                 }
+                Err(
+                    error @ Error::Backend {
+                        kind: BackendErrorKind::TooDear,
+                        ..
+                    },
+                ) => {
+                    lock(&self.affordable).insert(at, None);
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
                 Ok(opened) => {
                     self.preferred.store(at, Ordering::Relaxed);
+                    if let Some(most) = lock(&self.affordable).get_mut(&at) {
+                        most.get_or_insert(max_tokens);
+                    }
                     return Ok(match opened {
                         Opened::Refused(why) => answer::refused(why),
                         Opened::Answer(events, seen) => {

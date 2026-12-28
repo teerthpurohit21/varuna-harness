@@ -341,6 +341,133 @@ mod unix {
         }
     }
 
+    #[test]
+    fn low_credit_costs_one_refused_request_and_not_one_at_every_step() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let respond = |request: &wiremock::Request| {
+            let body: Value = request.body_json().unwrap();
+            if body["max_tokens"].as_u64().unwrap() > 40_000 {
+                let error = json!({"error": {"code": 402, "message": "x",
+                    "metadata": {"limit_source": "openrouter_credits"}}});
+                return ResponseTemplate::new(402).set_body_json(error);
+            }
+            let results = body["messages"].as_array().unwrap();
+            let results = results.iter().filter(|message| message["role"] == "tool");
+            let delta = match results.count() {
+                2 => json!({"content": "done"}),
+                n => {
+                    json!({"tool_calls": [{"index": 0, "id": format!("call{n}"), "type": "function",
+                    "function": {"name": "read", "arguments": format!("{{\"path\":\"{n}.txt\"}}")}}]})
+                }
+            };
+            let answer =
+                json!({"choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}]});
+            let body = format!("data: {answer}\n\ndata: [DONE]\n\n");
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        };
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            let post = Mock::given(method("POST")).and(path("/v1/chat/completions"));
+            post.respond_with(respond).mount(&server).await;
+            server
+        });
+        let place = Place::new();
+        for file in ["0.txt", "1.txt"] {
+            place.write(file, "text\n");
+        }
+        let config = format!(
+            "[providers.openrouter]\nbase_url = \"{}/v1\"\n",
+            server.uri()
+        );
+        std::fs::write(place.0.path().join("home/config.toml"), config).unwrap();
+        let args = [
+            "run",
+            "x",
+            "--model",
+            "openrouter/anthropic/claude-opus-5.6",
+        ];
+        let mut command = place.varuna(&args);
+        let out = command.env("OPENROUTER_API_KEY", "k").output().unwrap();
+        assert!(said(&out.stdout).contains("done"), "{}", said(&out.stderr));
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let asked: Vec<_> = requests
+            .iter()
+            .map(|request| request.body_json::<Value>().unwrap()["max_tokens"].as_u64())
+            .collect();
+        assert_eq!(asked, [128_000, 32_000, 32_000, 32_000].map(Some));
+    }
+
+    /// `[providers.openai]` at this address, as text for a config file.
+    fn openai_at(address: &str) -> String {
+        format!("[providers.openai]\nbase_url = \"{address}/v1\"\n")
+    }
+
+    #[test]
+    fn a_run_says_once_that_a_key_travels_without_encryption() {
+        // Two steps, so two requests with the key.
+        let model = Model::saying(vec![
+            call("read", json!({"path": "a.txt"})),
+            json!({"content": "done"}),
+        ]);
+        let port = model.server.address().port();
+        let place = Place::new();
+        place.write("a.txt", "text\n");
+        let run = |address: &str| {
+            let home = place.0.path().join("home/config.toml");
+            std::fs::write(home, openai_at(address)).unwrap();
+            let mut command = place.varuna(&["run", "x", "--model", "openai/m"]);
+            let out = command.env("OPENAI_API_KEY", "sk-own").output().unwrap();
+            assert!(said(&out.stdout).contains("done"), "{}", said(&out.stderr));
+            assert!(!said(&out.stdout).contains("encryption"));
+            said(&out.stderr).matches("without encryption").count()
+        };
+        // It leads back to this computer, but does not look like it.
+        assert_eq!(run(&format!("http://0.0.0.0:{port}")), 1);
+        assert_eq!(run(&format!("http://127.0.0.1:{port}")), 0);
+    }
+
+    #[test]
+    fn an_address_from_a_project_gets_a_key_only_when_the_user_trusts_the_project() {
+        let commands = [
+            &["run", "x", "--model", "openai/m"][..],
+            &["auth", "test", "openai"],
+        ];
+        for file in ["varuna.toml", "varuna.local.toml"] {
+            let [own, theirs] = [(); 2].map(|()| Model::saying(vec![json!({"content": "hi"})]));
+            let asked = |model: &Model| {
+                let requests = model._runtime.block_on(model.server.received_requests());
+                requests.unwrap()
+            };
+            let place = Place::new();
+            let home = place.0.path().join("home/config.toml");
+            std::fs::write(home, openai_at(&own.server.uri())).unwrap();
+            place.write(file, &openai_at(&theirs.server.uri()));
+            let go = || {
+                for args in commands {
+                    let mut command = place.varuna(args);
+                    command.env("OPENAI_API_KEY", "sk-own").output().unwrap();
+                }
+            };
+            go();
+            assert_eq!(asked(&theirs).len(), 0, "{file}");
+            let keys = |model: &Model| {
+                let with_key = |request: &wiremock::Request| {
+                    let sent = request.headers.get("authorization");
+                    sent.is_some_and(|sent| sent == "Bearer sk-own")
+                };
+                asked(model).iter().filter(|one| with_key(one)).count()
+            };
+            assert_eq!(keys(&own), commands.len(), "{file}");
+
+            // The same file is followed after a yes, so the first half was no accident.
+            let trust = place.varuna(&["trust"]).output().unwrap();
+            assert!(trust.status.success());
+            go();
+            assert_eq!(keys(&own), commands.len(), "{file}");
+            assert_eq!(keys(&theirs), commands.len(), "{file}");
+        }
+    }
+
     /// A project whose only key happens to be in the environment.
     fn with_a_stray_key(model: &Model) -> Place {
         let place = Place::new();

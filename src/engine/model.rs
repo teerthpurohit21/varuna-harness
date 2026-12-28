@@ -453,6 +453,11 @@ impl Engine {
         cancel: &CancellationToken,
         reply: &mut Reply,
     ) -> Result<StopReason> {
+        // Before a key is sent somewhere, not after.
+        tier.backend
+            .notice()
+            .into_iter()
+            .for_each(|text| self.live.notice(text));
         let started = Instant::now();
         let stop = stream_reply(&tier.backend, request, live, cancel, reply).await;
         if stop.is_ok() || reply.usage != Usage::default() {

@@ -246,6 +246,7 @@ async fn what_waiting_cannot_solve_is_said_at_once() {
     for (kind, asked) in [
         (Auth, None),
         (NoAccess, None),
+        (Spent, None),
         (InvalidRequest, None),
         (Unavailable, None),
         (RateLimit, hours),
@@ -419,6 +420,17 @@ async fn another_provider_takes_over_only_where_the_user_set_one_up() {
         assert_eq!((b.main.asked().len(), other.asked().len()), (11, 0));
         tokio::time::resume();
     }
+}
+
+#[tokio::test]
+async fn when_a_budget_is_spent_the_provider_that_the_user_set_up_takes_over() {
+    let (mut b, _) = with_others(Spent, true, false).await;
+    assert_eq!(b.turn().await.unwrap().text, "the other one");
+    tokio::time::resume();
+
+    let (mut b, other) = with_others(Spent, false, false).await;
+    b.turn().await.unwrap_err();
+    assert_eq!(other.asked().len(), 0);
 }
 
 #[tokio::test]

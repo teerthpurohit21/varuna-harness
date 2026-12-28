@@ -164,7 +164,7 @@ pub trait ModelBackend: Send + Sync {
     fn on_plan(&self) -> bool {
         false
     }
-    /// What the user has to know about how the last answer was paid for. Given once.
+    /// What the user has to know about the credential in use, such as that a key pays now. Given once.
     fn notice(&self) -> Option<String> {
         None
     }

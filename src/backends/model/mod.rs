@@ -286,7 +286,11 @@ impl ModelBackend for Adapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        self.capabilities
+        let most = self.capabilities.max_output;
+        Capabilities {
+            max_output: self.endpoint.affordable().unwrap_or(most),
+            ..self.capabilities
+        }
     }
 
     fn on_plan(&self) -> bool {
@@ -312,7 +316,7 @@ impl ModelBackend for Adapter {
         } = &self.target;
         let answer = Answer::new(provider, model, api, &request);
         let ask = |base: &str, login: bool| self.target.request(base, &request, max_tokens, login);
-        self.endpoint.stream(ask, answer).await
+        self.endpoint.stream(ask, max_tokens, answer).await
     }
 }
 

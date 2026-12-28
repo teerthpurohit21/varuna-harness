@@ -645,6 +645,12 @@ impl Painter {
         if matches!(event, LiveEvent::Thinking { .. }) {
             return;
         }
+        // For the user, also when the answer goes into a file.
+        if let LiveEvent::Notice { text } = event {
+            self.pause();
+            eprintln!("{}", plain(text));
+            return;
+        }
         if let LiveEvent::Routing {
             backend, trigger, ..
         } = event
