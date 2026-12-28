@@ -252,11 +252,14 @@ fn decide(
     paint: Paint,
     mut read: impl FnMut(&str) -> Option<String>,
 ) -> Approval {
+    let always = match question.wish.rule.as_str() {
+        "" => String::new(),
+        _ => format!("[a] always {}   ", how_long(question)),
+    };
     let asked = format!(
-        "\n{}\n{}  [y] once   [a] always {}   [n] no, or type why: ",
+        "\n{}\n{}  [y] once   {always}[n] no, or type why: ",
         paint.yellow("Permission required"),
         indented(about(question, who, paint), paint),
-        how_long(question)
     );
     let sure = format!(
         "\n{}  [y] confirm   [n] back: ",
@@ -296,7 +299,9 @@ pub fn approval(line: &str, rule: &str) -> Approval {
     match (yes_or_no(line), line.trim()) {
         (Some(true), _) => Approval::Once,
         (Some(false), _) => Approval::Deny("The user said no.".into()),
-        (None, word) if ["a", "always"].contains(&word.to_lowercase().as_str()) => {
+        (None, word)
+            if !rule.is_empty() && ["a", "always"].contains(&word.to_lowercase().as_str()) =>
+        {
             Approval::Session(rule.into())
         }
         (None, why) => Approval::Deny(format!("The user said no: {why}")),
@@ -797,13 +802,17 @@ mod tests {
 
     /// What was asked, and what the typed lines lead to.
     fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
+        typed_for("bash(echo hi)", lines)
+    }
+
+    fn typed_for(rule: &str, lines: &[&str]) -> (Vec<String>, Approval) {
         let call = ToolCall {
             id: "1".into(),
             name: "bash".into(),
             arguments: json!({"command": "echo hi"}),
         };
         let question = Question {
-            wish: Wish::new(&call, "bash: run this command", "bash(echo hi)"),
+            wish: Wish::new(&call, "bash: run this command", rule),
             answer: oneshot::channel().0,
         };
         let (mut lines, mut asked) = (lines.iter(), Vec::new());
@@ -832,6 +841,14 @@ mod tests {
         assert_eq!(asked[0], asked[2], "it goes back to the first question");
         assert_eq!(reply, Approval::Deny("The user said no.".into()));
         assert_eq!(typed(&["a"]).1, Approval::Deny("No answer.".into()));
+    }
+
+    #[test]
+    fn what_is_asked_every_time_has_no_always_outside_the_chat_either() {
+        let (asked, reply) = typed_for("", &["a"]);
+        assert!(!asked[0].contains("always"), "{}", asked[0]);
+        assert!(matches!(reply, Approval::Deny(_)));
+        assert_eq!(typed_for("", &["y"]).1, Approval::Once);
     }
 
     #[test]

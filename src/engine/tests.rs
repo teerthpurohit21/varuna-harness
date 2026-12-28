@@ -1794,7 +1794,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
     #[async_trait]
     impl Approver for Always {
         async fn approve(&self, Wish { rule, .. }: Wish) -> crate::permissions::Approval {
-            crate::permissions::Approval::Session(rule.into())
+            crate::permissions::Approval::Session(rule)
         }
     }
     let data = tempfile::tempdir().unwrap();
@@ -1814,7 +1814,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
         panic!("one answer, one rule");
     };
     assert_eq!(
-        b.engine.allowed().unwrap(),
+        b.engine.gate().allowed().unwrap(),
         [(rule.clone(), Holds::ForGood)]
     );
     drop(b.engine);

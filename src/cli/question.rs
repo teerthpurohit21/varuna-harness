@@ -281,20 +281,28 @@ impl Asked {
 }
 
 fn permission(question: &Question, who: &str, careful: bool, paint: Paint) -> Panel {
-    let choices = vec![
+    let mut choices = vec![
         Choice::new("Allow once", "y yes"),
         Choice::new("Always allow", "a always"),
         Choice::new("Reject", "n no").or_say("what should it do instead? enter alone only says no"),
     ];
+    let every_time = question.wish.rule.is_empty().then(|| {
+        choices.remove(1);
+        Line::words(paint.dim("This is asked every time."))
+    });
+    let reject = choices.len() - 1;
     let sentence = wish(question);
     // The command says it all.
     let sentence = (sentence != "run this command").then(|| Line::said(&paint.bold(&sentence)));
-    let lines = sentence.into_iter().chain(subject(question, paint));
+    let lines = sentence
+        .into_iter()
+        .chain(subject(question, paint))
+        .chain(every_time);
     Panel::new("△ Permission required", choices)
         .from(who)
         .about(lines.collect())
         .at((!careful).then_some(0))
-        .escaping_to(2)
+        .escaping_to(reject)
 }
 
 fn always(question: &Question, who: &str, paint: Paint) -> Panel {

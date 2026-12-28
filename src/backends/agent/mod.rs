@@ -524,6 +524,7 @@ impl AgentBackend for CliAgent {
                 total: task.timeout,
                 idle: Some(self.idle),
                 busy: &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
+                family: task.tools.as_ref().map(|tools| &tools.family),
             },
             &cancel,
             |line| {

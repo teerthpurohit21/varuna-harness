@@ -42,6 +42,7 @@ mod worker;
 
 pub(crate) use delegate::installed;
 use router::{Router, Target};
+pub use team::Gate;
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;
@@ -817,7 +818,7 @@ fn describe(evidence: &[Evidence]) -> String {
                 item.command,
                 redact_text(item.output.lines().next().unwrap_or(""), &[])
             )),
-            Status::Inconclusive if item.exit_code.is_some_and(|code| code != 0) => {
+            Status::Inconclusive if item.is_unclear() => {
                 let output = redact_text(&item.output, &[]);
                 out.push_str(&format!(
                     "\n{rung}: unclear ({})\n{}",

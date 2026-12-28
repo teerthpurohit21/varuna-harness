@@ -153,6 +153,21 @@ fn always_shows_what_it_allows_and_asks_once_more() {
 }
 
 #[test]
+fn what_is_asked_every_time_has_no_always() {
+    for reply in [Reply::Said(String::new()), Reply::Picked(1)] {
+        let edit = json!({"path": ".mcp.json", "content": "{}"});
+        let why = "write: write .mcp.json, and this file can start programs or allow more";
+        let (mut asked, _waits) = question("write", edit, why, "");
+        let shown = seen(&mut asked);
+        assert!(shown.contains("[Allow once]  Reject"), "{shown}");
+        assert!(shown.contains("asked every time"), "{shown}");
+        if let After::Done { call, .. } = asked.answered(reply, Paint::none()) {
+            assert!(matches!(call, Some((_, false))));
+        }
+    }
+}
+
+#[test]
 fn an_always_that_ends_with_the_chat_says_so() {
     let (mut asked, _waits) = publish();
     let To::Approver { question, .. } = &mut asked.to else {

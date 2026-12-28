@@ -262,6 +262,7 @@ fn offered(running: usize, approves: bool) -> OfferedTools {
         args: vec!["mcp".into(), "connect".into(), "/tmp/a b.sock".into()],
         approves,
         running: Arc::new(running.into()),
+        family: Default::default(),
     }
 }
 

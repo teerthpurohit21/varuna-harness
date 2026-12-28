@@ -47,7 +47,7 @@ impl User {
 #[async_trait]
 impl Approver for User {
     async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
-        self.asked.lock().unwrap().push(reason.into());
+        self.asked.lock().unwrap().push(reason);
         assert_eq!(self.open.fetch_add(1, SeqCst), 0, "two questions at once");
         self.was_asked.notify_one();
         let answer = tokio::time::timeout(LIMIT, self.may_answer.acquire()).await;
@@ -178,6 +178,19 @@ async fn what_is_asked_every_time_is_not_kept_and_that_is_said() {
     let told = desk.told();
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told.iter().all(|t| t.contains("asked every time")));
+}
+
+#[tokio::test]
+async fn nobody_is_told_of_a_rule_that_would_not_help() {
+    let desk = Desk::new(Arc::new(DenyAll), PermissionConfig::default());
+    let config = Subject::Write(desk.consent.workspace.root().join(".mcp.json"));
+    let why = wants(&desk.consent, "edit", config).await.unwrap_err();
+    assert!(why.ends_with("This run cannot ask"), "{why}");
+    let why = run(&desk.consent, "make").await.unwrap_err();
+    assert!(
+        why.ends_with("permissions.allow = [\"bash(make)\"]"),
+        "{why}"
+    );
 }
 
 #[tokio::test]

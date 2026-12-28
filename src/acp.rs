@@ -538,11 +538,15 @@ impl Agent {
         let mut card = view.card(&call);
         card["status"] = json!("pending");
         card["content"] = view.preview(&call, &reason);
-        let options = json!([
-            {"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"},
-            {"optionId": ALLOW_SESSION, "name": format!("Allow for this session: {}", plain(&rule)), "kind": "allow_always"},
-            {"optionId": REJECT, "name": "Reject", "kind": "reject_once"},
-        ]);
+        let always = format!("Allow for this session: {}", plain(&rule));
+        let always = json!({"optionId": ALLOW_SESSION, "name": always, "kind": "allow_always"});
+        let mut options = vec![
+            json!({"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"}),
+            json!({"optionId": REJECT, "name": "Reject", "kind": "reject_once"}),
+        ];
+        if !rule.is_empty() {
+            options.insert(1, always);
+        }
         let asked = Asked {
             session: session.into(),
             call_id: call.id,
@@ -570,7 +574,7 @@ impl Agent {
         let approval = match choice {
             Some(ALLOW_ONCE) => Approval::Once,
             // The rule comes from us, never from the message.
-            Some(ALLOW_SESSION) => Approval::Session(asked.rule),
+            Some(ALLOW_SESSION) if !asked.rule.is_empty() => Approval::Session(asked.rule),
             Some(REJECT) => Approval::Deny("The user said no.".into()),
             _ => Approval::Deny("The question was not answered.".into()),
         };
@@ -886,13 +890,15 @@ fn check(evidence: &Evidence) -> Option<String> {
             Some(format!("{rung}: FAILED ({})\n{output}", evidence.command))
         }
         Status::FailedBefore => Some(format!(
-            "{rung}: fails as it did before this change ({})",
+            "{rung}: failed before this change too ({})",
             evidence.command
         )),
-        // It ran and failed, only not whether that is new.
-        Status::Inconclusive if evidence.exit_code.is_some() => {
+        Status::Inconclusive if evidence.is_unclear() => {
             let output = clip(&evidence.output, 2_000);
-            Some(format!("{rung}: unclear ({})\n{output}", evidence.command))
+            Some(format!(
+                "{rung}: fails, unclear whether before this change too ({})\n{output}",
+                evidence.command
+            ))
         }
         other => Some(format!(
             "{rung}: not checked ({other:?}: {})",
@@ -1265,6 +1271,22 @@ mod tests {
             );
             assert!(!dir.path().join("a.txt").exists(), "{answer}");
         }
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_is_asked_every_time_is_not_offered_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::start(vec![write(".mcp.json"), say("ok")]).await;
+        let session = editor.session(dir.path()).await;
+        editor.prompt(2, &session, "add a server").await;
+        let (_, question) = editor.until_question().await;
+        let options = question["params"]["options"].as_array().unwrap();
+        let ids: Vec<&Value> = options.iter().map(|option| &option["optionId"]).collect();
+        assert_eq!(ids, [ALLOW_ONCE, REJECT]);
+        editor.answer(&question, picked(ALLOW_SESSION)).await;
+        editor.until(2).await;
+        assert!(!dir.path().join(".mcp.json").exists());
         editor.leave().await.unwrap();
     }
 

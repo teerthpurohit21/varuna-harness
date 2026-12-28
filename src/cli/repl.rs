@@ -170,6 +170,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         }
         chat.mode = session.engine.policy.mode;
         chat.cost = cost(&session.engine);
+        chat.gate = Some(session.engine.gate());
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
@@ -518,7 +519,7 @@ impl Session {
                 let undone = self.engine.undo((!rest.is_empty()).then_some(rest)).await?;
                 chat.say(&format!("  {}", plain(&undone.to_string())));
             }
-            "permissions" => chat.say(&commands::permissions(&self.engine, rest)?),
+            "permissions" => chat.say(&commands::permissions(&self.engine.gate(), rest)?),
             "resume" | "sessions" => self.resume(chat, rest).await?,
             "new" => {
                 let mut global = self.cx.global.clone();
@@ -907,17 +908,24 @@ impl Session {
     }
 
     fn trouble(&self, chat: &mut Chat, line: &str, error: &Error) {
-        let text = match error {
-            Error::Cancelled => return chat.say(&chat.paint.yellow("  stopped")),
-            // A slip in a command is not a broken settings file.
-            Error::Config(text) | Error::Credential(text) => text.clone(),
-            other => other.to_string(),
-        };
-        chat.say(&chat.paint.red(&format!("  {}", plain(&text))));
+        if let Error::Cancelled = error {
+            return chat.say(&chat.paint.yellow("  stopped"));
+        }
+        chat.say(&refusal(chat.paint, error));
         if let Some(hint) = way_out(error).filter(|_| !line.starts_with("/login")) {
             chat.say(&chat.paint.yellow(hint));
         }
     }
+}
+
+/// Why a command did not work.
+pub(super) fn refusal(paint: Paint, error: &Error) -> String {
+    let text = match error {
+        // A slip in a command is not a broken settings file.
+        Error::Config(text) | Error::Credential(text) => text.clone(),
+        other => other.to_string(),
+    };
+    paint.red(&format!("  {}", plain(&text)))
 }
 
 /// Text for a turn, and whose words they are.

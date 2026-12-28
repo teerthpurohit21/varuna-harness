@@ -345,10 +345,8 @@ fn stays_inside(arg: &str, base: &Path, ws: &Workspace) -> bool {
             None => return !arg.contains(['/', '~']) && !arg.contains(".."),
         },
     };
-    !value.starts_with('~')
-        && ws
-            .resolve(shell::place(base, value))
-            .is_ok_and(|p| !is_secret(&ws.relative(&p)))
+    let path = ws.place(shell::place(base, value));
+    !value.starts_with('~') && ws.has(&path) && !is_secret(&ws.relative(&path))
 }
 
 /// Whether the shell certainly is in the last folder that `cd` named: no command before this one ran

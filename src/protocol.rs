@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
+use crate::process::Family;
 use crate::verify::Evidence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +221,8 @@ pub struct OfferedTools {
     pub approves: bool,
     /// Calls being worked on. The agent is silent meanwhile, but not stuck.
     pub running: Arc<AtomicUsize>,
+    /// The agent, once it runs. Only its own processes are answered.
+    pub family: Family,
 }
 
 /// One more of those calls, until this is dropped.

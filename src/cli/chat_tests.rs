@@ -8,8 +8,12 @@ use crate::cli::logo::Words;
 use crate::cli::panel::Choice;
 use crate::cli::text::{Row, width};
 use crate::cli::window::MAX_COMMANDS;
-use crate::permissions::{Approval, Wish};
+use crate::config::Config;
+use crate::engine::{Engine, Options};
+use crate::permissions::{Approval, Decision, DenyAll, Saved, Wish};
 use crate::protocol::ToolCall;
+use crate::session::SessionStore;
+use crate::tools::Subject;
 
 /// A chat whose keys come from the test and whose screen nobody sees.
 pub fn chat() -> (Chat, UnboundedSender<Event>) {
@@ -563,6 +567,50 @@ async fn exit_works_in_the_middle_of_a_turn() {
     let cancel = CancellationToken::new();
     chat.during(&cancel, cancel.cancelled()).await;
     assert!(chat.leaving);
+}
+
+#[tokio::test]
+async fn an_always_is_taken_back_while_agents_still_work() {
+    let [project, data] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let workspace = Workspace::at(project.path()).unwrap();
+    let saved = Saved::in_folder(data.path(), &workspace, true);
+    saved.add("bash(touch k.txt)").unwrap();
+    let engine = Engine::new(Options {
+        workspace: workspace.clone(),
+        config: Config {
+            model: Some("claude".into()),
+            ..Config::default()
+        },
+        trusted: true,
+        store: SessionStore::new(workspace.state_dir(), Vec::new()),
+        resume: None,
+        approver: Arc::new(DenyAll),
+        saved: Some(saved.clone()),
+        live: LiveSink::null(),
+    });
+    let engine = engine.await.unwrap();
+    engine.policy.set_saved(saved.rules().unwrap());
+    // What an agent of the running turn decides by.
+    let agents = engine.policy.clone();
+    let touch = [Subject::Exec("touch k.txt".into())];
+    let decide = || agents.decide("bash", &touch, &workspace);
+    assert_eq!(decide(), Decision::Allow);
+
+    let (mut chat, keys) = chat();
+    chat.gate = Some(engine.gate());
+    write(&keys, "/permissions remove 1");
+    press(&keys, Enter);
+    let cancel = CancellationToken::new();
+    let work = async {
+        while decide() == Decision::Allow {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(5), chat.during(&cancel, work)).await;
+    assert!(done.is_ok(), "it waited for the end of the turn");
+    assert_eq!(chat.waiting(), None, "it is not done a second time");
+    assert!(seen(&mut chat).contains("removed: bash(touch k.txt)"));
+    assert!(saved.rules().unwrap().is_empty());
 }
 
 #[tokio::test]

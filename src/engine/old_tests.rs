@@ -58,7 +58,7 @@ async fn an_old_failure_goes_back_once_and_is_blamed_on_nobody_when_nothing_foll
     assert_eq!(requests(&b), 3, "it was asked once");
     let asked = told(&b, 2);
     assert!(asked.contains("old trouble"), "{asked}");
-    assert!(asked.contains("failed before this message too"), "{asked}");
+    assert!(asked.contains("failed before this work too"), "{asked}");
     assert!(asked.contains("change nothing"), "{asked}");
     // What was asked for is the answer. The rest is a line more.
     assert_eq!(outcome.text, "I made b.\n\nThe tests are not part of it.");
@@ -302,9 +302,11 @@ async fn what_the_user_saves_meanwhile_is_not_taken_for_the_models_repair() {
     assert_eq!(count(&b.engine, "attempt_failed"), 0);
 }
 
+type Act = fn(&Path) -> DelegateStatus;
+
 /// Does the next of these at every start, and says what it was asked.
 struct Agent {
-    acts: std::sync::Mutex<Vec<fn(&Path) -> DelegateStatus>>,
+    acts: std::sync::Mutex<Vec<Act>>,
     asked: std::sync::Mutex<Vec<String>>,
 }
 

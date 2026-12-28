@@ -14,9 +14,11 @@ mod before;
 mod copy;
 mod detect;
 mod findings;
+mod old;
 mod run;
 
 pub use before::Before;
+pub use old::question;
 use run::{Job, Ran};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -82,6 +84,11 @@ impl Evidence {
             self.status,
             Status::Failed | Status::TimedOut | Status::Signalled
         )
+    }
+
+    /// It ran and failed, and nobody knows whether it did before the change.
+    pub fn is_unclear(&self) -> bool {
+        self.status == Status::Inconclusive && self.exit_code.is_some()
     }
 }
 
