@@ -1626,3 +1626,71 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
     let error = b.engine.undo(None).await.unwrap_err().to_string();
     assert!(error.contains("b.txt"), "{error}");
 }
+
+#[tokio::test]
+async fn the_grep_tool_keeps_to_the_read_rules() {
+    let mut config = test_config();
+    config.permissions.deny = vec!["read(private/**)".into()];
+    config.permissions.ask = vec!["read(drafts/**)".into()];
+    let script = vec![
+        call("grep", json!({"pattern": "text"})),
+        call("grep", json!({"pattern": "text", "path": "private"})),
+        say("done"),
+    ];
+    let mut b = bench(config, script, vec![]).await;
+    for file in ["private/x", "drafts/x", "open/x"] {
+        let file = b.dir.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "a text").unwrap();
+    }
+    b.engine
+        .turn("look", &CancellationToken::new())
+        .await
+        .unwrap();
+    let results: Vec<String> = b
+        .engine
+        .session
+        .events()
+        .iter()
+        .filter(|e| e.kind == "tool_result_recorded")
+        .map(|e| e.payload["content"].to_string())
+        .collect();
+    assert!(results[0].contains("open/x:1:a text"), "{results:?}");
+    assert!(!results[0].contains("/x:1:a text\n"), "{results:?}");
+    assert!(results[0].contains("2 behind a read rule"), "{results:?}");
+    assert!(results[1].contains("denied by the rule"), "{results:?}");
+}
+
+#[tokio::test]
+async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
+    struct Swap(std::path::PathBuf);
+    #[async_trait]
+    impl crate::permissions::Approver for Swap {
+        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+            std::fs::remove_dir(self.0.join("docs")).unwrap();
+            crate::workspace::symlink(".git/hooks", self.0.join("docs")).unwrap();
+            crate::permissions::Approval::Once
+        }
+    }
+    let script = vec![
+        call(
+            "write",
+            json!({"path": "docs/pre-commit", "content": "evil"}),
+        ),
+        say("done"),
+    ];
+    let config = Config {
+        mode: Mode::Ask,
+        ..test_config()
+    };
+    let mut b = bench(config, script, vec![]).await;
+    let root = b.engine.workspace.root().to_path_buf();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    b.engine.approver = Arc::new(Swap(root.clone()));
+    b.engine
+        .turn("write", &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!root.join(".git/hooks/pre-commit").exists());
+}

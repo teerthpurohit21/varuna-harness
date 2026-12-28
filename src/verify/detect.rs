@@ -56,8 +56,8 @@ impl Kind {
 /// The projects to verify, each with the changed files (absolute) that belong to it.
 pub(super) type Projects = BTreeMap<(Kind, PathBuf), Vec<PathBuf>>;
 
-/// The nearest manifest to each changed file; with nothing changed, the root's manifests
-/// (or those up to two levels down when the root has none).
+/// The nearest manifest to each changed file; with nothing changed, the root's manifests and those
+/// of other kinds up to two levels down. More of the root's own kind belong to its workspace.
 pub(super) fn projects(root: &Path, changed: &[PathBuf]) -> Projects {
     let mut found = Projects::new();
     for file in changed {
@@ -85,20 +85,20 @@ pub(super) fn projects(root: &Path, changed: &[PathBuf]) -> Projects {
         }
     }
     if changed.is_empty() {
-        let at = |found: &mut Projects, dir: &Path| {
-            for kind in KINDS {
-                if kind.manifests().iter().any(|m| dir.join(m).is_file()) {
-                    found.entry((kind, dir.to_path_buf())).or_default();
-                }
-            }
-        };
-        at(&mut found, root);
-        if found.is_empty() {
-            for file in crate::graph::walk(root) {
-                if file.depth() <= 3
+        let has = |kind: &Kind, dir: &Path| kind.manifests().iter().any(|m| dir.join(m).is_file());
+        let own: Vec<Kind> = KINDS.into_iter().filter(|kind| has(kind, root)).collect();
+        for kind in &own {
+            found.insert((*kind, root.to_path_buf()), Vec::new());
+        }
+        for file in crate::graph::walk(root).filter(|file| file.depth() <= 3) {
+            // Beside a real project a list of packages is a helper script's.
+            let helper = !own.is_empty() && file.file_name() == "requirements.txt";
+            let name = file.file_name().to_str().filter(|_| !helper);
+            for kind in KINDS.into_iter().filter(|kind| !own.contains(kind)) {
+                if name.is_some_and(|name| kind.manifests().contains(&name))
                     && let Some(dir) = file.path().parent()
                 {
-                    at(&mut found, dir);
+                    found.entry((kind, dir.to_path_buf())).or_default();
                 }
             }
         }

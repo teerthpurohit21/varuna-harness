@@ -680,7 +680,10 @@ fn claude_may_not_read_files_that_hold_secrets() {
         ".env.production",
         "id_ed25519",
         "*.pem",
+        "*.key",
+        ".npmrc",
         ".aws/credentials",
+        ".ssh/**",
     ] {
         for rule in [format!("Read(**/{file})"), format!("Read(//**/{file})")] {
             assert!(rules.contains(&rule), "{rule}: {rules:?}");

@@ -179,7 +179,14 @@ impl Ladder {
             });
         }
         for job in jobs {
-            evidence.push(run::run(&job, limit, cancel).await);
+            evidence.push(if job.argv.is_empty() && !cancel.is_cancelled() {
+                let place = self.workspace.relative(&job.dir).display().to_string();
+                let place = if place.is_empty() { "." } else { &place };
+                let none = format!("no command detected for this rung in {place}");
+                job.evidence(Status::Skipped, none)
+            } else {
+                run::run(&job, limit, cancel).await
+            });
             if cancel.is_cancelled() {
                 break;
             }
@@ -208,10 +215,17 @@ impl Ladder {
             return vec![self.job(rung, vec!["sh".into(), "-c".into(), line.clone()], changed)];
         }
         let root = self.workspace.root();
-        detect::projects(root, changed)
-            .iter()
-            .flat_map(|((kind, dir), files)| detect::jobs(root, *kind, dir, files, rung))
-            .collect()
+        let mut jobs = Vec::new();
+        for ((kind, dir), files) in detect::projects(root, changed) {
+            let mut found = detect::jobs(root, kind, &dir, &files, rung);
+            if found.is_empty() {
+                // Named all the same, or it would pass for checked.
+                let none = self.job(rung, Vec::new(), &files);
+                found.push(Job { dir, ..none });
+            }
+            jobs.extend(found);
+        }
+        jobs
     }
 
     /// Parse the changed files, or every file when nothing is named.

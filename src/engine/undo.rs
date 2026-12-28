@@ -16,7 +16,7 @@ pub(super) const NOTE: &str =
 #[derive(Debug)]
 pub struct Undone {
     pub changed: Vec<PathBuf>,
-    /// Too large to have been saved, so still as the last turn left them.
+    /// Could not be saved, so still as the last turn left them.
     pub not_restored: Vec<PathBuf>,
 }
 
@@ -38,7 +38,7 @@ impl std::fmt::Display for Undone {
             .collect();
         write!(
             f,
-            "\nNot covered by undo, because they are too large: {}",
+            "\nNot covered by undo, because they are unreadable, a repository of their own or too large: {}",
             names.join(", ")
         )
     }

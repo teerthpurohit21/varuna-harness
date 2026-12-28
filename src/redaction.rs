@@ -8,17 +8,28 @@ use serde_json::{Map, Value};
 pub const MARKER: &str = "[REDACTED]";
 
 static SECRET_FIELD: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|password|secret|token|cookie)(?:$|[_-])").ok()
+    Regex::new(concat!(
+        r"(?i:(?:^|[_-])(?:(?:api|access|private|secret)[_-]?key|authorization|credentials?",
+        r"|password|passwd|secret|token|cookie)(?:$|[_-]))",
+        // `accessToken`, but not `inputTokens`.
+        r"|[a-z0-9](?:(?:Api|Access|Private|Secret)Key|Authorization|Credentials?",
+        r"|Password|Passwd|Secret|Token|Cookie)$",
+    ))
+    .ok()
 });
 
-/// Group 1, when present, is a prefix that survives redaction.
+/// The groups survive redaction: 1 and 2 before the secret, 3 after it.
 static SECRET_SHAPE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
         r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}",
-        r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}",
+        r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_.-]{20,}|npm_[A-Za-z0-9]{36}",
+        r"|hf_[A-Za-z0-9]{30,}",
+        r"|xox[abprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}",
         r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
-        r"|\b((?i:bearer)\s+)[A-Za-z0-9._~+/-]{16,}=*",
+        r"|\b((?i:bearer|authorization:\s*basic)\s+)[A-Za-z0-9._~+/-]{16,}=*",
+        // Not `user:$PASSWORD@`, which only names it.
+        r#"|\b([a-z][a-z0-9+.-]*://[^\s/?\#@:"']*:)[^\s/?\#@"'`$\{<%\[][^\s/?\#@"'`<]*(@)"#,
     ))
     .ok()
 });
@@ -43,10 +54,8 @@ pub fn redact_text(text: &str, known_secrets: &[String]) -> String {
     };
     shape
         .replace_all(&out, |found: &regex::Captures| {
-            format!(
-                "{}{MARKER}",
-                found.get(1).map_or("", |prefix| prefix.as_str())
-            )
+            let part = |group| found.get(group).map_or("", |part| part.as_str());
+            format!("{}{}{MARKER}{}", part(1), part(2), part(3))
         })
         .into_owned()
 }
@@ -100,6 +109,14 @@ mod tests {
             "Authorization",
             "client_secret",
             "cookie",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "apiKey",
+            "secretKey",
+            "userPassword",
+            "passwd",
+            "credentials",
         ] {
             assert!(is_secret_field(secret), "{secret}");
         }
@@ -109,6 +126,10 @@ mod tests {
             "max_output",
             "key",
             "tokenizer",
+            "inputTokens",
+            "promptTokenCount",
+            "cacheKey",
+            "compass",
         ] {
             assert!(!is_secret_field(plain), "{plain}");
         }
@@ -126,10 +147,32 @@ mod tests {
             let out = redact_text(&format!("got {token} back"), &[]);
             assert!(!out.contains(&body) && out.contains(MARKER), "{out}");
         }
+        for token in [
+            format!("sk_{}_{body}", "live"),
+            format!("rk_{}_{body}", "test"),
+            format!("glpat-{body}"),
+            format!("npm_{}", &body[..36]),
+            format!("hf_{body}"),
+            format!("ASIA{}", "A1B2".repeat(4)),
+            format!("Authorization: Basic {body}=="),
+        ] {
+            let out = redact_text(&format!("got {token} back"), &[]);
+            assert!(!out.contains("A1B2A") && !out.contains("a1B2a"), "{out}");
+            assert!(out.starts_with("got ") && out.ends_with(" back"), "{out}");
+        }
+        assert_eq!(
+            redact_text("postgres://admin:hunter2@db:5432/x and more", &[]),
+            "postgres://admin:[REDACTED]@db:5432/x and more"
+        );
         for ordinary in [
             "task-list-of-many-long-words-here",
             "bearer of bad news",
             "sk-short",
+            "http://localhost:8080/a@b",
+            "https://me@example.com/x",
+            "postgres://admin:$PASSWORD@db/x",
+            "npm_config_cache_directory_is_a_long_name_here",
+            "basic understanding of authorization",
         ] {
             assert_eq!(redact_text(ordinary, &[]), ordinary);
         }

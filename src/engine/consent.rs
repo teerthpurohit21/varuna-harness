@@ -133,7 +133,7 @@ fn ours(
             name,
             input.clone(),
             vec![
-                Subject::External(name.into()),
+                Subject::External(format!("{name}({})", text("file_path"))),
                 Subject::Read(text("file_path").into()),
             ],
         ),
@@ -194,5 +194,36 @@ impl Tool for Consent {
             content: answer.to_string(),
             ..ToolOutput::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Mode, PermissionConfig};
+
+    #[test]
+    fn rules_reach_the_tools_of_another_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let rules = PermissionConfig {
+            deny: vec!["edit(gen/**)".into()],
+            ..Default::default()
+        };
+        let mut policy = Policy::new(Mode::Ask, rules, false);
+        let input = json!({"notebook_path": "gen/a.ipynb", "new_source": "x"});
+        let (call, subjects, _) = ours("NotebookEdit", &input, &ws).unwrap();
+        let decision = policy.decide(&call.name, &subjects, &ws);
+        assert!(matches!(decision, Decision::Deny(_)), "{decision:?}");
+
+        // "Always" for one file outside the project is not every file there.
+        let read = |file: &str| ours("Read", &json!({"file_path": file}), &ws).unwrap();
+        let (call, subjects, _) = read("/srv/notes (old).txt");
+        let rule = policy.suggest_rule(&call.name, &subjects, &ws);
+        policy.allow_for_session(rule);
+        assert_eq!(policy.decide("Read", &subjects, &ws), Decision::Allow);
+        let (_, other, _) = read("/srv/diary.txt");
+        let decision = policy.decide("Read", &other, &ws);
+        assert!(matches!(decision, Decision::Ask(_)), "{decision:?}");
     }
 }

@@ -189,7 +189,7 @@ impl Engine {
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
         let (graph, repo_map) = graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT).await;
-        let mut registry = tools::builtin();
+        let mut registry = tools::builtin(&config.permissions);
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
         registry.register(Arc::new(tools::ask::Ask));

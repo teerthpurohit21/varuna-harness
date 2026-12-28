@@ -424,7 +424,10 @@ async fn an_agents_changes_go_through_the_same_rules_and_the_same_question() {
         "nobody was asked about those"
     );
     may(&lead, "Read", json!({"file_path": "/usr/include/stdio.h"})).await;
-    assert_eq!(asked.lock().unwrap()[2], "Read: use Read");
+    assert_eq!(
+        asked.lock().unwrap()[2],
+        "Read: use Read(/usr/include/stdio.h)"
+    );
     assert_eq!(lead.offered.running.load(Relaxed), 0);
 
     for note in lead.close().await {

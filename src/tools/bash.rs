@@ -67,7 +67,9 @@ impl Tool for Bash {
         process
             .current_dir(&cwd)
             .env("GIT_PAGER", "cat")
-            .env("TERM", "dumb");
+            .env("TERM", "dumb")
+            // Its flags would make a harmless `rg` read hidden files, or start a program.
+            .env_remove("RIPGREP_CONFIG_PATH");
         let mut capture = Ends::new(KEEP);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut show = |chunk: Vec<u8>| {

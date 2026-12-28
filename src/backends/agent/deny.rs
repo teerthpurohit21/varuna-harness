@@ -2,14 +2,11 @@
 
 use std::path::Path;
 
-use crate::permissions::{split_rule, wildcard};
+use crate::permissions::{secret_patterns, split_rule, wildcard};
 use crate::workspace::slashed;
 
-/// What `permissions::is_secret` refuses, as far as patterns can say it. There is no "except" for
-/// `.env.example`, so the usual names are listed. Claude does not edit a file it may not read.
-const SECRETS: [&str; 30] = [
-    ".env",
-    ".envrc",
+/// Claude knows no "except", so `.env*` would take `.env.example` away too. These are the usual names.
+const ENV_FILES: [&str; 8] = [
     ".env.local",
     ".env.*.local",
     ".env.dev",
@@ -18,26 +15,6 @@ const SECRETS: [&str; 30] = [
     ".env.staging",
     ".env.prod",
     ".env.production",
-    "id_rsa",
-    "id_dsa",
-    "id_ecdsa",
-    "id_ed25519",
-    "*.pem",
-    "*.p12",
-    "*.pfx",
-    ".netrc",
-    ".git-credentials",
-    ".pgpass",
-    ".pypirc",
-    "credentials.json",
-    ".credentials.json",
-    "client_secret.json",
-    "application_default_credentials.json",
-    ".aws/credentials",
-    ".codex/auth.json",
-    ".kube/config",
-    ".docker/config.json",
-    "keyrings/**",
 ];
 
 /// Most patterns that one rule with `{a,b}` may become. Claude knows no braces.
@@ -45,8 +22,9 @@ const MAX_PATTERNS: usize = 64;
 
 /// Claude refuses what these flags name before it looks at anything that allows it.
 pub(super) fn claude_args(deny: &[String], workdir: &Path) -> Vec<String> {
-    let mut rules: Vec<String> = SECRETS
-        .iter()
+    // Claude does not edit a file it may not read.
+    let mut rules: Vec<String> = secret_patterns()
+        .chain(ENV_FILES)
         .flat_map(|file| [format!("Read(**/{file})"), format!("Read(//**/{file})")])
         .collect();
     rules.extend(

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::PermissionConfig;
 use crate::protocol::{LiveSink, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -129,14 +130,16 @@ impl Registry {
     }
 }
 
-/// read, ls, glob, grep, edit, write, bash, todo, fetch.
-pub fn builtin() -> Registry {
+/// read, ls, glob, grep, edit, write, bash, todo, fetch. `grep` leaves out what the `read` rules cover.
+pub fn builtin(rules: &PermissionConfig) -> Registry {
     let mut registry = Registry::default();
     let tools: [Arc<dyn Tool>; 9] = [
         Arc::new(read::Read),
         Arc::new(search::Ls),
         Arc::new(search::Glob),
-        Arc::new(search::Grep),
+        Arc::new(search::Grep {
+            rules: rules.deny.iter().chain(&rules.ask).cloned().collect(),
+        }),
         Arc::new(edit::Edit),
         Arc::new(edit::Write),
         Arc::new(bash::Bash),
@@ -403,7 +406,7 @@ mod tests {
 
     #[test]
     fn registry_holds_the_nine_tools_with_object_schemas() {
-        let all = super::builtin();
+        let all = super::builtin(&PermissionConfig::default());
         let names: Vec<String> = all.specs().into_iter().map(|s| s.name).collect();
         assert_eq!(
             names,

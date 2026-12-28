@@ -22,7 +22,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 struct Ready {
     call: ToolCall,
     tool: Arc<dyn Tool>,
-    writes: Vec<PathBuf>,
+    /// What was approved.
+    subjects: Vec<Subject>,
 }
 
 /// One answered call and the files it wrote.
@@ -202,29 +203,35 @@ impl Engine {
         if changes && !tool.read_only() {
             self.ensure_checkpoint(goal).await?;
         }
-        let writes = subjects
-            .into_iter()
-            .filter_map(|s| {
-                if let Subject::Write(p) = s {
-                    Some(p)
-                } else {
-                    None
-                }
-            })
-            .collect();
         Ok(Ok(Ready {
             call: call.clone(),
             tool,
-            writes,
+            subjects,
         }))
     }
 
     async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {
-        let Ready { call, tool, writes } = ready;
+        let Ready {
+            call,
+            tool,
+            subjects,
+        } = ready;
         // The user can cancel while the approval or the snapshot is still settling.
         if cancel.is_cancelled() {
             return Answer {
                 result: synthetic(&call.id, Outcome::Cancelled, "Cancelled before it ran."),
+                wrote: Vec::new(),
+            };
+        }
+        // A link may have been put in the way while the user was thinking.
+        let now = tool.subjects(&call.arguments, &self.workspace);
+        if !now.is_ok_and(|now| now == subjects) {
+            return Answer {
+                result: synthetic(
+                    &call.id,
+                    Outcome::Error,
+                    "Nothing ran: the path leads somewhere else now than when it was approved. Look at it again, then repeat the call.",
+                ),
                 wrote: Vec::new(),
             };
         }
@@ -259,7 +266,11 @@ impl Engine {
             ),
         };
         let wrote = if result.outcome == Outcome::Success && result.diff.is_some() {
-            writes
+            let written = |subject| match subject {
+                Subject::Write(path) => Some(path),
+                _ => None,
+            };
+            subjects.into_iter().filter_map(written).collect()
         } else {
             Vec::new()
         };

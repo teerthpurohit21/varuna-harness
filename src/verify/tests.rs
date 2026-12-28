@@ -54,15 +54,91 @@ async fn statuses_never_turn_into_a_false_pass() {
     assert_eq!(slow.status, Status::TimedOut);
     assert!(slow.duration_ms < 10_000);
     assert_eq!(
-        test_status("echo 'No tests found'; exit 1", 30)
-            .await
-            .status,
-        Status::Skipped
-    );
-    assert_eq!(
         test_status("true # pytest; exit 5", 30).await.status,
         Status::Passed
     );
+}
+
+#[tokio::test]
+async fn a_failing_run_is_a_failure_unless_nothing_ran() {
+    let none = "No test files found, exiting with code 1";
+    for (line, expected) in [
+        ("echo 'No tests found'; exit 1", Status::Failed),
+        (
+            "echo 'packages/a: No test files found, exiting with code 0'; echo 'packages/b: 3 failed'; exit 1",
+            Status::Failed,
+        ),
+        (
+            "echo 'Expected: \"No tests found, exiting with code 1\"'; exit 1",
+            Status::Failed,
+        ),
+        (
+            "echo \"assert: 'claude' is not installed\"; echo '1 failed'; exit 1",
+            Status::Failed,
+        ),
+        (
+            "echo \"error: 'x' is not installed for the toolchain\"; exit 1",
+            Status::Failed,
+        ),
+        ("echo 'error: no such command: x'; exit 1", Status::Failed),
+        ("echo pytest; exit 5", Status::Failed),
+        (
+            &format!("echo ' 12 passed (12)'; echo '{none}'; exit 1"),
+            Status::Failed,
+        ),
+        // The runner itself says that it found nothing, and that this is why it failed.
+        (&format!("echo; echo ' {none}'; exit 1"), Status::Skipped),
+        // Without a failure the question is only whether anything ran.
+        ("echo 'packages/a: No test files found'", Status::Skipped),
+        (
+            "echo 'packages/a: No test files found'; echo '40 passed'",
+            Status::Passed,
+        ),
+        ("echo '# tests 0'", Status::Skipped),
+        ("echo '# tests 0'; echo '# tests 7'", Status::Passed),
+    ] {
+        assert_eq!(test_status(line, 30).await.status, expected, "{line}");
+    }
+}
+
+// A script stands for the program, so no real one is started.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_program_itself_says_is_believed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let run = async |name: &str, script: &str, line: &str| {
+        let program = dir.path().join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = VerifyConfig {
+            test: cmd(line),
+            ..Default::default()
+        };
+        let ladder = ladder(&dir, config);
+        let evidence = ladder.tests(&[], &CancellationToken::new()).await;
+        evidence[0].status
+    };
+    assert_eq!(
+        run("pytest", "exit 5", "./pytest -q").await,
+        Status::Skipped
+    );
+    let line = "cd . && ./pytest -q";
+    assert_eq!(run("pytest", "exit 5", line).await, Status::Skipped);
+    let line = "false; ./pytest";
+    assert_eq!(run("pytest", "exit 5", line).await, Status::Failed);
+    let missing = "echo \"error: 'cargo-nope' is not installed for the toolchain 'x'\" >&2; exit 1";
+    assert_eq!(
+        run("cargo", missing, "./cargo nope").await,
+        Status::Unavailable
+    );
+    let missing = "echo 'error: no such command: `nope`' >&2; exit 101";
+    assert_eq!(
+        run("cargo", missing, "./cargo nope").await,
+        Status::Unavailable
+    );
+    let failed = "echo 'running 1 test'; echo 'error: no such command: `nope`'; exit 101";
+    assert_eq!(run("cargo", failed, "./cargo test").await, Status::Failed);
 }
 
 #[tokio::test]
@@ -196,10 +272,46 @@ fn detects_the_nearest_manifest_and_its_commands() {
     assert!(line("py/app.py", Rung::Test)[0].ends_with("pytest"));
     assert_eq!(line("go/pkg/a.go", Rung::Test), ["go test ./pkg"]);
     assert_eq!(line("go/go.mod", Rung::Test), ["go test ./..."]);
+    // A whole run covers what the root's own tool does not: other kinds, but no member crates.
+    write(root, "member/Cargo.toml", "");
+    write(root, "scripts/requirements.txt", "");
+    let all = projects(root, &[]);
+    let all: Vec<_> = all
+        .keys()
+        .map(|(kind, dir)| (*kind, dir.strip_prefix(root).unwrap()))
+        .collect();
     assert_eq!(
-        projects(root, &[]).keys().map(|k| k.0).collect::<Vec<_>>(),
-        [Kind::Cargo]
+        all,
+        [
+            (Kind::Cargo, Path::new("")),
+            (Kind::Node, Path::new("web")),
+            (Kind::Python, Path::new("py")),
+            (Kind::Go, Path::new("go")),
+        ]
     );
+}
+
+#[tokio::test]
+async fn a_project_without_a_command_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "web/package.json",
+        r#"{"scripts":{"test":"exit 0"}}"#,
+    );
+    write(dir.path(), "api/package.json", "{}");
+    let evidence = ladder(&dir, VerifyConfig::default())
+        .tests(
+            &[PathBuf::from("api/a.ts"), PathBuf::from("web/a.ts")],
+            &CancellationToken::new(),
+        )
+        .await;
+    let skipped: Vec<_> = evidence
+        .iter()
+        .filter(|e| e.status == Status::Skipped)
+        .collect();
+    assert_eq!((evidence.len(), skipped.len()), (2, 1));
+    assert!(skipped[0].output.contains("api"), "{}", skipped[0].output);
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn only_harmless_commands_run_by_default() {
         "rg -g .env KEY",
         "diff -r . src",
         "rg --pre=sh x",
-        "find . -delete",
+        "find . -name x -delete",
         "find . -exec x {} +",
         "sort -o f f",
         "uniq a b",
@@ -333,8 +333,8 @@ fn a_restriction_matches_brackets_literally_too_but_an_allow_does_not() {
 #[test]
 fn case_is_ignored_where_the_file_system_ignores_it() {
     for (pattern, path) in [("Secret/**", "secret/KEY"), ("app/[ID]/*", "App/[id]/x")] {
-        assert!(glob_matches(pattern, path, true, true), "{pattern}");
-        assert!(!glob_matches(pattern, path, true, false), "{pattern}");
+        assert!(glob(pattern, true, true)(path), "{pattern}");
+        assert!(!glob(pattern, true, false)(path), "{pattern}");
     }
 }
 
@@ -587,4 +587,464 @@ fn changes_that_a_deny_rule_forbids_are_found_afterwards() {
     let files: Vec<_> = refused.iter().map(|(path, _)| path).collect();
     assert_eq!(files, [&changed[1], &changed[2]]);
     assert!(refused[0].1.contains("edit(migrations/**)"), "{refused:?}");
+}
+
+#[test]
+fn a_joined_line_and_a_file_behind_a_number_are_seen() {
+    let f = fixture();
+    let ask = policy(Mode::Ask, &[], &[], &[]);
+    for command in [
+        "echo \"$\\\n(touch pwned)\"",
+        "echo \"$\\\n\\\n(touch pwned)\"",
+        "echo $\\\n(touch pwned)",
+        "cat $\\\nHOME/.bash_history",
+        "cat \"$\\\nHOME/.bash_history\"",
+        "echo $\\\n{X}",
+        "echo evil >&1.txt",
+        "echo evil >&\\\n1.txt",
+        "echo evil >&1\\\n.txt",
+        "echo evil >&2'x'",
+        "cat a >&2024.sql",
+        "echo evil 1>&2-x",
+        "echo \"$[1+1]\"",
+        "echo \"$\\\r\n(touch pwned)\"",
+        "ls &\\\n> f",
+        "cat <\\\n<EOF\nEOF",
+    ] {
+        let decision = exec(&ask, &f.ws, command);
+        assert!(asks(&decision), "{command:?}: {decision:?}");
+    }
+    let open = policy(Mode::Ask, &["bash"], &["edit(src/gen/**)"], &[]);
+    for command in [
+        "echo \"$\\\n(rm -rf /)\"",
+        "echo $\\\n(rm -rf /)",
+        "echo x >&2/../src/gen/a",
+        "echo x >&1/../../.git/config",
+    ] {
+        assert!(denied(&exec(&open, &f.ws, command)), "{command:?}");
+    }
+    for command in [
+        "ls 2>&1",
+        "ls 2>&1 | head",
+        "ls >&2",
+        "ls 2>&1;ls",
+        "ls 2>&-",
+        "ls \\\n -la",
+        "grep 'a$\\|b' src/a",
+        "grep \"a$\\|b\" src/a",
+        "grep \"a$\" src/a",
+    ] {
+        assert_eq!(exec(&ask, &f.ws, command), Decision::Allow, "{command:?}");
+    }
+}
+
+#[test]
+fn ordinary_read_commands_need_no_question() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    for command in [
+        "ls -la",
+        "head -n 20 f",
+        "tail -n +5 f",
+        "wc -l src/a.rs",
+        "stat -c %s f",
+        "file src/a.rs",
+        "tree -L 2 -I target",
+        "sed -n 1,20p f",
+        "sed -n '5p;9,12p' src/a.rs",
+        "sort -u",
+        "sort -k2 -n",
+        "sort -t, -k2,2nr f",
+        "ls | sort -rn | uniq -c | head",
+        "uniq -f 1 a",
+        "diff -u src/a.rs src/b.rs",
+        "diff --brief a b",
+        "grep -n foo src/a.rs",
+        "grep -rn foo src",
+        "grep -rn --include='*.rs' foo .",
+        "grep -rnE --exclude='.env*' 'a|b' .",
+        "grep -A 3 -e foo src/a.rs",
+        "rg foo",
+        "rg -n --glob '*.rs' foo",
+        "rg -tpy -C 3 foo src",
+        "rg --files",
+        "find . -name '*.rs' -type f",
+        "find src -maxdepth 2 -mtime -7 -not -name 'x*'",
+        "git status -sb",
+        "git status --porcelain=v2",
+        "git log --oneline -5",
+        "git log -p -n 3 --since=yesterday -- src",
+        "git --no-pager log --graph --all --format='%h %s'",
+        "git diff --stat HEAD~1",
+        "git diff --cached -U5 main..HEAD",
+        "git show HEAD:src/a.rs",
+        "git show --name-only HEAD",
+        "git blame -L1,20 src/a.rs",
+        "git rev-parse --abbrev-ref HEAD",
+        "git ls-files --others --exclude-standard",
+        "git branch -a",
+        "git branch --show-current",
+        "git branch --contains HEAD",
+        "git log --oneline \\\n  -5",
+    ] {
+        assert_eq!(exec(&p, &f.ws, command), Decision::Allow, "{command}");
+    }
+}
+
+#[test]
+fn a_read_command_with_another_flag_is_a_question() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.root().join("d")).unwrap();
+    std::fs::write(f.ws.root().join("d/.env"), "K=1").unwrap();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let plan = policy(Mode::Plan, &[], &[], &[]);
+    for command in [
+        "sort --outpu=a.txt x",
+        "sort --compress-prog=sh -S1K run.md",
+        "sort -no a.txt x",
+        "sort -T /tmp x",
+        "file --comp -m src/a.rs",
+        "tree --output=x",
+        "tree -aR",
+        "uniq -f 1 a b",
+        "diff -N d src",
+        "diff --recursiv -N d src",
+        "diff . src",
+        "git diff --no-index src d",
+        "git diff d /etc",
+        "git diff src d",
+        "git diff --outpu=src/a.rs",
+        "git log --grep -- --output=x",
+        "git show --ext-dif",
+        "git log --exec=x",
+        "git branch new",
+        "git branch -v new",
+        "git branch -D main",
+        "git branch --list -d x",
+        "find . -name x -okdir y",
+        "find . -files0-from x",
+        "sed -n 'w out' f",
+        "sed -i 1d f",
+        "sed 1e f",
+        "sed 5p f -i",
+        "rg --pre-glob '*.md' --pre sh x",
+        "rg -zu x src",
+    ] {
+        let decision = exec(&p, &f.ws, command);
+        assert!(asks(&decision), "{command}: {decision:?}");
+        assert!(denied(&exec(&plan, &f.ws, command)), "{command}");
+    }
+}
+
+#[test]
+fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("d/.env"), "K=1").unwrap();
+    std::fs::create_dir_all(root.join("certs")).unwrap();
+    std::fs::write(root.join("certs/server.pem"), "K").unwrap();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/x"), "the private text").unwrap();
+
+    let ask = policy(Mode::Ask, &[], &[], &[]);
+    let open = policy(Mode::Ask, &["bash"], &[], &[]);
+    for command in [
+        "grep -rn K .",
+        "grep --recursiv K d",
+        "grep --dir=recurse K d",
+        "grep -d recurse K d",
+        "grep -drecurse K d",
+        "grep -R K src",
+        "grep -r K",
+        "sudo grep -r K d",
+        "cd d && grep -r K",
+        "bash -c 'grep -r K d'",
+        "rg K",
+        "rg K certs",
+        "rg --hidden K d",
+        "rg -uu K d",
+        "rg -g '.env*' K",
+        "rg -t sh K d",
+        "ls; rg K",
+    ] {
+        for p in [&ask, &open] {
+            let decision = exec(p, &f.ws, command);
+            assert!(asks(&decision), "{command}: {decision:?}");
+        }
+    }
+    let why = exec(&ask, &f.ws, "grep -rn K d");
+    assert!(
+        matches!(&why, Decision::Ask(why) if why.contains("d/.env") && why.contains("secret")),
+        "{why:?}"
+    );
+    for command in [
+        "rg K src",
+        "rg K d",
+        "rg K -g '*.rs'",
+        "rg --files --hidden",
+        "cat private/x | rg K",
+        "grep K private/x",
+        "grep -rn K private",
+        "cd private && grep -rn K .",
+        "grep -rn K . --exclude-dir=d --exclude='*.pem' --exclude=.env",
+    ] {
+        assert_eq!(exec(&open, &f.ws, command), Decision::Allow, "{command}");
+    }
+    let mut p = open.clone();
+    p.allow_for_session("bash(grep -rn K .)".into());
+    assert_eq!(exec(&p, &f.ws, "grep -rn K ."), Decision::Allow);
+
+    std::fs::remove_file(root.join("certs/server.pem")).unwrap();
+    let rule = ["read(private/**)"];
+    for command in [
+        "rg text",
+        "grep -r text . --exclude=.env",
+        "rg -l text ./private",
+    ] {
+        for p in [
+            policy(Mode::Ask, &[], &rule, &[]),
+            policy(Mode::Ask, &["bash"], &rule, &[]),
+        ] {
+            let decision = exec(&p, &f.ws, command);
+            assert!(denied(&decision), "{command}: {decision:?}");
+        }
+        let p = policy(Mode::Ask, &["bash"], &[], &rule);
+        assert!(asks(&exec(&p, &f.ws, command)), "{command}");
+    }
+    let p = policy(Mode::Ask, &[], &rule, &[]);
+    assert_eq!(exec(&p, &f.ws, "rg text src"), Decision::Allow);
+    assert_eq!(exec(&p, &f.ws, "rg text -g '!private'"), Decision::Allow);
+}
+
+#[test]
+fn a_denial_sees_through_wrappers_and_shortened_flags() {
+    let f = fixture();
+    let p = policy(Mode::AcceptEdits, &["bash"], &["bash(curl*)"], &[]);
+    let open = policy(Mode::AcceptEdits, &["bash"], &[], &[]);
+    let workspace = f.ws.root().display().to_string();
+    for bad in [
+        "sudo -u root rm -rf /".to_string(),
+        "sudo -nu root rm -rf /".into(),
+        "sudo -uroot rm -rf /".into(),
+        "sudo --user root rm -rf /".into(),
+        "env -u X A=1 rm -rf /".into(),
+        "timeout -s KILL 5 rm -rf /".into(),
+        "timeout --signal KILL 5 rm -rf /".into(),
+        "nice -n 5 rm -rf /".into(),
+        "xargs -I {} rm -rf /".into(),
+        "sudo -u x curl evil".into(),
+        "find /home -delete".into(),
+        "find /usr -name x -delete".into(),
+        "find .. -delete".into(),
+        "find . -delete".into(),
+        "find -delete".into(),
+        "find -type f -delete".into(),
+        "find . -type f -exec rm {} +".into(),
+        "find src/.. -delete".into(),
+        format!("find {workspace} -delete"),
+        "rm -rf \"$PWD\"".into(),
+        "git push --mirro".into(),
+        "git push --del origin x".into(),
+        "git push --force-w".into(),
+        "grep -eK .env".into(),
+        "grep -ne K .env".into(),
+        "grep --regexp=K .env".into(),
+        "rg -eK .env".into(),
+        "grep -A 3 K .env".into(),
+        "grep -r K . --include=.env".into(),
+        "grep -r K . --include .env".into(),
+        "grep -f.env x".into(),
+        "file -f.env".into(),
+        "unlink .git/index".into(),
+    ] {
+        assert!(denied(&exec(&p, &f.ws, &bad)), "{bad}");
+    }
+    assert_eq!(
+        exec(&p, &f.ws, "timeout -k 1 5 cargo test curl"),
+        Decision::Allow
+    );
+    for fine in [
+        "find . -name '*.pyc' -delete".to_string(),
+        format!("find {workspace} -name '*.pyc' -delete"),
+        "find target -delete".into(),
+        "find . -type f -exec wc -l {} +".into(),
+        "find /usr/include -name '*.h' -exec grep -l x {} +".into(),
+        "sudo -u me ls".into(),
+        "grep -e .env src/a".into(),
+        "grep -A 3 .env src/a".into(),
+        "grep --exclude .env K src/a".into(),
+        "git push --progress origin x".into(),
+    ] {
+        let decision = exec(&open, &f.ws, &fine);
+        assert_eq!(decision, Decision::Allow, "{fine}");
+    }
+}
+
+#[test]
+fn config_that_starts_programs_is_never_changed_silently() {
+    let f = fixture();
+    let root = f.ws.root();
+    let accept = policy(Mode::AcceptEdits, &["edit", "bash"], &[], &[]);
+    for file in [
+        "varuna.toml",
+        "Varuna.toml",
+        "sub/varuna.local.toml",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".Claude/Settings.json",
+        ".claude/settings.local.json",
+        ".claude/hooks/deep/x.sh",
+        ".claude/agents/a.md",
+        ".claude/skills/s/SKILL.md",
+        ".claude/commands/c.md",
+        "sub/.claude/skills/s/SKILL.md",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/rules/default.rules",
+        ".gemini/settings.json",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+    ] {
+        let write = [Subject::Write(root.join(file))];
+        let decision = accept.decide("write", &write, &f.ws);
+        assert!(asks(&decision), "{file}: {decision:?}");
+        for command in [
+            format!("echo x > {file}"),
+            format!("cp x ./{file}"),
+            format!("cd src && tee ../{file}"),
+        ] {
+            let decision = exec(&accept, &f.ws, &command);
+            assert!(asks(&decision), "{command}: {decision:?}");
+        }
+    }
+    for command in ["cp -r evil/. .claude", "mv evil .claude/", "rm -r .codex"] {
+        let decision = exec(&accept, &f.ws, command);
+        assert!(asks(&decision), "{command}: {decision:?}");
+    }
+    for file in [
+        "src/a.rs",
+        ".claude/notes.md",
+        "claude/hooks/x",
+        "settings.json",
+    ] {
+        let write = [Subject::Write(root.join(file))];
+        assert_eq!(accept.decide("write", &write, &f.ws), Decision::Allow);
+        let command = format!("echo x > {file}");
+        assert_eq!(exec(&accept, &f.ws, &command), Decision::Allow, "{file}");
+    }
+    let mut seen = accept.clone();
+    seen.allow_for_session("bash(cp x .mcp.json)".into());
+    assert_eq!(exec(&seen, &f.ws, "cp x .mcp.json"), Decision::Allow);
+}
+
+#[test]
+fn a_rule_for_always_allows_no_more_than_was_shown() {
+    let f = fixture();
+    for (seen, later) in [
+        ("git clean -n", "git clean -fdx"),
+        ("git config user.name", "git config core.fsmonitor ./evil"),
+        ("git checkout -b x", "git checkout -- ."),
+        ("git stash list", "git stash clear"),
+        ("git branch new", "git branch -D main"),
+        ("gh repo view", "gh repo delete me/x --yes"),
+        ("gh pr view 1", "gh pr merge 1 --admin"),
+        ("gh api user", "gh api -X DELETE repos/me/x"),
+        ("npm unpublish --dry-run x", "npm unpublish x --force"),
+        ("npm run release -- --dry-run", "npm run release"),
+        ("npm install", "npm install evil"),
+        ("docker system df", "docker system prune -af"),
+        ("kubectl delete pod a", "kubectl delete namespace prod"),
+        ("pnpm dlx a", "pnpm dlx evil"),
+        ("pnpm exec node a.js", "pnpm exec node -e x"),
+        ("uv run python a.py", "uv run python -c x"),
+        ("make test", "make deploy"),
+    ] {
+        let mut p = policy(Mode::Ask, &[], &[], &[]);
+        let rule = p.suggest_rule("bash", &[Subject::Exec(seen.into())], &f.ws);
+        p.allow_for_session(rule.clone());
+        assert_eq!(exec(&p, &f.ws, seen), Decision::Allow, "{seen}: {rule}");
+        assert!(asks(&exec(&p, &f.ws, later)), "{rule} allows {later}");
+    }
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    for (command, rule) in [
+        ("git add src", "bash(git add*)"),
+        ("git commit -m x", "bash(git commit*)"),
+        ("go test ./...", "bash(go test*)"),
+        ("gh pr view 1", "bash(gh pr view*)"),
+        ("npm run test:unit -- -w", "bash(npm run test:unit*)"),
+        ("uv run pytest -k x", "bash(uv run pytest*)"),
+    ] {
+        let subjects = [Subject::Exec(command.into())];
+        assert_eq!(p.suggest_rule("bash", &subjects, &f.ws), rule);
+    }
+}
+
+#[test]
+fn a_fetch_rule_covers_every_spelling_of_the_host() {
+    let f = fixture();
+    let deny = [
+        "fetch(evil.com)",
+        "fetch(Evil.org)",
+        "fetch(https://bad.net/x*)",
+    ];
+    let p = policy(Mode::Ask, &["fetch"], &deny, &[]);
+    for url in [
+        "https://evil.com/",
+        "https://evil.com./",
+        "https://EVIL.com./a",
+        "https://evil.org/",
+        "https://bad.net/x/y",
+        "https://bad.net./x/y",
+    ] {
+        let url = [Subject::Network(url.into())];
+        assert!(denied(&p.decide("fetch", &url, &f.ws)), "{url:?}");
+    }
+    let fine = [Subject::Network("https://notevil.com/".into())];
+    assert_eq!(p.decide("fetch", &fine, &f.ws), Decision::Allow);
+}
+
+#[test]
+fn one_list_names_the_files_that_hold_secrets() {
+    for secret in [
+        ".env",
+        "a/.env.local",
+        ".ENV",
+        ".env-prod",
+        ".env_prod",
+        ".env*",
+        ".envrc",
+        "server.key",
+        "certs/CA.pem",
+        "id_ed25519",
+        ".npmrc",
+        ".pypirc",
+        "/home/me/.git-credentials",
+        "~/.ssh/work",
+        "/home/me/.ssh",
+        "~/.aws/credentials",
+        "~/.config/gh/hosts.yml",
+        "x/keyrings/login",
+        "/proc/self/environ",
+    ] {
+        assert!(is_secret(Path::new(secret)), "{secret}");
+    }
+    for plain in [
+        ".env.example",
+        ".env.local.sample",
+        ".envoy.yaml",
+        ".environment",
+        "env",
+        "~/.ssh/id_rsa.pub",
+        "~/.ssh/config",
+        ".ssh/known_hosts",
+        "src/key.rs",
+        "config",
+        "aws/credentials",
+        "environ",
+        "/",
+        "..",
+    ] {
+        assert!(!is_secret(Path::new(plain)), "{plain}");
+    }
 }
