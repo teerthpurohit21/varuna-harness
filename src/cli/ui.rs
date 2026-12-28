@@ -209,13 +209,17 @@ fn ask(question: Question) {
         answer,
     } = question;
     let paint = Paint::on_stderr();
-    let mut text = format!("\n{} {}\n", paint.yellow("Allow?"), plain(&reason));
+    let mut text = format!(
+        "\n{} {}\n",
+        paint.yellow("Allow?"),
+        why_asked(&call, &reason)
+    );
     if let Some(preview) = preview(&call) {
         text += &format!("{}\n", paint.dim(&preview));
     }
     text += &format!(
         "  [y] once   [a] always this session: {}   [n] no, or type why: ",
-        plain(&rule)
+        one_line(&rule)
     );
     let reply = match read_answer(&text, &answer) {
         Some(line) => approval(&line, &rule),
@@ -312,20 +316,30 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
     false
 }
 
+/// The reason for a question. A command stands below it in full, so it is not repeated here.
+pub fn why_asked(call: &ToolCall, reason: &str) -> String {
+    let command = call.arguments["command"].as_str().unwrap_or_default();
+    one_line(&reason.replace(&format!("run `{command}`"), "run this command"))
+}
+
 /// What the user is really approving: the whole command, or the change itself.
 pub fn preview(call: &ToolCall) -> Option<String> {
     let get = |key: &str| call.arguments.get(key).and_then(Value::as_str);
+    let path = || get("path").map(one_line);
+    // Not `lines`, which leaves out a "\r" before the end of one.
     let mark = |sign: &str, text: &str| -> String {
-        text.lines().map(|l| format!("  {sign} {l}\n")).collect()
+        let lines = text.split_inclusive('\n');
+        let lines = lines.map(|l| format!("  {sign} {}\n", l.strip_suffix('\n').unwrap_or(l)));
+        lines.collect()
     };
     let text = match call.name.as_str() {
         "bash" => {
-            let place = get("cwd").map(|dir| format!("  in {dir}\n"));
+            let place = get("cwd").map(|dir| format!("  in {}\n", one_line(dir)));
             place.unwrap_or_default() + &mark("$", get("command")?)
         }
         "edit" => format!(
             "  {}{}\n{}{}",
-            get("path")?,
+            path()?,
             // The tool also takes the word for the value.
             match &call.arguments["replace_all"] {
                 Value::Bool(true) => ", every place where it occurs",
@@ -335,14 +349,19 @@ pub fn preview(call: &ToolCall) -> Option<String> {
             mark("-", get("old")?),
             mark("+", get("new")?)
         ),
-        "write" => format!("  {}\n{}", get("path")?, mark("+", get("content")?)),
+        "write" => format!("  {}\n{}", path()?, mark("+", get("content")?)),
         // Varuna's own question, which names them. A model's call has tasks, and all of it is shown.
         "agent" if call.arguments["agents"].is_array() && call.arguments.get("tasks").is_none() => {
             return None;
         }
         _ => format!("  {}", call.arguments),
     };
-    Some(visible(text.trim_end()))
+    Some(visible(&text).trim_end().into())
+}
+
+/// `visible`, for what stands inside a line. A line end in it could draw a question of its own.
+pub fn one_line(text: &str) -> String {
+    visible(text).replace('\n', "\\u{a}")
 }
 
 /// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled.
@@ -572,7 +591,7 @@ impl Painter {
             }
             LiveEvent::ToolStart { call } => self.line(&format!(
                 "{prefix}{} {}",
-                paint.cyan(&call.name),
+                paint.cyan(&plain(&call.name)),
                 paint.dim(&headline(call))
             )),
             LiveEvent::ToolOutput { chunk, .. } if prefix.is_empty() => {
@@ -595,7 +614,8 @@ impl Painter {
                 backend, trigger, ..
             } if trigger != "default" => {
                 self.line(&paint.yellow(&format!(
-                    "{prefix}now using {backend} ({})",
+                    "{prefix}now using {} ({})",
+                    plain(backend),
                     trigger.replace('_', " ")
                 )));
             }
@@ -614,14 +634,14 @@ impl Painter {
                         self.line(&format!(
                             "{prefix}  {} {name}: {}\n{}",
                             paint.red("failed"),
-                            evidence.command,
+                            plain(&evidence.command),
                             plain(&output.join("\n"))
                         ));
                     }
                     other => self.line(&format!(
                         "{prefix}  {} {name}: {other:?} ({})",
                         paint.yellow("not checked"),
-                        evidence.command
+                        plain(&evidence.command)
                     )),
                 }
             }
@@ -637,7 +657,9 @@ impl Painter {
             LiveEvent::Error { message } => {
                 self.line(&paint.red(&format!("{prefix}{}", plain(message))))
             }
-            LiveEvent::Agent { agent, event } => self.text(event, &format!("{prefix}[{agent}] ")),
+            LiveEvent::Agent { agent, event } => {
+                self.text(event, &format!("{prefix}[{}] ", plain(agent)))
+            }
             LiveEvent::TurnEnd => self.line_end(),
             LiveEvent::Text { .. }
             | LiveEvent::Thinking { .. }
@@ -777,6 +799,17 @@ mod tests {
         let agent = ask("agent", json!({"agents": ["claude"], "tasks": tasks}));
         assert!(agent.contains("delete the tests"), "{agent}");
         assert_eq!(visible("a\u{200b}b\u{3164}नि"), "a\\u{200b}b\\u{3164}नि");
+    }
+
+    #[test]
+    fn a_question_spells_the_line_ends_that_a_terminal_would_hide() {
+        let run = ask(
+            "bash",
+            json!({"command": "touch real\r\nls\n", "cwd": "a\nb"}),
+        );
+        assert_eq!(run, "  in a\\u{a}b\n  $ touch real\\u{d}\n  $ ls");
+        let write = ask("write", json!({"path": "a\nb", "content": ""}));
+        assert_eq!(write, "  a\\u{a}b");
     }
 
     #[test]
