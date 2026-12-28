@@ -15,7 +15,7 @@ use super::{
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{Stop, review, undo};
+use crate::engine::{Stop, TurnOutcome, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, Policy, checkpoint, trust};
@@ -122,7 +122,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
             run_review(&cx, by, base.as_deref()).await?;
         }
         Command::Verify => {
-            let ui = Ui::start(cx.global.output_format);
+            let ui = Ui::start(cx.global.output_format, cx.workspace.root());
             let (cancel, _guard) = cancel_on_ctrl_c();
             let result = verify_now(&cx, &ui.live, &cancel).await;
             ui.settle().await;
@@ -397,7 +397,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         prompt.clear();
         std::io::stdin().read_to_string(&mut prompt)?;
     }
-    let ui = Ui::start(cx.global.output_format);
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let approver: Arc<dyn Approver> = match cx.global.output_format {
         Format::Text if can_ask() => ui.approver(),
         _ => deny_all(),
@@ -431,9 +431,14 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     } else {
         // Why an agent failed is on screen already.
         if !spoke && outcome.stop != Stop::AgentFailed {
-            println!("{}", plain(&outcome.text));
+            ui.reply(&outcome.text).await;
         }
-        eprintln!("{}", summary(&outcome, &cx));
+        let paint = Paint::on_stderr();
+        let nothing = || format!("\n  {}", paint.dim("no files changed"));
+        eprintln!(
+            "{}",
+            ending(paint, &cx, &outcome, false).unwrap_or_else(nothing)
+        );
     }
     Ok(if outcome.stop == Stop::Cancelled {
         ExitCode::from(130)
@@ -442,40 +447,63 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     })
 }
 
-pub(super) fn summary(outcome: &crate::engine::TurnOutcome, cx: &Context) -> String {
-    let paint = Paint::detect();
-    let files = match outcome.changed.len() {
-        0 => "no files changed".to_string(),
-        n if n <= 4 => outcome
-            .changed
-            .iter()
-            .map(|p| plain(&cx.workspace.relative(p).display().to_string()))
-            .collect::<Vec<_>>()
-            .join(", "),
-        n => format!("{n} files changed"),
+/// One line on what a turn did, or nothing when it only talked.
+pub(super) fn ending(
+    paint: Paint,
+    cx: &Context,
+    outcome: &TurnOutcome,
+    in_chat: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let changed = &outcome.changed;
+    if !changed.is_empty() {
+        let names = changed.iter().take(4);
+        let names = names.map(|p| cx.workspace.relative(p).display().to_string());
+        let mut names = names.collect::<Vec<_>>().join(", ");
+        if changed.len() > 4 {
+            names += &format!(" and {} more", changed.len() - 4);
+        }
+        parts.push(plain(&names));
+        parts.push(match outcome.checks {
+            _ if outcome.stop == Stop::VerifyFailed => String::new(),
+            Status::Passed => paint.green("checks passed"),
+            Status::Failed => paint.red("checks failed"),
+            Status::Skipped => paint.yellow("nothing checked it"),
+            _ => paint.yellow("not fully checked"),
+        });
+    }
+    let (stop, hint) = match outcome.stop {
+        // Why an agent failed stands right above.
+        Stop::Done | Stop::AgentFailed => ("", ""),
+        Stop::VerifyFailed => (
+            "checks still fail",
+            ". Say what to try, or pick a stronger one with /model",
+        ),
+        Stop::StepLimit => ("stopped at the step limit", ". Say go on to continue"),
+        Stop::Budget => ("stopped at the spending limit for one task", ""),
+        Stop::Refused => (
+            "the model declined",
+            ". Say it differently, or pick another with /model",
+        ),
+        Stop::CutOff => ("the reply was cut off", ". Say go on to continue"),
+        Stop::NoProgress => (
+            "stopped, it was going round in circles",
+            ". Say what to do differently",
+        ),
+        Stop::Cancelled => ("stopped", ""),
     };
-    let checks = match outcome.checks {
-        Status::Passed => paint.green("checks passed"),
-        Status::Failed => paint.red("checks FAILED"),
-        Status::Skipped => String::new(),
-        _ => paint.yellow("not fully checked"),
-    };
-    let stop = match outcome.stop {
-        Stop::Done => String::new(),
-        Stop::VerifyFailed => paint.red("stopped: still failing after every attempt"),
-        Stop::StepLimit => paint.yellow("stopped: step limit reached"),
-        Stop::Budget => paint.yellow("stopped: spending limit reached"),
-        Stop::Refused => paint.yellow("the model declined"),
-        Stop::CutOff => paint.yellow("the reply was cut off"),
-        Stop::NoProgress => paint.yellow("stopped: going round in circles"),
-        Stop::AgentFailed => paint.red("the agent did not finish"),
-        Stop::Cancelled => paint.yellow("cancelled"),
-    };
-    [paint.dim(&files), checks, stop]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ")
+    if !stop.is_empty() {
+        let line = format!("{stop}{}", if in_chat { hint } else { "" });
+        parts.push(match outcome.stop {
+            Stop::VerifyFailed => paint.red(&line),
+            _ => paint.yellow(&line),
+        });
+    }
+    if !changed.is_empty() && in_chat {
+        parts.push(paint.dim("/undo puts them back"));
+    }
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
 }
 
 pub(super) fn require_trust(cx: &Context) -> Result<()> {
@@ -518,7 +546,7 @@ async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
 ) -> Result<SwarmReport> {
     require_trust(cx)?;
     cx.prepare_state()?;
-    let ui = Ui::start(cx.global.output_format);
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let (cancel, guard) = cancel_on_ctrl_c();
     let report = start(ui.live.clone(), cancel).await;
     guard.abort();
@@ -654,7 +682,7 @@ fn swarm_ending(report: &SwarmReport) -> String {
 async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Result<()> {
     let reviewer = reviewer(cx, by, &[]).await?;
     eprintln!("Checking, then {reviewer} reviews...");
-    let ui = Ui::start(cx.global.output_format);
+    let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let (cancel, guard) = cancel_on_ctrl_c();
     let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
     guard.abort();
@@ -665,7 +693,7 @@ async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Res
         return Ok(());
     }
     if !spoke {
-        println!("{}", plain(&result.report));
+        ui.reply(&result.report).await;
     }
     println!("\n{}", review_notes(&result));
     Ok(())

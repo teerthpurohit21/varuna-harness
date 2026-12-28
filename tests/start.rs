@@ -283,6 +283,11 @@ mod unix {
             read(&log)
         );
         assert!(!read(&log).contains("Allow?"), "{}", read(&log));
+        assert!(
+            read(&log).contains("$ echo hi > made.txt"),
+            "{}",
+            read(&log)
+        );
     }
 
     #[test]
@@ -548,5 +553,15 @@ mod unix {
             assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut mode), 0);
             mode.c_lflag & libc::ECHO != 0
         }
+    }
+
+    #[test]
+    fn a_reply_reaches_a_file_as_it_was_written() {
+        let place = Place::new();
+        let long = "word ".repeat(60);
+        let reply = format!("# Title\n\n\n* **bold**  \n\n```\n\tcode\n```\n{long}end");
+        let model = Model::saying(vec![json!({"content": reply})]);
+        let out = model.run(&place, &[]).output().unwrap();
+        assert_eq!(said(&out.stdout), format!("{reply}\n"));
     }
 }

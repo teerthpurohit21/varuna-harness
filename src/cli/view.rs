@@ -57,6 +57,8 @@ pub struct View {
     named: bool,
     /// Show thinking, whole tool output and what helpers do.
     pub details: bool,
+    /// The output goes to a file or a program. It gets the reply as it was written.
+    pub raw: bool,
     markdown: Markdown,
     /// The line of the reply that is still being written.
     open: String,
@@ -191,6 +193,7 @@ impl View {
             turns: 0,
             named: false,
             details: false,
+            raw: false,
             markdown: Markdown::default(),
             open: String::new(),
             thought: String::new(),
@@ -248,14 +251,18 @@ impl View {
 
     /// The user has answered the question about this call. Only now does it start, or it never does.
     pub fn answered(&mut self, call_id: &str, allowed: bool, now: Instant) {
+        // The question was on the terminal, so a file knows nothing of it.
+        let seen = !self.raw;
         let tracks = self.team.iter_mut().map(|(_, track)| track);
         for track in tracks.chain([&mut self.lead]) {
             // The question has said already that it was not allowed.
-            track.running.retain(|r| allowed || r.call.id != call_id);
+            track
+                .running
+                .retain(|r| allowed || !seen || r.call.id != call_id);
             let calls = track.running.iter_mut().filter(|r| r.call.id == call_id);
             calls.for_each(|running| {
                 running.since = now;
-                running.asked = true;
+                running.asked = seen;
             });
         }
         // The question stood between what came before and what follows.
@@ -273,7 +280,7 @@ impl View {
     pub fn reply(&mut self, text: &str) -> String {
         let mut out = self.close_work();
         for line in text.trim().lines() {
-            out += &self.words(line.trim_end());
+            out += &self.words(line);
         }
         out
     }
@@ -304,7 +311,7 @@ impl View {
                 self.open += text;
                 while let Some(end) = self.open.find('\n') {
                     let line: String = self.open.drain(..=end).collect();
-                    out += &self.words(line.trim_end());
+                    out += &self.words(&line);
                 }
                 out
             }
@@ -351,7 +358,7 @@ impl View {
                 let call = running.call.clone();
                 let mut out = String::new();
                 if first {
-                    out += &self.open_frame(Rail::Quiet, &format!("$ {}", self.headline(&call)));
+                    out += &self.open_frame(Rail::Quiet, &self.head(&call));
                 }
                 let lines = match full {
                     true => "the rest of this output is not shown here",
@@ -418,7 +425,12 @@ impl View {
                 if let Some((_, track)) = self.team.iter_mut().find(|(name, _)| same(name, id)) {
                     track.failed = !fine && !state.starts_with("started");
                 }
-                String::new()
+                if !self.details {
+                    return String::new();
+                }
+                let name = plain(id);
+                let state = paint.dim(&plain(state));
+                self.work(&format!("{}  {state}", paint.agent(&name, &name)))
             }
             LiveEvent::Context { used, window } => {
                 self.context = Some((*used, *window));
@@ -567,7 +579,7 @@ impl View {
 
     fn finished(&mut self, running: &Running, result: &ToolResult, now: Instant) -> String {
         let paint = self.paint;
-        let what = self.headline(&running.call);
+        let head = self.head(&running.call);
         let time = took(now - running.since);
         let kind = Kind::of(&running.call);
         if result.outcome == Outcome::Success {
@@ -578,9 +590,9 @@ impl View {
                 Kind::Team => String::new(),
                 // The question has shown it, and said yes.
                 Kind::Change if running.asked => String::new(),
-                Kind::Change => self.change(&format!("± {what}"), result),
+                Kind::Change => self.change(&head, result),
                 Kind::Run if self.details => self.output(running, result, &paint.dim(&time)),
-                Kind::Run => self.work(&format!("$ {what}  {}", paint.dim(&time))),
+                Kind::Run => self.work(&joined(&[&head, &paint.dim(&time)])),
             };
         }
         let how = match result.outcome {
@@ -595,13 +607,8 @@ impl View {
     /// What a step printed, between what it was and how it ended.
     fn output(&mut self, running: &Running, result: &ToolResult, foot: &str) -> String {
         let paint = self.paint;
-        let what = self.headline(&running.call);
         let kind = Kind::of(&running.call);
-        let head = match kind {
-            Kind::Run => format!("$ {what}"),
-            Kind::Change => format!("± {what}"),
-            _ => format!("{} {what}", plain(&running.call.name).to_lowercase()),
-        };
+        let head = self.head(&running.call);
         let rail = match result.outcome {
             Outcome::Success => Rail::Quiet,
             _ => Rail::Failed,
@@ -793,17 +800,25 @@ impl View {
             LiveEvent::ToolEnd { result } => {
                 let running = track.end(&result.call_id);
                 track.doing = "thinking".into();
+                let fine = result.outcome == Outcome::Success;
                 if let Some(running) = running
-                    && result.outcome == Outcome::Success
-                    && Kind::of(&running.call) == Kind::Change
+                    && (self.details || fine && Kind::of(&running.call) == Kind::Change)
                 {
-                    let what = self.headline(&running.call);
                     let totals = result.diff.as_ref().map(|diff| totals(paint, diff));
-                    let line = joined(&[&format!("± {what}"), &totals.unwrap_or_default()]);
+                    let reason = result.content.lines().next().filter(|_| !fine);
+                    let line = joined(&[
+                        &self.head(&running.call),
+                        &totals.unwrap_or_default(),
+                        &paint.red(&plain(reason.unwrap_or_default())),
+                    ]);
                     return self.work(&told(line));
                 }
             }
             LiveEvent::Checking { what } => track.doing.clone_from(what),
+            LiveEvent::Verify { evidence } if self.details && evidence.status == Status::Failed => {
+                let line = told(paint.red("checks failed"));
+                return self.work(&line) + &self.check(evidence);
+            }
             LiveEvent::Notice { text } => {
                 let line = told(paint.dim(&plain(text)));
                 return self.work(&line);
@@ -921,6 +936,13 @@ impl View {
     }
 
     fn words(&mut self, line: &str) -> String {
+        if self.raw {
+            let gap = if self.after == After::Work { "\n" } else { "" };
+            self.after = After::Words;
+            self.spaced = false;
+            return format!("{gap}{}\n", plain(line.trim_end_matches(['\r', '\n'])));
+        }
+        let line = line.trim_end();
         if line.is_empty() && self.spaced {
             return String::new();
         }
@@ -984,6 +1006,16 @@ impl View {
         self.hidden = plain(whole).replace('\t', "    ");
         let more = format!("{left_out} more lines, ctrl-o shows them");
         self.paint.dim(&more)
+    }
+
+    /// What a step is: `$ ls`, `± a.rs` or `read a.rs`.
+    fn head(&self, call: &ToolCall) -> String {
+        let what = self.headline(call);
+        match Kind::of(call) {
+            Kind::Run => format!("$ {what}"),
+            Kind::Change => format!("± {what}"),
+            _ => format!("{} {what}", plain(&call.name).to_lowercase()),
+        }
     }
 
     /// The one argument that says what a call is about, with paths as the user knows them.

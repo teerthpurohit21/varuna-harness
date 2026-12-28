@@ -1,19 +1,20 @@
 //! Terminal rendering. One event stream in; text, JSON lines or silence out.
 
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::logo::Colours;
+use super::screen::size;
+use super::view::View;
 use super::{stop_signal, text};
 use crate::permissions::{Approval, Approver};
-use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall};
-use crate::verify::Status;
+use crate::protocol::{LiveEvent, LiveSink, ToolCall};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -34,36 +35,40 @@ pub struct Question {
 pub struct Ui {
     pub live: LiveSink,
     questions: mpsc::UnboundedSender<Asking>,
-    /// Whether the current turn printed any reply text.
-    spoke: Arc<AtomicBool>,
-    flush: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    flush: mpsc::UnboundedSender<oneshot::Sender<bool>>,
 }
 
 impl Ui {
-    pub fn start(format: Format) -> Self {
+    pub fn start(format: Format, root: &Path) -> Self {
         let (live, mut events) = mpsc::unbounded_channel();
         let (questions, mut asked) = mpsc::unbounded_channel::<Asking>();
-        let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
-        let spoke = Arc::new(AtomicBool::new(false));
-        let mut painter = Painter::new(format, spoke.clone());
+        let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+        let mut painter = Painter::new(format, root);
         tokio::spawn(async move {
             loop {
                 // Biased: everything already streamed is shown before a question or a flush.
                 tokio::select! {
                     biased;
-                    Some(event) = events.recv() => painter.paint(&event),
+                    Some(event) = events.recv() => painter.event(&event),
                     Some(question) = asked.recv() => {
-                        painter.line_end();
-                        let answer = tokio::task::spawn_blocking(move || match question {
+                        show(&painter.view.pause());
+                        let call = match &question {
+                            Asking::Approval(question) => question.call.id.clone(),
+                            Asking::Open { .. } => String::new(),
+                        };
+                        let allowed = tokio::task::spawn_blocking(move || match question {
                             Asking::Approval(question) => ask(question),
-                            Asking::Open { text, options, answer } => ask_open(&text, &options, answer),
+                            Asking::Open { text, options, answer } => {
+                                ask_open(&text, &options, answer);
+                                true
+                            }
                         })
                         .await;
-                        drop(answer);
+                        painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
                     }
                     Some(done) = flushes.recv() => {
-                        painter.line_end();
-                        let _ = done.send(());
+                        show(&painter.view.end());
+                        let _ = done.send(painter.view.spoke());
                     }
                     else => break,
                 }
@@ -72,7 +77,6 @@ impl Ui {
         Self {
             live: LiveSink::new(live),
             questions,
-            spoke,
             flush,
         }
     }
@@ -81,13 +85,16 @@ impl Ui {
         Arc::new(Prompter(self.questions.clone()))
     }
 
-    /// Wait until everything sent so far is on screen. Returns whether reply text was printed since the last call.
+    /// Wait until everything sent so far is on screen. Returns whether there was a reply.
     pub async fn settle(&self) -> bool {
         let (done, wait) = oneshot::channel();
-        if self.flush.send(done).is_ok() {
-            let _ = wait.await;
-        }
-        self.spoke.swap(false, Ordering::Relaxed)
+        self.flush.send(done).is_ok() && wait.await.unwrap_or(false)
+    }
+
+    /// Show a reply that did not arrive piece by piece.
+    pub async fn reply(&self, text: &str) {
+        self.live.send(LiveEvent::Text { text: text.into() });
+        self.settle().await;
     }
 }
 
@@ -201,7 +208,8 @@ pub fn chosen(line: &str, options: &[String]) -> Option<String> {
     picked.or_else(|| (!line.is_empty()).then(|| line.into()))
 }
 
-fn ask(question: Question) {
+/// Returns whether the call may run.
+fn ask(question: Question) -> bool {
     let Question {
         call,
         reason,
@@ -225,7 +233,9 @@ fn ask(question: Question) {
         Some(line) => approval(&line, &rule),
         None => Approval::Deny("No answer.".into()),
     };
-    let _ = answer.send(reply);
+    let allowed = !matches!(reply, Approval::Deny(_));
+    // Nobody waits any more when the task was stopped meanwhile.
+    answer.send(reply).is_ok() && allowed
 }
 
 /// A plain yes or no. `None` is anything else, such as a wish or a reason.
@@ -530,146 +540,50 @@ impl Paint {
     pub fn code(self, text: &str) -> String {
         self.wrap("38;5;109", text)
     }
-    pub fn cyan(self, text: &str) -> String {
-        self.wrap("36", text)
-    }
 }
 
+/// Prints what the view makes of the events. Nothing moves here, so every step is shown whole.
 struct Painter {
     format: Format,
-    paint: Paint,
-    /// The cursor is mid-line.
-    open: bool,
-    spoke: Arc<AtomicBool>,
+    view: View,
 }
 
 impl Painter {
-    fn new(format: Format, spoke: Arc<AtomicBool>) -> Self {
-        Self {
-            format,
-            paint: Paint::detect(),
-            open: false,
-            spoke,
-        }
+    fn new(format: Format, root: &Path) -> Self {
+        let terminal = std::io::stdout().is_terminal();
+        let size = match terminal {
+            true => size(),
+            false => (usize::MAX, usize::MAX),
+        };
+        let mut view = View::new(Paint::detect(), size, root);
+        view.details = true;
+        view.raw = !terminal;
+        view.begin(Instant::now());
+        Self { format, view }
     }
 
-    fn line_end(&mut self) {
-        if self.open {
-            println!();
-            self.open = false;
-        }
-        let _ = std::io::stdout().flush();
-    }
-
-    fn line(&mut self, text: &str) {
-        self.line_end();
-        println!("{text}");
-    }
-
-    fn stream(&mut self, text: &str) {
-        print!("{text}");
-        self.open = !text.ends_with('\n');
-        let _ = std::io::stdout().flush();
-    }
-
-    fn paint(&mut self, event: &LiveEvent) {
+    fn event(&mut self, event: &LiveEvent) {
         if self.format == Format::Json {
             if let Ok(line) = serde_json::to_string(event) {
                 println!("{line}");
             }
             return;
         }
-        self.text(event, "");
-    }
-
-    fn text(&mut self, event: &LiveEvent, prefix: &str) {
-        let paint = self.paint;
-        match event {
-            LiveEvent::Text { text } if prefix.is_empty() => {
-                self.spoke.store(true, Ordering::Relaxed);
-                self.stream(&plain(text));
-            }
-            LiveEvent::ToolStart { call } => self.line(&format!(
-                "{prefix}{} {}",
-                paint.cyan(&plain(&call.name)),
-                paint.dim(&headline(call))
-            )),
-            LiveEvent::ToolOutput { chunk, .. } if prefix.is_empty() => {
-                self.stream(&paint.dim(&plain(chunk)))
-            }
-            LiveEvent::ToolEnd { result } => {
-                if let Some(diff) = result.diff.as_deref().filter(|_| prefix.is_empty()) {
-                    self.line(&colour_diff(paint, diff));
-                }
-                if result.outcome != Outcome::Success {
-                    let first = result.content.lines().next().unwrap_or_default();
-                    self.line(&format!(
-                        "{prefix}  {} {}",
-                        paint.red(&format!("{:?}:", result.outcome).to_lowercase()),
-                        plain(first)
-                    ));
-                }
-            }
-            LiveEvent::Routing {
-                backend, trigger, ..
-            } if trigger != "default" => {
-                self.line(&paint.yellow(&format!(
-                    "{prefix}now using {} ({})",
-                    plain(backend),
-                    trigger.replace('_', " ")
-                )));
-            }
-            LiveEvent::Verify { evidence } => {
-                let name = format!("{:?}", evidence.rung).to_lowercase();
-                let secs = evidence.duration_ms as f64 / 1000.0;
-                match evidence.status {
-                    Status::Passed => self.line(&format!(
-                        "{prefix}  {} {name} {}",
-                        paint.green("ok"),
-                        paint.dim(&format!("{secs:.1}s"))
-                    )),
-                    Status::Skipped => {}
-                    Status::Failed => {
-                        let output: Vec<&str> = evidence.output.lines().take(12).collect();
-                        self.line(&format!(
-                            "{prefix}  {} {name}: {}\n{}",
-                            paint.red("failed"),
-                            plain(&evidence.command),
-                            plain(&output.join("\n"))
-                        ));
-                    }
-                    other => self.line(&format!(
-                        "{prefix}  {} {name}: {other:?} ({})",
-                        paint.yellow("not checked"),
-                        plain(&evidence.command)
-                    )),
-                }
-            }
-            LiveEvent::Recovery { action } => {
-                self.line(&paint.yellow(&format!("{prefix}{}", plain(action))))
-            }
-            LiveEvent::Notice { text } => {
-                self.line(&paint.dim(&format!("{prefix}{}", plain(text))))
-            }
-            LiveEvent::Task { id, state } => {
-                self.line(&paint.dim(&format!("{prefix}Task {}: {}", plain(id), plain(state))))
-            }
-            LiveEvent::Error { message } => {
-                self.line(&paint.red(&format!("{prefix}{}", plain(message))))
-            }
-            LiveEvent::Agent { agent, event } => {
-                self.text(event, &format!("{prefix}[{}] ", plain(agent)))
-            }
-            LiveEvent::TurnEnd => self.line_end(),
-            LiveEvent::Text { .. }
-            | LiveEvent::Thinking { .. }
-            | LiveEvent::ToolOutput { .. }
-            | LiveEvent::Usage { .. }
-            | LiveEvent::Context { .. }
-            | LiveEvent::Checking { .. }
-            | LiveEvent::Routing { .. } => {}
+        if matches!(event, LiveEvent::Thinking { .. }) {
+            return;
         }
+        let mut lines = self.view.event(event, Instant::now());
+        // The row of checks would wait for the last one, and nothing here says that they run.
+        if matches!(event, LiveEvent::Verify { .. }) {
+            lines += &self.view.pause();
+        }
+        show(&lines);
     }
+}
+
+fn show(lines: &str) {
+    print!("{lines}");
+    let _ = std::io::stdout().flush();
 }
 
 /// Who a call hands tasks to, such as "claude:opus, codex".
@@ -677,53 +591,6 @@ pub(crate) fn helpers(call: &ToolCall) -> Option<String> {
     let tasks = call.arguments["tasks"].as_array()?;
     let names: Vec<&str> = tasks.iter().filter_map(|t| t["agent"].as_str()).collect();
     (!names.is_empty()).then(|| names.join(", "))
-}
-
-fn headline(call: &ToolCall) -> String {
-    const MAX: usize = 100;
-    let args = &call.arguments;
-    let main = [
-        "path",
-        "command",
-        "pattern",
-        "question",
-        "name",
-        "url",
-        "objective",
-        "file_path",
-    ]
-    .iter()
-    .find_map(|key| args.get(*key).and_then(Value::as_str))
-    .map(String::from)
-    .or_else(|| helpers(call))
-    .unwrap_or_else(|| args.to_string());
-    let line = plain(main.lines().next().unwrap_or_default());
-    if line.chars().count() > MAX {
-        format!("{}...", line.chars().take(MAX).collect::<String>())
-    } else {
-        line
-    }
-}
-
-fn colour_diff(paint: Paint, diff: &str) -> String {
-    const MAX_LINES: usize = 60;
-    let total = diff.lines().count();
-    let mut out: Vec<String> = diff
-        .lines()
-        .take(MAX_LINES)
-        .map(|line| {
-            let line = plain(line);
-            match line.as_bytes().first() {
-                Some(b'+') => paint.green(&line),
-                Some(b'-') => paint.red(&line),
-                _ => paint.dim(&line),
-            }
-        })
-        .collect();
-    if total > MAX_LINES {
-        out.push(paint.dim(&format!("... {} more lines", total - MAX_LINES)));
-    }
-    out.join("\n")
 }
 
 #[cfg(test)]

@@ -465,3 +465,26 @@ fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
     turn.say("## codex\nIt is done.\n");
     assert_eq!(turn.view.speaker(), "claude");
 }
+
+#[test]
+fn details_also_show_what_helpers_do() {
+    let mut turn = Turn::new();
+    turn.view.details = true;
+    let state = "started on codex".into();
+    turn.send(&LiveEvent::Task {
+        id: "a".into(),
+        state,
+    });
+    let steps = [
+        ("bash", json!({"command": "ls"}), Outcome::Success),
+        ("Read", json!({"file_path": "/work/a.rs"}), Outcome::Error),
+    ];
+    for (name, arguments, outcome) in steps {
+        let call = call(name, arguments);
+        turn.send(&from("a", LiveEvent::ToolStart { call }));
+        let result = result(outcome, "no such file\nat all", None);
+        turn.send(&from("a", LiveEvent::ToolEnd { result }));
+    }
+    let shown = "  a  started on codex\n  a  $ ls\n  a  read a.rs  no such file\n";
+    assert_eq!(turn.end(), shown);
+}

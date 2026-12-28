@@ -150,7 +150,7 @@ pub fn restore() {
     let _ = terminal::disable_raw_mode();
 }
 
-fn size() -> (usize, usize) {
+pub fn size() -> (usize, usize) {
     match terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (columns.into(), rows.into()),
         _ => (80, 24),
