@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::team::{LeadServer, Note};
+use super::team::{LeadServer, Note, with_access};
 use super::{Engine, Stop, TurnOutcome, prompt, repair, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
@@ -20,7 +20,8 @@ use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-/// What claude says when it is to go on with a conversation it does not have.
+/// What claude says when it is to go on with a conversation it does not have. Codex's driver says it by
+/// `DelegationResult::lost`.
 const LOST: &str = "No conversation found";
 
 /// Without it an agent takes its missing write access for a fault and looks for a way around it.
@@ -55,7 +56,8 @@ impl Engine {
         self.push_user(input, "user")?;
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
-        let (mut access, asked) = gate.lead_access(name, agent.asks(), cancel).await?;
+        let asks = agent.asks().await;
+        let (mut access, asked) = gate.lead_access(name, asks != Asks::No, cancel).await?;
         if let Some(asked) = asked {
             self.session.append("permission", asked)?;
         }
@@ -65,13 +67,13 @@ impl Engine {
         loop {
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
-                .serve_lead(access, agent.asks())
+                .serve_lead(access, asks == Asks::Tool)
                 .inspect_err(|e| {
                     self.live
                         .notice(format!("{id} cannot ask you or start other agents: {e}"))
                 })
                 .ok();
-            if access == DelegateAccess::Ask && lead.is_none() {
+            if access == DelegateAccess::Ask && asks == Asks::Tool && lead.is_none() {
                 access = DelegateAccess::ReadOnly;
             }
             if access != DelegateAccess::ReadOnly {
@@ -96,6 +98,7 @@ impl Engine {
                 resume: self.agent_sessions.get(id).cloned(),
                 started: Some(sender),
                 tools: lead.as_ref().map(|lead| lead.offered.clone()),
+                consent: (asks == Asks::Itself).then(|| with_access(self.consent(), access)),
             };
             let started = std::time::Instant::now();
             let mut run = agent.run(task, self.live.clone(), cancel.clone());
@@ -141,7 +144,7 @@ impl Engine {
             ))?;
             // Another account, or cleaned up by the vendor. Everything is told again, once.
             if result.status == DelegateStatus::Failed
-                && result.summary.contains(LOST)
+                && (result.lost || result.summary.contains(LOST))
                 && self.agent_sessions.remove(id).is_some()
             {
                 inputs.clone_from(&whole);

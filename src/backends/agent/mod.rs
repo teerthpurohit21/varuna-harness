@@ -1,30 +1,34 @@
-//! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
+//! Wrapped vendor agents: `claude -p`, `codex app-server` or `codex exec`, `agy -p`.
 
 pub mod account;
 mod approve;
+mod codex;
 mod deny;
 mod parse;
+mod rpc;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 use super::effort;
-use crate::process::{self, End, Limits, clip};
+use crate::process::{self, End, Finished, Limits, clip};
 use crate::protocol::{
-    AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
+    AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
 use crate::{Error, Result};
 pub use approve::Approve;
 use parse::Parsed;
+use rpc::Peer;
 
 /// Linux takes 128 KiB in one argument, and Windows 32 KiB in all of them.
 const MAX_ARGUMENT: usize = if cfg!(windows) { 24 << 10 } else { 100 << 10 };
@@ -39,6 +43,10 @@ const MAX_REFUSALS: usize = 5;
 const MAX_REFUSAL: usize = 200;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// A program ends when we close its stdin. One that does not is ended after this.
+const CLOSE_LIMIT: Duration = Duration::from_secs(2);
+/// An API key that codex reads in `exec` and nowhere else.
+const CODEX_KEY: &str = "CODEX_API_KEY";
 /// Ordinary build and test commands claude may run while editing; everything else is refused.
 const CLAUDE_COMMANDS: &str = "Bash(cargo build:*),Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),\
 Bash(cargo fmt:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm test:*),Bash(pnpm run:*),Bash(pytest:*),\
@@ -49,7 +57,8 @@ struct Cli {
     id: &'static str,
     family: &'static str,
     login: &'static str,
-    asks: bool,
+    /// How it asks, when its version can.
+    asks: Asks,
     args: fn(&Delegation) -> Vec<OsString>,
     /// Otherwise the prompt is the last argument.
     stdin_prompt: bool,
@@ -61,7 +70,7 @@ static CLIS: [Cli; 3] = [
         id: "claude",
         family: "anthropic",
         login: "`claude auth login`",
-        asks: true,
+        asks: Asks::Tool,
         args: claude_args,
         stdin_prompt: true,
         parse: parse::claude,
@@ -70,8 +79,8 @@ static CLIS: [Cli; 3] = [
         id: "codex",
         family: "openai",
         login: "`codex login`",
-        asks: false,
-        args: codex_args,
+        asks: Asks::Itself,
+        args: codex::exec_args,
         stdin_prompt: true,
         parse: parse::codex,
     },
@@ -79,7 +88,7 @@ static CLIS: [Cli; 3] = [
         id: "agy",
         family: "google",
         login: "`agy login`",
-        asks: false,
+        asks: Asks::No,
         args: agy_args,
         stdin_prompt: false,
         parse: parse::agy,
@@ -139,44 +148,6 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     args.into_iter().map(Into::into).collect()
 }
 
-fn codex_args(task: &Delegation) -> Vec<OsString> {
-    let sandbox = match task.access {
-        DelegateAccess::ReadOnly | DelegateAccess::Ask => "read-only",
-        DelegateAccess::WorkspaceWrite => "workspace-write",
-    };
-    let mut args: Vec<OsString> = vec![
-        "exec".into(),
-        "--json".into(),
-        "-C".into(),
-        task.workdir.clone().into(),
-    ];
-    args.extend(["--sandbox", sandbox, "--skip-git-repo-check"].map(OsString::from));
-    if let Some(tools) = &task.tools {
-        // Values are TOML, and a JSON string or list is one too.
-        for (key, value) in [
-            ("command", json!(tools.command)),
-            ("args", json!(tools.args)),
-            ("tool_timeout_sec", json!(task.timeout.as_secs())),
-            ("default_tools_approval_mode", json!("approve")),
-        ] {
-            args.push("-c".into());
-            args.push(format!("mcp_servers.varuna.{key}={value}").into());
-        }
-    }
-    let (model, effort) = effort::of_agent(task.model.as_deref());
-    args.extend(model.map(|m| format!("--model={m}").into()));
-    if let Some(effort) = effort {
-        args.push("-c".into());
-        args.push(format!("model_reasoning_effort=\"{effort}\"").into());
-    }
-    // `resume` has no --sandbox of its own, so the flags above must come first.
-    match &task.resume {
-        Some(id) => args.extend(["resume", id, "-"].map(OsString::from)),
-        None => args.push("-".into()),
-    }
-    args
-}
-
 fn agy_args(task: &Delegation) -> Vec<OsString> {
     let mode = match task.access {
         DelegateAccess::ReadOnly | DelegateAccess::Ask => "plan",
@@ -224,6 +195,8 @@ struct CliAgent {
     cli: &'static Cli,
     program: PathBuf,
     idle: Duration,
+    /// The user signs codex in with `CODEX_KEY`.
+    by_key: bool,
 }
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
@@ -233,6 +206,7 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
                 cli,
                 program: cli.id.into(),
                 idle: IDLE_LIMIT,
+                by_key: cli.id == "codex" && std::env::var_os(CODEX_KEY).is_some(),
             }) as Arc<dyn AgentBackend>
         })
         .collect()
@@ -275,7 +249,7 @@ fn signs_in(id: &str, name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
                 || cloud("CLAUDE_CODE_USE_VERTEX", &["GOOGLE_"])
                 || cloud("CLAUDE_CODE_USE_FOUNDRY", &["ANTHROPIC_FOUNDRY_", "AZURE_"])
         }
-        "codex" => name == "CODEX_API_KEY",
+        "codex" => name == CODEX_KEY,
         _ => false,
     }
 }
@@ -364,6 +338,28 @@ pub async fn read_trace(workdir: &Path, id: &str) -> Result<String> {
     )?)
 }
 
+/// Everything an agent's program says, up to a limit.
+struct Trace {
+    file: Option<std::fs::File>,
+    written: usize,
+}
+
+impl Trace {
+    /// Its path too, when there is one. Without a trace the agent works all the same.
+    async fn open(workdir: &Path, agent: &str) -> (Option<PathBuf>, Self) {
+        let (path, file) = open_trace(workdir, agent).await.unzip();
+        (path, Self { file, written: 0 })
+    }
+
+    fn add(&mut self, line: &[u8]) {
+        if let Some(file) = self.file.as_mut().filter(|_| self.written < MAX_TRACE) {
+            self.written += line.len() + 1;
+            // A full disk must not stop the agent.
+            let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
+        }
+    }
+}
+
 async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
     let dir = trace_dir(workdir).await;
     std::fs::create_dir_all(&dir).ok()?;
@@ -442,8 +438,11 @@ impl AgentBackend for CliAgent {
         }
     }
 
-    fn asks(&self) -> bool {
-        self.cli.asks
+    async fn asks(&self) -> Asks {
+        match self.cli.asks {
+            Asks::Itself if !self.converses().await => Asks::No,
+            asks => asks,
+        }
     }
 
     /// The caller must have checked project trust for `task.workdir`: the CLI loads that
@@ -463,95 +462,230 @@ impl AgentBackend for CliAgent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut command = vendor(id, &self.program);
-        command
-            .args((self.cli.args)(&task))
-            .current_dir(&task.workdir);
         let prompt = prompt(self.cli, &task);
-        let input = if self.cli.stdin_prompt {
-            Some(prompt.into_bytes())
-        } else if prompt.len() > MAX_ARGUMENT + FRAME {
+        if !self.cli.stdin_prompt && prompt.len() > MAX_ARGUMENT + FRAME {
             return Err(Error::Other(format!(
                 "This task is too long for {id}: {} KiB, and it takes {}. Name files instead of quoting them, split the task, or give it to claude or codex.",
                 prompt.len() >> 10,
                 MAX_ARGUMENT >> 10
             )));
-        } else {
-            command.arg(format!("--print={prompt}"));
-            None
-        };
+        }
+        let converses = self.asks().await == Asks::Itself;
         let untold = deny::untold(id, &task.deny, &task.workdir);
         // A conversation that goes on has been through this.
-        if task.resume.is_none() && !untold.is_empty() {
-            live.notice(format!(
-                "{id} cannot be told about these deny rules, so it may not follow them: {}",
-                untold.join(", ")
-            ));
+        if task.resume.is_none() {
+            if !untold.is_empty() {
+                live.notice(format!(
+                    "{id} cannot be told about these deny rules, so it may not follow them: {}",
+                    untold.join(", ")
+                ));
+            }
+            if self.cli.asks == Asks::Itself && !converses {
+                live.notice(self.why_silent());
+            }
         }
 
-        let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
-        let mut traced = 0;
-        let mut parsed = Parsed::default();
-        let waiting = task.tools.as_ref().map(|t| Arc::clone(&t.running));
-        let finished = process::lines(
-            command,
-            input,
-            Limits {
-                total: task.timeout,
-                idle: Some(self.idle),
-                busy: &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
-            },
-            &cancel,
-            |line| {
-                if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {
-                    traced += line.len() + 1;
-                    let _ = file.write_all(line).and_then(|()| file.write_all(b"\n"));
-                }
-                if let Ok(event) = serde_json::from_slice::<Value>(line) {
-                    let known = parsed.session.is_some();
-                    (self.cli.parse)(&event, &mut parsed, &live);
-                    if let (false, Some(id), Some(started)) =
-                        (known, &parsed.session, &task.started)
-                    {
-                        // Nobody listening just means nobody needs it early.
-                        let _ = started.send(id.clone());
-                    }
-                }
-            },
-        )
-        .await
+        let (trace_path, trace) = Trace::open(&task.workdir, id).await;
+        let run = Run {
+            agent: self,
+            task: &task,
+            live: &live,
+            cancel: &cancel,
+        };
+        let (ended, parsed) = if converses {
+            run.converse(prompt, trace).await
+        } else {
+            run.print(prompt, trace).await
+        }
         .map_err(|e| {
             Error::Other(format!(
                 "could not run {id}: {e}. Install it or put it on PATH."
             ))
         })?;
+        run.result(ended, parsed, trace_path)
+    }
+}
 
+impl CliAgent {
+    /// Whether this version takes a conversation in which it asks and we answer. Only a yes is remembered:
+    /// the user may update the program while the chat is open.
+    async fn converses(&self) -> bool {
+        /// The programs that do, each as it was when it was asked.
+        static KNOWN: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
+
+        if self.by_key {
+            return false;
+        }
+        let Some(program) = process::find(&self.program) else {
+            return false;
+        };
+        let changed = std::fs::metadata(&program).and_then(|about| about.modified());
+        let known = changed.ok().map(|changed| (program, changed));
+        let remembered = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.as_ref().is_some_and(|k| remembered().contains(k)) {
+            return true;
+        }
+        let command = vendor(self.cli.id, &self.program);
+        let said = ask_with(command, &["app-server"], &codex::hello(), ASK_LIMIT).await;
+        let converses = said.is_some_and(|said| codex::greets(&said));
+        if converses {
+            remembered().extend(known);
+        }
+        converses
+    }
+
+    /// Why a program that could ask does not, and what the user can do about it.
+    fn why_silent(&self) -> String {
+        let id = self.cli.id;
+        if self.by_key {
+            format!(
+                "{id} cannot ask before it acts while {CODEX_KEY} is set, because that key only counts for `codex exec`. Unset it and sign in with {}.",
+                self.cli.login
+            )
+        } else {
+            format!("This {id} cannot ask before it acts. {}", codex::UPDATE)
+        }
+    }
+}
+
+/// How a program ended.
+struct Ended {
+    how: End,
+    /// Nothing about its end speaks against its answer.
+    well: bool,
+    finished: Finished,
+}
+
+/// One task for one program.
+struct Run<'a> {
+    agent: &'a CliAgent,
+    task: &'a Delegation,
+    live: &'a LiveSink,
+    cancel: &'a CancellationToken,
+}
+
+impl Run<'_> {
+    /// The program gets the task and prints what it does until it is done.
+    async fn print(&self, prompt: String, mut trace: Trace) -> std::io::Result<(Ended, Parsed)> {
+        let Self { agent, task, .. } = self;
+        let mut command = vendor(agent.cli.id, &agent.program);
+        command
+            .args((agent.cli.args)(task))
+            .current_dir(&task.workdir);
+        let input = if agent.cli.stdin_prompt {
+            Some(prompt.into_bytes())
+        } else {
+            command.arg(format!("--print={prompt}"));
+            None
+        };
+        let mut parsed = Parsed::default();
+        let waiting = self.waiting();
+        let busy = || waiting.load(Relaxed) > 0;
+        let finished = process::lines(command, input, self.limits(&busy), self.cancel, |line| {
+            trace.add(line);
+            if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                let known = parsed.session.is_some();
+                (agent.cli.parse)(&event, &mut parsed, self.live);
+                if let (false, Some(id), Some(started)) = (known, &parsed.session, &task.started) {
+                    // Nobody listening just means nobody needs it early.
+                    let _ = started.send(id.clone());
+                }
+            }
+        })
+        .await?;
+        let ended = Ended {
+            how: finished.end,
+            well: finished.status.success(),
+            finished,
+        };
+        Ok((ended, parsed))
+    }
+
+    /// The program and we answer each other until it is done.
+    async fn converse(&self, prompt: String, mut trace: Trace) -> std::io::Result<(Ended, Parsed)> {
+        let Self { agent, task, .. } = self;
+        let mut command = vendor(agent.cli.id, &agent.program);
+        command
+            .args(codex::server_args(task))
+            .current_dir(&task.workdir);
+        let (say, said) = unbounded_channel();
+        let (tell, heard) = unbounded_channel();
+        let mut peer = Peer::new(say, heard);
+        let waiting = self.waiting();
+        let busy = || waiting.load(Relaxed) > 0;
+        let force = CancellationToken::new();
+        let program = process::lines(command, said, self.limits(&busy), &force, |line| {
+            trace.add(line);
+            if let Ok(message) = serde_json::from_slice(line) {
+                // It may still talk when we have heard enough.
+                let _ = tell.send(message);
+            }
+        });
+        let talk = async {
+            let turn = codex::talk(&mut peer, task, prompt, self.live, &waiting, self.cancel);
+            let parsed = turn.await;
+            if !peer.close(CLOSE_LIMIT).await {
+                force.cancel();
+            }
+            parsed
+        };
+        let (finished, parsed) = tokio::join!(program, talk);
+        let finished = finished?;
+        let how = match finished.end {
+            _ if parsed.cancelled => End::Cancelled,
+            // It was over, and only the program did not end.
+            _ if force.is_cancelled() => End::Exited,
+            end => end,
+        };
+        let ended = Ended {
+            how,
+            // It says itself how the work ended.
+            well: parsed.finished || finished.status.success(),
+            finished,
+        };
+        Ok((ended, parsed))
+    }
+
+    /// Counts what the program waits for. It is silent meanwhile, and the time is not its own.
+    fn waiting(&self) -> Arc<AtomicUsize> {
+        let tools = self.task.tools.as_ref();
+        tools.map_or_else(Arc::default, |tools| Arc::clone(&tools.running))
+    }
+
+    fn result(
+        &self,
+        ended: Ended,
+        parsed: Parsed,
+        trace_path: Option<PathBuf>,
+    ) -> Result<DelegationResult> {
+        let Ended {
+            how,
+            well,
+            finished,
+        } = ended;
+        let CliAgent { cli, idle, .. } = self.agent;
+        let id = cli.id;
         let answered = !parsed.summary.trim().is_empty();
         // Without an answer the reason why it failed says this.
         if let Some(refused) = refusals(&parsed.denied).filter(|_| answered) {
-            live.notice(format!(
+            self.live.notice(format!(
                 "{id} went on without this, because it was not allowed: {refused}"
             ));
         }
-        let status = match finished.end {
+        let status = match how {
             End::Cancelled => DelegateStatus::Cancelled,
             End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
-            End::Exited
-                if finished.status.success()
-                    && parsed.finished
-                    && parsed.error.is_none()
-                    && answered =>
-            {
+            End::Exited if well && parsed.finished && parsed.error.is_none() && answered => {
                 DelegateStatus::Completed
             }
             End::Exited => DelegateStatus::Failed,
         };
         let mut summary = parsed.summary;
         if status == DelegateStatus::TimedOut {
-            let (why, limit) = if finished.end == End::Stalled {
-                ("went silent for", self.idle)
+            let (why, limit) = if how == End::Stalled {
+                ("went silent for", *idle)
             } else {
-                ("ran longer than", task.timeout)
+                ("ran longer than", self.task.timeout)
             };
             summary = format!(
                 "{id} {why} {} minutes and was stopped.\n\n{summary}",
@@ -564,10 +698,10 @@ impl AgentBackend for CliAgent {
             let said = (!parsed.finished || parsed.error.is_none()).then_some(summary);
             let why = match parsed.error {
                 Some(error) => error,
-                None if !finished.status.success() && stderr.is_empty() => {
+                None if !well && stderr.is_empty() => {
                     format!("{id} ended and gave no reason ({}).", finished.status)
                 }
-                None if !finished.status.success() => stderr,
+                None if !well => stderr,
                 None if !parsed.finished => {
                     format!(
                         "{id} stopped before it was done, so this is not its whole answer. {stderr}"
@@ -583,7 +717,7 @@ impl AgentBackend for CliAgent {
             if parsed.auth_failed || is_auth_failure(&why) {
                 return Err(Error::Credential(format!(
                     "{id} is not signed in, or its sign-in ran out. {} fixes that.",
-                    self.cli.login
+                    cli.login
                 )));
             }
             let why: Vec<&str> = why.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -598,7 +732,16 @@ impl AgentBackend for CliAgent {
             usage: parsed.usage,
             exit_code: finished.status.code(),
             trace_path,
+            lost: parsed.lost,
         })
+    }
+
+    fn limits<'b>(&self, busy: &'b (dyn Fn() -> bool + Sync)) -> Limits<'b> {
+        Limits {
+            total: self.task.timeout,
+            idle: Some(self.agent.idle),
+            busy,
+        }
     }
 }
 

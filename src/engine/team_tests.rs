@@ -809,6 +809,7 @@ async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
         resume: None,
         started: None,
         tools: None,
+        consent: None,
     };
     let done = worker.work(inner, task, &CancellationToken::new()).await;
     let done = done.unwrap();
@@ -931,7 +932,7 @@ async fn a_team_can_be_stopped_while_it_waits_for_an_answer() {
 /// Another vendor's agent: asks about each of these and answers with what it was told.
 struct Asking {
     id: &'static str,
-    asks: bool,
+    asks: Asks,
     wants: Vec<(&'static str, Value)>,
 }
 
@@ -946,7 +947,7 @@ impl AgentBackend for Asking {
     fn available(&self) -> bool {
         true
     }
-    fn asks(&self) -> bool {
+    async fn asks(&self) -> Asks {
         self.asks
     }
     async fn run(
@@ -972,6 +973,7 @@ impl AgentBackend for Asking {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -1017,7 +1019,7 @@ async fn an_agent_of_a_team_asks_in_the_chat_from_its_own_copy() {
     let users = |file: &str| engine.workspace.root().join(file);
     let claude = Asking {
         id: "claude",
-        asks: true,
+        asks: Asks::Tool,
         wants: vec![
             ("Bash", json!({"command": "npm install"})),
             ("Read", json!({"file_path": users("a.html")})),
@@ -1033,7 +1035,7 @@ async fn an_agent_of_a_team_asks_in_the_chat_from_its_own_copy() {
     };
     let mute = Asking {
         id: "agy",
-        asks: false,
+        asks: Asks::No,
         wants: vec![("Bash", json!({"command": "npm install"}))],
     };
     let told = answers_of(&engine, vec![claude, mute]).await;

@@ -70,9 +70,6 @@ async fn run(
 
 /// The same agent, with somebody to ask while it works in a team, if it can.
 pub(super) fn attended(agent: Arc<dyn AgentBackend>, consent: &Consent) -> Arc<dyn AgentBackend> {
-    if !agent.asks() {
-        return agent;
-    }
     let consent = consent.clone();
     Arc::new(Attended { agent, consent })
 }
@@ -100,8 +97,8 @@ impl AgentBackend for Attended {
         self.agent.prompt_limit()
     }
 
-    fn asks(&self) -> bool {
-        true
+    async fn asks(&self) -> Asks {
+        self.agent.asks().await
     }
 
     async fn run(
@@ -115,6 +112,14 @@ impl AgentBackend for Attended {
             None => self.id().to_owned(),
         };
         let consent = self.consent.for_helper(who, &task.workdir, &live)?;
+        match self.agent.asks().await {
+            Asks::No => return self.agent.run(task, live, cancel).await,
+            Asks::Itself => {
+                task.consent = Some(with_access(consent, task.access));
+                return self.agent.run(task, live, cancel).await;
+            }
+            Asks::Tool => {}
+        }
         let server = Server::open(consent, task.access, true, None).inspect_err(|e| {
             live.notice(format!("{} cannot ask you: {e}", self.id()));
         });
@@ -127,6 +132,12 @@ impl AgentBackend for Attended {
         }
         result
     }
+}
+
+/// For the questions of an agent that was given this access.
+pub(super) fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
+    consent.policy.mode = mode_for(access, consent.policy.mode);
+    consent
 }
 
 /// How the rules look at an agent that was given this access.
@@ -542,12 +553,12 @@ struct Server {
 impl Server {
     /// `approves` for an agent that asks before it goes on.
     fn open(
-        mut consent: Consent,
+        consent: Consent,
         access: DelegateAccess,
         approves: bool,
         team: Option<TeamTool>,
     ) -> Result<Self> {
-        consent.policy.mode = mode_for(access, consent.policy.mode);
+        let consent = with_access(consent, access);
         let stop = CancellationToken::new();
         let ctx = server::context(
             consent.workspace.clone(),

@@ -14,8 +14,10 @@ use crate::workspace::{STATE_DIR, Workspace, real_path};
 pub use consent::{Consent, Request};
 pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
+pub(crate) use shell::script_of;
 use shell::{Segment, program, unwrap};
 pub(crate) use state::{Place, State};
+pub(crate) use trust::executable_config;
 
 pub mod checkpoint;
 mod consent;

@@ -97,6 +97,7 @@ impl ModelWorker {
             usage: Some(used(&engine.session.events()[earlier..])),
             exit_code: None,
             trace_path: Some(engine.session.path().to_owned()),
+            lost: false,
         })
     }
 }

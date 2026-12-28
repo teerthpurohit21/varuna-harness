@@ -37,6 +37,10 @@ const EXECUTABLE_CONFIG: [&str; 16] = [
     ".vscode/mcp.json",
 ];
 
+pub(crate) fn executable_config() -> impl Iterator<Item = &'static str> {
+    EXECUTABLE_CONFIG.into_iter()
+}
+
 /// Canonical directory to the fingerprint of its executable config when it was trusted.
 type Trusted = BTreeMap<PathBuf, String>;
 

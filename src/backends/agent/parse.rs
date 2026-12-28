@@ -6,7 +6,7 @@ use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
 
 const MAX_SUMMARY: usize = 32 << 10;
-const MAX_TOOL_OUTPUT: usize = 8 << 10;
+pub(super) const MAX_TOOL_OUTPUT: usize = 8 << 10;
 const MAX_DIFF: usize = 64 << 10;
 
 #[derive(Debug, Default)]
@@ -18,18 +18,22 @@ pub(super) struct Parsed {
     pub auth_failed: bool,
     /// The event that ends a run has come. Without it the run was cut off.
     pub finished: bool,
+    /// The user stopped it.
+    pub cancelled: bool,
+    /// The vendor does not have the conversation that was to go on.
+    pub lost: bool,
     /// The model of the last request and how many tokens it carried.
-    carried: Option<(String, u64)>,
+    pub(super) carried: Option<(String, u64)>,
     /// What was refused during the run: the command, the file, or else the name of the tool.
     pub denied: Vec<String>,
 }
 
 impl Parsed {
-    fn set_summary(&mut self, text: &str) {
+    pub(super) fn set_summary(&mut self, text: &str) {
         self.summary = clip(text, MAX_SUMMARY);
     }
 
-    fn set_usage(&mut self, usage: Usage, live: &LiveSink) {
+    pub(super) fn set_usage(&mut self, usage: Usage, live: &LiveSink) {
         self.usage = Some(usage);
         live.send(LiveEvent::Usage {
             usage,
@@ -60,11 +64,11 @@ fn claude_usage(usage: &Value) -> Usage {
     }
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
-fn count(value: &Value, key: &str) -> u64 {
+pub(super) fn count(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or_default()
 }
 
@@ -90,7 +94,7 @@ fn renamed(parameters: &Value) -> Value {
         .collect()
 }
 
-fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
+pub(super) fn start(live: &LiveSink, id: &str, name: &str, arguments: Value) {
     let call = ToolCall {
         id: id.into(),
         name: name.into(),
@@ -117,7 +121,11 @@ fn claude_diff(report: &Value) -> Option<String> {
         lines.extend(content.lines().map(|line| format!("+{line}")));
     }
     let head = format!("--- a/{file}\n+++ b/{file}\n");
-    (!lines.is_empty()).then(|| clip(&(head + &lines.join("\n")), MAX_DIFF))
+    (!lines.is_empty()).then(|| clipped_diff(&(head + &lines.join("\n"))))
+}
+
+pub(super) fn clipped_diff(diff: &str) -> String {
+    clip(diff, MAX_DIFF)
 }
 
 fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<String>) {

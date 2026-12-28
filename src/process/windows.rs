@@ -188,6 +188,9 @@ impl Group {
         Self(job)
     }
 
+    /// The job knows them all.
+    pub(super) fn look(&mut self) {}
+
     pub(crate) fn kill(&self) {
         if let Some(job) = &self.0 {
             // SAFETY: the handle is open. An empty job is no error.

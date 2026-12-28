@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
+use crate::permissions::Consent;
 use crate::verify::Evidence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +210,9 @@ pub struct Delegation {
     /// Varuna's own tools, for an agent that can take them.
     #[serde(skip)]
     pub tools: Option<OfferedTools>,
+    /// Who decides about what the agent asks, for one whose questions come to us with its other news.
+    #[serde(skip)]
+    pub consent: Option<Consent>,
 }
 
 /// An MCP server named `varuna` that an agent starts and then calls.
@@ -260,6 +264,9 @@ pub struct DelegationResult {
     pub exit_code: Option<i32>,
     /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
     pub trace_path: Option<PathBuf>,
+    /// The vendor no longer has the conversation that was to go on.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl DelegationResult {
@@ -267,6 +274,17 @@ impl DelegationResult {
     pub fn reason(&self) -> &str {
         self.summary.split("\n\n").next().unwrap_or_default()
     }
+}
+
+/// How an agent gets an answer before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// Not at all. What it may do is settled before it starts.
+    No,
+    /// It calls a tool that we offer.
+    Tool,
+    /// It asks in its own way, and we answer by `Delegation::consent`.
+    Itself,
 }
 
 /// A task-level vendor agent that owns its own loop. Never used for a single step.
@@ -282,8 +300,8 @@ pub trait AgentBackend: Send + Sync {
         usize::MAX
     }
     /// Whether it can stop before a change and wait for the answer.
-    fn asks(&self) -> bool {
-        false
+    async fn asks(&self) -> Asks {
+        Asks::No
     }
     /// Cancelling kills and reaps the whole process group before returning.
     async fn run(

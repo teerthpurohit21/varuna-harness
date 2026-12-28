@@ -18,6 +18,7 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         resume: None,
         started: None,
         tools: None,
+        consent: None,
     }
 }
 
@@ -352,7 +353,7 @@ fn flags_never_bypass_permissions() {
         resume: Some("s1".into()),
         ..task(dir, DelegateAccess::ReadOnly)
     };
-    assert!(codex_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
+    assert!(codex::exec_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
 }
 
 #[test]
@@ -399,6 +400,7 @@ fn fake(dir: &Path, script: &str) -> CliAgent {
         cli: &CLIS[0],
         program,
         idle: IDLE_LIMIT,
+        by_key: false,
     }
 }
 
