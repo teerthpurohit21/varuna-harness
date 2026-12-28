@@ -264,6 +264,23 @@ async fn build_output_and_what_the_checks_leave_do_not_keep_a_copy() {
 }
 
 #[tokio::test]
+async fn what_the_checks_left_is_not_the_agents_after_a_rejection_either() {
+    let dir = repo().await;
+    git::tests::commit(dir.path(), ".gitignore", IGNORED).await;
+    let author = Arc::new(Fake::new(writes));
+    let judge = reviewer("VERDICT: REJECT no newline", DelegateStatus::Completed);
+    let checked = Task {
+        agent: Some("claude".into()),
+        verify: Some("touch report.xml".into()),
+        ..task("a", "a.txt=A")
+    };
+    let report = start(dir.path(), vec![author, judge], vec![checked], no_checks()).await;
+    let task = &report.tasks[0];
+    assert_eq!((task.state, task.attempts.len()), (TaskState::Rejected, 2));
+    assert!(task.unrecorded.is_empty(), "{:?}", task.unrecorded);
+}
+
+#[tokio::test]
 async fn a_parser_alone_does_not_make_work_verified() {
     let dir = repo().await;
     let root = dir.path();
