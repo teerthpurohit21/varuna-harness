@@ -86,7 +86,10 @@ async fn read(
     })
 }
 
-async fn body_within(response: Response, max_bytes: usize) -> Result<(Vec<u8>, bool), Stopped> {
+pub(super) async fn body_within(
+    response: Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), Stopped> {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {

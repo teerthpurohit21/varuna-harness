@@ -191,7 +191,7 @@ impl Engine {
         let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
         let (graph, repo_map) =
             graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT, &rules).await;
-        let mut registry = tools::builtin(&config.permissions);
+        let mut registry = tools::builtin(&config.permissions, &config.research);
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
         registry.register(Arc::new(tools::ask::Ask));

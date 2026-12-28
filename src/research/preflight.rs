@@ -52,6 +52,24 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// This machine and private networks are fine: the operator named the address. Link-local is not,
+/// because that is where a cloud keeps its credentials.
+fn is_operator_reachable(ip: IpAddr) -> bool {
+    let v4 = |ip: Ipv4Addr| {
+        !(ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+    };
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(mapped) => v4(mapped),
+            None => {
+                let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+                !(link_local || ip.is_unspecified() || ip.is_multicast())
+            }
+        },
+    }
+}
+
 pub(crate) fn parse(url: &str) -> Result<Url> {
     let url = Url::parse(url).map_err(|e| Error::tool(format!("Bad URL: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -76,6 +94,13 @@ impl Default for Preflight {
 }
 
 impl Preflight {
+    /// For a service the operator configured, such as their own search instance.
+    pub(crate) fn operator_endpoint() -> Self {
+        Self {
+            allow: is_operator_reachable,
+        }
+    }
+
     /// For tests, which need a server on this machine.
     #[cfg(test)]
     pub(crate) fn allowing(allow: fn(IpAddr) -> bool) -> Self {
@@ -153,6 +178,32 @@ mod tests {
         }
         for good in ["8.8.8.8", "93.184.216.34", "2606:4700::1111"] {
             assert!(is_public(good.parse().unwrap()), "{good}");
+        }
+    }
+
+    #[test]
+    fn an_operator_endpoint_may_be_local_but_never_link_local() {
+        for local in [
+            "127.0.0.1",
+            "10.1.1.1",
+            "192.168.1.5",
+            "::1",
+            "fc00::1",
+            "8.8.8.8",
+        ] {
+            assert!(is_operator_reachable(local.parse().unwrap()), "{local}");
+        }
+        for never in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+        ] {
+            assert!(!is_operator_reachable(never.parse().unwrap()), "{never}");
         }
     }
 

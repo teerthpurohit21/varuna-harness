@@ -7,7 +7,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::markdown::from_html;
 use super::preflight::{Preflight, Stopped};
-use super::{Budget, Ending, Failure, Page, Retrieved, Tier, retrieve};
+use super::{Budget, Ending, Failure, Hit, Page, Retrieved, SearxNg, Tier, retrieve};
 
 fn markdown(html: &str) -> String {
     let base = Url::parse("https://docs.example/guide/intro.html").unwrap();
@@ -296,4 +296,191 @@ async fn a_site_slower_than_the_budget_times_out() {
         .await
         .unwrap_err();
     assert_eq!(failure, Failure::TimedOut(Duration::from_millis(100)));
+}
+
+async fn searx(reply: ResponseTemplate) -> (MockServer, SearxNg) {
+    let server = serve("/search", reply).await;
+    let provider = SearxNg::at(&server.uri()).unwrap();
+    (server, provider)
+}
+
+fn results(found: serde_json::Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({"query": "q", "results": found}))
+}
+
+#[tokio::test]
+async fn hits_come_back_ranked_with_title_address_and_snippet() {
+    let found = serde_json::json!([
+        {"url": "https://a.example/one", "title": "One", "content": "first\n  snippet", "engine": "x"},
+        {"url": "https://b.example/two", "title": "Two"},
+    ]);
+    let (_server, provider) = searx(results(found)).await;
+    let before = chrono::Utc::now();
+    let hits = provider.search("q", 8, &Budget::SEARCH).await.unwrap();
+    let first = Hit {
+        rank: 1,
+        title: "One".into(),
+        url: Url::parse("https://a.example/one").unwrap(),
+        snippet: "first snippet".into(),
+    };
+    assert_eq!(hits.list[0], first);
+    assert_eq!((hits.list[1].rank, hits.list[1].snippet.as_str()), (2, ""));
+    assert_eq!((hits.list.len(), hits.dropped), (2, 0));
+    assert!(hits.retrieved_at >= before);
+}
+
+#[tokio::test]
+async fn the_query_is_sent_whole_and_asks_for_json() {
+    let server = MockServer::start().await;
+    Mock::given(path("/search"))
+        .and(wiremock::matchers::query_param("q", "rust & \"go\" ?x=1"))
+        .and(wiremock::matchers::query_param("format", "json"))
+        .respond_with(results(
+            serde_json::json!([{"url": "https://a.example/", "title": "t"}]),
+        ))
+        .mount(&server)
+        .await;
+    let provider = SearxNg::at(&server.uri()).unwrap();
+    let hits = provider
+        .search("rust & \"go\" ?x=1", 8, &Budget::SEARCH)
+        .await
+        .unwrap();
+    assert_eq!(hits.list.len(), 1);
+}
+
+#[tokio::test]
+async fn an_instance_under_a_path_is_asked_under_that_path() {
+    let reply = results(serde_json::json!([{"url": "https://a.example/", "title": "t"}]));
+    let server = serve("/searx/search", reply).await;
+    for address in [
+        format!("{}/searx", server.uri()),
+        format!("{}/searx/", server.uri()),
+    ] {
+        let provider = SearxNg::at(&address).unwrap();
+        let hits = provider.search("q", 8, &Budget::SEARCH).await.unwrap();
+        assert_eq!(hits.list.len(), 1, "{address}");
+    }
+}
+
+#[tokio::test]
+async fn no_more_hits_than_asked_for() {
+    let many: Vec<_> = (0..30)
+        .map(|n| serde_json::json!({"url": format!("https://a.example/{n}"), "title": "t"}))
+        .collect();
+    let (_server, provider) = searx(results(many.into())).await;
+    let hits = provider.search("q", 3, &Budget::SEARCH).await.unwrap();
+    let ranks: Vec<usize> = hits.list.iter().map(|hit| hit.rank).collect();
+    assert_eq!(ranks, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_hit_without_a_plain_http_address_is_dropped_and_counted() {
+    let found = serde_json::json!([
+        {"url": "javascript:alert(1)", "title": "a"},
+        {"url": "file:///etc/passwd", "title": "b"},
+        {"url": "http://user:pw@c.example/", "title": "c"},
+        {"title": "no address"},
+        {"url": "https://ok.example/", "title": "ok"},
+    ]);
+    let (_server, provider) = searx(results(found)).await;
+    let hits = provider.search("q", 8, &Budget::SEARCH).await.unwrap();
+    assert_eq!((hits.list.len(), hits.dropped), (1, 4));
+    assert_eq!((hits.list[0].rank, hits.list[0].title.as_str()), (1, "ok"));
+}
+
+#[tokio::test]
+async fn nothing_found_is_no_hits_and_not_a_failure() {
+    let (_server, provider) = searx(results(serde_json::json!([]))).await;
+    let hits = provider.search("q", 8, &Budget::SEARCH).await.unwrap();
+    assert!(hits.list.is_empty() && hits.dropped == 0);
+}
+
+#[tokio::test]
+async fn a_reply_that_is_not_the_documented_json_is_unreadable() {
+    let html = ResponseTemplate::new(200).set_body_raw("<html>search</html>", "text/html");
+    let other = ResponseTemplate::new(200).set_body_json(serde_json::json!({"error": "x"}));
+    for reply in [html, other] {
+        let (_server, provider) = searx(reply).await;
+        let failure = provider.search("q", 8, &Budget::SEARCH).await.unwrap_err();
+        assert_eq!(failure.ending(), Ending::Unreadable, "{failure}");
+        assert!(failure.to_string().contains("SearXNG"), "{failure}");
+    }
+}
+
+#[tokio::test]
+async fn a_403_says_how_to_turn_json_on() {
+    let (_server, provider) = searx(ResponseTemplate::new(403)).await;
+    let failure = provider.search("q", 8, &Budget::SEARCH).await.unwrap_err();
+    assert_eq!(failure.ending(), Ending::HttpError);
+    let said = failure.to_string();
+    assert!(
+        said.contains("403") && said.contains("formats") && said.contains("json"),
+        "{said}"
+    );
+    let (_server, provider) = searx(ResponseTemplate::new(500)).await;
+    let failure = provider.search("q", 8, &Budget::SEARCH).await.unwrap_err();
+    assert!(!failure.to_string().contains("formats"), "{failure}");
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_endpoint_is_refused_and_not_followed() {
+    let away = ResponseTemplate::new(302).insert_header("location", "/elsewhere");
+    let (server, provider) = searx(away).await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(results(serde_json::json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let failure = provider.search("q", 8, &Budget::SEARCH).await.unwrap_err();
+    assert_eq!(failure.ending(), Ending::Refused);
+    assert!(
+        failure.to_string().contains("research.searxng"),
+        "{failure}"
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_on_a_link_local_address_is_never_contacted() {
+    let provider = SearxNg::at("http://169.254.169.254/latest").unwrap();
+    let failure = provider.search("q", 8, &Budget::SEARCH).await.unwrap_err();
+    assert_eq!(failure.ending(), Ending::Refused);
+}
+
+#[tokio::test]
+async fn a_slow_endpoint_times_out() {
+    let slow = results(serde_json::json!([])).set_delay(Duration::from_secs(60));
+    let (_server, provider) = searx(slow).await;
+    let budget = Budget {
+        time: Duration::from_millis(100),
+        ..Budget::SEARCH
+    };
+    let failure = provider.search("q", 8, &budget).await.unwrap_err();
+    assert_eq!(failure.ending(), Ending::TimedOut);
+}
+
+#[tokio::test]
+async fn a_reply_past_the_budget_is_unreadable_and_not_half_a_list() {
+    let found = serde_json::json!([{"url": "https://a.example/", "title": "t".repeat(5_000)}]);
+    let (_server, provider) = searx(results(found)).await;
+    let budget = Budget {
+        max_bytes: 1_000,
+        ..Budget::SEARCH
+    };
+    let failure = provider.search("q", 8, &budget).await.unwrap_err();
+    assert_eq!(failure.ending(), Ending::Unreadable);
+}
+
+#[test]
+fn only_a_plain_http_address_is_an_endpoint() {
+    for bad in [
+        "localhost:8080",
+        "ftp://searx.example",
+        "http://user:pw@searx.example",
+        "",
+        "search",
+    ] {
+        assert!(SearxNg::at(bad).is_err(), "{bad}");
+    }
+    let provider = SearxNg::at("http://localhost:8080").unwrap();
+    assert_eq!(provider.endpoint().as_str(), "http://localhost:8080/");
 }

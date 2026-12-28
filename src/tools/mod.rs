@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::PermissionConfig;
+use crate::config::{PermissionConfig, ResearchConfig};
 use crate::protocol::{LiveSink, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -20,6 +20,7 @@ mod fetch;
 mod read;
 mod search;
 mod todo;
+mod web_search;
 
 /// Longest text a tool returns to the model. Longer output is cut in the middle with a note.
 pub const MAX_OUTPUT_BYTES: usize = 30_000;
@@ -130,10 +131,11 @@ impl Registry {
     }
 }
 
-/// read, ls, glob, grep, edit, write, bash, todo, fetch. `grep` leaves out what the `read` rules cover.
-pub fn builtin(rules: &PermissionConfig) -> Registry {
+/// read, ls, glob, grep, edit, write, bash, todo, fetch, web_search. `grep` leaves out what the
+/// `read` rules cover.
+pub fn builtin(rules: &PermissionConfig, research: &ResearchConfig) -> Registry {
     let mut registry = Registry::default();
-    let tools: [Arc<dyn Tool>; 9] = [
+    let tools: [Arc<dyn Tool>; 10] = [
         Arc::new(read::Read),
         Arc::new(search::Ls),
         Arc::new(search::Glob),
@@ -145,6 +147,7 @@ pub fn builtin(rules: &PermissionConfig) -> Registry {
         Arc::new(bash::Bash::default()),
         Arc::new(todo::TodoTool),
         Arc::new(fetch::Fetch::default()),
+        Arc::new(web_search::WebSearch::new(research)),
     ];
     for tool in tools {
         registry.register(tool);
@@ -408,13 +411,22 @@ mod tests {
     }
 
     #[test]
-    fn registry_holds_the_nine_tools_with_object_schemas() {
-        let all = super::builtin(&PermissionConfig::default());
+    fn registry_holds_the_ten_tools_with_object_schemas() {
+        let all = super::builtin(&PermissionConfig::default(), &ResearchConfig::default());
         let names: Vec<String> = all.specs().into_iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             [
-                "bash", "edit", "fetch", "glob", "grep", "ls", "read", "todo", "write"
+                "bash",
+                "edit",
+                "fetch",
+                "glob",
+                "grep",
+                "ls",
+                "read",
+                "todo",
+                "web_search",
+                "write"
             ]
         );
         assert!(
@@ -428,6 +440,6 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(safe, ["fetch", "glob", "grep", "ls", "read"]);
+        assert_eq!(safe, ["fetch", "glob", "grep", "ls", "read", "web_search"]);
     }
 }

@@ -121,7 +121,7 @@ fn link(found: &Captures, base: &Url, kept: &mut Kept) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     WHITESPACE.replace_all(text.trim(), " ").into_owned()
 }
 

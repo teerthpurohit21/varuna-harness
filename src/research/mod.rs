@@ -11,10 +11,12 @@ use preflight::Stopped;
 mod markdown;
 mod native;
 pub(crate) mod preflight;
+mod search;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use native::retrieve;
+pub(crate) use search::{Hit, Hits, SearxNg};
 
 /// What one retrieval may spend.
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +31,13 @@ impl Budget {
         max_bytes: 2_000_000,
         time: Duration::from_secs(30),
         max_redirects: 5,
+    };
+
+    /// A search endpoint is never followed anywhere else.
+    pub(crate) const SEARCH: Self = Self {
+        max_bytes: 1_000_000,
+        time: Duration::from_secs(15),
+        max_redirects: 0,
     };
 }
 
@@ -58,6 +67,10 @@ pub(crate) enum Ending {
     TimedOut,
     NotText,
     TooManyRedirects,
+    /// The reply was not what the service is documented to send.
+    Unreadable,
+    /// Nothing is set up that could do this.
+    Unavailable,
 }
 
 impl Ending {
@@ -71,6 +84,8 @@ impl Ending {
             Self::TimedOut => "timed_out",
             Self::NotText => "not_text",
             Self::TooManyRedirects => "too_many_redirects",
+            Self::Unreadable => "unreadable",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -129,8 +144,17 @@ pub(crate) enum Retrieved {
 pub(crate) enum Failure {
     Stopped(Stopped),
     TimedOut(Duration),
-    NotText { url: Url, content_type: String },
+    NotText {
+        url: Url,
+        content_type: String,
+    },
     TooManyRedirects,
+    /// A service of the operator answered with an error status. `advice` says what usually helps.
+    Rejected {
+        status: u16,
+        advice: &'static str,
+    },
+    Unreadable(String),
 }
 
 impl Failure {
@@ -141,6 +165,8 @@ impl Failure {
             Self::TimedOut(_) => Ending::TimedOut,
             Self::NotText { .. } => Ending::NotText,
             Self::TooManyRedirects => Ending::TooManyRedirects,
+            Self::Rejected { .. } => Ending::HttpError,
+            Self::Unreadable(_) => Ending::Unreadable,
         }
     }
 }
@@ -149,12 +175,16 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stopped(Stopped::Refused(why) | Stopped::Unreachable(why)) => f.write_str(why),
-            Self::TimedOut(limit) => write!(f, "Fetch timed out after {}s.", limit.as_secs()),
+            Self::TimedOut(limit) => write!(f, "The request timed out after {}s.", limit.as_secs()),
             Self::NotText { url, content_type } => write!(
                 f,
                 "{url} is binary ({content_type}); only text can be fetched."
             ),
             Self::TooManyRedirects => f.write_str("Too many redirects."),
+            Self::Rejected { status, advice } => {
+                write!(f, "The service answered HTTP {status}.{advice}")
+            }
+            Self::Unreadable(why) => f.write_str(why),
         }
     }
 }

@@ -120,7 +120,7 @@ impl Fetch {
 /// Left free in a result for the status line and the notes after the page.
 const ROOM_FOR_NOTES: usize = 1000;
 
-fn envelope(url: &Url, text: &str) -> String {
+pub(super) fn envelope(url: &Url, text: &str) -> String {
     let source: String = url.as_str().chars().take(300).collect();
     crate::vcs::forge::untrusted(&source.replace('"', "%22"), text)
 }

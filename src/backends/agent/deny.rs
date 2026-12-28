@@ -90,6 +90,7 @@ fn for_claude(rule: &str, workdir: &Path) -> Option<Vec<String>> {
         ("fetch", Some(host)) if !host.contains('/') => {
             Some(vec![about("WebFetch", &format!("domain:{host}"))])
         }
+        ("web_search", None | Some("*")) => all(&["WebSearch"]),
         ("*", None) => all(&["*"]),
         (name, None) if name.starts_with("mcp__") => all(&[name]),
         _ => None,

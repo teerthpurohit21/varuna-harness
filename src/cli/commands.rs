@@ -340,7 +340,7 @@ fn set_trust(cx: &Context, trusted: bool) -> Result<()> {
 async fn serve_mcp(cx: &Context, write: bool) -> Result<()> {
     // As if not trusted: the project's files add to the user's rules and allow nothing by themselves.
     let strict = config::load(&cx.workspace, &cx.global.overrides(), false)?.config;
-    let registry = tools::builtin(&strict.permissions);
+    let registry = tools::builtin(&strict.permissions, &strict.research);
     let registry = match write {
         true => registry,
         false => registry.read_only(),

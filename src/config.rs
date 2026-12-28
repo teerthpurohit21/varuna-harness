@@ -92,6 +92,14 @@ impl std::fmt::Debug for McpServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResearchConfig {
+    /// A SearXNG instance that the operator runs, such as `http://localhost:8080`. It may be on
+    /// this machine or network. Unset means there is no web search.
+    pub searxng: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -107,6 +115,7 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub verify: VerifyConfig,
     pub mcp: BTreeMap<String, McpServerConfig>,
+    pub research: ResearchConfig,
     /// Extra directories that hold `<name>/SKILL.md`.
     pub skill_dirs: Vec<String>,
     /// Verify failures allowed on one step before a stronger model is tried.
@@ -131,6 +140,7 @@ impl Default for Config {
             providers: BTreeMap::new(),
             verify: VerifyConfig::default(),
             mcp: BTreeMap::new(),
+            research: ResearchConfig::default(),
             skill_dirs: Vec::new(),
             escalate_after: 2,
             max_steps: 100,
@@ -637,6 +647,28 @@ mod tests {
         assert_eq!(loaded.config.permissions.deny, ["bash(rm*)"]);
         assert_eq!(loaded.config.mode, Mode::Plan);
         assert_eq!(loaded.provenance["max_steps"], "command line");
+    }
+
+    #[test]
+    fn a_search_endpoint_is_the_users_or_a_trusted_projects_only() {
+        let project = "[research]\nsearxng = 'http://169.254.169.254'";
+        let dirs = Dirs::new("[research]\nsearxng = 'http://localhost:8080'", project, "");
+        let mine = Some("http://localhost:8080".to_owned());
+        let untrusted = dirs.load(&[], &[], false).unwrap();
+        assert_eq!(untrusted.config.research.searxng, mine);
+        assert!(
+            untrusted
+                .provenance
+                .contains_key("ignored.research.searxng")
+        );
+        let trusted = dirs.load(&[], &[], true).unwrap();
+        assert_eq!(
+            trusted.config.research.searxng.as_deref(),
+            Some("http://169.254.169.254")
+        );
+
+        let unknown = Dirs::new("[research]\nsearxng_key = 'x'", "", "");
+        assert!(unknown.load(&[], &[], false).is_err());
     }
 
     #[test]

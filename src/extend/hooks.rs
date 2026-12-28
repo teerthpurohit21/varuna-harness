@@ -204,6 +204,7 @@ impl Hooks {
             "glob" => Some("Glob"),
             "grep" => Some("Grep"),
             "fetch" => Some("WebFetch"),
+            "web_search" => Some("WebSearch"),
             _ => None,
         };
         let mut names = Vec::new();
@@ -507,6 +508,12 @@ mod tests {
                 r#""tool_name":"WebFetch""#,
                 "fetch",
                 json!({"url": "http://x"}),
+            ),
+            (
+                "WebSearch",
+                r#""query":"SECRET""#,
+                "web_search",
+                json!({"query": "SECRET"}),
             ),
         ] {
             let guard = format!(r#"case "$(cat)" in *'{said}'*) exit 2;; esac"#);

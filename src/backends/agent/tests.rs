@@ -655,6 +655,7 @@ fn claude_gets_the_users_deny_rules_in_its_own_words() {
         ("edit", &["Edit", "Write", "NotebookEdit", "MultiEdit"]),
         ("fetch(*.evil.com)", &["WebFetch(domain:*.evil.com)"]),
         ("fetch", &["WebFetch"]),
+        ("web_search", &["WebSearch"]),
         ("mcp__github__*", &["mcp__github__*"]),
         ("edit(app/(auth)/**)", &[r"Edit(//w/app/\(auth\)/**)"]),
         // Read as letters to choose from, and as the name of a folder.
