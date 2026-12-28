@@ -170,30 +170,21 @@ impl Engine {
             if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
                 return self.finish(done, text, Status::Skipped).await;
             }
-            let mut evidence = Vec::new();
-            // Files changed by shell commands or delegated agents have not been checked yet.
-            let unseen = dedupe(changed.iter().filter(|p| !wrote.contains(*p)).cloned());
-            if !unseen.is_empty() && !self.ran_commands {
-                let names: Vec<String> = unseen
-                    .iter()
-                    .take(5)
-                    .map(|p| self.workspace.relative(p).display().to_string())
-                    .collect();
+            let names: Vec<String> = changed
+                .iter()
+                .filter(|p| !wrote.contains(*p))
+                .take(5)
+                .map(|p| self.workspace.relative(p).display().to_string())
+                .collect();
+            if !names.is_empty() && !self.ran_commands {
                 self.live.notice(format!("Also changed during this turn, but not by this session: {}. Undo would put them back too.", names.join(", ")));
             }
-            if !unseen.is_empty() {
-                evidence.extend(self.check_edit(&unseen, cancel).await);
-            }
-            evidence.extend(self.check_tests(&changed, cancel).await);
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let note = describe(&evidence);
-            self.record_checks(None, &note, &evidence)?;
+            let evidence = self.check_all(&changed, cancel).await?;
             let checks = verdict(&evidence);
             if checks != Status::Failed {
                 return self.finish(done, text, checks).await;
             }
+            let note = describe(&evidence);
 
             attempts.push(Attempt {
                 diff: self.turn_diff().await,
@@ -533,6 +524,8 @@ impl Engine {
             text: packet.into(),
         }];
         self.measured = None;
+        // The packet is new to every agent, whatever it knew of the messages before.
+        self.agents_seen.clear();
         if let Ok(mut state) = self.state.lock() {
             state.seen.clear();
         }

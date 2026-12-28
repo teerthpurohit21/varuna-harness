@@ -67,13 +67,16 @@ impl Engine {
             });
             for mut answer in join_all(work).await {
                 self.session.record_result(&answer.result)?;
-                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id)
-                    && let Some(extra) = self
-                        .hooks
-                        .post_tool(self.session.id(), call, &answer.result)
-                        .await
-                {
-                    self.add_note(&mut answer.result, &format!("[hook]\n{extra}"))?;
+                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
+                    // The tool has run, so its result stays whatever the user stops now.
+                    let extra = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        extra = self.hooks.post_tool(self.session.id(), call, &answer.result) => extra,
+                    };
+                    if let Some(extra) = extra {
+                        self.add_note(&mut answer.result, &format!("[hook]\n{extra}"))?;
+                    }
                 }
                 if batch.iter().any(|c| c.name == team::NAME) {
                     self.bill_runs(&answer.result.data)?;
@@ -147,7 +150,12 @@ impl Engine {
             };
         }
         // Hooks run first and may only deny; policy and the user still decide after an abstain.
-        if let HookVerdict::Deny(reason) = self.hooks.pre_tool(self.session.id(), call).await {
+        let verdict = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled before it ran.".into()),
+            verdict = self.hooks.pre_tool(self.session.id(), call) => verdict,
+        };
+        if let HookVerdict::Deny(reason) = verdict {
             self.log_decision(call, "denied_by_hook", &reason)?;
             return refuse(
                 Outcome::Denied,

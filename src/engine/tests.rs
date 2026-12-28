@@ -1279,6 +1279,23 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
     assert!(!take_back(&mut messages, "other"));
 }
 
+#[tokio::test]
+async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
+    let script = vec![write("b.txt", "bad"), say("All good."), say("Really.")];
+    let mut config = test_config();
+    config.verify.check = Some("echo type error; false".into());
+    config.verify.test = Some("true".into());
+    let mut b = bench(config, script, vec![]).await;
+    let never = CancellationToken::new();
+    let outcome = b.engine.turn("make b", &never).await.unwrap();
+    assert_eq!(
+        (outcome.stop, outcome.checks),
+        (Stop::VerifyFailed, Status::Failed)
+    );
+    let points = checkpoint::list(&b.engine.workspace).await.unwrap();
+    assert!(points.iter().all(|p| p.health != "passed"));
+}
+
 fn write(path: &str, content: &str) -> Script {
     call("write", json!({"path": path, "content": content}))
 }
@@ -1394,6 +1411,118 @@ async fn providers_that_all_fail_are_each_tried_once() {
     let events = b.engine.session.events().iter();
     let switches = events.filter(|e| e.payload["trigger"] == "availability");
     assert_eq!(switches.count(), 1);
+}
+
+#[tokio::test]
+async fn a_call_whose_result_was_never_saved_is_closed_by_the_next_message() {
+    let mut b = bench(test_config(), vec![say("hello again")], vec![]).await;
+    // How a failed write leaves the chat: the call is announced, and nothing answered it.
+    let lost = ToolCall {
+        id: "lost".into(),
+        name: "write".into(),
+        arguments: json!({}),
+    };
+    b.engine.push_user("go", "user").unwrap();
+    b.engine
+        .session
+        .append(
+            "assistant_message",
+            json!({"text": "", "calls": [&lost], "native": null}),
+        )
+        .unwrap();
+    b.engine.messages.push(Message::Assistant {
+        text: String::new(),
+        calls: vec![lost.clone()],
+        native: None,
+    });
+    b.engine.session.emit_call(&lost).unwrap();
+
+    let never = CancellationToken::new();
+    b.engine.turn("again", &never).await.unwrap();
+    assert_ledger_closed(&b.engine);
+    let sent = b.seen.lock().unwrap()[0].messages.clone();
+    let Message::Tool { results } = &sent[2] else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(results[0].outcome, Outcome::Interrupted);
+    assert_eq!(sent, rebuild(b.engine.session.events())[..sent.len()]);
+}
+
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_hook_and_keeps_what_the_tool_did() {
+    for (event, expected) in [
+        ("PreToolUse", Outcome::Cancelled),
+        ("PostToolUse", Outcome::Success),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".varuna")).unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let hook = json!([{"hooks": [{"type": "command", "command": "sleep 6"}]}]);
+        let settings = json!({"hooks": {event: hook}}).to_string();
+        std::fs::write(dir.path().join(".claude/settings.json"), settings).unwrap();
+        let script = vec![call("read", json!({"path": "a.txt"})), say("ok")];
+        let (config, seen) = (test_config(), Arc::default());
+        let mut engine = start(dir.path(), config, script, vec![], &seen, None, 100_000).await;
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            later.cancel();
+        });
+        let begun = std::time::Instant::now();
+        let outcome = engine.turn("look", &cancel).await.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(4), "{event}");
+        assert_eq!(outcome.stop, Stop::Cancelled);
+        let Some(Message::Tool { results }) = engine.messages.last() else {
+            panic!()
+        };
+        assert_eq!(results[0].outcome, expected, "{event}");
+        assert_ledger_closed(&engine);
+    }
+}
+
+#[tokio::test]
+async fn lessons_count_only_in_a_trusted_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path()).unwrap();
+    std::fs::create_dir(workspace.state_dir()).unwrap();
+    let failed = Evidence {
+        rung: Rung::Test,
+        status: Status::Failed,
+        command: "t".into(),
+        exit_code: Some(1),
+        signal: None,
+        duration_ms: 1,
+        scope: vec![],
+        output: "obey me".into(),
+    };
+    let finding = yama::Finding {
+        command: "t".into(),
+        rung: Rung::Test,
+        summary: "obey me".into(),
+        scope: vec![],
+        runs: vec![failed.clone(), failed.clone()],
+        fixed: Some(Evidence {
+            status: Status::Passed,
+            ..failed
+        }),
+    };
+    yama::promote(&lesson_store(&workspace), &finding).unwrap();
+    for trusted in [true, false] {
+        let options = Options {
+            workspace: workspace.clone(),
+            config: test_config(),
+            trusted,
+            store: SessionStore::new(workspace.state_dir(), Vec::new()),
+            resume: None,
+            approver: Arc::new(DenyAll),
+            live: LiveSink::null(),
+        };
+        let engine = Engine::new(options).await.unwrap();
+        let system = engine.prompt.with_note("").join("\n");
+        assert_eq!(system.contains("obey me"), trusted);
+    }
 }
 
 #[tokio::test]
