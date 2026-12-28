@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::permissions::{is_secret, trust};
 use crate::process::{self, End};
-use crate::workspace::{STATE_DIR, real_path, slashed};
+use crate::workspace::{STATE_DIR, is_repository, real_path, slashed};
 use crate::{Error, Result};
 
 const MAX_OUTPUT: usize = 16 << 20;
@@ -114,7 +114,7 @@ fn is_trusted(dir: &Path) -> bool {
     let project = copy_of(dir).and_then(|copy| copy.ancestors().nth(4));
     let mut above = project.unwrap_or(dir).ancestors();
     above
-        .find(|at| at.join(".git").exists())
+        .find(|at| is_repository(at))
         .is_some_and(trust::is_trusted_checkout)
 }
 

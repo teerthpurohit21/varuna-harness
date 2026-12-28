@@ -17,16 +17,16 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 use super::effort;
-use crate::process::{self, End, Finished, Limits, clip};
+use crate::process::{self, End, Finished, Limits, Placeholders, clip};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
 use crate::{Error, Result};
 pub use approve::Approve;
+pub(crate) use codex::clear_leftovers;
 use parse::Parsed;
 use rpc::Peer;
 
@@ -43,8 +43,6 @@ const MAX_REFUSALS: usize = 5;
 const MAX_REFUSAL: usize = 200;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// A program ends when we close its stdin. One that does not is ended after this.
-const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 /// An API key that codex reads in `exec` and nowhere else.
 const CODEX_KEY: &str = "CODEX_API_KEY";
 /// Ordinary builds and tests, which an agent that edits freely may run without a question.
@@ -68,11 +66,10 @@ const BUILDS: [&str; 15] = [
 /// Only looks, which our own rules know without a list.
 const LOOKS: [&str; 3] = ["git status", "git diff", "git log"];
 
-/// Whether it asks in every version. For one that depends on its version this says no, because a question
-/// about starting it must not promise more than is certain.
-pub fn known_to_ask(id: &str) -> bool {
-    CLIS.iter()
-        .any(|cli| cli.id == id && cli.asks == Asks::Tool)
+/// How it asks in the versions that can.
+pub fn asks_at_best(id: &str) -> Asks {
+    let cli = CLIS.iter().find(|cli| cli.id == id);
+    cli.map_or(Asks::No, |cli| cli.asks)
 }
 
 /// `BUILDS` as rules of ours.
@@ -506,10 +503,12 @@ impl AgentBackend for CliAgent {
         // A conversation that goes on has been through this.
         if task.resume.is_none() {
             if !untold.is_empty() {
-                live.notice(format!(
-                    "{id} cannot be told about these deny rules, so it may not follow them: {}",
-                    untold.join(", ")
-                ));
+                let untold = untold.join(", ");
+                live.notice(if converses {
+                    format!("{id} does not ask about everything, and only when it does are these deny rules looked at: {untold}")
+                } else {
+                    format!("{id} cannot be told about these deny rules, so it may not follow them: {untold}")
+                });
             }
             if self.cli.asks == Asks::Itself && !converses {
                 live.notice(self.why_silent());
@@ -529,9 +528,11 @@ impl AgentBackend for CliAgent {
             run.print(prompt, trace).await
         }
         .map_err(|e| {
-            Error::Other(format!(
-                "could not run {id}: {e}. Install it or put it on PATH."
-            ))
+            let help = match e.kind() {
+                std::io::ErrorKind::NotFound => ". Install it or put it on PATH.",
+                _ => "",
+            };
+            Error::Other(format!("could not run {id}: {e}{help}"))
         })?;
         run.result(ended, parsed, trace_path)
     }
@@ -544,7 +545,8 @@ impl CliAgent {
         /// The programs that do, each as it was when it was asked.
         static KNOWN: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
 
-        if self.by_key {
+        // A test never starts the programs of whoever runs it. Its own have a whole path.
+        if self.by_key || (cfg!(test) && self.program.is_relative()) {
             return false;
         }
         let Some(program) = process::find(&self.program) else {
@@ -556,9 +558,9 @@ impl CliAgent {
         if known.as_ref().is_some_and(|k| remembered().contains(k)) {
             return true;
         }
-        let command = vendor(self.cli.id, &self.program);
-        let said = ask_with(command, &["app-server"], &codex::hello(), ASK_LIMIT).await;
-        let converses = said.is_some_and(|said| codex::greets(&said));
+        let mut command = vendor(self.cli.id, &self.program);
+        command.arg("app-server").current_dir(std::env::temp_dir());
+        let converses = codex::greets(command, ASK_LIMIT).await;
         if converses {
             remembered().extend(known);
         }
@@ -603,6 +605,11 @@ impl Run<'_> {
         command
             .args((agent.cli.args)(task))
             .current_dir(&task.workdir);
+        // Dropped after the program has ended, also when this is given up.
+        let _left = match agent.cli.id {
+            "codex" => codex::set_apart(&mut command, task)?,
+            _ => Placeholders::default(),
+        };
         let input = if agent.cli.stdin_prompt {
             Some(prompt.into_bytes())
         } else {
@@ -639,33 +646,21 @@ impl Run<'_> {
         command
             .args(codex::server_args(task))
             .current_dir(&task.workdir);
-        let (say, said) = unbounded_channel();
-        let (tell, heard) = unbounded_channel();
-        let mut peer = Peer::new(say, heard);
+        // Dropped after the program has ended, also when this is given up.
+        let mut left = codex::set_apart(&mut command, task)?;
         let waiting = self.waiting();
         let busy = || waiting.load(Relaxed) > 0;
-        let force = CancellationToken::new();
-        let program = process::lines(command, said, self.limits(&busy), &force, |line| {
-            trace.add(line);
-            if let Ok(message) = serde_json::from_slice(line) {
-                // It may still talk when we have heard enough.
-                let _ = tell.send(message);
-            }
-        });
-        let talk = async {
-            let turn = codex::talk(&mut peer, task, prompt, self.live, &waiting, self.cancel);
-            let parsed = turn.await;
-            if !peer.close(CLOSE_LIMIT).await {
-                force.cancel();
-            }
-            parsed
+        let turn = async |peer: &mut Peer| {
+            let live = self.live;
+            codex::talk(peer, task, prompt, live, &waiting, &mut left, self.cancel).await
         };
-        let (finished, parsed) = tokio::join!(program, talk);
-        let finished = finished?;
+        let limits = self.limits(&busy);
+        let talked = rpc::converse(command, limits, |line| trace.add(line), turn).await;
+        let (finished, parsed) = talked?;
         let how = match finished.end {
             _ if parsed.cancelled => End::Cancelled,
-            // It was over, and only the program did not end.
-            _ if force.is_cancelled() => End::Exited,
+            // The talk was over, and only the program did not end.
+            End::Cancelled => End::Exited,
             end => end,
         };
         let ended = Ended {

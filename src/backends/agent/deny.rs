@@ -4,6 +4,7 @@ use std::path::{Component, Path};
 
 use serde_json::{Map, Value, json};
 
+use crate::config::{user_config_dir, user_data_dir};
 use crate::permissions::{executable_config, secret_patterns, split_rule, wildcard};
 use crate::vcs::git;
 use crate::workspace::{STATE_DIR, slashed};
@@ -170,6 +171,11 @@ pub(super) fn denies_every_edit(deny: &[String]) -> bool {
         .any(|(name, pattern)| pattern.is_none() && every(name))
 }
 
+/// Whether a rule is about commands. Codex cannot be told such a rule, so it has to ask about them.
+pub(super) fn is_about_commands(rule: &str) -> bool {
+    wildcard(split_rule(rule).0, "bash")
+}
+
 /// Codex looks things up on the web by itself, which no question of ours would stop.
 pub(super) fn closes_web_search(rule: &str) -> bool {
     let (name, pattern) = split_rule(rule);
@@ -195,6 +201,9 @@ pub(super) fn codex_files(deny: &[String], workdir: &Path, asks: bool) -> Value 
     let config = config
         .chain([STATE_DIR])
         .map(|file| Place::Here(file.into()));
+    // Whoever works in their home folder has these in the project.
+    let own = [user_data_dir(), user_config_dir()];
+    let config = config.chain(own.iter().filter_map(|dir| below(workdir, dir)));
     for place in only_read.flatten().chain(config) {
         // What does not exist would show up as an empty file, and get in the way of git.
         if place.path(workdir).exists() {
@@ -205,15 +214,25 @@ pub(super) fn codex_files(deny: &[String], workdir: &Path, asks: bool) -> Value 
         .iter()
         .filter_map(|rule| closed_to_codex(rule, workdir));
     for place in closed.flatten() {
-        place.insert("deny", &mut here, &mut elsewhere);
+        (place.or_pattern(workdir)).insert("deny", &mut here, &mut elsewhere);
+    }
+    if cfg!(target_os = "linux") {
+        // Its sandbox makes folders such as `.git` wherever it may write. Everybody works in this one.
+        elsewhere.insert(":slash_tmp".into(), json!("read"));
     }
     elsewhere.insert("glob_scan_max_depth".into(), json!(SCAN_DEPTH));
     elsewhere.insert(":workspace_roots".into(), here.into());
     elsewhere.into()
 }
 
+pub(super) fn below(workdir: &Path, dir: &Path) -> Option<Place> {
+    let inside = dir.strip_prefix(workdir).ok()?;
+    (inside != Path::new("")).then(|| Place::Here(slashed(inside)))
+}
+
 /// A path or a pattern as codex takes it: those in its working folder apart from the others.
-enum Place {
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
     Here(String),
     Elsewhere(String),
 }
@@ -226,6 +245,28 @@ impl Place {
         match (path.strip_prefix("~/"), dirs::home_dir()) {
             (Some(path), Some(home)) => home.join(path),
             _ => workdir.join(path),
+        }
+    }
+
+    /// What does not exist becomes a pattern. By its plain name codex makes an empty file of it while a
+    /// command runs, which stays when it is killed. A pattern closes the real one before the next command.
+    fn or_pattern(self, workdir: &Path) -> Self {
+        if self.path(workdir).symlink_metadata().is_ok() {
+            return self;
+        }
+        let as_pattern = |path: String| {
+            let name = path.rfind('/').map_or(0, |at| at + 1);
+            let letter = path[name..].find(|c: char| c.is_ascii_alphanumeric());
+            match letter.map(|at| name + at) {
+                Some(at) if !path.contains(['*', '?', '[']) => {
+                    format!("{}[{}]{}", &path[..at], &path[at..=at], &path[at + 1..])
+                }
+                _ => path,
+            }
+        };
+        match self {
+            Self::Here(path) => Self::Here(as_pattern(path)),
+            Self::Elsewhere(path) => Self::Elsewhere(as_pattern(path)),
         }
     }
 

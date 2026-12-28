@@ -7,6 +7,10 @@ mod os;
 #[path = "process/windows.rs"]
 mod os;
 
+// Only for codex on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod placeholders;
+
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -19,7 +23,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use os::{Group, at_work_in, find, guard, kill_all, program, shell, signal};
+pub(crate) use os::{Group, at_work_in, find, guard, program, shell, signal};
+pub(crate) use placeholders::{Placeholders, clear_unowned};
 
 /// Longest stdout line kept; longer ones are dropped whole.
 const MAX_LINE: usize = 8 << 20;
@@ -316,6 +321,13 @@ async fn next(
         *pipe = None;
     }
     Ok(n)
+}
+
+/// For an exit that runs no destructors: nothing Varuna started may go on without it, or leave its folders
+/// in the project.
+pub(crate) fn kill_all() {
+    os::kill_all();
+    placeholders::clear_all();
 }
 
 /// `stream`, with stdout as whole lines.

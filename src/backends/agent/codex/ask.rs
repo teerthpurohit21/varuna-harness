@@ -1,6 +1,8 @@
 //! Codex's questions in our words, and our answers in its words. The rules and the user decide, in
 //! `permissions::consent`; this only translates. A question that cannot be shown whole is a no.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value, json};
 
 use super::news::{Change, Kind, card};
@@ -11,10 +13,13 @@ use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::Workspace;
 
+/// The name under which it asks for more than its sandbox allows.
+const MORE_RIGHTS: &str = "codex_permissions";
+
 /// What codex waits for.
 pub(super) enum Question {
     /// It wants to do something.
-    May(Wish),
+    May(Box<Act>),
     /// It, or a tool of the user's, wants to know something.
     Know(Vec<Field>, Form),
     /// Nothing that can be put before the user. With what they should hear about it.
@@ -22,7 +27,7 @@ pub(super) enum Question {
 }
 
 /// Something codex wants to do, as a call of ours.
-pub(super) struct Wish {
+pub(super) struct Act {
     pub call: ToolCall,
     pub subjects: Vec<Subject>,
     /// What the call does not show.
@@ -34,8 +39,8 @@ pub(super) struct Wish {
 /// One question with the answers that it takes. With none, any text.
 pub(super) struct Field {
     name: String,
-    text: String,
-    options: Vec<String>,
+    pub text: String,
+    pub options: Vec<String>,
     kind: String,
 }
 
@@ -48,8 +53,12 @@ pub(super) enum Form {
 
 /// What was decided.
 pub(super) enum Reply {
-    /// With what codex gets back.
-    Yes(Value),
+    Yes {
+        /// What codex gets back.
+        answer: Value,
+        /// Where it may write from now on.
+        opened: Vec<PathBuf>,
+    },
     No {
         /// What it wanted, in short. `None` when it only wanted to know something.
         what: Option<String>,
@@ -108,16 +117,19 @@ impl Question {
         };
         match self {
             Self::Unclear(_) => unanswered(),
-            Self::May(wish) => {
+            Self::May(act) => {
                 let request = Request {
-                    call: &wish.call,
-                    subjects: &wish.subjects,
-                    more: &wish.more,
+                    call: &act.call,
+                    subjects: &act.subjects,
+                    more: &act.more,
                 };
                 match consent.decide(&request).await {
-                    Ok(()) => Reply::Yes(wish.yes),
+                    Ok(()) => Reply::Yes {
+                        opened: act.opens(),
+                        answer: act.yes,
+                    },
                     Err(why) => Reply::No {
-                        what: Some(wish.in_short()),
+                        what: Some(act.in_short()),
                         why,
                     },
                 }
@@ -131,16 +143,28 @@ impl Question {
                     };
                     answers.insert(field.name, value);
                 }
-                Reply::Yes(match form {
+                let answer = match form {
                     Form::Codex => json!({"answers": answers}),
                     Form::Mcp => json!({"action": "accept", "content": answers, "_meta": null}),
-                })
+                };
+                Reply::Yes {
+                    answer,
+                    opened: Vec::new(),
+                }
             }
         }
     }
 }
 
-impl Wish {
+impl Act {
+    fn opens(&self) -> Vec<PathBuf> {
+        let written = self.subjects.iter().filter_map(|subject| match subject {
+            Subject::Write(path) => Some(path.clone()),
+            _ => None,
+        });
+        written.collect()
+    }
+
     fn in_short(&self) -> String {
         let mut told = ["command", "path", "url"]
             .map(|key| text(&self.call.arguments, key))
@@ -175,13 +199,13 @@ impl Field {
     }
 }
 
-fn wish(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Value) -> Wish {
+fn act(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Value) -> Act {
     let call = ToolCall {
         id: id.into(),
         name: name.into(),
         arguments,
     };
-    Wish {
+    Act {
         call,
         subjects,
         more: String::new(),
@@ -210,14 +234,14 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
     let line = text(params, "command");
     let id = text(params, "itemId");
     let accept = json!({"decision": "accept"});
-    let mut wish = if let Some(host) = params["networkApprovalContext"]["host"].as_str() {
+    let mut act = if let Some(host) = params["networkApprovalContext"]["host"].as_str() {
         let url = format!(
             "{}://{host}",
             text(&params["networkApprovalContext"], "protocol")
         );
         let subjects = vec![Subject::Network(url.clone())];
         let arguments = json!({"url": url, "command": line});
-        wish(id, "fetch", arguments, subjects, accept)
+        act(id, "fetch", arguments, subjects, accept)
     } else if line.is_empty() {
         return Question::Unclear(Some(
             "wanted to run a command without saying which, so it was refused".into(),
@@ -226,7 +250,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         // Text for a program that runs already. What that does with it, nobody can tell from the text.
         let name = "codex_input";
         let subjects = vec![Subject::External(name.into())];
-        wish(id, name, json!({"input": line}), subjects, accept)
+        act(id, name, json!({"input": line}), subjects, accept)
     } else {
         let script = script_of(line).unwrap_or_else(|| line.to_owned());
         let mut arguments = json!({ "command": script });
@@ -240,11 +264,13 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
             arguments["cwd"] = json!(workspace.relative(&folder));
         }
         subjects.push(Subject::Exec(script));
-        wish(id, "bash", arguments, subjects, accept)
+        act(id, "bash", arguments, subjects, accept)
     };
     let (more, subjects) = beyond(&params["additionalPermissions"], workspace);
-    wish.subjects.extend(subjects);
-    wish.more = more;
+    act.subjects.extend(subjects);
+    if !more.is_empty() {
+        act.more = format!(", and to {more}");
+    }
     let known = [
         "kind",
         "threadId",
@@ -264,22 +290,23 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         "availableDecisions",
     ];
     if params["environmentId"] == "local" {
-        wish.more += &unshown(params, &[&known[..], &["environmentId"]].concat());
+        act.more += &unshown(params, &[&known[..], &["environmentId"]].concat());
     } else {
-        wish.more += &unshown(params, &known);
+        act.more += &unshown(params, &known);
     }
-    wish.more += &reason(params);
-    Question::May(wish)
+    act.more += &reason(params);
+    Question::May(Box::new(act))
 }
 
-/// What a command, or the rest of the turn, may do beyond the sandbox: in words and for the rules.
+/// What a command, or the rest of the turn, may do beyond the sandbox: in words and for the rules. The words
+/// are a subject of their own, because no mode and no rule about files means this too. An "always" is then
+/// for exactly the same once more.
 fn beyond(asked: &Value, workspace: &Workspace) -> (String, Vec<Subject>) {
-    let (mut words, mut subjects) = (String::new(), Vec::new());
+    let (mut wants, mut touched) = (Vec::new(), Vec::new());
     let network = &asked["network"];
     if network["enabled"] == true {
-        words += ", with the network open";
+        wants.push("use the network".to_owned());
     }
-    words += &unshown(network, &["enabled"]);
     let files = &asked["fileSystem"];
     let mut paths: Vec<(&str, &str)> = Vec::new();
     for access in ["read", "write"] {
@@ -292,10 +319,7 @@ fn beyond(asked: &Value, workspace: &Workspace) -> (String, Vec<Subject>) {
             (Some(path), "read" | "write") => paths.push((access, path)),
             // It only takes something away.
             (_, "deny" | "none") => {}
-            _ => {
-                words += &format!(", with {entry}");
-                subjects.push(Subject::External("codex_permissions".into()));
-            }
+            _ => wants.push(format!("have {entry}")),
         }
     }
     paths.sort_unstable();
@@ -303,32 +327,52 @@ fn beyond(asked: &Value, workspace: &Workspace) -> (String, Vec<Subject>) {
     for (access, path) in paths {
         let place = workspace.place(path);
         let shown = workspace.relative(&place).display().to_string();
+        let shown = match shown.as_str() {
+            "" => "the whole project",
+            shown => shown,
+        };
         let (verb, subject) = match access {
-            "write" => ("write in", Subject::Write(place)),
+            "write" => ("change anything in", Subject::Write(place)),
             _ => ("read", Subject::Read(place)),
         };
-        words += &format!(", and to {verb} {shown}");
-        subjects.push(subject);
+        wants.push(format!("{verb} {shown}"));
+        touched.push(subject);
     }
-    words += &unshown(files, &["read", "write", "entries", "globScanMaxDepth"]);
-    words += &unshown(asked, &["network", "fileSystem"]);
-    (words, subjects)
+    let words = wants.join(", ")
+        + &unshown(network, &["enabled"])
+        + &unshown(files, &["read", "write", "entries", "globScanMaxDepth"])
+        + &unshown(asked, &["network", "fileSystem"]);
+    let words = words.trim_start_matches(", ").to_owned();
+    if !words.is_empty() {
+        // A star in it would be a wildcard once this is a rule.
+        let exactly = words.replace('*', "\\*");
+        touched.insert(0, Subject::External(format!("{MORE_RIGHTS}({exactly})")));
+    }
+    (words, touched)
 }
 
 fn permissions(params: &Value, workspace: &Workspace) -> Question {
     let asked = &params["permissions"];
-    let (words, mut subjects) = beyond(asked, workspace);
-    if asked["network"]["enabled"] == true {
-        subjects.push(Subject::Network("*".into()));
-    }
+    let (_, subjects) = beyond(asked, workspace);
     if subjects.is_empty() {
         return Question::Unclear(None);
     }
     let yes = json!({"permissions": asked, "scope": "turn"});
     let id = text(params, "itemId");
-    let mut wish = wish(id, "codex_permissions", asked.clone(), subjects, yes);
-    wish.more = format!(" until it has answered{words}{}", reason(params));
-    Question::May(wish)
+    let mut act = act(id, MORE_RIGHTS, asked.clone(), subjects, yes);
+    let known = [
+        "threadId",
+        "turnId",
+        "itemId",
+        "startedAtMs",
+        "environmentId",
+        "cwd",
+        "permissions",
+        "reason",
+    ];
+    let hidden = unshown(params, &known);
+    act.more = format!(" until it has answered{hidden}{}", reason(params));
+    Question::May(Box::new(act))
 }
 
 /// All files of a change in one question, because codex takes one answer for all of them.
@@ -357,7 +401,7 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
     let Some((first, what, sides)) = shown.first() else {
         return Ok(Question::Unclear(None));
     };
-    let (name, arguments) = match (&changes[..], shown.len()) {
+    let (name, arguments) = match (changes, shown.len()) {
         (
             [
                 Change {
@@ -399,9 +443,9 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
     more += &reason(params);
     let id = card(text(params, "itemId"), 0);
     let yes = json!({"decision": "accept"});
-    let mut wish = wish(&id, name, arguments, subjects, yes);
-    wish.more = more;
-    Ok(Question::May(wish))
+    let mut act = act(&id, name, arguments, subjects, yes);
+    act.more = more;
+    Ok(Question::May(Box::new(act)))
 }
 
 /// The changed places of a file before and after.
@@ -448,7 +492,7 @@ fn mcp(params: &Value) -> Question {
         let name = format!("mcp__{server}__{tool}");
         let yes = json!({"action": "accept", "content": {}, "_meta": null});
         let subjects = vec![Subject::External(name.clone())];
-        let mut wish = wish(&name, &name, about["tool_params"].clone(), subjects, yes);
+        let mut act = act(&name, &name, about["tool_params"].clone(), subjects, yes);
         let known = [
             "codex_approval_kind",
             "persist",
@@ -458,8 +502,20 @@ fn mcp(params: &Value) -> Question {
             "tool_params",
             "tool_params_display",
         ];
-        wish.more = unshown(about, &known);
-        return Question::May(wish);
+        act.more = unshown(about, &known);
+        let known = [
+            "threadId",
+            "turnId",
+            "serverName",
+            "environmentId",
+            "mode",
+            "_meta",
+            // The same as the call, in the words of the server.
+            "message",
+            "requestedSchema",
+        ];
+        act.more += &unshown(params, &known);
+        return Question::May(Box::new(act));
     }
     let asked = text(params, "message");
     let mut fields = Vec::new();

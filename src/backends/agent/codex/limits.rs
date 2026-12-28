@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use serde_json::{Map, Value, json};
 
 use crate::backends::agent::deny;
+use crate::permissions::Consent;
 use crate::protocol::{DelegateAccess, Delegation};
 
 const READ_ONLY: &str = ":read-only";
@@ -15,6 +16,13 @@ const ASKS: &str = "on-request";
 /// What the sandbox does not allow fails.
 const NEVER_ASKS: &str = "never";
 const US: &str = "user";
+/// Lets a command ask for more than its sandbox allows, in the same call. For one that the user's own codex
+/// rules allow it gets that without a question, so it is always off.
+const MORE_IN_PASSING: &str = "exec_permission_approvals";
+/// Lets codex ask for more on its own, which is always a question.
+const MORE_BY_ASKING: &str = "request_permissions_tool";
+/// More than codex has features, so that they come on one page.
+const EVERY_FEATURE: u32 = 1000;
 
 pub(super) struct Limits {
     /// The name of our permission profile, new each time. Codex adds up what it finds under one name, and a
@@ -27,10 +35,25 @@ pub(super) struct Limits {
 
 impl Limits {
     /// Plan and ask mode only read. In ask mode each change is one that it has to ask for, and so it is
-    /// one that we show.
+    /// one that we show. That is also how a rule of the user about commands comes to be looked at: inside a
+    /// sandbox that allows them, codex runs them without a word.
     pub(super) fn of(task: &Delegation) -> Self {
-        let writes = task.access == DelegateAccess::WorkspaceWrite;
-        let asks = task.access != DelegateAccess::ReadOnly && task.consent.is_some();
+        Self::with(task, task.consent.as_ref())
+    }
+
+    /// For a way of running codex in which nobody hears its questions.
+    pub(super) fn unasked(task: &Delegation) -> Self {
+        Self::with(task, None)
+    }
+
+    fn with(task: &Delegation, consent: Option<&Consent>) -> Self {
+        let asks = task.access != DelegateAccess::ReadOnly && consent.is_some();
+        let ruled = consent.is_some_and(|consent| {
+            let rules = &consent.policy.rules;
+            let mut rules = rules.deny.iter().chain(&rules.ask);
+            rules.any(|rule| deny::is_about_commands(rule))
+        });
+        let writes = task.access == DelegateAccess::WorkspaceWrite && !ruled;
         Self {
             profile: format!("varuna_{}", uuid::Uuid::new_v4().simple()),
             extends: match writes && !deny::denies_every_edit(&task.deny) {
@@ -41,12 +64,11 @@ impl Limits {
         }
     }
 
-    /// For a way of running codex in which nobody hears its questions.
-    pub(super) fn unasked(task: &Delegation) -> Self {
-        Self {
-            asks: NEVER_ASKS,
-            ..Self::of(task)
-        }
+    fn features(&self) -> [(&'static str, bool); 2] {
+        [
+            (MORE_IN_PASSING, false),
+            (MORE_BY_ASKING, self.asks == ASKS),
+        ]
     }
 
     /// Codex's own configuration for this one conversation.
@@ -61,15 +83,13 @@ impl Limits {
             json!({self.profile.as_str(): profile}),
         );
         config.insert("projects".into(), trusted(task));
-        if asks {
-            // Without it a command that the user allows still has no network: files that stay closed keep
-            // the sandbox on, also after a yes.
-            config.insert(
-                "features".into(),
-                json!({"exec_permission_approvals": true}),
-            );
-            config.insert("suppress_unstable_features_warning".into(), json!(true));
-        }
+        // Also after a yes a command has no network, because files that stay closed keep the sandbox on. So
+        // codex needs a way to ask for it.
+        let features: Map<_, _> = (self.features().into_iter())
+            .map(|(name, on)| (name.to_owned(), json!(on)))
+            .collect();
+        config.insert("features".into(), features.into());
+        config.insert("suppress_unstable_features_warning".into(), json!(true));
         if task.deny.iter().any(|rule| deny::closes_web_search(rule)) {
             config.insert("web_search".into(), json!("disabled"));
         }
@@ -140,6 +160,24 @@ impl Limits {
             false => Ok(()),
         }
     }
+
+    /// The same for the features. One that is not in the list may be on for good, so that is a difference.
+    pub(super) fn check_features(&self, listed: &Value) -> Result<(), String> {
+        let listed = listed["data"].as_array().map_or(&[][..], Vec::as_slice);
+        for (name, asked) in self.features() {
+            let got = listed.iter().find(|feature| feature["name"] == name);
+            let got = got.map_or(&Value::Null, |feature| &feature["enabled"]);
+            if *got != asked {
+                return Err(format!("{name}: asked for {asked}, got {got}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// For `experimentalFeature/list`, which says what is on in this conversation.
+pub(super) fn features_of(thread: &str) -> Value {
+    json!({"threadId": thread, "limit": EVERY_FEATURE})
 }
 
 /// Whether codex trusts this folder. Varuna has asked the user before it starts any agent here. Without it

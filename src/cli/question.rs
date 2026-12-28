@@ -11,6 +11,7 @@ use super::text;
 use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
 use crate::backends;
 use crate::permissions::Approval;
+use crate::protocol::Asks;
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
 /// question on screen, means they have seen it.
@@ -360,9 +361,10 @@ fn meaning(rule: &str) -> Vec<Meaning> {
             let name = one.strip_prefix("agent(").unwrap_or(one);
             let name = name.strip_suffix(')').unwrap_or(name);
             let name = one_line(name);
-            let may = match backends::can_ask(&name) {
-                true => format!("{name} may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely."),
-                false => format!("{name} may start, also on its own. It changes files and runs commands without asking."),
+            let may = match backends::asks_at_best(&name) {
+                Asks::Tool => format!("{name} may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely."),
+                Asks::Itself => format!("{name} may start, also on its own. In a team it changes files in a copy of its own, and the result comes into your files. On its own in a chat, a version that can ask still asks before each change, unless you let it edit freely. An older one changes files and runs commands without asking."),
+                Asks::No => format!("{name} may start, also on its own. It changes files and runs commands without asking."),
             };
             Meaning::Words(may)
         });

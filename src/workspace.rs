@@ -59,9 +59,10 @@ impl Workspace {
             .ancestors()
             .take_while(|dir| Some(*dir) != home.as_deref())
             .find(|dir| {
-                [".git", "varuna.toml", STATE_DIR]
-                    .iter()
-                    .any(|m| dir.join(m).exists())
+                is_repository(dir)
+                    || ["varuna.toml", STATE_DIR]
+                        .iter()
+                        .any(|m| dir.join(m).exists())
             })
             .map(Path::to_path_buf);
         Ok(Self {
@@ -156,6 +157,14 @@ impl Workspace {
             shown.into()
         }
     }
+}
+
+/// Whether this is the top of a repository. A `.git` that is none is passed by, as git does it: a sandbox can
+/// leave an empty one behind.
+pub(crate) fn is_repository(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    // A file in a worktree and in a submodule. `HEAD` may be a link to a branch without a commit.
+    git.is_file() || git.join("HEAD").symlink_metadata().is_ok()
 }
 
 /// A path as text, with `/` on Windows too: git writes it so, and models put it into commands.
@@ -332,6 +341,21 @@ fn is_wide(root: &Path, home: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_folder_that_is_no_repository_is_passed_by_as_git_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let below = top.join("pkg/src");
+        std::fs::create_dir_all(&below).unwrap();
+        std::fs::create_dir(top.join(".git")).unwrap();
+        std::fs::write(top.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(top.join("pkg/.git")).unwrap();
+        assert_eq!(Workspace::detect(&below).unwrap().root(), top);
+        std::fs::remove_dir(top.join("pkg/.git")).unwrap();
+        std::fs::write(top.join("pkg/.git"), "gitdir: ../x\n").unwrap();
+        assert_eq!(Workspace::detect(&below).unwrap().root(), top.join("pkg"));
+    }
 
     #[test]
     fn a_lock_empties_no_file_that_a_link_in_its_place_leads_to() {

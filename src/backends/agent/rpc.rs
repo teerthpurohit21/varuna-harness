@@ -5,11 +5,17 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::process::Command;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
+
+use crate::process::{self, Finished, Limits};
 
 /// The code of JSON-RPC for a method that the other side does not have.
 const NO_SUCH_METHOD: i64 = -32601;
+/// A program ends when we close its stdin. One that does not is ended after this.
+const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Message {
@@ -49,8 +55,39 @@ pub(super) struct Peer {
     asked: u64,
 }
 
+/// Starts the program, lets `talk` talk to it, and then says goodbye. `keep` sees each line as it came. The
+/// end is `Cancelled` when the program did not go by itself.
+pub async fn converse<T>(
+    command: Command,
+    limits: Limits<'_>,
+    mut keep: impl FnMut(&[u8]) + Send,
+    talk: impl AsyncFnOnce(&mut Peer) -> T,
+) -> std::io::Result<(Finished, T)> {
+    let (say, said) = unbounded_channel();
+    let (tell, heard) = unbounded_channel();
+    let mut peer = Peer::new(say, heard);
+    let force = CancellationToken::new();
+    // It owns `tell`, so that the talk hears it when the program has ended.
+    let program = process::lines(command, said, limits, &force, move |line| {
+        keep(line);
+        if let Ok(message) = serde_json::from_slice(line) {
+            // It may still talk when we have heard enough.
+            let _ = tell.send(message);
+        }
+    });
+    let talk = async {
+        let outcome = talk(&mut peer).await;
+        if !peer.close(CLOSE_LIMIT).await {
+            force.cancel();
+        }
+        outcome
+    };
+    let (finished, outcome) = tokio::join!(program, talk);
+    Ok((finished?, outcome))
+}
+
 impl Peer {
-    pub fn new(say: UnboundedSender<Vec<u8>>, heard: UnboundedReceiver<Value>) -> Self {
+    fn new(say: UnboundedSender<Vec<u8>>, heard: UnboundedReceiver<Value>) -> Self {
         Self {
             say,
             heard,
@@ -119,7 +156,7 @@ impl Peer {
     }
 
     /// Nothing more to say. A program that is well ends at that; `false` when it did not in time.
-    pub async fn close(self, limit: Duration) -> bool {
+    async fn close(self, limit: Duration) -> bool {
         let Self { say, mut heard, .. } = self;
         drop(say);
         let end = async { while heard.recv().await.is_some() {} };

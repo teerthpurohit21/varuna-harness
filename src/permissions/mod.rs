@@ -499,7 +499,11 @@ fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
         Subject::Exec(command) => format!("{tool}: run `{command}`"),
         Subject::Network(url) => format!("{tool}: fetch {url}"),
         Subject::Internal => tool.to_string(),
-        Subject::External(name) => format!("{tool}: use {name}"),
+        Subject::External(name) => match split_rule(name) {
+            // What is in the brackets is what it wants, in words.
+            (_, Some(what)) => format!("{tool}: {what}"),
+            _ => format!("{tool}: use {name}"),
+        },
     }
 }
 

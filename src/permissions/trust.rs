@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::store::Store;
 use crate::Result;
-use crate::workspace::{Workspace, real_path};
+use crate::workspace::{Workspace, is_repository, real_path};
 
 const STORE: Store = Store {
     file: "trusted.json",
@@ -95,7 +95,7 @@ pub(crate) fn is_trusted_checkout(top: &Path) -> bool {
 fn checkout_in(dir: &Path, top: &Path) -> bool {
     let here = |root: &Path| {
         let mut above = root.ancestors();
-        above.find(|at| at.join(".git").exists()) == Some(top)
+        above.find(|at| is_repository(at)) == Some(top)
     };
     load(dir).is_ok_and(|all| {
         all.iter()
@@ -218,8 +218,10 @@ mod tests {
         let around = Workspace::at(around.path()).unwrap();
         let top = around.root().join("unpacked");
         std::fs::create_dir_all(top.join("pkg")).unwrap();
-        std::fs::create_dir(top.join(".git")).unwrap();
-        std::fs::create_dir(around.root().join(".git")).unwrap();
+        for root in [&top, around.root()] {
+            std::fs::create_dir(root.join(".git")).unwrap();
+            std::fs::write(root.join(".git/HEAD"), "").unwrap();
+        }
         set_in(data.path(), &around, true).unwrap();
         assert!(!checkout_in(data.path(), &top));
         let package = Workspace::at(top.join("pkg")).unwrap();

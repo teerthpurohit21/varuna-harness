@@ -13,7 +13,7 @@ use regex::Regex;
 
 use super::shell::{self, Link, Segment, program, unwrap};
 use super::{git_files, is_secret, literal_brackets};
-use crate::workspace::{Workspace, real_path};
+use crate::workspace::{Workspace, is_repository, real_path};
 
 /// A search through more files than this is not looked at first.
 const MAX_FOUND: usize = 300_000;
@@ -329,7 +329,7 @@ fn git_read_only(args: &[String], base: &Path) -> bool {
 
 /// Outside of its repository `git diff a b` compares any two files or folders.
 fn compares_files(operands: &[&str], base: &Path) -> bool {
-    let top = base.ancestors().find(|dir| dir.join(".git").exists());
+    let top = base.ancestors().find(|dir| is_repository(dir));
     operands.iter().any(|word| {
         real_path(shell::place(base, word))
             .is_ok_and(|path| !top.is_some_and(|top| path.starts_with(top)))

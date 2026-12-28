@@ -1,6 +1,7 @@
 //! One task for codex. `codex app-server` says all that it does and asks before it acts, so that is how it
 //! is run. `codex exec` can do neither, and is for a codex too old for the other.
 
+mod apart;
 mod ask;
 mod limits;
 mod news;
@@ -12,14 +13,18 @@ use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
+use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::parse::{Parsed, text};
-use super::rpc::{Fault, Message, Peer};
+use super::rpc::{self, Fault, Message, Peer};
 use crate::backends::effort;
 use crate::permissions::Consent;
+use crate::process::{self, Placeholders};
 use crate::protocol::{Delegation, LiveSink, Running};
+pub(crate) use apart::clear_leftovers;
+pub(super) use apart::set_apart;
 use ask::{Question, Reply};
 use limits::Limits;
 use news::News;
@@ -30,8 +35,9 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const RESUME_LIMIT: Duration = Duration::from_secs(30);
 /// From our word to stop until it says that it has.
 const STOP_LIMIT: Duration = Duration::from_secs(3);
-/// What a user can do about a codex that is too old.
-pub(super) const UPDATE: &str = "Update it: npm i -g @openai/codex";
+/// What a user can do about a codex that is too old. A very old one does not have this command.
+pub(super) const UPDATE: &str =
+    "Update it with `codex update`, or the way you installed it if it does not know that.";
 /// What codex says about a conversation that it does not have. It has no number for it.
 const LOST: [&str; 2] = ["no rollout found for thread id", "invalid session id"];
 
@@ -42,17 +48,17 @@ pub(super) fn server_args(task: &Delegation) -> Vec<OsString> {
     args
 }
 
-/// The first line for it, which any version that has a server answers with one line.
-pub(super) fn hello() -> String {
-    json!({"id": 1, "method": "initialize", "params": about_us()}).to_string() + "\n"
-}
-
-/// Whether that is the answer to `hello`.
-pub(super) fn greets(said: &str) -> bool {
-    let mut lines = said
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok());
-    lines.any(|line: Value| line["id"] == 1 && line["result"].is_object())
+/// Whether this codex takes a conversation. An older one does not know the command.
+pub(super) async fn greets(command: Command, limit: Duration) -> bool {
+    let limits = process::Limits {
+        total: limit,
+        idle: None,
+        busy: &|| false,
+    };
+    // It has to be waited for: codex leaves without an answer when its input ends too early.
+    let greet = async |peer: &mut Peer| peer.ask("initialize", about_us(), limit).await.is_ok();
+    let talked = rpc::converse(command, limits, |_| {}, greet).await;
+    talked.is_ok_and(|(_, greeted)| greeted)
 }
 
 fn about_us() -> Value {
@@ -85,13 +91,15 @@ pub(super) fn exec_args(task: &Delegation) -> Vec<OsString> {
 }
 
 /// Does the task with the codex at the other end of `peer`, up to the end of the turn or to a stop.
-/// `waiting` counts what codex waits for, because it is silent meanwhile. The caller closes `peer`.
+/// `waiting` counts what codex waits for, because it is silent meanwhile. `left` is what `set_apart` gave.
+/// The caller closes `peer`.
 pub(super) async fn talk(
     peer: &mut Peer,
     task: &Delegation,
     prompt: String,
     live: &LiveSink,
     waiting: &AtomicUsize,
+    left: &mut Placeholders,
     cancel: &CancellationToken,
 ) -> Parsed {
     let started = tokio::select! {
@@ -102,12 +110,13 @@ pub(super) async fn talk(
     };
     let mut news = match started {
         Ok(news) => news,
-        Err(failed) => return failed,
+        Err(failed) => return *failed,
     };
     let consent = task.consent.as_ref();
     let mut turn = Turn {
         peer,
         news: &mut news,
+        left,
         open: HashMap::new(),
         told: HashSet::new(),
         steers: HashSet::new(),
@@ -122,7 +131,7 @@ async fn start<'a>(
     task: &Delegation,
     prompt: String,
     live: &'a LiveSink,
-) -> Result<News<'a>, Parsed> {
+) -> Result<News<'a>, Box<Parsed>> {
     peer.ask("initialize", about_us(), ANSWER_LIMIT)
         .await
         .map_err(|fault| not_started(fault, "It did not answer the first message."))?;
@@ -132,10 +141,10 @@ async fn start<'a>(
     let account =
         account.map_err(|fault| not_started(fault, "It did not say who is signed in."))?;
     if account["account"].is_null() && account["requiresOpenaiAuth"] == true {
-        return Err(Parsed {
+        return Err(Box::new(Parsed {
             auth_failed: true,
-            ..failed("nobody is signed in to codex".into())
-        });
+            ..*failed("nobody is signed in to codex".into())
+        }));
     }
 
     let limits = Limits::of(task);
@@ -149,22 +158,29 @@ async fn start<'a>(
     };
     let opened = opened.map_err(|fault| match fault {
         Fault::Refused(why) if task.resume.is_some() && LOST.iter().any(|l| why.contains(l)) => {
-            Parsed {
+            Box::new(Parsed {
                 lost: true,
-                ..failed(why)
-            }
+                ..*failed(why)
+            })
         }
         fault => not_started(
             fault,
             "It did not open a conversation with the limits for this run.",
         ),
     })?;
-    limits.check(&opened).map_err(|difference| {
+    let differs = |difference| {
         failed(format!(
             "codex did not accept the limits for this run ({difference}). Nothing was started."
         ))
-    })?;
+    };
+    limits.check(&opened).map_err(differs)?;
     let thread = text(&opened["thread"], "id").to_owned();
+    let features = limits::features_of(&thread);
+    let features = peer.ask("experimentalFeature/list", features, ANSWER_LIMIT);
+    let features = features
+        .await
+        .map_err(|fault| not_started(fault, "It did not say which features are on."))?;
+    limits.check_features(&features).map_err(differs)?;
     if let Some(started) = &task.started {
         // Nobody listening just means nobody needs it early.
         let _ = started.send(thread.clone());
@@ -178,24 +194,26 @@ async fn start<'a>(
         }
     }
     let turn = peer.ask("turn/start", params, ANSWER_LIMIT).await;
-    let turn = turn.map_err(|fault| Parsed {
-        session: Some(thread.clone()),
-        ..not_started(fault, "It did not take the task.")
+    let turn = turn.map_err(|fault| {
+        Box::new(Parsed {
+            session: Some(thread.clone()),
+            ..*not_started(fault, "It did not take the task.")
+        })
     })?;
     let turn = text(&turn["turn"], "id").to_owned();
     Ok(News::new(thread, turn, live, task.resume.is_none()))
 }
 
 /// A run that failed before codex did anything.
-fn failed(why: String) -> Parsed {
-    Parsed {
+fn failed(why: String) -> Box<Parsed> {
+    Box::new(Parsed {
         error: Some(why),
         finished: true,
         ..Parsed::default()
-    }
+    })
 }
 
-fn not_started(fault: Fault, what: &str) -> Parsed {
+fn not_started(fault: Fault, what: &str) -> Box<Parsed> {
     match fault {
         Fault::Refused(why) => failed(format!("codex: {why}. {what} Nothing was started.")),
         Fault::Silent(limit) => failed(format!(
@@ -203,7 +221,7 @@ fn not_started(fault: Fault, what: &str) -> Parsed {
             limit.as_secs()
         )),
         // How it ended says more than this could.
-        Fault::Gone => Parsed::default(),
+        Fault::Gone => Box::default(),
     }
 }
 
@@ -218,6 +236,7 @@ struct Open {
 struct Turn<'a, 'b> {
     peer: &'a mut Peer,
     news: &'a mut News<'b>,
+    left: &'a mut Placeholders,
     /// By the id that codex gave them, as text.
     open: HashMap<String, Open>,
     /// Why something was refused, as codex has heard it.
@@ -314,7 +333,10 @@ impl Turn<'_, '_> {
 
     fn reply(&mut self, open: &Open, reply: Reply) {
         match reply {
-            Reply::Yes(yes) => self.peer.answer(&open.id, yes),
+            Reply::Yes { answer, opened } => {
+                apart::watch(self.left, &opened);
+                self.peer.answer(&open.id, answer);
+            }
             Reply::No { what, why } => {
                 self.refuse(&open.id, &open.method);
                 self.news.parsed.denied.extend(what.clone());

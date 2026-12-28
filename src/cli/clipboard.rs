@@ -33,6 +33,10 @@ fn tools(env: impl Fn(&str) -> bool) -> &'static [&'static [&'static str]] {
 
 /// Whether one of them took the text.
 pub async fn copy(text: &str) -> bool {
+    // A test must not write over what the user has copied.
+    if cfg!(test) {
+        return false;
+    }
     for tool in tools(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())) {
         if let Ok(true) = tokio::time::timeout(LIMIT, hand_over(tool, text)).await {
             return true;

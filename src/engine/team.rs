@@ -365,7 +365,15 @@ impl Gate {
                 arguments: json!({"agents": ids}),
             },
         };
-        let reason = says(&unsure, self.consent.policy.mode);
+        let mut ways = Vec::new();
+        for (id, work) in &unsure {
+            let asks = tokio::select! {
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+                asks = backends::asks(id) => asks,
+            };
+            ways.push((id.as_str(), *work, asks));
+        }
+        let reason = says(&ways, self.consent.policy.mode);
         let lasts = |rule: &String| {
             let subject = Subject::External(rule.clone());
             self.consent.lasts(rule, &call, &[subject])
@@ -428,10 +436,10 @@ fn each(names: &[String], work: Work) -> Vec<(String, Work)> {
 }
 
 /// What a yes lets them do. What they do without another question has to be in it.
-fn says(starting: &[(String, Work)], mode: Mode) -> String {
-    let who = |is: &dyn Fn(&str, Work) -> bool| -> Vec<&str> {
-        let those = starting.iter().filter(|(id, work)| is(id, *work));
-        those.map(|(id, _)| id.as_str()).collect()
+pub(super) fn says(starting: &[(&str, Work, Asks)], mode: Mode) -> String {
+    let who = |is: &dyn Fn(Work, Asks) -> bool| -> Vec<&str> {
+        let those = starting.iter().filter(|(_, work, asks)| is(*work, *asks));
+        those.map(|(id, ..)| *id).collect()
     };
     let all = who(&|_, _| true);
     let mut text = vec![match all.len() {
@@ -449,38 +457,46 @@ fn says(starting: &[(String, Work)], mode: Mode) -> String {
         }
     };
     say(
-        who(&|_, work| work == Work::InCopies),
+        who(&|work, _| work == Work::InCopies),
         "changes files in its own copy of the project, and the result comes into your files",
         "change files, each in its own copy of the project, and the result comes into your files",
     );
     say(
-        who(&|id, work| work == Work::InCopies && backends::can_ask(id)),
+        who(&|work, asks| work == Work::InCopies && asks == Asks::Tool),
         "still asks before every command that is not an ordinary build or test",
         "still ask before every command that is not an ordinary build or test",
     );
     say(
-        who(&|id, work| work == Work::InCopies && !backends::can_ask(id)),
+        who(&|work, asks| work == Work::InCopies && asks == Asks::Itself),
+        "runs commands in a sandbox where they change only its copy, and asks before one that needs more",
+        "run commands in a sandbox where they change only their copies, and ask before one that needs more",
+    );
+    say(
+        who(&|work, asks| work == Work::InCopies && asks == Asks::No),
         "cannot ask, so it runs commands without asking",
         "cannot ask, so they run commands without asking",
     );
     say(
-        who(&|_, work| work == Work::Here { asks: false }),
+        who(&|work, _| work == Work::Here { asks: false }),
         "cannot ask, so it changes your files and runs commands here without asking",
         "cannot ask, so they change your files and run commands here without asking",
     );
-    let here = match mode {
-        Mode::AcceptEdits => {
+    // Only the one that leads a turn works here and asks, so there is never more than one.
+    let here = |asks| match (mode, asks) {
+        (Mode::AcceptEdits, Asks::Itself) => {
+            "changes your files without asking, runs commands in a sandbox where they change only this project, and asks before one that needs more"
+        }
+        (Mode::AcceptEdits, _) => {
             "changes your files without asking, and still asks before every command that is not an ordinary build or test"
         }
         _ => "asks before each change",
     };
+    for way in [Asks::Tool, Asks::Itself] {
+        let those = who(&|work, asks| work == Work::Here { asks: true } && asks == way);
+        say(those, here(way), here(way));
+    }
     say(
-        who(&|_, work| work == Work::Here { asks: true }),
-        here,
-        here,
-    );
-    say(
-        who(&|_, work| work == Work::Reading),
+        who(&|work, _| work == Work::Reading),
         "only reads",
         "only read",
     );

@@ -177,9 +177,16 @@ With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp
 serve --write` writes nothing while it is on.
 
-Claude is given your deny rules. Codex and Antigravity cannot be, so Varuna names
-the rules they may not follow. If an agent changes a file that a rule protects,
-Varuna puts it back and keeps the agent's version for you.
+Claude is given your deny rules. Codex is given those about files; it does not ask
+before every command, and a rule about commands only counts when it does ask.
+Antigravity cannot be given any. Varuna names the rules an agent may not follow. If
+an agent changes a file that a rule protects, Varuna puts it back and keeps the
+agent's version for you.
+
+On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
+your project while Codex runs a command. Its sandbox makes them so that no command
+can. They go when the command ends, and Varuna removes them if Codex was stopped
+in the middle. If Varuna itself was killed, they go the next time you start it.
 
 In a folder you have not trusted, `varuna verify` only checks syntax, because the
 other checks are the project's own programs.
