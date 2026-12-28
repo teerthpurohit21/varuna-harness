@@ -225,7 +225,7 @@ mod tests {
             text.contains("`claude`") && text.contains("varuna auth add"),
             "{text}"
         );
-        let error = login("groq", &nothing).await.unwrap_err();
-        assert!(error.to_string().contains("run `varuna auth add groq`"));
+        let error = login("lan", &nothing).await.unwrap_err();
+        assert!(error.to_string().contains("run `varuna auth add lan`"));
     }
 }

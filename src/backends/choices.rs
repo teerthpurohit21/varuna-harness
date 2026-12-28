@@ -59,7 +59,13 @@ pub fn usual(name: &str) -> Vec<String> {
         "agy" | "gemini" => &["low", "medium", "high", "xhigh"],
         "deepseek" => &["none", "low", "high", "max"],
         "ollama" => &["none", "low", "medium", "high"],
-        _ => &["low", "medium", "high"],
+        // Each model of a gateway has its own, where the catalog knows it.
+        _ => {
+            let known = name
+                .split_once('/')
+                .and_then(|(id, name)| model::efforts(id, name));
+            return known.unwrap_or_else(|| ["low", "medium", "high"].map(Into::into).into());
+        }
     };
     levels.iter().map(|level| (*level).into()).collect()
 }
@@ -205,5 +211,11 @@ mod tests {
         assert_eq!(found[0].name, "deepseek/deepseek-flash");
         assert_eq!(found[0].efforts, ["none", "low", "high", "max"]);
         assert_eq!(usual("lan/my-model"), ["low", "medium", "high"]);
+        // From the catalog. A model without levels offers none.
+        assert_eq!(usual("groq/openai/gpt-oss-120b"), ["low", "medium", "high"]);
+        assert_eq!(
+            usual("xai/grok-4.7"),
+            model::efforts("xai", "grok-4.7").unwrap()
+        );
     }
 }

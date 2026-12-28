@@ -454,6 +454,49 @@ mod tests {
         assert!(!is_private("CLAUDE_CODE_USE_BEDROCK", ""));
     }
 
+    /// What a command sees of these variables, asked in a process that has them all: tests must not
+    /// change their own environment.
+    #[cfg(unix)]
+    fn seen_by_a_command(names: &[&str], passed: &str) -> Vec<String> {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::print_environment"])
+            .args(["--ignored", "--nocapture"])
+            .envs(names.iter().map(|name| (name, "sentinel")))
+            .env(PASS_ENV, passed)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(output.contains("VARUNA_ASKED=yes"), "{output}");
+        let seen = |name: &&str| output.contains(&format!("{name}=sentinel"));
+        names.iter().copied().filter(seen).map(Into::into).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "run by the tests that need another environment"]
+    async fn print_environment() {
+        let output = sh("VARUNA_ASKED=yes env", 1_000_000).await;
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_command_ever_gets_a_provider_key() {
+        let providers = crate::auth::providers::PROVIDERS;
+        let keys: Vec<&str> = providers.iter().flat_map(|one| one.env).copied().collect();
+        assert_eq!(seen_by_a_command(&keys, ""), [""; 0]);
+        assert_eq!(seen_by_a_command(&keys, &keys.join(",")), [""; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_that_is_no_provider_key_reaches_a_command_only_when_the_user_lists_it() {
+        let names = crate::auth::providers::NOT_READ;
+        assert_eq!(seen_by_a_command(&names, ""), [""; 0]);
+        assert_eq!(seen_by_a_command(&names, &names.join(",")), names);
+    }
+
     #[test]
     fn what_the_caller_sets_itself_stays() {
         let mut command = Command::new("true");
