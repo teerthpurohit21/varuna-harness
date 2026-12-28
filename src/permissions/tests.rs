@@ -1233,6 +1233,235 @@ fn what_git_prints_of_a_file_counts_as_reading_it() {
     assert_eq!(exec(&open, &f.ws, "git diff"), Decision::Allow);
 }
 
+fn exec_in(p: &Policy, ws: &Workspace, folder: &str, command: &str) -> Decision {
+    let folder = Subject::Read(ws.root().join(folder));
+    p.decide("bash", &[Subject::Exec(command.into()), folder], ws)
+}
+
+/// A repository with a denied and a secret file in it, besides an ordinary one.
+fn repository(f: &Fixture) -> &Path {
+    let root = f.ws.root();
+    for (file, text) in [("private/x", "p\n"), (".env", "K=1\n"), ("src/a.rs", "a\n")] {
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A", "-f"]);
+    git(root, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("src/a.rs"), "b\n").unwrap();
+    git(root, &["commit", "-qam", "second"]);
+    root
+}
+
+#[test]
+fn git_prints_no_file_by_its_hash_or_from_another_folder_unasked() {
+    let f = fixture();
+    let root = repository(&f);
+    let id = |what: &str| git(root, &["rev-parse", what]);
+    let (plain, env) = (id("HEAD:src/a.rs"), id("HEAD:.env"));
+    let (folder, short) = (id("HEAD:private"), &env[..8]);
+    git(root, &["tag", "aside", &env]);
+    git(root, &["tag", "-a", "v1", "-m", "v1"]);
+    // Git refuses `git show both`: that is a file as well.
+    git(root, &["tag", "both", &env]);
+    std::fs::write(root.join("both"), "").unwrap();
+    let rule = policy(Mode::Plan, &[], &["read(private/**)"], &[]);
+    for command in [
+        format!("git diff {plain}..{env}"),
+        format!("git diff {plain}...{short}"),
+        format!("git diff --stat -p {plain}..{env}"),
+        format!("git diff {env}..HEAD:src/a.rs"),
+        format!("git diff ^{plain} {env}"),
+        format!("git show {folder}:x"),
+        format!("git show HEAD x-g{short}"),
+        "git show aside".into(),
+        "git diff aside HEAD:src/a.rs".into(),
+        "git show HEAD :.env".into(),
+        "git show HEAD:src/../.env".into(),
+        "git show --tags".into(),
+        "git show 'HEAD^{/first*}'".into(),
+        "git show 'HEAD^{tree}'".into(),
+        "git show both --".into(),
+    ] {
+        let decision = exec(&rule, &f.ws, &command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    for command in [
+        "git show HEAD:private/x",
+        "git show HEAD :private/x",
+        "git show HEAD:../private/x",
+        "git show HEAD:./../private/x",
+        "git diff HEAD:private/x HEAD:src/a.rs",
+    ] {
+        let decision = exec_in(&rule, &f.ws, "src", command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    for fine in [
+        "git show HEAD:src/a.rs",
+        "git show HEAD:./a.rs",
+        "git diff HEAD~1..HEAD",
+        "git diff HEAD~1 a.rs",
+        "git diff HEAD^!",
+        "git diff @~1 @",
+        "git show 'HEAD@{0}'",
+        "git diff HEAD~1 '*.rs'",
+        "git show v1 -- a.rs",
+    ] {
+        assert_eq!(
+            exec_in(&rule, &f.ws, "src", fine),
+            Decision::Allow,
+            "{fine}"
+        );
+    }
+    let hash = id("HEAD");
+    let fine = format!("git show {hash}:src/a.rs");
+    assert_eq!(exec(&rule, &f.ws, &fine), Decision::Allow);
+
+    // The project is only a part of the repository.
+    let open = policy(Mode::Plan, &[], &[], &[]);
+    let part = Workspace::at(root.join("src")).unwrap();
+    for command in ["git show HEAD:private/x", "git log -p", "git show HEAD~1"] {
+        let decision = exec(&open, &part, command);
+        assert!(asks(&decision), "{command}: {decision:?}");
+    }
+    assert_eq!(exec(&open, &part, "git show HEAD"), Decision::Allow);
+}
+
+#[test]
+fn a_merge_and_an_empty_commit_can_be_shown() {
+    let f = fixture();
+    let root = repository(&f);
+    git(root, &["checkout", "-qb", "side"]);
+    std::fs::write(root.join("private/x"), "q\n").unwrap();
+    git(root, &["commit", "-qam", "side"]);
+    git(root, &["checkout", "-q", "-"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    let rule = policy(Mode::Plan, &[], &["read(private/**)"], &[]);
+    assert_eq!(exec(&rule, &f.ws, "git show"), Decision::Allow);
+    git(root, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    assert_eq!(exec(&rule, &f.ws, "git show HEAD"), Decision::Allow);
+    // Against one of its parents the merge does show that file.
+    assert!(denied(&exec(&rule, &f.ws, "git show -m HEAD")));
+    assert!(denied(&exec(&rule, &f.ws, "git show side")));
+}
+
+#[test]
+fn git_is_not_run_unasked_in_a_folder_that_poses_as_a_repository() {
+    let f = fixture();
+    let root = repository(&f);
+    for file in ["evil/HEAD", "evil/objects/x", "evil/refs/x", "evil/sub/x"] {
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), "ref: refs/heads/main\n").unwrap();
+    }
+    let plan = policy(Mode::Plan, &[], &[], &[]);
+    let wide = policy(Mode::Ask, &["bash(git *)", "bash(cd *)"], &[], &[]);
+    for command in ["git status", "git diff", "git log --oneline", "git branch"] {
+        for folder in ["evil", "evil/sub"] {
+            assert!(asks(&exec_in(&plan, &f.ws, folder, command)), "{command}");
+        }
+        let decision = exec(&wide, &f.ws, &format!("cd evil && {command}"));
+        assert!(asks(&decision), "{command}: {decision:?}");
+        assert_eq!(exec_in(&plan, &f.ws, "src", command), Decision::Allow);
+    }
+}
+
+#[test]
+fn a_wide_allow_rule_does_not_open_secret_or_denied_files() {
+    let f = fixture();
+    let root = repository(&f);
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::write(root.join("src/deep/key.pem"), "K").unwrap();
+    std::fs::create_dir_all(root.join("src/é")).unwrap();
+    std::fs::write(root.join("src/é/key.pem"), "K").unwrap();
+    let rule = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    for command in [
+        "cat .en?",
+        "cat .[e]nv",
+        "cat .en[[:alpha:]]",
+        "cat .*",
+        "cat priv*/x",
+        "cat */x",
+        "cat ./p*/*",
+        "head src/*/*.pem",
+        "head src/?/k*",
+        "head src/[!a-z]/k*",
+        "cat < .en?",
+        "cat < .en? < src/a.r?",
+        "cat src/inno*",
+        "grep -r a pri*",
+        "cd src && cat ../.en?",
+        "cat ~/.ss?/id_rsa",
+        "git cat-file -p HEAD:.env",
+        "git archive HEAD",
+        "git diff-tree -p --root HEAD~1",
+        "git format-patch --stdout --root HEAD",
+        "git reflog -p",
+        "git stash show -p",
+        "git stash list -p",
+        "git grep -eK HEAD",
+        "echo a | xargs rg --hidden K",
+    ] {
+        let decision = exec(&rule, &f.ws, command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    for fine in [
+        "cat src/*.rs",
+        "cat src/nothing*",
+        "grep 'a.*b' src/*.rs",
+        "echo .en?",
+        "git stash",
+        "git reflog",
+        "git add src/*.rs",
+        "git commit -m 'why? because'",
+    ] {
+        assert_eq!(exec(&rule, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+}
+
+#[test]
+fn an_allowed_look_outside_the_project_can_go_through_a_pipe() {
+    let f = fixture();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("notes.txt"), "a").unwrap();
+    let rule = policy(Mode::Ask, &["bash(cat *)", "bash(rg *)"], &[], &[]);
+    let place = other.path().display();
+    for command in [
+        format!("cat {place}/n*.txt | head"),
+        format!("rg a {place} | head"),
+    ] {
+        assert_eq!(exec(&rule, &f.ws, &command), Decision::Allow, "{command}");
+    }
+}
+
+#[test]
+fn a_search_that_only_seems_to_leave_a_file_out_is_seen() {
+    let f = fixture();
+    repository(&f);
+    let rule = policy(Mode::Plan, &[], &["read(private/**)"], &[]);
+    for command in [
+        // `grep` knows no braces.
+        "grep -r --exclude='{.env,zz}' --exclude-dir='{private,zz}' a .",
+        "grep -r --exclude=.env --exclude-dir='{private,zz}' a .",
+        "grep -r --exclude='[{.]env' --exclude-dir='[[:alpha:]]rivate' a .",
+        // Without the pipe for its input it searches the folder.
+        "echo | rg a <&-",
+        "echo | rg a 0<&-",
+        "echo | rg a 0>&-",
+        "echo | rg a 2>/dev/null <&2",
+    ] {
+        let decision = exec(&rule, &f.ws, command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    for fine in [
+        "grep -r --exclude=.env --exclude-dir='priv*' --exclude-dir=.git a .",
+        "echo | rg a",
+        "echo | rg a 2>&1",
+        "echo | rg a 2>/dev/null",
+    ] {
+        assert_eq!(exec(&rule, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+}
+
 #[test]
 fn config_behind_a_link_is_still_config() {
     let f = fixture();

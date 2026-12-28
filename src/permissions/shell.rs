@@ -29,8 +29,11 @@ pub(super) struct Segment {
     pub reads: Vec<String>,
     /// Targets of `>` redirections.
     pub writes: Vec<String>,
-    /// Has an unquoted `*`, `?` or `[`, so the real arguments are not these.
-    pub glob: bool,
+    /// Words with an unquoted `*`, `?` or `[`, so the real arguments are not these: where each stands in
+    /// `words`, or nowhere for the target of a `<`, and the word with a backslash before all that was quoted.
+    pub globs: Vec<(Option<usize>, String)>,
+    /// Its input is redirected, so it does not read a pipe before it.
+    pub own_input: bool,
     pub link: Link,
 }
 
@@ -58,6 +61,9 @@ struct Builder {
     word: Option<String>,
     /// Some of the word was quoted, so it is a word even where bash would see something else.
     quoted: bool,
+    /// The word as `Segment::globs` has it, and whether it belongs there.
+    pattern: String,
+    globs: bool,
     redirect: Option<Redirect>,
 }
 
@@ -69,6 +75,15 @@ impl Builder {
 
     fn push(&mut self, c: char) {
         self.word.get_or_insert_default().push(c);
+        self.pattern.push(c);
+    }
+
+    fn push_quoted(&mut self, c: char) {
+        self.word.get_or_insert_default().push(c);
+        if c != '/' {
+            self.pattern.push('\\');
+        }
+        self.pattern.push(c);
     }
 
     fn quote(&mut self) {
@@ -78,7 +93,13 @@ impl Builder {
 
     fn end_word(&mut self) {
         self.quoted = false;
+        let pattern = std::mem::take(&mut self.pattern);
+        let globs = std::mem::take(&mut self.globs);
         let Some(word) = self.word.take() else { return };
+        if globs && !matches!(self.redirect, Some(Redirect::Write)) {
+            let at = self.redirect.is_none().then_some(self.segment.words.len());
+            self.segment.globs.push((at, pattern));
+        }
         match self.redirect.take() {
             Some(Redirect::Write) => {
                 self.parsed.opaque |= word != "/dev/null";
@@ -179,7 +200,7 @@ pub(super) fn parse(command: &str) -> Parsed {
                 Some('\n') => {}
                 Some(next) => {
                     b.quote();
-                    b.push(next);
+                    b.push_quoted(next);
                 }
                 None => b.unclear(),
             },
@@ -188,7 +209,7 @@ pub(super) fn parse(command: &str) -> Parsed {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
-                        Some(c) => b.push(c),
+                        Some(c) => b.push_quoted(c),
                         None => {
                             b.unclear();
                             break;
@@ -204,11 +225,11 @@ pub(super) fn parse(command: &str) -> Parsed {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(n @ ('"' | '\\' | '$' | '`')) => b.push(n),
+                            Some(n @ ('"' | '\\' | '$' | '`')) => b.push_quoted(n),
                             Some('\n') => {}
                             Some(n) => {
-                                b.push('\\');
-                                b.push(n);
+                                b.push_quoted('\\');
+                                b.push_quoted(n);
                             }
                             None => b.unclear(),
                         },
@@ -225,7 +246,7 @@ pub(super) fn parse(command: &str) -> Parsed {
                             {
                                 b.unclear();
                             }
-                            b.push(c);
+                            b.push_quoted(c);
                         }
                         None => {
                             b.unclear();
@@ -275,19 +296,21 @@ pub(super) fn parse(command: &str) -> Parsed {
             }
             '<' => {
                 b.end_stream();
+                b.segment.own_input = true;
                 // `<<` and `<(` hide commands or data; a plain `<` just names a file to read.
                 b.parsed.opaque |= matches!(chars.peek(), Some('<' | '('));
                 while chars.next_if_eq(&'<').is_some() {}
                 b.redirect = to_target(&mut chars).then_some(Redirect::Read);
             }
             '>' => {
+                b.segment.own_input |= !b.quoted && b.word.as_deref() == Some("0");
                 b.end_stream();
                 while chars.next_if(|c| *c == '>' || *c == '|').is_some() {}
                 b.redirect = to_target(&mut chars).then_some(Redirect::Write);
             }
             '*' | '?' | '[' => {
                 // `[` alone is the test command, not a pattern.
-                b.segment.glob |= !(c == '[' && b.word.is_none() && chars.peek() == Some(&' '));
+                b.globs |= !(c == '[' && b.word.is_none() && chars.peek() == Some(&' '));
                 b.push(c);
             }
             c => b.push(c),
@@ -532,7 +555,8 @@ pub(super) fn written(segment: &Segment) -> Written {
         _ => acts = false,
     }
     let piped = segment.words.iter().any(|w| self::program(w) == "xargs");
-    out.unseen = (acts && (segment.glob || piped)) || segment.writes.iter().any(|w| has_glob(w));
+    out.unseen = (acts && (!segment.globs.is_empty() || piped))
+        || segment.writes.iter().any(|w| has_glob(w));
     out.paths.extend(segment.writes.iter().map(PathBuf::from));
     // Not files: `/dev/null`, `/dev/stdout`.
     out.paths.retain(|p| !p.starts_with("/dev"));

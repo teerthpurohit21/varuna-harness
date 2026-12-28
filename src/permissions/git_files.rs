@@ -1,15 +1,18 @@
 //! Which files a git command prints the text of. Git is asked for their names.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use super::reads::{GIT, Words};
+use super::reads::{GIT, UNKNOWN, Words};
 use super::{git_command, shell};
 use crate::vcs::git;
 use crate::workspace::real_path;
 
 /// How long git may take to name them.
 const LIMIT: Duration = Duration::from_secs(5);
+
+const POSES: &str =
+    "and a folder there poses as a git repository, whose settings can start programs";
 
 /// Flags that print text of files, for commands that otherwise do not.
 const PRINTS: &str = "p u U W L c patch cc unified binary check full-index diff-merges word-diff \
@@ -24,6 +27,9 @@ const LAYOUT: &str = "graph check s q quiet no-patch name-only name-status raw e
 const TAKES_NEXT: &str = "S G n U L author committer grep since until after before max-count skip date \
     glob exclude diff-filter diff-algorithm inter-hunk-context word-diff-regex unified";
 
+/// The ones that name commits and files alike, for a tag can stand for a file.
+const RANGES: &str = "all branches tags remotes glob";
+
 fn lists(list: &str, flag: &str) -> bool {
     list.split_whitespace().any(|name| name == flag)
 }
@@ -32,14 +38,14 @@ fn has(words: &Words, list: &str) -> bool {
     words.flags.iter().any(|(flag, _)| lists(list, flag))
 }
 
-/// The files. `None` when that cannot be told.
-pub(super) fn printed(args: &[String], place: &Path) -> Option<Vec<PathBuf>> {
+/// The files, or why they cannot be told.
+pub(super) fn printed(args: &[String], place: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let mut place = place.to_path_buf();
     let mut rest = args;
     let mut known = true;
     let (sub, args) = loop {
         match rest {
-            [] => return Some(Vec::new()),
+            [] => return Ok(Vec::new()),
             [flag, after @ ..] if flag == "--no-pager" || flag == "-P" => rest = after,
             [flag, dir, after @ ..] if flag == "-C" => {
                 place = shell::place(&place, dir);
@@ -52,113 +58,208 @@ pub(super) fn printed(args: &[String], place: &Path) -> Option<Vec<PathBuf>> {
             [sub, after @ ..] => break (sub.as_str(), after),
         }
     };
-    // `HEAD:file` has been judged by its name. `:/text` is a commit.
-    let named = |a: &String| {
-        ["show", "diff"].contains(&sub)
-            && a.contains(':')
-            && !a.starts_with([':', '-'])
-            && !a.contains('{')
+    let real = real_path(&place);
+    let top = repository(real.as_ref().unwrap_or(&place))?;
+    let words = GIT.read(args.iter().filter(|a| *a != "--"));
+    let start = question(sub, args, &words)?;
+    if start.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(place) = real.as_ref().ok().filter(|_| known) else {
+        return Err(UNKNOWN);
     };
-    let (names, others): (Vec<_>, Vec<_>) = args.iter().cloned().partition(named);
-    let flag = |a: &String| a.starts_with('-') && a != "--";
-    if !names.is_empty() && others.iter().all(flag) {
-        return Some(Vec::new());
-    }
-    let question = question(sub, &others)?;
-    if question.is_empty() {
-        return Some(Vec::new());
-    }
-    let place = real_path(place).ok().filter(|_| known)?;
-    let Some(top) = place.ancestors().find(|dir| dir.join(".git").exists()) else {
+    let Some(top) = top else {
         // Git has nothing to print here.
-        return Some(Vec::new());
+        return Ok(Vec::new());
     };
-    let question: Vec<&str> = question.iter().map(String::as_str).collect();
-    let answer = git::run_now(&place, &question, LIMIT).ok()?;
-    let files = answer.split('\0').map(|name| name.trim_start_matches('\n'));
-    let files: Vec<PathBuf> = files
-        .filter(|name| !name.is_empty())
-        .map(|name| top.join(name))
-        .collect();
-    let words = GIT.read(args);
-    match sub {
-        // All of them are commits, or git would have refused.
-        "show" if has(&words, QUIET) && !has(&words, PRINTS) => Some(Vec::new()),
-        "show" if files.is_empty() => None,
-        _ => Some(files),
+    let ask = |question: &[&str]| git::run_now(place, question, LIMIT).map_err(|_| UNKNOWN);
+
+    let end = args.iter().position(|a| a == "--");
+    let (before, files) = args.split_at(end.unwrap_or(args.len()));
+    let named = match sub {
+        "status" | "grep" => Named::default(),
+        _ => named(before, end.is_some(), place)?,
+    };
+    let mut out = Vec::new();
+    for (commit, path) in &named.files {
+        // Of a folder's own id nobody can tell where its files are.
+        ask(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
+        let whole = format!("{commit}:{path}");
+        // Two folders are compared with all that is in them.
+        if sub == "log" || (sub == "diff" && ask(&["cat-file", "-t", &whole])? != "blob") {
+            return Err(UNKNOWN);
+        }
+        out.push(match path.strip_prefix("./") {
+            Some(path) => place.join(path),
+            None => top.join(path),
+        });
     }
+    if !out.is_empty() && !named.commits {
+        return Ok(out);
+    }
+
+    let mut list = start;
+    list.push("-z");
+    if sub != "grep" {
+        list.extend(["--no-renames", "--no-relative", "--name-only"]);
+    }
+    list.extend(named.words.iter().map(String::as_str));
+    list.push("--");
+    list.extend(files.iter().skip(1).map(String::as_str));
+    list.extend(named.paths);
+    let answer = ask(&list)?;
+    // It had to be asked all the same: git refuses what is no commit.
+    if sub != "show" || !has(&words, QUIET) || has(&words, PRINTS) {
+        let files = answer.split('\0').map(|name| name.trim_start_matches('\n'));
+        let files = files.filter(|name| !name.is_empty());
+        out.extend(files.map(|name| top.join(name)));
+    }
+    Ok(out)
 }
 
-/// The git command that names the files whose text this one prints: no words when it prints none,
-/// `None` when that cannot be told.
-/// shortcut: `cat-file`, `stash show` and other rare ones are not looked at. They are a question
-/// until the user allows them; look at them too if somebody allows all of git and has `read` rules.
-fn question(sub: &str, args: &[String]) -> Option<Vec<String>> {
-    let words = GIT.read(args.iter().filter(|a| *a != "--"));
-    let prints = has(&words, PRINTS);
-    let verbose = words.values(&["v", "verbose"]).count();
-    let start: &[&str] = match sub {
-        "status" if verbose > 1 => return None,
-        "status" if verbose == 1 => &["diff", "--cached"],
-        "log" if prints || !words.unknown.is_empty() => &["log", "--format="],
-        // Merges too, and nothing at all when it is given the hash of a file.
-        "show" => &["log", "--format=", "--no-walk", "-m"],
-        "diff" if prints || !has(&words, QUIET) => &["diff"],
-        "grep" => &["ls-files", "--full-name"],
-        _ => return Some(Vec::new()),
-    };
-    let mut out: Vec<String> = start.iter().map(ToString::to_string).collect();
-    out.push("-z".into());
-    if sub != "grep" {
-        let names = ["--no-renames", "--no-relative", "--name-only"];
-        out.extend(names.map(String::from));
+/// The folder around `place` that has the `.git`. On its way there git takes every folder with the right
+/// files in it for a repository, and starts the programs that the `config` in it names.
+fn repository(place: &Path) -> Result<Option<&Path>, &'static str> {
+    for dir in place.ancestors() {
+        let has = |name: &str| dir.join(name).symlink_metadata().is_ok();
+        if has(".git") {
+            return Ok(Some(dir));
+        }
+        if has("HEAD") && (has("refs") || has("commondir")) {
+            return Err(POSES);
+        }
     }
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let (before, files) = args.split_at(end);
-    match sub {
-        "status" => return Some(out),
+    Ok(None)
+}
+
+/// The start of a git command that names the files whose text this one prints. Empty when it prints none.
+/// shortcut: a list of the commands that print files, not of those that do not. All but the harmless ones
+/// are a question until the user allows them; turn it round if one is missing here again.
+fn question(sub: &str, args: &[String], words: &Words) -> Result<Vec<&'static str>, &'static str> {
+    let prints = has(words, PRINTS);
+    let odd = !words.unknown.is_empty();
+    let hunks = args.iter().any(|a| a == "-p" || a == "--patch");
+    let stash = args.first().is_some_and(|a| a == "show" || a == "list");
+    Ok(match sub {
+        "status" => match words.values(&["v", "verbose"]).count() {
+            0 => Vec::new(),
+            1 => vec!["diff", "--cached"],
+            _ => return Err(UNKNOWN),
+        },
+        "log" | "show" | "diff" if odd => return Err(UNKNOWN),
+        "show" | "diff" if has(words, RANGES) => return Err(UNKNOWN),
+        "log" if prints => vec!["log", "--format="],
+        "show" => vec!["show", "--format="],
+        "diff" if prints || !has(words, QUIET) => vec!["diff"],
         "grep" => {
             // Anything else may be a commit to search, or files that git does not know.
-            let named = before.iter().filter(|a| !a.starts_with('-')).count();
-            if named > 1 || before.iter().any(|a| a.starts_with("--")) {
-                return None;
+            let before = args.iter().take_while(|a| *a != "--");
+            let (flags, named): (Vec<_>, Vec<_>) = before.partition(|a| a.starts_with('-'));
+            // `-etext` has the pattern in it.
+            let glued = |a: &&String| {
+                let letter = a.find(['e', 'f']);
+                letter.is_some_and(|at| at + 1 < a.len())
+            };
+            let pattern = usize::from(!flags.iter().any(glued));
+            if named.len() > pattern || flags.iter().any(|a| a.starts_with("--")) {
+                return Err(UNKNOWN);
             }
+            vec!["ls-files", "--full-name"]
         }
-        _ if !words.unknown.is_empty() => return None,
-        _ => out.extend(revisions(before)?),
-    }
-    out.extend_from_slice(files);
-    Some(out)
+        "cat-file" | "archive" | "format-patch" | "range-diff" | "fast-export" | "bundle"
+        | "difftool" => return Err(UNKNOWN),
+        "whatchanged" | "diff-tree" | "diff-index" | "diff-files" | "reflog" if prints || odd => {
+            return Err(UNKNOWN);
+        }
+        "stash" if stash && (prints || odd) => return Err(UNKNOWN),
+        "add" | "checkout" | "commit" | "reset" | "restore" | "stash" if hunks => {
+            return Err(UNKNOWN);
+        }
+        _ => Vec::new(),
+    })
 }
 
-/// The words before `--` for a command that lists names.
-fn revisions(words: &[String]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
+/// What the words before `--` name.
+#[derive(Default)]
+struct Named<'a> {
+    /// Flags and commits, for a command that lists names.
+    words: Vec<String>,
+    commits: bool,
+    /// `HEAD:src/a.rs`: a commit and a path in it.
+    files: Vec<(&'a str, &'a str)>,
+    paths: Vec<&'a str>,
+}
+
+fn named<'a>(words: &'a [String], no_paths: bool, place: &Path) -> Result<Named<'a>, &'static str> {
+    let mut out = Named::default();
     let mut takes_next = false;
     for word in words {
         let flags = GIT.read([word]).flags;
         let layout = |(flag, _): &(&str, &str)| lists(LAYOUT, flag);
         let submodules = flags.iter().any(|(flag, _)| *flag == "submodule");
-        // `HEAD^{blob}` and the like can be a file without a name.
-        if (takes_next && word.starts_with('-')) || submodules || word.contains("^{") {
-            return None;
+        if (takes_next && word.starts_with('-')) || submodules {
+            return Err(UNKNOWN);
         }
         let is_value = std::mem::take(&mut takes_next);
         if flags.iter().any(layout) {
             if !flags.iter().all(layout) {
-                return None;
+                return Err(UNKNOWN);
             }
             continue;
         }
-        let last = flags.last();
-        takes_next = last.is_some_and(|(flag, value)| value.is_empty() && lists(TAKES_NEXT, flag));
-        let hash = word.len() >= 4 && word.chars().all(|c| c.is_ascii_hexdigit());
-        // Git refuses it then, when it is the hash of a file.
-        out.push(if hash && !is_value {
-            format!("{word}^{{commit}}")
+        if is_value || word.starts_with('-') {
+            let last = flags.last();
+            takes_next =
+                last.is_some_and(|(flag, value)| value.is_empty() && lists(TAKES_NEXT, flag));
+            out.words.push(word.clone());
+            continue;
+        }
+        // No commit is called like this. And git refuses a word that is a file as well as a commit.
+        let pattern = word.contains(['*', '?', '[']) && !word.contains([':', '{']);
+        let is_path = || pattern || place.join(word).symlink_metadata().is_ok();
+        if !no_paths && !word.starts_with([':', '^']) && is_path() {
+            out.paths.push(word);
+        } else if let Some((commit, path)) = word.split_once(':') {
+            let up = Path::new(path)
+                .components()
+                .any(|c| c == Component::ParentDir);
+            // Without a commit it is the index, a search for a commit or a pattern for paths.
+            if commit.is_empty() || word.contains('{') || path.starts_with('/') || up {
+                return Err(UNKNOWN);
+            }
+            out.files.push((commit, path));
         } else {
-            word.clone()
-        });
+            out.commits = true;
+            out.words.push(commits(word)?);
+        }
     }
-    (!takes_next).then_some(out)
+    if takes_next {
+        return Err(UNKNOWN);
+    }
+    Ok(out)
+}
+
+/// The commits that a word names, so that git refuses it when it stands for a file or a folder.
+fn commits(word: &str) -> Result<String, &'static str> {
+    let only = |name: &str| match name {
+        "" => String::new(),
+        name => format!("{name}^{{commit}}"),
+    };
+    // `HEAD^{tree}`, and all that `:/` finds.
+    if word.contains("^{") {
+        return Err(UNKNOWN);
+    }
+    let (not, name) = match word.strip_prefix('^') {
+        Some(name) => ("^", name),
+        None => ("", word),
+    };
+    Ok(match name.split_once("..") {
+        Some((from, to)) => match to.strip_prefix('.') {
+            Some(to) => format!("{not}{}...{}", only(from), only(to)),
+            None => format!("{not}{}..{}", only(from), only(to)),
+        },
+        // Only a commit has parents.
+        None if ["^!", "^@", "^-"].iter().any(|end| name.ends_with(end)) => word.into(),
+        None => format!("{not}{}", only(name)),
+    })
 }

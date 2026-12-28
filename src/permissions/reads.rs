@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use globset::Glob;
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
+use regex::Regex;
 
 use super::shell::{self, Link, Segment, program, unwrap};
 use super::{git_files, is_secret};
@@ -16,6 +16,10 @@ use crate::workspace::{Workspace, real_path};
 
 /// A search through more files than this is not looked at first.
 const MAX_FOUND: usize = 300_000;
+
+/// Why it cannot be told what a command reads, as the user gets to see it.
+const TOO_MANY: &str = "which reads more files than can be checked for secrets first";
+pub(super) const UNKNOWN: &str = "and it does not show beforehand which files that reads";
 
 /// Flags as getopt writes them: `k:` takes a value, `u::` only one that is glued to it. Long ones
 /// have `=` and `?` for the same.
@@ -228,7 +232,7 @@ pub(super) fn is_read_only(command: &str, base: &Path, ws: &Workspace) -> bool {
 
 pub(super) fn segment_read_only(segment: &Segment, base: &Path, ws: &Workspace) -> bool {
     let outside = |file: &String| file != "/dev/null" && !stays_inside(file, base, ws);
-    if segment.glob
+    if !segment.globs.is_empty()
         || segment.writes.iter().any(|w| w != "/dev/null")
         || segment.reads.iter().any(outside)
     {
@@ -363,50 +367,191 @@ fn has_moved(before: &[Segment], this: &Segment) -> bool {
         && before.iter().all(plain)
 }
 
-/// Shows `see` each file that the command reads without naming it, because it searches folders or asks
-/// git, until `see` returns false. False when some places could not be looked at.
-pub(super) fn find(command: &str, base: &Path, see: &mut dyn FnMut(PathBuf) -> bool) -> bool {
+/// Shows `see` each file that the command reads without naming it, because it has a `*` in it, searches
+/// folders or asks git, until `see` returns false. The reason when some of them cannot be told.
+pub(super) fn find(
+    command: &str,
+    base: &Path,
+    see: &mut dyn FnMut(PathBuf) -> bool,
+) -> Result<(), &'static str> {
     let mut segments = Vec::new();
     let clear = shell::all_segments(command, 0, &mut segments);
     let mut left = MAX_FOUND;
     for (at, (segment, places)) in shell::places(&segments, base).into_iter().enumerate() {
-        let Some((name, args)) = unwrap(&segment.words).split_first() else {
+        let words = unwrap(&segment.words);
+        let Some((name, args)) = words.split_first() else {
             continue;
         };
-        let search: Option<Reader> = match program(name).as_str() {
+        let program = program(name);
+        let bare = words.len() == segment.words.len();
+        let search: Option<Reader> = match program.as_str() {
             "grep" | "egrep" | "fgrep" => Some(grep),
-            // It reads the pipe instead.
-            "rg" if segment.link == Link::Pipe
-                && segment.reads.is_empty()
-                && RG.read(args).searched().is_empty() =>
-            {
-                continue;
-            }
             "rg" => Some(rg),
             "git" => None,
-            _ => continue,
+            _ if segment.globs.is_empty() => continue,
+            _ => None,
         };
         let last = places
             .last()
             .filter(|dir| dir.is_dir() && clear && has_moved(&segments[..at], segment));
         for place in last.map_or(&places[..], std::slice::from_ref) {
-            let done = match search {
-                Some(search) => search(args, place).is_some_and(|s| s.run(&mut left, see)),
-                None => git_files::printed(args, place).is_some_and(|files| {
-                    for file in files {
-                        if !see(file) {
-                            break;
-                        }
-                    }
-                    true
-                }),
-            };
-            if !done {
-                return false;
+            let first = segment.words.len() - args.len();
+            let (args, inputs) = arguments(segment, first, place, &mut left)?;
+            if !segment.globs.is_empty() {
+                let files = match (program.as_str(), search) {
+                    // They print the names only.
+                    ("echo" | "printf", _) => Vec::new(),
+                    (_, Some(_)) => searched(&program, &args),
+                    _ => args.iter().map(String::as_str).collect(),
+                };
+                let mut files = files.into_iter().chain(inputs.iter().map(String::as_str));
+                if !files.all(|file| see_named(&shell::place(place, file), see)) {
+                    return Ok(());
+                }
+            }
+            match search {
+                // It reads the pipe instead.
+                Some(_)
+                    if program == "rg"
+                        && segment.link == Link::Pipe
+                        && bare
+                        && !segment.own_input
+                        && RG.read(&args).searched().is_empty() => {}
+                Some(search) => search(&args, place).ok_or(UNKNOWN)?.run(&mut left, see)?,
+                None if program == "git" => {
+                    let _ = git_files::printed(&args, place)?.into_iter().all(&mut *see);
+                }
+                None => {}
             }
         }
     }
-    true
+    Ok(())
+}
+
+/// Shows `see` a file under the name it has here and where a link leads, or what is in a folder.
+fn see_named(path: &Path, see: &mut dyn FnMut(PathBuf) -> bool) -> bool {
+    let real = real_path(path).ok();
+    let mut names = [Some(path.to_path_buf()), real].into_iter().flatten();
+    names.all(|path| (!path.is_dir() || see(path.join("*"))) && see(path))
+}
+
+/// The arguments from the word `first` on as the program gets them, and the files with a `*` in their name
+/// that it gets for its input.
+fn arguments(
+    segment: &Segment,
+    first: usize,
+    place: &Path,
+    left: &mut usize,
+) -> Result<(Vec<String>, Vec<String>), &'static str> {
+    let words = segment.words[first..].iter();
+    let mut args: Vec<Vec<String>> = words.map(|word| vec![word.clone()]).collect();
+    let mut inputs = Vec::new();
+    // Newer versions of bash leave these out, and then the word stays as it is.
+    let dots = |path: &String| path.split('/').any(|part| part == "." || part == "..");
+    for (at, pattern) in &segment.globs {
+        let at = at.map(|at| at.checked_sub(first));
+        if at == Some(None) {
+            continue;
+        }
+        let fitting = expand(pattern, place, left)?;
+        match at.flatten() {
+            Some(at) if !fitting.iter().all(dots) => args[at] = fitting,
+            Some(at) => args[at].extend(fitting),
+            None => inputs.extend(fitting),
+        }
+    }
+    Ok((args.concat(), inputs))
+}
+
+/// The paths that bash puts in place of a word from `Segment::globs`. Without any it leaves the word.
+fn expand(pattern: &str, place: &Path, left: &mut usize) -> Result<Vec<String>, &'static str> {
+    if pattern.starts_with('~') {
+        return Err(UNKNOWN);
+    }
+    let mut found = vec![String::new()];
+    for (at, part) in pattern.split('/').enumerate() {
+        let starts = found.iter().map(|start| match at {
+            0 => String::new(),
+            _ => format!("{start}/"),
+        });
+        if let Some(name) = plain_name(part) {
+            found = starts.map(|start| start + &name).collect();
+            continue;
+        }
+        let glob = name_glob(part).ok_or(UNKNOWN)?;
+        let hidden = part.starts_with('.') || part.starts_with("\\.");
+        let mut next = Vec::new();
+        for start in starts {
+            let folder = shell::place(place, if start.is_empty() { "." } else { &start });
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                continue;
+            };
+            let names = entries.flatten().map(|entry| entry.file_name());
+            for name in names.chain([".".into(), "..".into()]) {
+                *left = left.checked_sub(1).ok_or(TOO_MANY)?;
+                let shown = name.to_string_lossy();
+                if glob.is_match(&shown) && (hidden || !shown.starts_with('.')) {
+                    next.push(start.clone() + name.to_str().ok_or(UNKNOWN)?);
+                }
+            }
+        }
+        found = next;
+    }
+    found.retain(|path| shell::place(place, path).symlink_metadata().is_ok());
+    Ok(found)
+}
+
+/// A part of such a word that stands for itself.
+fn plain_name(part: &str) -> Option<String> {
+    let mut name = String::new();
+    let mut chars = part.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => return None,
+            '[' if chars.as_str().contains(']') => return None,
+            '\\' => name.extend(chars.next()),
+            c => name.push(c),
+        }
+    }
+    Some(name)
+}
+
+/// `*`, `?` and `[ ]` for a file name, as bash and `grep` read them: `{a,b}` means nothing to them.
+/// `None` for what cannot be read here.
+fn name_glob(text: &str) -> Option<Regex> {
+    let mut regex = String::from("(?s)^");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => regex.push_str(".*"),
+            '?' => regex.push('.'),
+            '[' => {
+                let not = chars.next_if(|c| "!^".contains(*c)).is_some();
+                regex.push_str(if not { "[^" } else { "[" });
+                let mut first = true;
+                loop {
+                    match (chars.next()?, chars.peek()) {
+                        (']', _) if !first => break,
+                        // `[[:alpha:]]`
+                        ('[', Some(':' | '.' | '=')) => return None,
+                        ('-', Some(next)) if !first && *next != ']' => regex.push('-'),
+                        ('\\', _) => regex.push_str(&escaped(chars.next()?)),
+                        (c, _) => regex.push_str(&escaped(c)),
+                    }
+                    first = false;
+                }
+                regex.push(']');
+            }
+            '\\' => regex.push_str(&escaped(chars.next()?)),
+            c => regex.push_str(&escaped(c)),
+        }
+    }
+    regex.push('$');
+    Regex::new(&regex).ok()
+}
+
+fn escaped(c: char) -> String {
+    regex::escape(c.encode_utf8(&mut [0; 4]))
 }
 
 /// Works out what the arguments of a program make it search in a folder.
@@ -421,23 +566,27 @@ struct Search {
 }
 
 impl Search {
-    fn run(self, left: &mut usize, see: &mut dyn FnMut(PathBuf) -> bool) -> bool {
+    fn run(
+        self,
+        left: &mut usize,
+        see: &mut dyn FnMut(PathBuf) -> bool,
+    ) -> Result<(), &'static str> {
         for entry in self.walks.iter().flat_map(WalkBuilder::build).flatten() {
             let Some(kind) = entry.file_type() else {
                 continue;
             };
             *left = left.saturating_sub(1);
             if *left == 0 || (self.follows && kind.is_symlink()) {
-                return false;
+                return Err(TOO_MANY);
             }
             if kind.is_file()
                 && (self.reads)(Path::new(entry.file_name()))
                 && !see(entry.into_path())
             {
-                return true;
+                break;
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -459,10 +608,7 @@ fn grep(args: &[String], place: &Path) -> Option<Search> {
     let folders = follows
         || words.has(&["r", "recursive"])
         || words.values(&["d", "directories"]).any(|v| v == "recurse");
-    let globs = |names: &[&str]| -> Option<Vec<_>> {
-        let glob = |text| Some(Glob::new(text).ok()?.compile_matcher());
-        words.values(names).map(glob).collect()
-    };
+    let globs = |names: &[&str]| -> Option<Vec<_>> { words.values(names).map(name_glob).collect() };
     let left_out = globs(&["exclude-dir"])?;
     let mut walks = if folders {
         walks(&words, place)
@@ -474,18 +620,21 @@ fn grep(args: &[String], place: &Path) -> Option<Search> {
         walk.standard_filters(false).filter_entry(move |entry| {
             entry.depth() == 0
                 || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !left_out.iter().any(|glob| glob.is_match(entry.file_name()))
+                || !left_out
+                    .iter()
+                    .any(|glob| glob.is_match(&entry.file_name().to_string_lossy()))
         });
     }
     // The last one that fits decides. Without any, a file counts unless the first is an `--include`.
     let mut chosen = Vec::new();
     for (name, value) in &words.flags {
         if ["include", "exclude"].contains(name) {
-            chosen.push((*name == "include", Glob::new(value).ok()?.compile_matcher()));
+            chosen.push((*name == "include", name_glob(value)?));
         }
     }
     let reads = move |name: &Path| {
-        let last = chosen.iter().rev().find(|(_, glob)| glob.is_match(name));
+        let name = name.to_string_lossy();
+        let last = chosen.iter().rev().find(|(_, glob)| glob.is_match(&name));
         last.map_or_else(
             || !chosen.first().is_some_and(|(include, _)| *include),
             |(include, _)| *include,

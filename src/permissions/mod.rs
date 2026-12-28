@@ -187,14 +187,20 @@ impl Policy {
                     "{what}, which also reads {file}, and that holds secrets. The `grep` tool leaves such files out"
                 ));
             }
-            if found.unsure {
-                return Decision::Ask(format!(
-                    "{what}, which reads more files than can be checked for secrets first"
-                ));
+            if let Some(why) = found.unsure {
+                return Decision::Ask(format!("{what}, {why}"));
             }
         }
         let allowed = match subject {
-            Subject::Exec(command) => exec_allowed(&allow, tool, command, base, ws),
+            Subject::Exec(command) => {
+                // Only git prints files from outside that its words do not name.
+                let git = |part: &Segment| part.words.first().is_some_and(|word| word == "git");
+                let harmless = |part: &Segment| {
+                    (found.outside.is_none() || !git(part))
+                        && reads::segment_read_only(part, base, ws)
+                };
+                exec_allowed(&allow, tool, command, harmless)
+            }
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
@@ -203,10 +209,13 @@ impl Policy {
             Subject::Exec(_) => !changes,
             Subject::Network(_) | Subject::External(_) => false,
         };
-        if allowed || by_default {
-            Decision::Allow
-        } else {
-            Decision::Ask(what)
+        match found.outside {
+            _ if allowed => Decision::Allow,
+            Some(file) if by_default => Decision::Ask(format!(
+                "{what}, which also reads {file}, and that is outside the project"
+            )),
+            None if by_default => Decision::Allow,
+            _ => Decision::Ask(what),
         }
     }
 
@@ -230,9 +239,12 @@ impl Policy {
             if found.secret.is_none() && is_secret(&ws.relative(&path)) {
                 found.secret = Some(shown());
             }
+            if found.outside.is_none() && !path.starts_with(ws.root()) {
+                found.outside = Some(shown());
+            }
             found.denied.is_none()
         });
-        found.unsure = !complete;
+        found.unsure = complete.err();
         found
     }
 
@@ -280,8 +292,9 @@ struct Found {
     denied: Option<(String, String)>,
     asked: Option<(String, String)>,
     secret: Option<String>,
-    /// Not all of it could be looked at.
-    unsure: bool,
+    outside: Option<String>,
+    /// Why not all of it could be looked at.
+    unsure: Option<&'static str>,
 }
 
 /// An error when a deny rule keeps this agent from being used at all, such as `agent(codex)`.
@@ -914,7 +927,13 @@ fn names_exactly(pattern: &str, command: &str) -> bool {
     !pattern.replace("\\*", "").contains('*') && wildcard(pattern, command.trim())
 }
 
-fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &Workspace) -> bool {
+/// Whether the rules allow each part of the command that is not `harmless`.
+fn exec_allowed(
+    rules: &[&String],
+    tool: &str,
+    command: &str,
+    harmless: impl Fn(&Segment) -> bool,
+) -> bool {
     let patterns = exec_patterns(rules, tool);
     let exact = |p: &str| names_exactly(p, command);
     if patterns.iter().any(|p| p.is_none_or(exact)) {
@@ -925,8 +944,7 @@ fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &
         && !parsed.segments.is_empty()
         && parsed.segments.iter().all(|s| {
             let text = s.words.join(" ");
-            patterns.iter().flatten().any(|p| wildcard(p, &text))
-                || reads::segment_read_only(s, base, ws)
+            patterns.iter().flatten().any(|p| wildcard(p, &text)) || harmless(s)
         })
 }
 
