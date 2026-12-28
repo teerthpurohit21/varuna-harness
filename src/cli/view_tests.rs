@@ -202,6 +202,19 @@ fn checks_share_a_line_and_say_what_was_not_checked() {
 }
 
 #[test]
+fn a_check_that_hung_or_crashed_is_shown_as_a_failure() {
+    for (status, how) in [
+        (Status::TimedOut, "took too long"),
+        (Status::Signalled, "crashed"),
+    ] {
+        let mut turn = Turn::new();
+        turn.send(&verified(Rung::Test, status));
+        let expected = format!("╭ ✗ tests {how}\n│ error: it broke\n╰ cargo test\n");
+        assert_eq!(turn.end(), expected);
+    }
+}
+
+#[test]
 fn switching_to_a_stronger_model_is_always_shown() {
     let mut turn = Turn::new();
     let route = |trigger: &str| LiveEvent::Routing {

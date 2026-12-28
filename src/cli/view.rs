@@ -744,10 +744,16 @@ impl View {
                 self.checks.push(paint.green(&format!("✓ {name}")));
                 String::new()
             }
-            Status::Failed => {
+            // As `Evidence::rejects` has it.
+            Status::Failed | Status::TimedOut | Status::Signalled => {
+                let how = match evidence.status {
+                    Status::TimedOut => "took too long",
+                    Status::Signalled => "crashed",
+                    _ => "failed",
+                };
                 let mut out = self.close_words();
                 out += &self.close_work();
-                out += &self.open_frame(Rail::Failed, &paint.red(&format!("✗ {name} failed")));
+                out += &self.open_frame(Rail::Failed, &paint.red(&format!("✗ {name} {how}")));
                 let (body, more) = match evidence.rung {
                     Rung::Test => self.ending(Rail::Failed, &evidence.output),
                     _ => self.body(Rail::Failed, &evidence.output, MAX_FAILURE),
@@ -761,7 +767,6 @@ impl View {
                         "this folder is not trusted"
                     }
                     Status::Unavailable => "tool missing",
-                    Status::TimedOut => "took too long",
                     _ => "no clear result",
                 };
                 let line = paint.yellow(&format!("? {name} not checked, {why}"));
