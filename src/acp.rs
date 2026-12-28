@@ -27,7 +27,7 @@ use crate::engine::{Engine, Options, Stop};
 use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
-use crate::permissions::{Approval, Approver, trust};
+use crate::permissions::{Approval, Approver, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
 use crate::session::{Event, SessionStore};
 use crate::vcs::forge::untrusted;
@@ -115,6 +115,7 @@ async fn start_engine(setup: Setup, overrides: &[String]) -> Result<Engine> {
     config.mcp.extend(mcp);
     cli::prepare_state(&workspace)?;
     let store = SessionStore::new(workspace.state_dir(), auth::known_secrets());
+    let saved = Some(Saved::of(&workspace));
     Engine::new(Options {
         workspace,
         config,
@@ -122,6 +123,7 @@ async fn start_engine(setup: Setup, overrides: &[String]) -> Result<Engine> {
         store,
         resume,
         approver,
+        saved,
         live,
     })
     .await
@@ -164,9 +166,7 @@ impl From<Error> for Refusal {
 type Reply = std::result::Result<Value, Refusal>;
 
 struct Question {
-    call: ToolCall,
-    reason: String,
-    rule: String,
+    wish: Wish,
     answer: oneshot::Sender<Approval>,
 }
 
@@ -174,16 +174,10 @@ struct Asker(UnboundedSender<Question>);
 
 #[async_trait]
 impl Approver for Asker {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question {
-            call: call.clone(),
-            reason: reason.into(),
-            rule: rule.into(),
-            answer,
-        };
         // Whichever way the question is lost, a lost question is a no.
-        let _ = self.0.send(question);
+        let _ = self.0.send(Question { wish, answer });
         wait.await
             .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
@@ -533,12 +527,10 @@ impl Agent {
     }
 
     fn ask(&self, session: &str, view: &View, question: Question) {
-        let Question {
-            call,
-            reason,
-            rule,
-            answer,
-        } = question;
+        let Question { wish, answer } = question;
+        let Wish {
+            call, reason, rule, ..
+        } = wish;
         // The turn was cancelled before the question got here.
         if answer.is_closed() {
             return;
@@ -547,11 +539,15 @@ impl Agent {
         let mut card = view.card(&call);
         card["status"] = json!("pending");
         card["content"] = view.preview(&call, &reason);
-        let options = json!([
-            {"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"},
-            {"optionId": ALLOW_SESSION, "name": format!("Allow for this session: {}", plain(&rule)), "kind": "allow_always"},
-            {"optionId": REJECT, "name": "Reject", "kind": "reject_once"},
-        ]);
+        let always = format!("Allow for this session: {}", plain(&rule));
+        let always = json!({"optionId": ALLOW_SESSION, "name": always, "kind": "allow_always"});
+        let mut options = vec![
+            json!({"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"}),
+            json!({"optionId": REJECT, "name": "Reject", "kind": "reject_once"}),
+        ];
+        if !rule.is_empty() {
+            options.insert(1, always);
+        }
         let asked = Asked {
             session: session.into(),
             call_id: call.id,
@@ -579,7 +575,7 @@ impl Agent {
         let approval = match choice {
             Some(ALLOW_ONCE) => Approval::Once,
             // The rule comes from us, never from the message.
-            Some(ALLOW_SESSION) => Approval::Session(asked.rule),
+            Some(ALLOW_SESSION) if !asked.rule.is_empty() => Approval::Session(asked.rule),
             Some(REJECT) => Approval::Deny("The user said no.".into()),
             _ => Approval::Deny("The question was not answered.".into()),
         };
@@ -732,6 +728,10 @@ impl View {
             LiveEvent::Text { text } => {
                 self.spoke = true;
                 chunk("agent_message_chunk", &text)
+            }
+            LiveEvent::Answer { agent, text } => {
+                self.spoke = true;
+                chunk("agent_message_chunk", &format!("## {agent}\n{text}\n\n"))
             }
             LiveEvent::Thinking { text } => chunk("agent_thought_chunk", &text),
             LiveEvent::ToolStart { call } => {
@@ -906,6 +906,17 @@ fn check(evidence: &Evidence) -> Option<String> {
             let output = clip(&evidence.output, 2_000);
             Some(format!("{rung}: FAILED ({})\n{output}", evidence.command))
         }
+        Status::FailedBefore => Some(format!(
+            "{rung}: failed before this change too ({})",
+            evidence.command
+        )),
+        Status::Inconclusive if evidence.is_unclear() => {
+            let output = clip(&evidence.output, 2_000);
+            Some(format!(
+                "{rung}: fails, unclear whether before this change too ({})\n{output}",
+                evidence.command
+            ))
+        }
         other => Some(format!(
             "{rung}: not checked ({other:?}: {})",
             evidence.command
@@ -1002,6 +1013,8 @@ mod tests {
         lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
         server: JoinHandle<Result<()>>,
         fake: Arc<Fake>,
+        /// The user's own folder.
+        data: Arc<tempfile::TempDir>,
     }
 
     impl Editor {
@@ -1018,8 +1031,11 @@ mod tests {
         fn raw(replies: Vec<Script>) -> Self {
             let fake = Arc::new(Fake::new(replies));
             let shared = fake.clone();
+            let data = Arc::new(tempfile::tempdir().unwrap());
+            let folder = data.clone();
             let open: Open = Arc::new(move |setup| {
                 let fake = shared.clone();
+                let saved = Saved::in_folder(folder.path(), &setup.workspace, true);
                 Box::pin(async move {
                     let config = Config {
                         model: Some("fake/main".into()),
@@ -1034,6 +1050,7 @@ mod tests {
                         store,
                         resume: setup.resume,
                         approver: setup.approver,
+                        saved: Some(saved),
                         live: setup.live,
                     };
                     Engine::with_router(options, router(config, fake).await).await
@@ -1053,6 +1070,7 @@ mod tests {
                 lines: BufReader::new(read).lines(),
                 server,
                 fake,
+                data,
             }
         }
 
@@ -1274,6 +1292,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_asked_every_time_is_not_offered_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::start(vec![write(".mcp.json"), say("ok")]).await;
+        let session = editor.session(dir.path()).await;
+        editor.prompt(2, &session, "add a server").await;
+        let (_, question) = editor.until_question().await;
+        let options = question["params"]["options"].as_array().unwrap();
+        let ids: Vec<&Value> = options.iter().map(|option| &option["optionId"]).collect();
+        assert_eq!(ids, [ALLOW_ONCE, REJECT]);
+        editor.answer(&question, picked(ALLOW_SESSION)).await;
+        editor.until(2).await;
+        assert!(!dir.path().join(".mcp.json").exists());
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn allow_for_the_session_asks_once() {
         let dir = tempfile::tempdir().unwrap();
         let run = || call("bash", json!({"command": "touch made"}));
@@ -1294,6 +1328,10 @@ mod tests {
                 .all(|m| m["method"] != "session/request_permission")
         );
         assert!(dir.path().join("made").exists());
+        // The button said "for this session", so nothing may outlive it.
+        let project = Workspace::at(dir.path()).unwrap();
+        let saved = Saved::in_folder(editor.data.path(), &project, true);
+        assert!(saved.rules().unwrap().is_empty());
         editor.leave().await.unwrap();
     }
 
@@ -1414,6 +1452,20 @@ mod tests {
             (server.args[0].as_str(), server.env["K"].as_str()),
             ("-a", "v")
         );
+    }
+
+    #[test]
+    fn an_editor_gets_each_agents_answer_under_its_name() {
+        let mut view = View::new(Path::new("/w"));
+        let answer = LiveEvent::Answer {
+            agent: "claude".into(),
+            text: "It is safe.".into(),
+        };
+        let update = view.show(answer).unwrap();
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(update["content"]["text"], "## claude\nIt is safe.\n\n");
+        // Or the whole reply would be sent a second time at the end.
+        assert!(view.spoke);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Tolerant readers for each CLI's NDJSON. Unknown events and fields are ignored.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
@@ -22,7 +22,7 @@ pub(super) struct Parsed {
     carried: Option<(String, u64)>,
     /// How often the agent has said that it waits for its provider, since the last sign of life.
     pub waits: u32,
-    /// Actions the vendor refused during the run.
+    /// What was refused during the run: the command, the file, or else the name of the tool.
     pub denied: Vec<String>,
 }
 
@@ -132,8 +132,13 @@ fn claude_diff(report: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| clip(&(head + &lines.join("\n")), MAX_DIFF))
 }
 
-fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<String>) {
-    let result = ToolResult {
+fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
+    let result = result(id, failed, content);
+    live.send(LiveEvent::ToolEnd { result });
+}
+
+fn result(id: &str, failed: bool, content: &str) -> ToolResult {
+    ToolResult {
         call_id: id.into(),
         outcome: if failed {
             Outcome::Error
@@ -141,10 +146,9 @@ fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<Stri
             Outcome::Success
         },
         content: clip(content, MAX_TOOL_OUTPUT),
-        diff,
+        diff: None,
         data: Value::Null,
-    };
-    live.send(LiveEvent::ToolEnd { result });
+    }
 }
 
 pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
@@ -210,8 +214,14 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                             _ => String::new(),
                         };
                         let failed = block["is_error"].as_bool() == Some(true);
-                        let diff = claude_diff(&event["tool_use_result"]);
-                        end(live, text(block, "tool_use_id"), failed, &content, diff);
+                        let mut result = result(text(block, "tool_use_id"), failed, &content);
+                        let report = &event["tool_use_result"];
+                        result.diff = claude_diff(report);
+                        // What later changes of a new task call it.
+                        if let Some(id) = report["task"]["id"].as_str() {
+                            result.data = json!({"task": {"id": id}});
+                        }
+                        live.send(LiveEvent::ToolEnd { result });
                     }
                     _ => {}
                 }
@@ -219,21 +229,16 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         }
         "result" => {
             parsed.finished = true;
-            let denials = &event["permission_denials"];
-            parsed.denied = names(denials, "tool_name");
-            for denial in denials.as_array().into_iter().flatten() {
+            let denials = event["permission_denials"].as_array();
+            let what = |denial: &Value| {
                 let input = &denial["tool_input"];
-                let keys = ["command", "file_path", "url"];
-                let what = keys
-                    .iter()
+                let mut told = ["command", "file_path", "url"]
                     .map(|key| text(input, key))
-                    .find(|t| !t.is_empty());
-                let what = what.unwrap_or_else(|| text(denial, "tool_name"));
-                live.notice(format!(
-                    "claude was not allowed to do this, so do it yourself if it is needed: {}",
-                    clip(what, 200)
-                ));
-            }
+                    .into_iter();
+                let what = told.find(|what| !what.is_empty());
+                what.unwrap_or_else(|| text(denial, "tool_name")).to_owned()
+            };
+            parsed.denied = denials.into_iter().flatten().map(what).collect();
             let errors = event["errors"].as_array().into_iter().flatten();
             let errors: Vec<&str> = errors.filter_map(Value::as_str).collect();
             let message = match text(event, "result") {
@@ -274,19 +279,14 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
     match (text(event, "type"), text(item, "type")) {
         ("thread.started", _) => parsed.session = event["thread_id"].as_str().map(Into::into),
         ("item.started", "command_execution") => {
-            start(
-                live,
-                id,
-                "bash",
-                serde_json::json!({ "command": item["command"] }),
-            );
+            start(live, id, "bash", json!({ "command": item["command"] }));
         }
         ("item.started", "mcp_tool_call") => {
             start(live, id, text(item, "tool"), item["arguments"].clone())
         }
         ("item.completed", "command_execution") => {
             let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
-            end(live, id, failed, text(item, "aggregated_output"), None);
+            end(live, id, failed, text(item, "aggregated_output"));
         }
         ("item.completed", "mcp_tool_call") => {
             end(
@@ -294,7 +294,6 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                 id,
                 text(item, "status") == "failed",
                 &item["result"].to_string(),
-                None,
             );
         }
         ("item.completed", "file_change") => {
@@ -302,8 +301,23 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             for (n, change) in changes.enumerate() {
                 let id = format!("{id}_{n}");
                 start(live, &id, "edit", change.clone());
-                end(live, &id, text(item, "status") == "failed", "", None);
+                end(live, &id, text(item, "status") == "failed", "");
             }
+        }
+        // The whole list each time. It does not say which one is being done.
+        ("item.started" | "item.updated" | "item.completed", "todo_list") => {
+            let items = item["items"].as_array().into_iter().flatten();
+            let todos = items.map(|item| {
+                let is_done = item["completed"].as_bool() == Some(true);
+                json!({"text": item["text"], "status": if is_done { "done" } else { "pending" }})
+            });
+            start(
+                live,
+                id,
+                "todo",
+                json!({"todos": todos.collect::<Vec<_>>()}),
+            );
+            end(live, id, false, "");
         }
         ("item.completed", "agent_message") => {
             parsed.set_summary(text(item, "text"));
@@ -371,10 +385,10 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                         text(step, "tool_name"),
                         renamed(&step["tool_info"]["parameters"]),
                     ),
-                    "DONE" => end(live, &id, false, "", None),
+                    "DONE" => end(live, &id, false, ""),
                     _ => {
                         let error = &step["tool_info"]["error"];
-                        end(live, &id, true, text(error, "message"), None);
+                        end(live, &id, true, text(error, "message"));
                     }
                 }
             }

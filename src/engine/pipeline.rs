@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
-use crate::permissions::{Approval, Decision};
+use crate::permissions::Request;
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
@@ -66,7 +66,10 @@ impl Engine {
                     },
                 }
             });
-            for mut answer in join_all(work).await {
+            let finished = join_all(work).await;
+            // What helpers of a call asked meanwhile.
+            self.record_decided()?;
+            for mut answer in finished {
                 self.session.record_result(&answer.result)?;
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
                     // The tool has run, so its result stays whatever the user stops now.
@@ -140,10 +143,11 @@ impl Engine {
                 Ok(parsed) => parsed,
                 Err(error) => return refuse(Outcome::Error, error.to_string()),
             };
+            let consent = self.consent();
             let answer = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for an answer.".into()),
-                answer = self.approver.question(&question, &options) => answer,
+                answer = consent.question(&question, &options) => answer,
             };
             return match answer {
                 Some(answer) => refuse(Outcome::Success, answer),
@@ -163,33 +167,18 @@ impl Engine {
                 format!("A project hook refused this: {reason}"),
             );
         }
-        match self.policy.decide(&call.name, &subjects, &self.workspace) {
-            Decision::Allow => {}
-            Decision::Deny(reason) => {
-                self.log_decision(call, "deny", &reason)?;
-                return refuse(Outcome::Denied, reason);
+        let answer = self.may_run(call, &subjects, cancel).await;
+        self.record_decided()?;
+        match answer {
+            Ok(()) => {}
+            Err(Error::Cancelled) => {
+                return refuse(
+                    Outcome::Cancelled,
+                    "Cancelled while waiting for approval.".into(),
+                );
             }
-            Decision::Ask(reason) => {
-                let rule = self
-                    .policy
-                    .suggest_rule(&call.name, &subjects, &self.workspace);
-                let approval = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for approval.".into()),
-                    approval = self.approver.approve(call, &reason, &rule) => approval,
-                };
-                match approval {
-                    Approval::Once => self.log_decision(call, "approved_once", &reason)?,
-                    Approval::Session(rule) => {
-                        self.log_decision(call, "approved_session", &rule)?;
-                        self.policy.allow_for_session(rule);
-                    }
-                    Approval::Deny(why) => {
-                        self.log_decision(call, "denied_by_user", &why)?;
-                        return refuse(Outcome::Denied, why);
-                    }
-                }
-            }
+            Err(Error::Permission(why)) => return refuse(Outcome::Denied, why),
+            Err(error) => return refuse(Outcome::Denied, error.to_string()),
         }
         self.ran_commands |= subjects
             .iter()
@@ -208,6 +197,28 @@ impl Engine {
             tool,
             subjects,
         }))
+    }
+
+    async fn may_run(
+        &self,
+        call: &ToolCall,
+        subjects: &[Subject],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if call.name == team::NAME {
+            return self.gate().call(call, cancel).await;
+        }
+        let request = Request {
+            call,
+            subjects,
+            more: "",
+        };
+        let consent = self.consent();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            answer = consent.decide(&request) => answer.map_err(Error::Permission),
+        }
     }
 
     async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {

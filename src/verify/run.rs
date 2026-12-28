@@ -1,32 +1,67 @@
 //! One child process: own session, bounded output, honest status.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
+use super::detect::Kind;
+use super::findings::{Findings, Output};
+use super::guard::Guard;
 use super::{Evidence, Rung, Status};
 use crate::process::{self, End, Ends, Limits, Pipe};
 
-/// Kept from each end of each stream.
-const CAPTURE: usize = 32 * 1024;
+/// Kept from each end of each stream. Enough to compare all of it with an earlier run.
+const CAPTURE: usize = 4 << 20;
 /// Characters of output kept on the evidence.
 const OUTPUT: usize = 8000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Job {
     pub rung: Rung,
+    /// `None` when the user or a plan wrote the command.
+    pub kind: Option<Kind>,
     pub argv: Vec<String>,
+    /// Files or packages at the end of the command, from `dir`. None means all there are.
+    pub targets: Vec<String>,
     pub dir: PathBuf,
     pub scope: Vec<PathBuf>,
     /// Exit 0 with output is a failure (`gofmt -l`).
     pub output_fails: bool,
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl Job {
+    pub fn new(rung: Rung, argv: Vec<String>, dir: &Path) -> Self {
+        Self {
+            rung,
+            kind: None,
+            argv,
+            targets: Vec::new(),
+            dir: dir.into(),
+            scope: Vec::new(),
+            output_fails: false,
+            env: Vec::new(),
+        }
+    }
+
     pub fn command(&self) -> String {
-        self.script()
-            .map_or_else(|| self.argv.join(" "), str::to_owned)
+        let words = || [&self.argv[..], &self.targets].concat().join(" ");
+        self.script().map_or_else(words, str::to_owned)
+    }
+
+    /// The command without the folder of its program, which a copy of the project has its own of.
+    pub fn command_anywhere(&self) -> String {
+        let mut named = self.clone();
+        if let Some(program) = named.argv.first_mut()
+            && let Some(name) = Path::new(program)
+                .file_name()
+                .filter(|_| Path::new(program).is_absolute())
+        {
+            *program = name.to_string_lossy().into_owned();
+        }
+        named.command()
     }
 
     /// The command line, when the user wrote one for the shell.
@@ -51,30 +86,81 @@ impl Job {
     }
 }
 
-pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) -> Evidence {
+/// How a check ended, and everything it said.
+pub(super) struct Ran {
+    pub evidence: Evidence,
+    text: String,
+    /// Lines at the start of `text` that went to the error output.
+    errors: usize,
+    cut: bool,
+}
+
+impl Ran {
+    /// One that said nothing more than what is in `evidence`.
+    pub fn only(evidence: Evidence) -> Self {
+        Self::said(evidence.output.clone(), evidence, false)
+    }
+
+    pub fn said(text: String, evidence: Evidence, cut: bool) -> Self {
+        Self {
+            evidence,
+            text,
+            errors: 0,
+            cut,
+        }
+    }
+
+    /// `folders` are taken out of the paths in it, after that of the job.
+    pub fn findings(&self, job: &Job, folders: &[&Path]) -> Findings {
+        let output = Output {
+            text: &self.text,
+            errors: self.errors,
+            cut: self.cut,
+        };
+        let folders = [&[job.dir.as_path()], folders].concat();
+        Findings::read(&output, job.rung, &folders, job.output_fails)
+    }
+}
+
+pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) -> Ran {
+    held(job, None, limit, cancel).await
+}
+
+/// The same, kept by `guard` to what that allows.
+pub(super) async fn held(
+    job: &Job,
+    guard: Option<&Guard>,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Ran {
+    let unstarted = |status, why: String| Ran::only(job.evidence(status, why));
     let Some((program, args)) = job.argv.split_first() else {
-        return job.evidence(Status::Skipped, "no command");
+        return unstarted(Status::Skipped, "no command".into());
     };
     if cancel.is_cancelled() {
-        return job.evidence(Status::Inconclusive, "cancelled before it ran");
+        return unstarted(Status::Inconclusive, "cancelled before it ran".into());
     }
     let command = match job.script() {
         Some(script) => process::shell("sh", script),
         None => {
             let mut command = process::program(program);
-            command.args(args);
+            command.args(args).args(&job.targets);
             Ok(command)
         }
     };
     let mut command = match command {
         Ok(command) => command,
-        Err(e) => return job.evidence(Status::Unavailable, e.to_string()),
+        Err(e) => return unstarted(Status::Unavailable, e.to_string()),
     };
+    if let Some(guard) = guard {
+        command = guard.hold(command);
+    }
     command
         .current_dir(&job.dir)
         // No colour codes: a model and a report read this output.
         .env("TERM", "dumb")
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        .envs(job.env.iter().map(|(name, value)| (name, value)));
     let start = Instant::now();
     let (mut out, mut err) = (Ends::new(CAPTURE), Ends::new(CAPTURE));
     let ended = process::stream(
@@ -95,10 +181,18 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
             } else {
                 Status::Inconclusive
             };
-            return job.evidence(status, format!("could not start {program}: {e}. Install it or set a verify command in varuna.toml."));
+            return unstarted(
+                status,
+                format!(
+                    "could not start {program}: {e}. Install it or set a verify command in varuna.toml."
+                ),
+            );
         }
     };
-    let text = format!("{}{}", err.text(), out.text());
+    let cut = err.is_cut() || out.is_cut();
+    let err = err.text();
+    let errors = err.lines().count();
+    let text = err + &out.text();
     let (exit_code, signal) = (status.code(), process::signal(status));
     let (status, note) = match end {
         End::Exited => (classify(job, exit_code, signal, &text), String::new()),
@@ -108,11 +202,17 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
             format!("timed out after {}s\n", limit.as_secs()),
         ),
     };
-    Evidence {
+    let evidence = Evidence {
         exit_code,
         signal,
         duration_ms: start.elapsed().as_millis() as u64,
         ..job.evidence(status, trim(&format!("{note}{text}"), status))
+    };
+    Ran {
+        evidence,
+        text,
+        errors,
+        cut,
     }
 }
 
@@ -217,7 +317,7 @@ fn counts_tests(text: &str) -> bool {
 }
 
 /// Bounded, with the lines that name a problem moved to the front.
-fn trim(text: &str, status: Status) -> String {
+pub(super) fn trim(text: &str, status: Status) -> String {
     if text.chars().count() <= OUTPUT {
         return text.to_string();
     }
@@ -255,14 +355,9 @@ mod tests {
     use super::*;
     use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION};
 
-    fn job(dir: &std::path::Path, script: &str) -> Job {
-        Job {
-            rung: Rung::Test,
-            argv: ["sh", "-c", script].map(String::from).into(),
-            dir: dir.into(),
-            scope: Vec::new(),
-            output_fails: false,
-        }
+    fn job(dir: &Path, script: &str) -> Job {
+        let argv = ["sh", "-c", script].map(String::from);
+        Job::new(Rung::Test, argv.into(), dir)
     }
 
     #[tokio::test]
@@ -274,7 +369,7 @@ mod tests {
         let job = job(dir.path(), "exec sh check.sh");
         // Long enough for python to start.
         let limit = Duration::from_secs(2);
-        let evidence = run(&job, limit, &CancellationToken::new()).await;
+        let evidence = run(&job, limit, &CancellationToken::new()).await.evidence;
         assert_eq!(evidence.status, Status::TimedOut);
         let words: Vec<_> = evidence.output.split_whitespace().skip(4).collect();
         let [pid, session, "dumb", stray] = words[..] else {

@@ -7,14 +7,18 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use similar::{ChangeTag, TextDiff};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
+use super::line::{Line, Lines};
+use super::live::Live;
 use super::logo::Colours;
-use super::screen::{Live, size};
+use super::question::{about, from_now_on};
+use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
-use crate::permissions::{Approval, Approver};
+use crate::permissions::{Approval, Approver, Lasts, Wish};
 use crate::protocol::{LiveEvent, LiveSink, ToolCall};
 use crate::{Error, Result};
 
@@ -26,9 +30,7 @@ pub enum Format {
 }
 
 pub struct Question {
-    pub call: ToolCall,
-    pub reason: String,
-    pub rule: String,
+    pub wish: Wish,
     pub answer: oneshot::Sender<Approval>,
 }
 
@@ -58,26 +60,30 @@ impl Ui {
                     Some(event) = events.recv() => painter.event(&event),
                     Some(question) = asked.recv() => {
                         painter.pause();
-                        let call = match &question {
-                            Asking::Approval(question) => question.call.id.clone(),
-                            Asking::Open { .. } => String::new(),
+                        let (who, call) = match &question {
+                            Asking::Approval(Question { wish, .. }) => {
+                                (wish.who.clone(), wish.call.id.clone())
+                            }
+                            Asking::Open { who, .. } => (who.clone(), String::new()),
                         };
+                        let name = painter.view.asker(who.as_deref()).to_owned();
                         let allowed = tokio::task::spawn_blocking(move || match question {
-                            Asking::Approval(question) => ask(question),
-                            Asking::Open { text, options, answer } => {
-                                ask_open(&text, &options, answer);
+                            Asking::Approval(question) => ask(question, &name),
+                            Asking::Open { text, options, answer, .. } => {
+                                ask_open(&name, &text, &options, answer);
                                 true
                             }
                         })
                         .await;
-                        painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
+                        let allowed = allowed.unwrap_or(false);
+                        painter.view.answered(who.as_deref(), &call, allowed, Instant::now());
                     }
                     Some(done) = flushes.recv() => {
-                        let last = painter.view.end();
+                        let last = painter.view.end(Instant::now());
                         painter.show(&last);
                         let _ = done.send(painter.view.spoke());
                     }
-                    _ = beat.tick(), if painter.moves() => painter.show(""),
+                    _ = beat.tick(), if painter.moves() => painter.show(&Lines::new()),
                     else => break,
                 }
             }
@@ -113,6 +119,7 @@ pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
 pub enum Asking {
     Approval(Question),
     Open {
+        who: Option<String>,
         text: String,
         options: Vec<String>,
         answer: oneshot::Sender<String>,
@@ -121,14 +128,13 @@ pub enum Asking {
 
 #[async_trait]
 impl Approver for Prompter {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    fn lasts(&self) -> bool {
+        true
+    }
+
+    async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question {
-            call: call.clone(),
-            reason: reason.into(),
-            rule: rule.into(),
-            answer,
-        };
+        let question = Question { wish, answer };
         if self.0.send(Asking::Approval(question)).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
@@ -137,10 +143,11 @@ impl Approver for Prompter {
             .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
 
-    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
+    async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
         let (answer, wait) = oneshot::channel();
         self.0
             .send(Asking::Open {
+                who: who.map(String::from),
                 text: text.into(),
                 options: options.to_vec(),
                 answer,
@@ -198,10 +205,10 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
     Some(line)
 }
 
-fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
+fn ask_open(who: &str, text: &str, options: &[String], answer: oneshot::Sender<String>) {
     let mut question = format!(
         "\n{} {}\n",
-        Paint::on_terminal().yellow("Question:"),
+        Paint::on_terminal().yellow(&format!("Question from {}:", plain(who))),
         plain(text)
     );
     for (number, option) in options.iter().enumerate() {
@@ -229,33 +236,65 @@ pub fn chosen(line: &str, options: &[String]) -> Option<String> {
 }
 
 /// Returns whether the call may run.
-fn ask(question: Question) -> bool {
-    let Question {
-        call,
-        reason,
-        rule,
-        answer,
-    } = question;
-    let paint = Paint::on_terminal();
-    let mut text = format!(
-        "\n{} {}\n",
-        paint.yellow("Allow?"),
-        why_asked(&call, &reason)
-    );
-    if let Some(preview) = preview(&call) {
-        text += &format!("{}\n", paint.dim(&preview));
-    }
-    text += &format!(
-        "  [y] once   [a] always this session: {}   [n] no, or type why: ",
-        one_line(&rule)
-    );
-    let reply = match read_answer(&text, &answer) {
-        Some(line) => approval(&line, &rule),
-        None => Approval::Deny("No answer.".into()),
-    };
+fn ask(question: Question, who: &str) -> bool {
+    let reply = decide(&question, who, Paint::on_terminal(), |text| {
+        read_answer(text, &question.answer)
+    });
     let allowed = !matches!(reply, Approval::Deny(_));
     // Nobody waits any more when the task was stopped meanwhile.
-    answer.send(reply).is_ok() && allowed
+    question.answer.send(reply).is_ok() && allowed
+}
+
+/// Asks with `read`, which gives back the typed line. What is allowed for good is confirmed first.
+fn decide(
+    question: &Question,
+    who: &str,
+    paint: Paint,
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> Approval {
+    let (lasts, more) = match &question.wish.lasts {
+        Lasts::OnceTrusted(_) => (
+            Lasts::ThisChat,
+            Some("To keep it for this project, run `varuna trust` first."),
+        ),
+        lasts => (lasts.clone(), None),
+    };
+    let how_long = match lasts {
+        Lasts::ForGood => "in this project",
+        _ => "until this chat ends",
+    };
+    let always = match question.wish.rule.as_str() {
+        "" => String::new(),
+        _ => format!("[a] always {how_long}   "),
+    };
+    let asked = format!(
+        "\n{}\n{}  [y] once   {always}[n] no, or type why: ",
+        paint.yellow("Permission required"),
+        indented(about(question, who, paint), paint),
+    );
+    let meaning = from_now_on(question, &lasts, paint).into_iter();
+    let sure = format!(
+        "\n{}  [y] confirm   [n] back: ",
+        indented(meaning.chain(more.map(Line::words)).collect(), paint)
+    );
+    while let Some(line) = read(&asked) {
+        let reply = approval(&line, &question.wish);
+        if !matches!(reply, Approval::Session(_) | Approval::Always(_)) {
+            return reply;
+        }
+        match read(&sure).as_deref().map(yes_or_no) {
+            Some(Some(true)) => return reply,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    Approval::Deny("No answer.".into())
+}
+
+fn indented(lines: Lines, paint: Paint) -> String {
+    let wide = size().0;
+    let lines = lines.into_iter().map(|line| line.behind("  ", "  "));
+    lines.map(|line| line.printed(paint, wide)).collect()
 }
 
 /// A plain yes or no. `None` is anything else, such as a wish or a reason.
@@ -268,12 +307,14 @@ pub fn yes_or_no(line: &str) -> Option<bool> {
 }
 
 /// What the typed line allows. Only the exact words do; anything else is a reason to say no.
-pub fn approval(line: &str, rule: &str) -> Approval {
+fn approval(line: &str, wish: &Wish) -> Approval {
     match (yes_or_no(line), line.trim()) {
         (Some(true), _) => Approval::Once,
         (Some(false), _) => Approval::Deny("The user said no.".into()),
-        (None, word) if ["a", "always"].contains(&word.to_lowercase().as_str()) => {
-            Approval::Session(rule.into())
+        (None, word)
+            if !wish.rule.is_empty() && ["a", "always"].contains(&word.to_lowercase().as_str()) =>
+        {
+            wish.always()
         }
         (None, why) => Approval::Deny(format!("The user said no: {why}")),
     }
@@ -359,8 +400,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
     // Not `lines`, which leaves out a "\r" before the end of one.
     let mark = |sign: &str, text: &str| -> String {
         let lines = text.split_inclusive('\n');
-        let lines = lines.map(|l| format!("  {sign} {}\n", l.strip_suffix('\n').unwrap_or(l)));
-        lines.collect()
+        lines.map(|line| marked(sign, line)).collect()
     };
     let text = match call.name.as_str() {
         "bash" => {
@@ -368,7 +408,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
             place.unwrap_or_default() + &mark("$", get("command")?)
         }
         "edit" => format!(
-            "  {}{}\n{}{}",
+            "  {}{}\n{}",
             path()?,
             // The tool also takes the word for the value.
             match &call.arguments["replace_all"] {
@@ -376,8 +416,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
                 Value::String(word) if word.trim() == "true" => ", every place where it occurs",
                 _ => "",
             },
-            mark("-", get("old")?),
-            mark("+", get("new")?)
+            changes(get("old")?, get("new")?)
         ),
         "write" => format!("  {}\n{}", path()?, mark("+", get("content")?)),
         // Varuna's own question, which names them. A model's call has tasks, and all of it is shown.
@@ -389,20 +428,41 @@ pub fn preview(call: &ToolCall) -> Option<String> {
     Some(visible(&text).trim_end().into())
 }
 
+/// Every line of both texts, and those that stay only once.
+fn changes(old: &str, new: &str) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    let lines = diff.iter_all_changes().map(|change| {
+        let sign = match change.tag() {
+            ChangeTag::Delete => "-",
+            ChangeTag::Insert => "+",
+            ChangeTag::Equal => " ",
+        };
+        marked(sign, change.value())
+    });
+    lines.collect()
+}
+
+fn marked(sign: &str, line: &str) -> String {
+    format!("  {sign} {}\n", line.strip_suffix('\n').unwrap_or(line))
+}
+
 /// `visible`, for what stands inside a line. A line end in it could draw a question of its own.
 pub fn one_line(text: &str) -> String {
     visible(text).replace('\n', "\\u{a}")
 }
 
-/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled.
+/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled,
+/// and so is what only looks like a blank or that a terminal may draw over.
 pub fn visible(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         // Not everything of no width: the vowel signs of many scripts have none either.
-        let blank = matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        let hidden = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-        if blank || unseen(c) {
+        let blank = c != ' ' && c.is_whitespace() && !matches!(c, '\n' | '\t');
+        let colour_of_a_hand = matches!(c, '\u{1f3fb}'..='\u{1f3ff}');
+        if hidden || blank || colour_of_a_hand || unseen(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -414,7 +474,9 @@ pub fn visible(text: &str) -> String {
 fn unseen(c: char) -> bool {
     !matches!(c, '\n' | '\t')
         && (c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'))
 }
 
 /// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
@@ -465,6 +527,11 @@ impl Paint {
         Self(false)
     }
 
+    #[cfg(test)]
+    pub fn full() -> Self {
+        Self(true)
+    }
+
     /// What pictures can be drawn with.
     pub fn colours(self) -> Colours {
         if self.0 {
@@ -475,8 +542,11 @@ impl Paint {
     }
 
     fn wrap(self, code: &str, text: &str) -> String {
+        const OFF: &str = "\x1b[0m";
         if self.0 {
-            format!("\x1b[{code}m{text}\x1b[0m")
+            // What stands inside may have a colour of its own, which ends before this does.
+            let text = text.replace(OFF, &format!("{OFF}\x1b[{code}m"));
+            format!("\x1b[{code}m{text}{OFF}")
         } else {
             text.into()
         }
@@ -487,6 +557,9 @@ impl Paint {
     }
     pub fn bold(self, text: &str) -> String {
         self.wrap("1", text)
+    }
+    pub fn italic(self, text: &str) -> String {
+        self.wrap("3", text)
     }
     /// Coral.
     pub fn red(self, text: &str) -> String {
@@ -588,7 +661,7 @@ impl Painter {
             true => size(),
             false => (usize::MAX, usize::MAX),
         };
-        let mut view = View::new(Paint::detect(), size, root);
+        let mut view = View::new(Paint::detect(), root);
         view.details = true;
         view.raw = !terminal;
         view.stop_key = "ctrl-c";
@@ -608,30 +681,36 @@ impl Painter {
     }
 
     /// Print finished lines, and what is going on under them.
-    fn show(&mut self, lines: &str) {
+    fn show(&mut self, lines: &Lines) {
+        let paint = self.view.paint();
         let Some(live) = &mut self.live else {
-            print!("{lines}");
+            let printed = lines.iter().map(|line| line.printed(paint, self.size.0));
+            print!("{}", printed.collect::<String>());
+            // `print` ends the program when the output is closed. A full disk says so there as well.
             let _ = std::io::stdout().flush();
             return;
         };
         let size = size();
         if size != self.size {
             live.resized(size.0);
-            self.view.resize(size);
             self.size = size;
         }
-        let now = self.view.live(Instant::now());
+        let lines = lines.iter().map(|line| line.printed(paint, size.0));
+        let now = self.view.live(Instant::now(), size);
         // The cursor stays visible, so nothing has to bring it back however the program ends.
-        live.draw(lines, &now, Some((now.len().saturating_sub(1), 0)), size);
+        let cursor = (now.len().saturating_sub(1), 0);
+        live.draw(&lines.collect::<String>(), &now, Some(cursor), size);
     }
 
     /// Finish what is open and leave the terminal to a question.
     fn pause(&mut self) {
         let lines = self.view.pause();
-        match &mut self.live {
-            Some(live) => live.draw(&lines, &[], None, self.size),
-            None => self.show(&lines),
-        }
+        let Some(live) = &mut self.live else {
+            return self.show(&lines);
+        };
+        let paint = self.view.paint();
+        let lines = lines.iter().map(|line| line.printed(paint, self.size.0));
+        live.draw(&lines.collect::<String>(), &[], None, self.size);
     }
 
     fn event(&mut self, event: &LiveEvent) {
@@ -663,7 +742,7 @@ impl Painter {
         let mut lines = self.view.event(event, Instant::now());
         // The row of checks would wait for the last one, and nothing here says that they run.
         if matches!(event, LiveEvent::Verify { .. }) {
-            lines += &self.view.pause();
+            lines.extend(self.view.pause());
         }
         self.show(&lines);
     }
@@ -681,7 +760,8 @@ fn redraws() -> bool {
 /// Who a call hands tasks to, such as "claude:opus, codex".
 pub(crate) fn helpers(call: &ToolCall) -> Option<String> {
     let tasks = call.arguments["tasks"].as_array()?;
-    let names: Vec<&str> = tasks.iter().filter_map(|t| t["agent"].as_str()).collect();
+    let agents = tasks.iter().filter_map(|t| t["agent"].as_str());
+    let names = crate::swarm::names(agents.map(str::trim));
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -733,7 +813,7 @@ mod tests {
             arguments: json!({}),
         };
         assert!(matches!(
-            Prompter(sender).approve(&call, "", "").await,
+            Prompter(sender).approve(Wish::new(&call, "", "")).await,
             Approval::Deny(_)
         ));
     }
@@ -747,6 +827,73 @@ mod tests {
         preview(&call).unwrap()
     }
 
+    /// What was asked, and what the typed lines lead to.
+    fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
+        typed_for("bash(echo hi)", Lasts::ForGood, lines)
+    }
+
+    fn typed_for(rule: &str, lasts: Lasts, lines: &[&str]) -> (Vec<String>, Approval) {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi"}),
+        };
+        let wish = Wish::new(&call, "bash: run this command", rule);
+        let question = Question {
+            wish: Wish { lasts, ..wish },
+            answer: oneshot::channel().0,
+        };
+        let (mut lines, mut asked) = (lines.iter(), Vec::new());
+        let reply = decide(&question, "claude", Paint::none(), |text| {
+            asked.push(text.to_owned());
+            lines.next().map(|line| (*line).to_owned())
+        });
+        (asked, reply)
+    }
+
+    #[test]
+    fn a_question_outside_the_chat_says_who_asks_for_what() {
+        let (asked, reply) = typed(&["y"]);
+        assert!(asked[0].contains("claude wants to run this command\n  $ echo hi\n"));
+        assert_eq!((asked.len(), reply), (1, Approval::Once));
+    }
+
+    #[test]
+    fn always_is_confirmed_outside_the_chat_too() {
+        let (asked, reply) = typed(&["a", "y"]);
+        assert!(
+            asked[1].contains("in this project without asking") && asked[1].contains("echo hi")
+        );
+        assert_eq!(reply, Approval::Always("bash(echo hi)".into()));
+        let (asked, reply) = typed(&["a", "", "no"]);
+        assert_eq!(asked[0], asked[2], "it goes back to the first question");
+        assert_eq!(reply, Approval::Deny("The user said no.".into()));
+        assert_eq!(typed(&["a"]).1, Approval::Deny("No answer.".into()));
+    }
+
+    #[test]
+    fn what_is_asked_every_time_has_no_always_outside_the_chat_either() {
+        let (asked, reply) = typed_for("", Lasts::ForGood, &["a"]);
+        assert!(!asked[0].contains("always"), "{}", asked[0]);
+        assert!(matches!(reply, Approval::Deny(_)));
+        assert_eq!(typed_for("", Lasts::ForGood, &["y"]).1, Approval::Once);
+    }
+
+    #[test]
+    fn outside_the_chat_a_folder_without_trust_keeps_no_always_and_says_how_it_would() {
+        let files = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let project = crate::workspace::Workspace::at(files[0].path()).unwrap();
+        let project = crate::permissions::Saved::in_folder(files[1].path(), &project, false);
+        let (asked, reply) = typed_for("bash(echo hi)", Lasts::OnceTrusted(project), &["a", "y"]);
+        assert!(asked[0].contains("always until this chat ends"));
+        assert!(
+            asked[1].contains("Until this chat ends") && asked[1].contains("`varuna trust`"),
+            "{}",
+            asked[1]
+        );
+        assert_eq!(reply, Approval::Session("bash(echo hi)".into()));
+    }
+
     #[test]
     fn a_question_shows_everything_that_changes_what_is_allowed() {
         let run = ask("bash", json!({"command": "rm -r x", "cwd": "../other"}));
@@ -758,6 +905,18 @@ mod tests {
         let agent = ask("agent", json!({"agents": ["claude"], "tasks": tasks}));
         assert!(agent.contains("delete the tests"), "{agent}");
         assert_eq!(visible("a\u{200b}b\u{3164}नि"), "a\\u{200b}b\\u{3164}नि");
+        // Old switches of direction and shape, and the marks around a note between the lines.
+        for hidden in ['\u{206a}', '\u{206f}', '\u{fff9}', '\u{fffb}', '\u{1d173}'] {
+            assert_eq!(
+                visible(&hidden.to_string()),
+                hidden.escape_unicode().to_string()
+            );
+            assert_eq!(plain(&hidden.to_string()), "");
+        }
+        // Blanks of another width, which a shell does not take for one, and the colour of a hand.
+        assert_eq!(visible("rm\u{2003}a"), "rm\\u{2003}a");
+        assert_eq!(visible("rm\u{3000}a"), "rm\\u{3000}a");
+        assert_eq!(visible("👍🏽"), "👍\\u{1f3fd}");
     }
 
     #[test]
@@ -773,12 +932,27 @@ mod tests {
 
     #[test]
     fn yes_and_no_work_in_any_case() {
-        assert_eq!(approval("YES", "r"), Approval::Once);
-        assert_eq!(
-            approval("No", "r"),
-            Approval::Deny("The user said no.".into())
-        );
-        assert_eq!(approval("Always", "r"), Approval::Session("r".into()));
+        for (word, answer) in [
+            ("YES", Approval::Once),
+            ("No", Approval::Deny("The user said no.".into())),
+        ] {
+            assert_eq!(typed(&[word]).1, answer);
+        }
+        assert_eq!(typed(&["Always", "Y"]).1, typed(&["a", "y"]).1);
         assert_eq!(yes_or_no("not now"), None);
+    }
+
+    /// A long block with one new word in it is read at a glance, and still nothing is left out.
+    #[test]
+    fn a_change_shows_the_lines_that_stay_only_once() {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "a.rs", "old": "one\ntwo\nthree\n", "new": "one\n2\nthree\nfour\n"}),
+        };
+        assert_eq!(
+            preview(&call).unwrap(),
+            "  a.rs\n    one\n  - two\n  + 2\n    three\n  + four"
+        );
     }
 }

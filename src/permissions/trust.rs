@@ -3,16 +3,19 @@
 //! Trust covers the config the user saw. If a pull changes a hook or an MCP server, it has to be given again.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::workspace::{FileLock, Workspace};
-use crate::{Error, Result};
+use super::store::Store;
+use crate::Result;
+use crate::workspace::{Workspace, real_path};
 
-const FILE: &str = "trusted.json";
-const LOCK: &str = "trusted.lock";
+const STORE: Store = Store {
+    file: "trusted.json",
+    lock: "trusted.lock",
+    mend: "trust again",
+};
 /// Files and folders that can start programs or loosen permissions here, for Varuna or for a vendor
 /// agent it runs.
 const EXECUTABLE_CONFIG: [&str; 16] = [
@@ -37,17 +40,26 @@ const EXECUTABLE_CONFIG: [&str; 16] = [
 /// Canonical directory to the fingerprint of its executable config when it was trusted.
 type Trusted = BTreeMap<PathBuf, String>;
 
-/// Whether changing this file or folder of the workspace can start a program, also when the project
-/// keeps such config behind a link.
+/// Whether changing this file or folder can start a program, also when the project keeps such config
+/// behind a link, or allow more: the user's own config and answers count wherever the project is.
 /// shortcut: links only count at the root of the workspace; look below it too if projects use them there.
 pub(super) fn starts_programs(path: &Path, ws: &Workspace) -> bool {
     let real = ws.resolve(path).unwrap_or_else(|_| path.to_path_buf());
+    let of_user = |dir: PathBuf| {
+        let dir = real_path(&dir).unwrap_or(dir);
+        real.starts_with(&dir) || (real != ws.root() && dir.starts_with(&real))
+    };
+    if of_user(crate::config::user_data_dir()) || of_user(crate::config::user_config_dir()) {
+        return true;
+    }
     let behind = |entry: &&str| {
         ws.resolve(entry).is_ok_and(|config| {
             real.starts_with(&config) || (real != ws.root() && config.starts_with(&real))
         })
     };
-    is_executable_config(&ws.relative(&real)) || EXECUTABLE_CONFIG.iter().any(behind)
+    is_executable_config(&ws.relative(&real))
+        || EXECUTABLE_CONFIG.iter().any(behind)
+        || ws.original().is_some_and(|ws| starts_programs(path, &ws))
 }
 
 /// Whether a path is one of those files, is in one of those folders, or holds them all. Case does not
@@ -96,20 +108,60 @@ pub fn set_trusted(workspace: &Workspace, trusted: bool) -> Result<()> {
     set_in(&crate::config::user_data_dir(), workspace, trusted)
 }
 
-fn load(dir: &Path) -> Result<Trusted> {
-    match std::fs::read(dir.join(FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            Error::Config(format!(
-                "{} is corrupt ({e}). Delete it and trust again.",
-                dir.join(FILE).display()
-            ))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Trusted::new()),
-        Err(e) => Err(e.into()),
+/// What a yes would let in, as it is at one moment.
+pub struct Seen {
+    /// The files and folders of the list above that are here.
+    pub found: Vec<&'static str>,
+    /// The user trusted it as it was before, and not as it is now.
+    pub outdated: bool,
+    fingerprint: String,
+}
+
+#[cfg(test)]
+impl Seen {
+    pub fn of(found: &[&'static str], outdated: bool) -> Self {
+        Self {
+            found: found.to_vec(),
+            outdated,
+            fingerprint: String::new(),
+        }
     }
 }
 
-fn trusted_in(dir: &Path, workspace: &Workspace) -> bool {
+/// Look at the folder before asking about it.
+pub fn look(workspace: &Workspace) -> Seen {
+    look_in(&crate::config::user_data_dir(), workspace)
+}
+
+pub(super) fn look_in(dir: &Path, workspace: &Workspace) -> Seen {
+    let mut names = Vec::new();
+    let fingerprint = read_config(workspace.root(), |name| names.push(PathBuf::from(name)));
+    let mut found = EXECUTABLE_CONFIG.to_vec();
+    found.retain(|entry| names.iter().any(|name| name.starts_with(entry)));
+    let before = load(dir)
+        .ok()
+        .and_then(|mut all| all.remove(workspace.root()));
+    Seen {
+        found,
+        outdated: before.is_some_and(|before| before != fingerprint),
+        fingerprint,
+    }
+}
+
+/// Trust what was seen, and nothing that came while the user was reading.
+pub fn trust_seen(workspace: &Workspace, seen: Seen) -> Result<()> {
+    trust_seen_in(&crate::config::user_data_dir(), workspace, seen)
+}
+
+pub(super) fn trust_seen_in(dir: &Path, workspace: &Workspace, seen: Seen) -> Result<()> {
+    save_in(dir, workspace, Some(seen.fingerprint))
+}
+
+fn load(dir: &Path) -> Result<Trusted> {
+    STORE.load(dir)
+}
+
+pub(super) fn trusted_in(dir: &Path, workspace: &Workspace) -> bool {
     // An unreadable list means untrusted.
     load(dir).is_ok_and(|all| {
         all.get(workspace.root())
@@ -122,6 +174,11 @@ fn outdated_in(dir: &Path, workspace: &Workspace) -> bool {
 }
 
 fn fingerprint(root: &Path) -> String {
+    read_config(root, |_| ())
+}
+
+/// The fingerprint of all those files, whose names go to `each` as they are read.
+fn read_config(root: &Path, mut each: impl FnMut(&str)) -> String {
     let mut hasher = Sha256::new();
     let mut pending: Vec<PathBuf> = EXECUTABLE_CONFIG
         .iter()
@@ -149,6 +206,7 @@ fn fingerprint(root: &Path) -> String {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
+            each(&name);
             // Lengths keep one file's end from passing for the next one's start.
             hasher.update(format!("{}:{name}:{}:", name.len(), bytes.len()));
             hasher.update(&bytes);
@@ -161,23 +219,19 @@ fn fingerprint(root: &Path) -> String {
         .collect()
 }
 
-fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let _lock = FileLock::wait(&dir.join(LOCK))?;
-    let mut all = load(dir)?;
-    if trusted {
-        all.insert(
-            workspace.root().to_path_buf(),
-            fingerprint(workspace.root()),
-        );
-    } else {
-        all.remove(workspace.root());
-    }
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&serde_json::to_vec_pretty(&all)?)?;
-    file.persist(dir.join(FILE))
-        .map_err(|e| Error::Io(e.error))?;
-    Ok(())
+pub(super) fn set_in(dir: &Path, workspace: &Workspace, trusted: bool) -> Result<()> {
+    let now = trusted.then(|| fingerprint(workspace.root()));
+    save_in(dir, workspace, now)
+}
+
+/// `None` takes the trust away.
+fn save_in(dir: &Path, workspace: &Workspace, trusted: Option<String>) -> Result<()> {
+    STORE.change(dir, |all: &mut Trusted| {
+        match trusted {
+            Some(fingerprint) => all.insert(workspace.root().to_path_buf(), fingerprint),
+            None => all.remove(workspace.root()),
+        };
+    })
 }
 
 #[cfg(test)]
@@ -205,7 +259,7 @@ mod tests {
         assert!(!trusted_in(&data, &Workspace::at(links.path()).unwrap()));
         set_in(&data, &ws, false).unwrap();
         assert!(!trusted_in(&data, &ws));
-        std::fs::write(data.join(FILE), "junk").unwrap();
+        std::fs::write(data.join(STORE.file), "junk").unwrap();
         assert!(!trusted_in(&data, &ws));
         assert!(set_in(&data, &ws, true).is_err());
     }
@@ -246,6 +300,29 @@ mod tests {
                 &Workspace::at(project.path()).unwrap()
             ));
         }
+    }
+
+    #[test]
+    fn a_yes_covers_what_was_seen_and_not_what_came_since() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(project.path()).unwrap();
+        assert!(look(&ws).found.is_empty());
+        std::fs::create_dir_all(project.path().join(".claude/hooks")).unwrap();
+        std::fs::create_dir_all(project.path().join(".claude/skills/empty")).unwrap();
+        std::fs::write(project.path().join(".claude/hooks/run.sh"), "echo hi").unwrap();
+        let seen = look(&ws);
+        assert_eq!(
+            seen.found,
+            [".claude/hooks"],
+            "an empty folder has no effect"
+        );
+
+        std::fs::write(project.path().join(".mcp.json"), "{}").unwrap();
+        save_in(data.path(), &ws, Some(seen.fingerprint)).unwrap();
+        assert!(!trusted_in(data.path(), &ws) && outdated_in(data.path(), &ws));
+        save_in(data.path(), &ws, Some(look(&ws).fingerprint)).unwrap();
+        assert!(trusted_in(data.path(), &ws));
     }
 
     #[test]

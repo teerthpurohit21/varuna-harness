@@ -21,9 +21,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GIT_OUTPUT: usize = 20_000_000;
 const SKIPPED: &str = "Varuna-Skipped: ";
 const HEALTH: &str = "Varuna-Health: ";
-const GITLINK: &str = "160000";
+pub(super) const GITLINK: &str = "160000";
 /// Store bytes exactly: no line-ending conversion or filters.
-const ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding\n";
+pub(super) const ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding\n";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
@@ -39,17 +39,27 @@ pub struct Checkpoint {
     pub skipped: Vec<String>,
 }
 
-fn shadow(workspace: &Workspace) -> PathBuf {
+pub(super) fn shadow(workspace: &Workspace) -> PathBuf {
     workspace.state_dir().join("checkpoints")
 }
 
-struct Output {
-    code: Option<i32>,
-    stdout: Vec<u8>,
+pub(super) struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
 }
 
 async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
-    let dir = shadow(workspace);
+    run_in(&shadow(workspace), workspace.root(), args, input).await
+}
+
+/// Git with a repository of Varuna's own in `dir`, for the files in `files`. No setting of the user or
+/// the project reaches it, so it starts no program that they name.
+pub(super) async fn run_in(
+    dir: &Path,
+    files: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Output> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -57,13 +67,13 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
         }
     }
     command
-        .env("GIT_DIR", &dir)
-        .env("GIT_WORK_TREE", workspace.root())
+        .env("GIT_DIR", dir)
+        .env("GIT_WORK_TREE", files)
         .env("GIT_INDEX_FILE", dir.join("index"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(workspace.root())
+        .current_dir(files)
         .args([
             "-c",
             "user.name=varuna",
@@ -121,7 +131,7 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
     })
 }
 
-async fn git(workspace: &Workspace, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) async fn git(workspace: &Workspace, args: &[&str]) -> Result<Vec<u8>> {
     feed(workspace, args, None).await
 }
 
@@ -308,7 +318,7 @@ async fn log(workspace: &Workspace, range: &[&str]) -> Result<Vec<Checkpoint>> {
         .collect())
 }
 
-async fn one(workspace: &Workspace, id: &str) -> Result<Checkpoint> {
+pub(super) async fn one(workspace: &Workspace, id: &str) -> Result<Checkpoint> {
     log(workspace, &["-1", id])
         .await?
         .pop()

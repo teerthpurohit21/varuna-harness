@@ -1,0 +1,1034 @@
+//! What a check complains about, one by one, so that two runs of it can be compared.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+use std::path::Path;
+
+use regex::Regex;
+
+use super::Rung;
+use super::reason::{self, Line, Reason};
+
+/// One complaint, without the line it is on: that moves when something above it is edited.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Finding {
+    /// From the folder that the check ran in. A test has none, its name says enough.
+    pub file: Option<String>,
+    message: String,
+}
+
+impl Finding {
+    fn name(&self) -> String {
+        const LONG: usize = 200;
+        let file = self.file.iter().flat_map(|file| [file, ": "]);
+        let text: String = file.chain([self.message.as_str()]).collect();
+        // A formatter's complaint is a piece of the file.
+        text.lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(LONG)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    finding: Finding,
+    warning: bool,
+    /// The lines of the output that are about it.
+    lines: Range<usize>,
+    reason: Reason,
+    /// What the runner printed about a failed test besides `lines`.
+    said: String,
+    /// It fails because of others that are named too, or stands for a whole file of tests.
+    is_group: bool,
+}
+
+/// What one run of a check said.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Findings {
+    seen: Vec<Seen>,
+    /// Lines that speak of a failure and belong to none of `seen`.
+    other: Reason,
+    /// Everything it said, for a check that names nothing one by one.
+    text: String,
+    /// Some of what it said was too much to keep.
+    cut: bool,
+    varying: Varying,
+}
+
+/// The lines in which another run on the same files says something else, each with the failure that it
+/// is about. Everywhere else another value is another failure.
+#[derive(Debug, Clone)]
+enum Varying {
+    These(BTreeSet<(String, String)>),
+    /// Not known yet.
+    Any,
+}
+
+impl Default for Varying {
+    fn default() -> Self {
+        Self::These(BTreeSet::new())
+    }
+}
+
+impl Varying {
+    /// Whether one of `lines`, which are about `failure`, says the same as this one.
+    fn is_in(&self, line: &Line, lines: &Reason, failure: &str) -> bool {
+        lines.contains(line) || {
+            let varies = match self {
+                Self::Any => true,
+                Self::These(some) => some.contains(&(failure.to_owned(), line.shape.clone())),
+            };
+            varies && lines.iter().any(|other| other.shape == line.shape)
+        }
+    }
+}
+
+/// Everything a check wrote.
+pub(super) struct Output<'a> {
+    pub text: &'a str,
+    /// How many lines at the start of `text` went to the error output.
+    pub errors: usize,
+    pub cut: bool,
+}
+
+/// What is wrong now and was not before.
+#[derive(Debug, PartialEq)]
+pub(super) enum Difference {
+    /// As many problems, which are the ones at these places in `Findings`.
+    New(Vec<usize>),
+    /// All of it was there.
+    Nothing,
+    /// The two cannot be told apart, for this reason.
+    Unclear(&'static str),
+}
+
+macro_rules! pattern {
+    ($seen:vis $name:ident, $text:expr) => {
+        $seen static $name: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new($text).expect("a pattern in this file")
+        });
+    };
+}
+pub(super) use pattern;
+
+// mypy, ruff, pyright, go, gcc and most others: `src/a.py:3:5: error: ...`.
+pattern!(
+    PLACE,
+    r"^\s*([^\s:][^:]*?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?::| -)?\s+(.+)$"
+);
+// tsc: `src/a.ts(3,5): error TS2322: ...`.
+pattern!(BRACKETS, r"^\s*([^\s(][^(]*)\(\d+,\d+\): (.+)$");
+// rustc and newer ruff, below the line that says what is wrong.
+pattern!(ARROW, r"^\s*--> (.+?):\d+:\d+$");
+// eslint and stylelint, below a line with the name of the file.
+pattern!(LISTED, r"^\s+\d+:\d+\s+(error|warning|info|✖|×|⚠)\s+(.+)$");
+pattern!(RUSTFMT, r"^Diff in (.+?)(?::\d+| at line \d+):$");
+// ruff, black and prettier.
+pattern!(
+    UNFORMATTED,
+    r"^(?:[Ww]ould reformat:?|\[warn\]|\[error\]) (.+)$"
+);
+// The names of failed tests, in the words of each runner. What a run says once and what it may
+// repeat in a summary are told apart, because two tests can have the same name.
+pattern!(
+    pub(super) TEST_ONCE,
+    r"^(?:test (?P<cargo>.+?) \.\.\. FAILED|(?:FAILED|ERROR) (?P<pytest>\S*\.py.*?)(?: - .*)?|\s*--- FAIL: (?P<go>\S+).*|(?:FAIL|ERROR): (?P<unittest>.+))$"
+);
+pattern!(
+    pub(super) TEST_AGAIN,
+    r"^\s*(?:FAIL\s+(?P<suite>\S.*?)|[●✖✕×✗]\s+(?P<marked>.+?)|not ok \d+ - (?P<tap>.+?)|\d+\) (?P<mocha>.+?))(?:\s+\[[^\]]*\]|\s+\(?[\d.]+\s?m?s\)?)?$"
+);
+pattern!(LINE_NUMBER, r"\bline \d+");
+// minitest writes this where others write the name, which is on the next line: `TestCart#test_sum [a.rb:6]:`.
+pattern!(NAMELESS, r"^\s*\d+\) (?:Failure|Error):$");
+pattern!(BELOW, r"^(\S.*?)(?: \[[^\]]*\])?:$");
+// Counts of what is named above them, or a runner that only repeats that its program failed.
+pattern!(
+    SUMMARY,
+    r"(?i)could not compile|aborting due to|build failed, waiting|targets? failed|^\W*(?:found )?\d+ (?:error|problem|warning)|^found \d+|^\s*npm (?:err!|error)|elifecycle|command failed"
+);
+
+impl Findings {
+    /// `folders` are taken out of the paths, one after the other. `list` is for a check whose output
+    /// is a list of files.
+    pub fn read(output: &Output, rung: Rung, folders: &[&Path], list: bool) -> Self {
+        let text = folders.iter().fold(output.text.to_owned(), |text, folder| {
+            reason::without_folder(&text, folder)
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        let mut reader = Reader {
+            lines: &lines,
+            seen: Vec::new(),
+            taken: vec![false; lines.len()],
+        };
+        if rung == Rung::Test {
+            reader.tests();
+        }
+        let named = !reader.seen.is_empty();
+        reader.places(list, named);
+        let failure = |line: &str| {
+            let line = line.to_ascii_lowercase();
+            ["error", "fail", "panic", "fatal", "exception"]
+                .iter()
+                .any(|word| line.contains(word))
+        };
+        // What a failed test printed is about that test, and may be different each time.
+        let speaks = |(at, line): &(usize, &&str)| {
+            !reader.taken[*at]
+                && failure(line)
+                && !SUMMARY.is_match(line)
+                && (!named || (*at < output.errors && !line.starts_with(char::is_whitespace)))
+        };
+        let other = lines.iter().enumerate().filter(speaks);
+        Self {
+            other: reason::of(other.map(|(_, line)| *line)),
+            seen: reader.seen,
+            cut: output.cut,
+            text,
+            varying: Varying::default(),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.counted().count()
+    }
+
+    /// Those that make the check fail: warnings do only when there is nothing else.
+    fn counted(&self) -> impl Iterator<Item = (usize, &Seen)> {
+        let errors = self.seen.iter().any(|seen| !seen.warning);
+        let all = self.seen.iter().enumerate();
+        all.filter(move |(_, seen)| !(errors && seen.warning))
+    }
+
+    /// Those that are about one of these files.
+    pub fn in_files(&self, wanted: impl Fn(&str) -> bool) -> Vec<usize> {
+        let about = |(_, seen): &(usize, &Seen)| {
+            let file = seen.finding.file.as_deref();
+            // pytest: `tests/test_a.py::test_x`.
+            let file = file.or_else(|| Some(seen.finding.message.split_once("::")?.0));
+            file.is_some_and(&wanted)
+        };
+        self.counted().filter(about).map(|(at, _)| at).collect()
+    }
+
+    /// The places of those that `before` has not, and how often each one there is missing here.
+    /// `gone` says that a file is no longer there, so that its problems may be in a renamed one.
+    fn compare<'a>(
+        &self,
+        before: &'a Self,
+        gone: impl Fn(&str) -> bool,
+    ) -> (Vec<usize>, HashMap<&'a Finding, usize>) {
+        let mut old: HashMap<&Finding, usize> = HashMap::new();
+        for seen in &before.seen {
+            *old.entry(&seen.finding).or_default() += 1;
+        }
+        let mut new = Vec::new();
+        for (at, seen) in self.counted() {
+            match old.get_mut(&seen.finding).filter(|left| **left > 0) {
+                Some(left) => *left -= 1,
+                None => new.push(at),
+            }
+        }
+        new.retain(|at| {
+            let finding = &self.seen[*at].finding;
+            let moved = old.iter_mut().find(|(was, left)| {
+                **left > 0
+                    && was.message == finding.message
+                    && finding.file.is_some()
+                    && was.file.as_deref().is_some_and(&gone)
+            });
+            moved.map(|(_, left)| *left -= 1).is_none()
+        });
+        (new, old)
+    }
+
+    /// `gone` as in `compare`.
+    pub fn since(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Difference {
+        let (new, _) = self.compare(before, gone);
+        if !new.is_empty() && !before.cut {
+            return Difference::New(new);
+        }
+        if self.cut || before.cut {
+            return Difference::Unclear("it said more than Varuna keeps");
+        }
+        let unlike = self.unexplained(&[]).or_else(|| self.unlike(before));
+        unlike.map_or(Difference::Nothing, Difference::Unclear)
+    }
+
+    /// Why nobody knows whether all but those at the places in `new` were there before.
+    pub fn unsure_besides(&self, before: &Self, new: &[usize]) -> Option<&'static str> {
+        let unexplained = self.unexplained(new);
+        unexplained.or_else(|| self.for_another_reason(before, new))
+    }
+
+    /// Why it does not tell this failure from another one, looking at all but those in `new`.
+    fn unexplained(&self, new: &[usize]) -> Option<&'static str> {
+        if self.count() == 0 {
+            let complains = self.whole().iter().any(Line::complains);
+            return (!complains).then_some("it does not say what is wrong");
+        }
+        let mut rest = self.counted().filter(|(at, _)| !new.contains(at));
+        let silent = rest.any(|(_, seen)| !self.explains(seen));
+        silent.then_some("the same test failed then, and it does not say why")
+    }
+
+    /// Why what both say may be about different failures all the same.
+    fn unlike(&self, before: &Self) -> Option<&'static str> {
+        match self.count() {
+            0 => self.unlike_as_a_whole(before),
+            _ => self
+                .for_another_reason(before, &[])
+                .or_else(|| self.unlike_beside(before)),
+        }
+    }
+
+    fn for_another_reason(&self, before: &Self, new: &[usize]) -> Option<&'static str> {
+        let mut old: HashMap<&str, Vec<&Reason>> = HashMap::new();
+        for seen in &before.seen {
+            let same = old.entry(&seen.finding.message).or_default();
+            same.push(&seen.reason);
+        }
+        for (_, seen) in self.counted().filter(|(at, _)| !new.contains(at)) {
+            let name = seen.finding.message.as_str();
+            let says_so = |reason: &&Reason| {
+                let mut lines = seen.reason.iter();
+                lines.all(|line| before.varying.is_in(line, reason, name))
+            };
+            let same = old.get_mut(name).and_then(|old| {
+                let at = old.iter().position(says_so)?;
+                Some(old.swap_remove(at))
+            });
+            if same.is_none() {
+                return Some("it failed then too, but for another reason");
+            }
+        }
+        None
+    }
+
+    /// Whether the reason is known. A checker's complaint is one itself. Many runners name a test twice, and
+    /// give the reason under the longer name.
+    fn explains(&self, seen: &Seen) -> bool {
+        let name = seen.finding.message.as_str();
+        let gives_it = |other: &&Seen| {
+            let longer = other.finding.message.as_str();
+            let names_it = |line: &Line| line.text.trim_end_matches(':').ends_with(name);
+            !other.reason.is_empty()
+                && (longer.ends_with(name)
+                    || longer.starts_with(name)
+                    || other.reason.iter().any(names_it))
+        };
+        seen.finding.file.is_some()
+            || seen.is_group
+            || !seen.reason.is_empty()
+            || self.seen.iter().any(|other| gives_it(&other))
+    }
+
+    /// What else it says about failures.
+    fn unlike_beside(&self, before: &Self) -> Option<&'static str> {
+        let count = reason::counted(&self.text);
+        if count > reason::counted(&before.text) {
+            return Some("it names the same failures, but counts more of them");
+        }
+        let mut lines = self.other.iter();
+        let same = lines.all(|line| before.varying.is_in(line, &before.other, ""));
+        (!same).then_some("it failed then too, but in other words")
+    }
+
+    /// For a check that names nothing one by one.
+    fn unlike_as_a_whole(&self, before: &Self) -> Option<&'static str> {
+        let (now, then) = (self.whole(), before.whole());
+        let says = |one: &Reason, other: &Reason| {
+            let mut lines = one.iter();
+            lines.all(|line| before.varying.is_in(line, other, ""))
+        };
+        let same = says(&now, &then) && says(&then, &now);
+        (!same).then_some("it failed then too, but in other words")
+    }
+
+    /// Everything it said. The number of times that it said something counts here.
+    fn whole(&self) -> Reason {
+        let mut times: BTreeMap<Line, usize> = BTreeMap::new();
+        for line in self.text.lines().filter_map(Line::of) {
+            *times.entry(line).or_default() += 1;
+        }
+        let counted = times.into_iter().map(|(line, times)| Line {
+            text: format!("{times} {}", line.text),
+            shape: format!("{times} {}", line.shape),
+        });
+        counted.collect()
+    }
+
+    /// The same, for a comparison in which another time or id is no difference.
+    pub fn with_any_value(mut self) -> Self {
+        self.varying = Varying::Any;
+        self
+    }
+
+    /// Whether both name the same failures and nothing tells them apart, but for values that a run
+    /// makes up.
+    pub fn agrees_with(&self, other: &Self) -> bool {
+        let all_in = |one: &Self, other: &Self| {
+            let other = other.clone().with_any_value();
+            let (new, _) = one.compare(&other, |_| false);
+            new.is_empty() && !one.cut && one.unlike(&other).is_none()
+        };
+        all_in(self, other) && all_in(other, self)
+    }
+
+    /// Takes over in which lines two runs on the same files differ. Only there another value is no
+    /// difference.
+    pub fn learn_from(&mut self, one: &Self, other: &Self) {
+        let other = other.lines();
+        let varying = one.lines().into_iter().filter(|line| !other.contains(line));
+        self.varying = Varying::These(varying.map(|(of, line)| (of, line.shape)).collect());
+    }
+
+    /// With what is known of another run about the lines that are never the same.
+    pub fn varying_as(mut self, other: &Self) -> Self {
+        self.varying = other.varying.clone();
+        self
+    }
+
+    /// Every line with the failure that it is about.
+    fn lines(&self) -> BTreeSet<(String, Line)> {
+        let of = |name: &str, lines: &Reason| {
+            let lines = lines.iter().cloned();
+            lines
+                .map(|line| (name.to_owned(), line))
+                .collect::<Vec<_>>()
+        };
+        let named = self
+            .seen
+            .iter()
+            .map(|seen| of(&seen.finding.message, &seen.reason));
+        let beside = [of("", &self.other), of("", &self.whole())];
+        named.chain(beside).flatten().collect()
+    }
+
+    /// The places of those that `asked` has too.
+    pub fn also_in(&self, asked: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
+        let (others, _) = self.compare(asked, gone);
+        let places = self.counted().map(|(at, _)| at);
+        places.filter(|at| !others.contains(at)).collect()
+    }
+
+    /// The names of those in `before` that are no longer here. None when some of the output was lost.
+    pub fn missing(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.cut {
+            return Vec::new();
+        }
+        let (_, mut left) = self.compare(before, gone);
+        let mut names = Vec::new();
+        for (_, seen) in before.counted() {
+            if let Some(count) = left.get_mut(&seen.finding).filter(|count| **count > 0) {
+                *count -= 1;
+                names.push(seen.finding.name());
+            }
+        }
+        names
+    }
+
+    /// The names of all but these.
+    pub fn others(&self, some: &[usize]) -> Vec<String> {
+        let others = self.counted().filter(|(at, _)| !some.contains(at));
+        others.map(|(_, seen)| seen.finding.name()).collect()
+    }
+
+    /// The output about these complaints, without that about the others.
+    pub fn about(&self, some: &[usize]) -> String {
+        let lines: Vec<&str> = self.text.lines().collect();
+        let mut out = String::new();
+        for seen in some.iter().filter_map(|at| self.seen.get(*at)) {
+            for line in lines.get(seen.lines.clone()).into_iter().flatten() {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str(&seen.said);
+        }
+        out
+    }
+}
+
+/// What the runner printed about one failed test in a part of its own.
+fn details(lines: &[&str], test: &str) -> String {
+    // pytest writes `Class.test_x` over it, where the name of the test is `file.py::Class::test_x`.
+    let name = test.split_once(".py::").map_or(test, |(_, name)| name);
+    let name = name.replace("::", ".");
+    let is_title = |line: &str| line.starts_with("---- ") || line.starts_with("____");
+    let ends = |line: &str| is_title(line) || line.starts_with("====") || line == "failures:";
+    let titled = |line: &&str| {
+        let title = line.trim_matches(['-', '_', ' ']);
+        let title = title.strip_suffix(" stdout").unwrap_or(title);
+        is_title(line) && (title == name || title == test)
+    };
+    let Some(at) = lines.iter().position(titled) else {
+        return String::new();
+    };
+    let part = lines[at + 1..].iter().take_while(|line| !ends(line));
+    part.map(|line| format!("{line}\n")).collect()
+}
+
+struct Reader<'a> {
+    lines: &'a [&'a str],
+    seen: Vec<Seen>,
+    /// The lines that are about one of `seen`, or a note beside it.
+    taken: Vec<bool>,
+}
+
+impl Reader<'_> {
+    fn add(&mut self, file: Option<&str>, message: &str, lines: Range<usize>) {
+        let message = LINE_NUMBER.replace_all(message.trim(), "line #");
+        let words: Vec<&str> = message.split_whitespace().collect();
+        let (file, message) = (file.map(clean), words.join(" "));
+        self.taken[lines.clone()].fill(true);
+        let start = message.trim_start_matches(['⚠', ' ']);
+        let warning = start.starts_with("warning") || message.starts_with('⚠');
+        let below = self
+            .lines
+            .get(lines.start + 1..lines.end)
+            .unwrap_or_default();
+        let below = below.iter().filter(|line| !ARROW.is_match(line));
+        let reason = reason::of(below.copied());
+        let finding = Finding { file, message };
+        self.seen.push(Seen {
+            finding,
+            warning,
+            lines,
+            reason,
+            said: String::new(),
+            is_group: false,
+        });
+    }
+
+    /// A failed test, which is named at these places.
+    fn add_test(&mut self, name: &str, places: &[usize]) {
+        let lines = self.lines;
+        let mut said: Vec<&str> = Vec::new();
+        let mut beside: Vec<&str> = Vec::new();
+        let mut is_group = false;
+        for &at in places {
+            said.extend(reason::below(lines, at));
+            // pytest: `FAILED a.py::test_x - assert 1 == 2`.
+            let why = lines[at].split_once(" - ").map(|(_, why)| why);
+            beside.extend(why.filter(|_| lines[at].starts_with("FAILED ")));
+            // `FAIL a.test.js` stands for all tests in the file.
+            let whole_file =
+                lines[at].trim_start().starts_with("FAIL") && !name.contains(['>', '›']);
+            is_group |= whole_file || reason::is_group(lines, at);
+        }
+        let details = details(lines, name);
+        said.extend(details.lines());
+        let reason = reason::of(said.iter().copied().chain(beside));
+        let shown = said.iter().filter(|line| !line.trim().is_empty());
+        let shown = shown.map(|line| format!("{line}\n")).collect();
+        let first = places.first().copied().unwrap_or_default();
+        let above = first.checked_sub(1);
+        let start = above.filter(|above| NAMELESS.is_match(lines[*above]));
+        self.add(None, name, start.unwrap_or(first)..first + 1);
+        if let Some(seen) = self.seen.last_mut() {
+            (seen.reason, seen.said, seen.is_group) = (reason, shown, is_group);
+        }
+    }
+
+    fn tests(&mut self) {
+        let mut found: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut repeated: HashMap<String, usize> = HashMap::new();
+        for (at, line) in self.lines.iter().enumerate() {
+            let name = |pattern: &Regex, line: &str| {
+                let found = pattern.captures(line)?;
+                let group = found.iter().skip(1).flatten().next()?;
+                Some(group.as_str().trim().to_owned())
+            };
+            if let Some(name) = name(&TEST_ONCE, line) {
+                found.push((name, vec![at]));
+                continue;
+            }
+            let below = self.lines.get(at + 1).filter(|_| NAMELESS.is_match(line));
+            let again = match below {
+                Some(below) => name(&BELOW, below).map(|name| (name, at + 1)),
+                None => name(&TEST_AGAIN, line).map(|name| (name, at)),
+            };
+            let Some((name, at)) = again else { continue };
+            // TAP: a test that is known not to work yet.
+            if name.contains("# TODO") || name.contains("# SKIP") {
+                continue;
+            }
+            match repeated.get(&name) {
+                Some(first) => found[*first].1.push(at),
+                None => {
+                    repeated.insert(name.clone(), found.len());
+                    found.push((name, vec![at]));
+                }
+            }
+        }
+        for (name, places) in found {
+            self.add_test(&name, &places);
+        }
+    }
+
+    /// `named` says that the failed tests are known by name. What else is at a place is then a
+    /// line of the test, unless a package of Go did not compile.
+    fn places(&mut self, list: bool, named: bool) {
+        let mut listed_in = None;
+        let mut known = BTreeSet::new();
+        let mut at = 0;
+        while at < self.lines.len() {
+            let line = self.lines[at];
+            let mut end = at + 1;
+            if self.taken[at] {
+                at = end;
+                continue;
+            }
+            let indented = line.starts_with(char::is_whitespace);
+            let part = |pattern: &Regex| {
+                let found = pattern.captures(line)?;
+                let get = |at| found.get(at).map_or("", |part| part.as_str()).to_owned();
+                Some((get(1), get(2)))
+            };
+            let found = if let Some((file, _)) = part(&RUSTFMT) {
+                while self.lines.get(end).is_some_and(|l| !RUSTFMT.is_match(l)) {
+                    end += 1;
+                }
+                let differs = |line: &&&str| line.starts_with(['+', '-']);
+                let hunk = self.lines[at + 1..end].iter().filter(differs);
+                Some((file, hunk.copied().collect::<Vec<_>>().join("\n"), at))
+            } else if let Some((file, _)) = part(&ARROW) {
+                let above = at.checked_sub(1).filter(|above| !self.taken[*above]);
+                above.map(|above| (file, self.lines[above].to_owned(), above))
+            } else if let Some((file, message)) = part(&BRACKETS).filter(|(f, _)| is_file(f)) {
+                Some((file, message, at))
+            } else if let Some((file, message)) = part(&PLACE).filter(|(f, _)| is_file(f)) {
+                Some((file, message, at))
+            } else if let Some((level, message)) = part(&LISTED) {
+                let file: Option<String> = listed_in.clone();
+                file.map(|file| (file, format!("{level} {message}"), at))
+            } else if let Some((file, _)) = part(&UNFORMATTED).filter(|(f, _)| is_file(f)) {
+                Some((file, "not formatted".to_owned(), at))
+            } else if is_file(line.trim()) {
+                listed_in = Some(line.trim().to_owned());
+                list.then(|| (line.trim().to_owned(), "not formatted".to_owned(), at))
+            } else {
+                None
+            };
+            let Some((file, message, start)) = found else {
+                at = end;
+                continue;
+            };
+            while self.lines.get(end).is_some_and(|line| continues(line)) {
+                end += 1;
+            }
+            let note = ["note", "help", "info", "= note"]
+                .iter()
+                .any(|word| message.trim_start().starts_with(word));
+            let of_a_test = named && (indented || !file.ends_with(".go"));
+            if note || of_a_test {
+                self.taken[start..end].fill(true);
+            } else if known.insert((line.to_owned(), message.clone())) {
+                // The same at the same place: cargo says it for the library and again for its tests.
+                self.add(Some(&file), &message, start..end);
+            } else {
+                self.taken[start..end].fill(true);
+            }
+            at = end;
+        }
+    }
+}
+
+/// The rest of a complaint: what a compiler shows of the code, or a longer explanation.
+fn continues(line: &str) -> bool {
+    let frame = line.trim_start().trim_start_matches(char::is_numeric);
+    let own = PLACE.is_match(line) || BRACKETS.is_match(line) || LISTED.is_match(line);
+    let indented = line.starts_with(char::is_whitespace) && !line.trim().is_empty();
+    frame.trim_start().starts_with('|') || (indented && !own && !ARROW.is_match(line))
+}
+
+fn clean(file: &str) -> String {
+    let file = file.trim();
+    file.strip_prefix("./").unwrap_or(file).to_owned()
+}
+
+/// Whether this can be the name of a file: `12:30:01 started` is a time and `127.0.0.1:80` an address.
+fn is_file(name: &str) -> bool {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let ending = last.rsplit_once('.').map(|(_, ending)| ending);
+    let usual = ending.is_some_and(|ending| {
+        ending.starts_with(|c: char| c.is_ascii_alphabetic())
+            && ending.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    !name.contains("://") && (usual || matches!(last, "Makefile" | "Dockerfile"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(rung: Rung, text: &str) -> Findings {
+        let output = Output {
+            text,
+            errors: 0,
+            cut: false,
+        };
+        Findings::read(&output, rung, &[Path::new("/work/app")], false)
+    }
+
+    /// What `after` has that `before` has not, as text.
+    fn new(rung: Rung, before: &str, after: &str) -> String {
+        let after = read(rung, after);
+        match after.since(&read(rung, before), |_| false) {
+            Difference::New(some) => after.about(&some),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// Two runs of each checker. In the second one the old problem is on another line, and there is
+    /// one more. Without that one, nothing is new.
+    #[test]
+    fn each_checker_is_read_problem_by_problem() {
+        let same = [
+            (
+                Rung::Diagnostics,
+                "app/a.py:1: error: Incompatible types  [assignment]\napp/a.py:1: note: See the docs\nFound 1 error in 1 file (checked 2 source files)\n",
+                "app/a.py:9: error: Incompatible types  [assignment]\napp/a.py:9: note: See the docs\n",
+                "app/a.py:4: error: Name \"x\" is not defined  [name-defined]\n",
+                [
+                    "Found 1 error in 1 file (checked 3 source files)\n",
+                    "Found 2 errors in 1 file (checked 2 source files)\n",
+                ],
+            ),
+            (
+                Rung::Diagnostics,
+                "/work/app/a.py\n  /work/app/a.py:1:5 - error: \"x\" is not defined (reportUndefinedVariable)\n1 error, 0 warnings, 0 informations\n",
+                "/work/app/a.py\n  /work/app/a.py:7:5 - error: \"x\" is not defined (reportUndefinedVariable)\n",
+                "  /work/app/a.py:9:1 - error: \"y\" is not defined (reportUndefinedVariable)\n",
+                [
+                    "1 error, 0 warnings, 0 informations\n",
+                    "2 errors, 0 warnings, 0 informations\n",
+                ],
+            ),
+            (
+                Rung::Diagnostics,
+                "src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n  The error is in 'b'.\n",
+                "src/a.ts(30,5): error TS2322: Type 'string' is not assignable to type 'number'.\n  The error is in 'b'.\n",
+                "src/a.ts(40,5): error TS2304: Cannot find name 'z'.\n",
+                ["", ""],
+            ),
+            (
+                Rung::Diagnostics,
+                "error[E0308]: mismatched types\n --> src/a.rs:2:18\n  |\n2 |     let a: i32 = \"\";\n  |                  ^^ expected `i32`, found `&str`\n\nerror: could not compile `app` (lib) due to 1 previous error\n",
+                "error[E0308]: mismatched types\n  --> src/a.rs:12:18\n   |\n12 |     let a: i32 = \"\";\n   |                  ^^ expected `i32`, found `&str`\n\n",
+                "error[E0425]: cannot find value `z` in this scope\n  --> src/b.rs:1:1\n   |\n1  | z\n   | ^ not found in this scope\n",
+                [
+                    "\nerror: could not compile `app` (lib test) due to 1 previous error; 1 warning emitted\n",
+                    "\nerror: could not compile `app` (lib test) due to 2 previous errors; 1 warning emitted\n",
+                ],
+            ),
+            (
+                Rung::Lint,
+                "F401 [*] `os` imported but unused\n --> a.py:1:8\n  |\n1 | import os\n  |        ^^\n\nFound 1 error.\n",
+                "F401 [*] `os` imported but unused\n --> a.py:5:8\n  |\n5 | import os\n  |        ^^\n\n",
+                "a.py:9:1: E711 Comparison to `None`\n",
+                ["Found 1 error.\n", "Found 2 errors.\n"],
+            ),
+            (
+                Rung::Lint,
+                "\n/work/app/a.js\n  1:10  error  'x' is defined but never used  no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)\n",
+                "\n/work/app/a.js\n  8:10  error  'x' is defined but never used  no-unused-vars\n",
+                "  9:1  error  'y' is not defined  no-undef\n",
+                [
+                    "\n✖ 1 problem (1 error, 0 warnings)\n",
+                    "\n✖ 2 problems (2 errors, 0 warnings)\n",
+                ],
+            ),
+            (
+                Rung::Format,
+                "Diff in /work/app/src/a.rs:1:\n-fn  a() {}\n+fn a() {}\n",
+                "Diff in /work/app/src/a.rs:9:\n-fn  a() {}\n+fn a() {}\n",
+                "Diff in /work/app/src/a.rs:20:\n-fn  b() {}\n+fn b() {}\n",
+                ["", ""],
+            ),
+            (
+                Rung::Format,
+                "Would reformat: a.py\n1 file would be reformatted\n",
+                "Would reformat: a.py\n",
+                "Would reformat: b.py\n",
+                [
+                    "1 file would be reformatted\n",
+                    "2 files would be reformatted\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "running 2 tests\ntest tests::old ... FAILED\ntest tests::fine ... ok\n\nfailures:\n\n---- tests::old stdout ----\n\nthread 'tests::old' (4711) panicked at src/a.rs:5:9:\nassertion `left == right` failed\n  left: 1\n right: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    tests::old\n\ntest result: FAILED. 1 passed; 1 failed; finished in 0.00s\n",
+                "running 3 tests\ntest tests::added ... ok\ntest tests::old ... FAILED\n",
+                "test tests::fresh ... FAILED\n",
+                [
+                    "\nfailures:\n\n---- tests::old stdout ----\n\nthread 'tests::old' (4910) panicked at src/a.rs:25:9:\nassertion `left == right` failed\n  left: 1\n right: 2\n\n\nfailures:\n    tests::old\n\ntest result: FAILED. 2 passed; 1 failed; finished in 0.02s\n",
+                    "\nfailures:\n\n---- tests::old stdout ----\n\nthread 'tests::old' (4910) panicked at src/a.rs:25:9:\nassertion `left == right` failed\n  left: 1\n right: 2\n\n\nfailures:\n    tests::fresh\n    tests::old\n\ntest result: FAILED. 1 passed; 2 failed; finished in 0.02s\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "____ test_old ____\n\n    def test_old():\n>       assert 1 == 2\nE       assert 1 == 2\n\ntests/test_a.py:5: AssertionError\n==== short test summary info ====\nFAILED tests/test_a.py::test_old - assert 1 == 2\n==== 1 failed in 0.02s ====\n",
+                "____ test_old ____\n\n    def test_old():\n>       assert 1 == 2\nE       assert 1 == 2\n\ntests/test_a.py:7: AssertionError\n==== short test summary info ====\nFAILED tests/test_a.py::test_old - assert 1 == 2\n",
+                "FAILED tests/test_a.py::test_fresh - assert 3 == 4\n",
+                [
+                    "==== 1 failed, 1 passed in 0.12s ====\n",
+                    "==== 2 failed in 0.05s ====\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "======================================================================\nFAIL: test_old (test_a.T.test_old)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/work/app/test_a.py\", line 3, in test_old\n    self.assertEqual(1, 2)\n    ~~~~~~~~~~~~~~~~^^^^^^\nAssertionError: 1 != 2\n\n----------------------------------------------------------------------\nRan 3 tests in 0.001s\n\nFAILED (failures=1)\n",
+                "FAIL: test_old (test_a.T.test_old)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/work/app/test_a.py\", line 13, in test_old\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n\n",
+                "ERROR: test_fresh (test_a.T.test_fresh)\n",
+                [
+                    "----------------------------------------------------------------------\nRan 4 tests in 0.004s\n\nFAILED (failures=1)\n",
+                    "----------------------------------------------------------------------\nRan 4 tests in 0.004s\n\nFAILED (failures=1, errors=1)\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "--- FAIL: TestOld (0.00s)\n    a_test.go:9: got 1\nFAIL\nFAIL\texample.com/a\t0.002s\n",
+                "--- FAIL: TestOld (0.01s)\n    a_test.go:19: got 1\n",
+                "--- FAIL: TestFresh (0.00s)\n",
+                [
+                    "FAIL\nFAIL\texample.com/a\t0.004s\n",
+                    "FAIL\nFAIL\texample.com/a\t0.004s\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                " ❯ src/a.test.ts (1 test | 1 failed) 5ms\n   × sum > old 4ms\n     → expected 1 to be 2 // Object.is equality\n\n⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n\n FAIL  src/a.test.ts > sum > old\nAssertionError: expected 1 to be 2 // Object.is equality\n\n- Expected\n+ Received\n\n- 2\n+ 1\n\n ❯ src/a.test.ts:5:13\n      4| it('old', () => {\n      5|   expect(1).toBe(2)\n       |             ^\n\n⎯⎯⎯[1/1]⎯\n\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n",
+                " FAIL  src/a.test.ts > sum > old\nAssertionError: expected 1 to be 2 // Object.is equality\n\n- Expected\n+ Received\n\n- 2\n+ 1\n\n ❯ src/a.test.ts:15:13\n\n",
+                " FAIL  src/a.test.ts > sum > fresh\n",
+                [
+                    "\n Test Files  1 failed (1)\n      Tests  1 failed | 1 passed (2)\n",
+                    "\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "FAIL ./a.test.js\n  sum\n    ✕ old (2 ms)\n\n  ● sum › old\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 4\n    Received: 3\n\n    > 2 |   expect(sum(1, 2)).toBe(4);\n        |                     ^\n\n      at Object.toBe (a.test.js:2:21)\n\nTests:       1 failed, 1 total\n",
+                "FAIL ./a.test.js\n  sum\n    ✓ added (1 ms)\n    ✕ old (3 ms)\n\n  ● sum › old\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 4\n    Received: 3\n\n    > 9 |   expect(sum(1, 2)).toBe(4);\n        |                     ^\n\n      at Object.toBe (a.test.js:9:21)\n\n",
+                "  ● sum › fresh\n",
+                [
+                    "\nTests:       1 failed, 1 passed, 2 total\n",
+                    "\nTests:       2 failed, 1 passed, 3 total\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "  sum\n    1) old\n\n  0 passing (3ms)\n  1 failing\n\n  1) sum\n       old:\n\n      AssertionError: 3 == 4\n      + expected - actual\n\n      -3\n      +4\n\n      at Context.<anonymous> (a.js:4:10)\n",
+                "  sum\n    ✔ added\n    1) old\n\n  1 passing (4ms)\n  1 failing\n\n  1) sum\n       old:\n\n      AssertionError: 3 == 4\n      + expected - actual\n\n      -3\n      +4\n\n      at Context.<anonymous> (a.js:14:10)\n\n",
+                "    2) fresh\n",
+                ["", ""],
+            ),
+            (
+                Rung::Test,
+                "✖ old (0.58ms)\n▶ group\n  ✖ inner (0.77ms)\n✖ group (0.96ms)\nℹ tests 2\nℹ pass 0\nℹ fail 2\nℹ duration_ms 61.1\n\n✖ failing tests:\n\ntest at a.test.js:2:22\n✖ old (0.58ms)\n  AssertionError [ERR_ASSERTION]: 1 == 2\n      at TestContext.<anonymous> (/work/app/a.test.js:2:40)\n      at Test.start (node:internal/test_runner/test:1307:17)\n      at new Promise (<anonymous>) {\n    generatedMessage: true,\n    actual: 1,\n    expected: 2\n  }\n\ntest at a.test.js:3:29\n✖ inner (0.77ms)\n  Error: boom\n      at TestContext.<anonymous> (/work/app/a.test.js:3:50) {\n    code: 'X'\n  }\n",
+                "✔ added (0.2ms)\n✖ old (1.6ms)\n▶ group\n  ✖ inner (0.7ms)\n✖ group (0.9ms)\n",
+                "✖ fresh (0.2ms)\n",
+                [
+                    "ℹ tests 3\nℹ pass 1\nℹ fail 2\nℹ duration_ms 55.1\n\n✖ failing tests:\n\ntest at a.test.js:12:22\n✖ old (1.6ms)\n  AssertionError [ERR_ASSERTION]: 1 == 2\n      at TestContext.<anonymous> (/work/app/a.test.js:12:40)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:18) {\n    generatedMessage: true,\n    actual: 1,\n    expected: 2\n  }\n\ntest at a.test.js:13:29\n✖ inner (0.7ms)\n  Error: boom\n      at TestContext.<anonymous> (/work/app/a.test.js:13:50) {\n    code: 'X'\n  }\n",
+                    "ℹ tests 3\nℹ pass 0\nℹ fail 3\n",
+                ],
+            ),
+            (
+                Rung::Test,
+                "  1) Failure:\nTestCart#test_old [test/cart_test.rb:6]:\nExpected: 3\n  Actual: 2\n\n2 runs, 2 assertions, 1 failures, 0 errors, 0 skips\n",
+                "  1) Failure:\nTestCart#test_old [test/cart_test.rb:16]:\nExpected: 3\n  Actual: 2\n\n",
+                "  2) Error:\nTestCart#test_fresh:\n",
+                [
+                    "4 runs, 4 assertions, 1 failures, 0 errors, 0 skips\n",
+                    "4 runs, 4 assertions, 1 failures, 1 errors, 0 skips\n",
+                ],
+            ),
+        ];
+        for (rung, before, moved, fresh, [quiet, more]) in same {
+            let quiet = new(rung, before, &format!("{moved}{quiet}"));
+            assert_eq!(quiet, "Nothing", "{before}");
+            let more = new(rung, before, &format!("{moved}{fresh}{more}"));
+            let fresh = fresh.replace("/work/app/", "");
+            assert_eq!(more.trim_end(), fresh.trim_end(), "{before}");
+        }
+    }
+
+    #[test]
+    fn a_second_problem_like_the_first_is_new() {
+        let one = "a.py:1: error: Bad  [x]\n";
+        let two = "a.py:1: error: Bad  [x]\na.py:5: error: Bad  [x]\n";
+        assert_eq!(
+            new(Rung::Diagnostics, one, two),
+            "a.py:5: error: Bad  [x]\n"
+        );
+        assert_eq!(new(Rung::Diagnostics, two, one), "Nothing");
+    }
+
+    #[test]
+    fn a_warning_is_not_why_a_check_with_errors_fails() {
+        let old = "a.py:1: error: Bad\n";
+        let warned = "a.py:1: error: Bad\na.py:2: warning: Odd\n";
+        assert_eq!(new(Rung::Lint, old, warned), "Nothing");
+        let only = "a.py:2: warning: Odd\n";
+        assert_eq!(new(Rung::Lint, "", only), only);
+    }
+
+    #[test]
+    fn a_problem_goes_with_its_file_when_that_is_renamed() {
+        let before = read(Rung::Lint, "old.py:1: error: Bad\n");
+        let after = read(Rung::Lint, "new.py:1: error: Bad\n");
+        assert_eq!(
+            after.since(&before, |file| file == "old.py"),
+            Difference::Nothing
+        );
+        assert_eq!(
+            after.since(&before, |_| false),
+            Difference::New(vec![0]),
+            "the old file is still there"
+        );
+    }
+
+    #[test]
+    fn what_is_not_understood_is_not_called_old() {
+        let lint = |before, after| new(Rung::Lint, before, after);
+        let old = "a.py:1: error: Bad\n";
+        let crash = "a.py:1: error: Bad\nfatal: the plugin could not be loaded\n";
+        assert!(lint(old, crash).starts_with("Unclear"));
+        assert_eq!(
+            lint("3 things wrong in 0.1s\n", "3 things wrong in 0.2s\n"),
+            "Nothing"
+        );
+        assert!(lint("1 problems found\n", "4 problems found\n").starts_with("Unclear"));
+        assert!(lint("wrong\n", "wrong\nwrong\n").starts_with("Unclear"));
+        assert!(lint("something is wrong\n", "another thing is wrong\n").starts_with("Unclear"));
+
+        let mut cut = read(Rung::Lint, old);
+        cut.cut = true;
+        let whole = read(Rung::Lint, old);
+        assert!(matches!(
+            cut.since(&whole, |_| false),
+            Difference::Unclear(_)
+        ));
+        let more = read(Rung::Lint, "a.py:1: error: Bad\nb.py:1: error: Bad\n");
+        assert!(matches!(
+            more.since(&cut, |_| false),
+            Difference::Unclear(_)
+        ));
+    }
+
+    #[test]
+    fn what_says_nothing_about_a_failure_proves_nothing() {
+        for silent in ["", "checking\n", "3 files\n0 errors, 0 warnings\n"] {
+            assert!(
+                new(Rung::Lint, silent, silent).starts_with("Unclear"),
+                "{silent}"
+            );
+        }
+        let unexplained = "test a::old ... FAILED\n";
+        let said = new(Rung::Test, unexplained, unexplained);
+        assert!(said.contains("does not say why"), "{said}");
+    }
+
+    #[test]
+    fn the_same_test_that_fails_for_another_reason_is_not_called_old() {
+        let node = |why: &str| {
+            format!(
+                "✖ cart (0.5ms)\nℹ fail 1\n\n✖ failing tests:\n\n✖ cart (0.5ms)\n  AssertionError: {why}\n"
+            )
+        };
+        let cargo = |why: &str| {
+            format!(
+                "test cart ... FAILED\n\nfailures:\n\n---- cart stdout ----\n\n{why}\n\nfailures:\n    cart\n"
+            )
+        };
+        let pytest = |why: &str| format!("FAILED test_a.py::cart - {why}\n");
+        let python = |why: &str| {
+            format!(
+                "FAIL: cart (a.T.cart)\n----------\nTraceback:\nAssertionError: {why}\n\n----------\n"
+            )
+        };
+        let go = |why: &str| format!("--- FAIL: TestCart (0.00s)\n    a_test.go:9: {why}\nFAIL\n");
+        let runners: [&dyn Fn(&str) -> String; 5] = [&node, &cargo, &pytest, &python, &go];
+        for runner in runners {
+            let run = |before: &str, after: &str| new(Rung::Test, &runner(before), &runner(after));
+            for (before, after) in [
+                ("old: f gives 1", "g is broken"),
+                ("left: 1, right: 2", "left: 3, right: 2"),
+                (
+                    "expected 2026-01-01T10:00:00Z",
+                    "expected 2026-01-05T10:00:00Z",
+                ),
+            ] {
+                let said = run(before, after);
+                assert!(said.contains("another reason"), "{}: {said}", runner(after));
+            }
+            for same in ["took 3.5ms", "at /tmp/a1/b in a.rs:7:3"] {
+                let other = same.replace("3.5", "8.1").replace("7:3", "17:5");
+                assert_eq!(run(same, &other), "Nothing", "{}", runner(&other));
+            }
+        }
+    }
+
+    #[test]
+    fn another_value_is_no_difference_only_where_it_is_another_one_in_each_run() {
+        let run = |id: &str, count: &str| {
+            let text =
+                format!("FAIL: cart (a.T.cart)\nError: order {id}\nexpected {count} items\n");
+            read(Rung::Test, &text)
+        };
+        let gone = |_: &str| false;
+        let (now, again) = (run("4f0c11aa", "3"), run("99e1d0bb", "3"));
+        assert!(now.agrees_with(&again));
+        for (count, expected) in [("3", true), ("5", false)] {
+            let mut before = run("1234abcd", count);
+            assert!(matches!(now.since(&before, gone), Difference::Unclear(_)));
+            before.learn_from(&now, &again);
+            let same = now.since(&before, gone) == Difference::Nothing;
+            assert_eq!(same, expected, "{count}");
+        }
+    }
+
+    #[test]
+    fn a_runner_that_counts_more_than_it_names_is_not_believed() {
+        let run = |count: usize| format!("FAILED test_a.py::cart - boom\n{count} failed in 0.1s\n");
+        assert_eq!(new(Rung::Test, &run(1), &run(1)), "Nothing");
+        let said = new(Rung::Test, &run(1), &run(2));
+        assert!(said.contains("counts more"), "{said}");
+    }
+
+    #[test]
+    fn a_folder_is_taken_out_of_every_way_to_write_it() {
+        let folder = Path::new("/work/My App");
+        let text = "at file:///work/My%20App/a.js:3\nin /work/My App/b.js\ncwd /work/My App\n/work/My Apples/c\n";
+        assert_eq!(
+            reason::without_folder(text, folder),
+            "at file://a.js:3\nin b.js\ncwd .\n/work/My Apples/c\n"
+        );
+    }
+
+    #[test]
+    fn times_and_addresses_are_no_files() {
+        for line in [
+            "12:30:01 started",
+            "127.0.0.1:8000 failed to answer",
+            "http://localhost:3000 failed",
+        ] {
+            assert!(read(Rung::Lint, line).seen.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_new_failure_comes_with_what_its_test_printed() {
+        let after = "test a::old ... FAILED\ntest a::fresh ... FAILED\n\n---- a::old stdout ----\nold words\n\n---- a::fresh stdout ----\nleft: 1\nright: 2\n\nfailures:\n    a::old\n    a::fresh\n";
+        let shown = new(Rung::Test, "test a::old ... FAILED\n", after);
+        assert_eq!(
+            shown.trim_end(),
+            "test a::fresh ... FAILED\nleft: 1\nright: 2"
+        );
+        let after = "____ TestA.test_fresh ____\nE   assert 1 == 2\n==== short test summary info ====\nFAILED t/test_a.py::TestA::test_fresh - assert 1 == 2\n";
+        assert!(new(Rung::Test, "", after).contains("E   assert 1 == 2"));
+    }
+}

@@ -8,16 +8,16 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::exec::{assign, check_repo, crew, drive, ignore_state_dir};
-use super::journal::{Journal, forget};
-use super::leftover::unrecorded;
+use super::answer::Voices;
+use super::exec::{Purpose, assign, check_repo, crew, drive, ignore_state_dir};
+use super::journal::{Journal, State, forget};
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
 use crate::process::clip;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
-use crate::workspace::{Workspace, slashed};
+use crate::workspace::Workspace;
 
 /// One agent's part.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -26,14 +26,27 @@ pub struct Job {
     pub agent: String,
     pub task: String,
     pub read_only: bool,
+    /// It waits for this many of the jobs before it, and gets their answers.
+    pub after: usize,
     /// What the agent should know besides its task.
     #[serde(skip)]
     pub context: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// Who the answers are for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Audience {
+    /// The user, who gets every answer as soon as it is final.
+    User,
+    /// The agent or model that gave out the work. It gets the whole report, and then answers itself.
+    Lead,
+}
+
+#[derive(Debug)]
 pub struct TeamReport {
     pub swarm: SwarmReport,
+    /// The name of each agent and its final answer.
+    pub answers: Vec<(String, String)>,
     /// Changed in the user's files, relative to the top of the checkout.
     pub landed: Vec<PathBuf>,
     /// Why finished work is still on the integration branch.
@@ -49,69 +62,34 @@ impl TeamReport {
 
     /// What each agent said, what became of its work, and which files it changed.
     pub fn text(&self) -> String {
-        let mut out = self.answers();
+        let answers = self.answers.iter();
+        let mut parts: Vec<String> = answers
+            .map(|(agent, text)| format!("## {agent}\n{text}"))
+            .collect();
+        parts.extend(self.kept.clone());
         if self.kept.is_none() && !self.landed.is_empty() {
-            let files: Vec<_> = self
-                .landed
-                .iter()
-                .map(|f| f.display().to_string())
-                .collect();
-            out.push_str(&format!("\n\nChanged in your files: {}", files.join(", ")));
+            let files = self.landed.iter().map(|f| f.display().to_string());
+            let files: Vec<_> = files.collect();
+            parts.push(format!("Changed in your files: {}", files.join(", ")));
         }
-        out
-    }
-
-    /// The same without the files, which are shown to the user in another place.
-    pub fn answers(&self) -> String {
-        let mut out = String::new();
-        for task in &self.swarm.tasks {
-            let said = task.result.as_ref().map_or("", |r| r.summary.trim());
-            out.push_str(&format!("## {}\n", task.agent));
-            match task.state {
-                TaskState::Merged | TaskState::NoChange => {
-                    out.push_str(said);
-                    if let Some(copy) = task
-                        .worktree
-                        .as_ref()
-                        .filter(|_| !task.unrecorded.is_empty())
-                    {
-                        out.push_str(&format!(
-                            "\n\nNOT in your files, because git does not record it: {}. It is in {}",
-                            task.unrecorded.join(", "),
-                            copy.display()
-                        ));
-                    }
-                }
-                _ => {
-                    out.push_str(&format!(
-                        "NOT DONE ({:?}): {}",
-                        task.state,
-                        task.note.trim()
-                    ));
-                    if let Some(branch) = &task.branch {
-                        out.push_str(&format!("\nWhat it did is kept on branch {branch}."));
-                    }
-                }
-            }
-            out.push_str("\n\n");
-        }
-        if let Some(why) = &self.kept {
-            out.push_str(why);
-        }
-        out.trim_end().to_owned()
+        parts.join("\n\n")
     }
 }
 
 /// Run every job at once. The caller must have checked project trust and asked for write access.
 pub async fn team(
     jobs: Vec<Job>,
+    audience: Audience,
     workspace: &Workspace,
     config: &Config,
     agents: Vec<Arc<dyn AgentBackend>>,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<TeamReport> {
+    let names = names(jobs.iter().map(|job| job.agent.as_str()));
     let plan = Plan { tasks: tasks(jobs) };
+    let ids = plan.tasks.iter().map(|task| task.id.clone());
+    let names = ids.zip(names).collect();
     validate(&plan)?;
     let repo = workspace.root();
     check_repo(repo).await?;
@@ -131,41 +109,25 @@ pub async fn team(
         ));
     }
     let journal = Journal::create(workspace, records, true)?;
-    let branch = journal.state().integration_branch;
+    let State {
+        id,
+        integration_branch: branch,
+        ..
+    } = journal.state();
+    let inside = git::run(repo, &["rev-parse", "--show-prefix"]).await?;
+    let depth = Path::new(&inside).components().count();
+    let voices = Arc::new(Voices::new(workspace, &id, depth, names));
     git::run(repo, &["branch", "--no-track", "--", &branch, &base]).await?;
-    // The checks run once, on the user's own files: a fresh copy has no build cache and no
-    // installed dependencies, so they would be slow or fail there.
-    let unchecked = Arc::new(|_, _| Box::pin(async { Vec::new() }) as _);
-    let mut swarm = drive(
-        journal,
-        crew,
-        workspace,
-        config,
-        unchecked,
-        live,
-        cancel.clone(),
-    )
-    .await?;
+    let purpose = Purpose::Chat {
+        voices: Arc::clone(&voices),
+        audience,
+    };
+    let stop = cancel.clone();
+    let swarm = drive(journal, crew, workspace, config, purpose, live, stop).await?;
 
-    for task in &mut swarm.tasks {
-        drop_empty(repo, &base, task).await;
-    }
-
-    // Agents name files by their path in a copy that is gone now.
-    let copies = workspace.state_dir().join(git::COPIES).join(&swarm.id);
-    let top = git::run(repo, &["rev-parse", "--show-toplevel"]).await?;
-    let top: PathBuf = Path::new(&top).components().collect();
-    for task in swarm.tasks.iter_mut().filter(|t| t.worktree.is_none()) {
-        if let Some(result) = &mut task.result {
-            let copy = copies.join(&task.id);
-            // Windows has two ways to write a path, and an agent may use either.
-            for text in [|path: &Path| path.display().to_string(), slashed] {
-                result.summary = result.summary.replace(&text(&copy), &text(&top));
-            }
-        }
-    }
-
+    let answered = |task: &TaskReport| (voices.name(&task.id).to_owned(), voices.answer(task));
     let mut report = TeamReport {
+        answers: swarm.tasks.iter().map(answered).collect(),
         swarm,
         landed: Vec::new(),
         kept: None,
@@ -196,31 +158,25 @@ pub async fn team(
     Ok(report)
 }
 
-/// A swarm keeps a stopped task's copy to resume in. Here one with nothing in it is only litter.
-async fn drop_empty(repo: &Path, base: &str, task: &mut TaskReport) {
-    let (Some(worktree), Some(branch)) = (&task.worktree, &task.branch) else {
-        return;
-    };
-    let range = format!("{base}..{branch}");
-    let commits = git::run(repo, &["rev-list", "--count", &range]).await;
-    let changed = git::changed_files(worktree).await;
-    let made = unrecorded(worktree, &format!("{base}...HEAD")).await;
-    if commits.is_ok_and(|n| n == "0")
-        && changed.is_ok_and(|files| files.is_empty())
-        && made.is_ok_and(|files| files.is_empty())
-        && git::worktree_remove(repo, worktree, true).await.is_ok()
-        && git::run(repo, &["branch", "-D", "--", branch])
-            .await
-            .is_ok()
-    {
-        task.worktree = None;
-        task.branch = None;
-    }
+/// What each is called, on the screen, in its questions and over its answer: as it was named, with a
+/// number when another one has that name already.
+pub fn names<'a>(agents: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut used = BTreeSet::new();
+    agents.map(|agent| numbered(agent, &mut used)).collect()
 }
 
-/// Named after the agents, because the names label the live output.
+fn numbered(name: &str, used: &mut BTreeSet<String>) -> String {
+    let more = (2..).map(|number| format!("{name}-{number}"));
+    let mut names = std::iter::once(name.to_owned()).chain(more);
+    names
+        .find(|name| used.insert(name.clone()))
+        .expect("the numbers do not end")
+}
+
+/// Their ids are the names in a form that can also be a branch and a folder.
 fn tasks(jobs: Vec<Job>) -> Vec<Task> {
     let mut used = BTreeSet::new();
+    let mut before: Vec<String> = Vec::new();
     jobs.into_iter()
         .map(|job| {
             let name: String = job
@@ -230,18 +186,15 @@ fn tasks(jobs: Vec<Job>) -> Vec<Task> {
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .take(36)
                 .collect();
-            let mut id = name.clone();
-            let mut number = 1;
-            while !used.insert(id.clone()) {
-                number += 1;
-                id = format!("{name}-{number}");
-            }
+            let id = numbered(&name, &mut used);
+            let needs = before.iter().take(job.after).cloned().collect();
+            before.push(id.clone());
             Task {
                 id,
                 objective: job.task,
                 agent: Some(job.agent),
                 scope: Vec::new(),
-                needs: Vec::new(),
+                needs,
                 verify: None,
                 read_only: job.read_only,
                 context: job.context,

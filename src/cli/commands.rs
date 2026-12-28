@@ -9,17 +9,18 @@ use std::time::Duration;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::ui::{Format, Paint, Ui, can_ask, confirm, plain, visible};
+use super::login::is_refused;
+use super::ui::{Format, Paint, Ui, can_ask, confirm, one_line, plain, visible};
 use super::{
     AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl, stop_signal,
 };
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{Stop, TurnOutcome, review, undo};
+use crate::engine::{Gate, Stop, TurnOutcome, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
-use crate::permissions::{Approver, Policy, check_agent, checkpoint, trust};
+use crate::permissions::{Approver, Holds, Policy, check_agent, checkpoint, trust};
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
@@ -489,6 +490,11 @@ pub(super) fn ending(
             Status::Passed => paint.green("checks passed"),
             Status::Failed => paint.red("checks failed"),
             Status::Skipped => paint.yellow("nothing checked it"),
+            Status::FailedBefore => {
+                let hint = ". Say \"repair them\" if you want that";
+                let hint = if in_chat { hint } else { "" };
+                paint.yellow(&format!("some checks failed before this change too{hint}"))
+            }
             _ => paint.yellow("not fully checked"),
         });
     }
@@ -881,20 +887,24 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             println!("Signed in. Saved {}.", saved.id);
         }
         AuthCommand::Test { provider } => {
-            let mut works = false;
+            let (mut works, mut refused) = (false, true);
             for credential in auth::resolve(&provider, None).await? {
                 match probe(&credential, config).await {
                     Ok(()) => {
                         works = true;
                         println!("{}: works", credential.summary.id);
                     }
-                    Err(error) => println!("{}: {error}", credential.summary.id),
+                    Err(error) => {
+                        refused &= is_refused(&error);
+                        println!("{}: {error}", credential.summary.id);
+                    }
                 }
             }
             if !works {
-                return Err(Error::Other(format!(
-                    "no key or sign-in for {provider} works"
-                )));
+                return Err(Error::Other(match refused {
+                    true => format!("no key or sign-in for {provider} works"),
+                    false => format!("no key or sign-in for {provider} could be shown to work"),
+                }));
             }
         }
         AuthCommand::Remove { id } => {
@@ -1062,7 +1072,7 @@ pub(super) async fn verify_now(
 ) -> Status {
     let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
     let evidence = if cx.trusted {
-        ladder.full(cancel).await
+        ladder.full(None, cancel).await
     } else {
         live.notice("This folder is not trusted, so only the syntax is checked. `varuna trust` turns the other checks on.");
         vec![ladder.syntax(&[])]
@@ -1078,11 +1088,57 @@ pub(super) async fn verify_now(
     }
 }
 
+/// `/permissions`: what the user answered "always" to, or `remove` and one of them by number or by name.
+pub(super) fn permissions(gate: &Gate, wish: &str) -> Result<String> {
+    let allowed = gate.allowed()?;
+    let Some(which) = wish.strip_prefix("remove").map(str::trim) else {
+        return match wish {
+            "" => Ok(allowed_text(&allowed)),
+            _ => Err(Error::Config(PERMISSIONS_USAGE.into())),
+        };
+    };
+    let by_number = which.parse::<usize>().ok();
+    let by_number = by_number.and_then(|number| allowed.get(number.checked_sub(1)?));
+    let found = by_number.or_else(|| allowed.iter().find(|(rule, _)| rule == which));
+    let (rule, _) = found.ok_or_else(|| Error::Config(PERMISSIONS_USAGE.into()))?;
+    gate.forget_allowed(rule)?;
+    Ok(format!("  removed: {}", one_line(rule)))
+}
+
+const PERMISSIONS_USAGE: &str =
+    "/permissions shows what you always allow. `/permissions remove 2` removes the second of them";
+
+fn allowed_text(allowed: &[(String, Holds)]) -> String {
+    if allowed.is_empty() {
+        return "  You have not answered \"always\" to anything here.".into();
+    }
+    let mut text = String::new();
+    let mut last = None;
+    for (number, (rule, holds)) in (1..).zip(allowed) {
+        if last != Some(holds) {
+            text += match holds {
+                Holds::ForGood => "  Always allowed in this project:\n",
+                Holds::ThisChat => "  Allowed until this chat ends:\n",
+                Holds::NotNow => {
+                    "  Saved, but it does not count: this project is not trusted now. `varuna trust` changes that\n"
+                }
+            };
+            last = Some(holds);
+        }
+        text += &format!("  {number:>3}  {}\n", one_line(rule));
+    }
+    text + "  Rules that deny or ask come first. /permissions remove <number> removes one"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{Engine, Options};
+    use crate::permissions::{DenyAll, Saved};
     use crate::protocol::{DelegateStatus, Usage};
+    use crate::session::SessionStore;
     use crate::swarm::AgentRun;
+    use crate::workspace::Workspace;
 
     fn task(state: TaskState, outside: &[&str]) -> TaskReport {
         let run = |tokens| AgentRun {
@@ -1161,5 +1217,48 @@ mod tests {
         assert_eq!(used(&run), "123 tokens in 2 attempts and 1 review");
         run.attempts[0].usage = None;
         assert_eq!(used(&run), "at least 23 tokens in 2 attempts and 1 review");
+    }
+
+    #[tokio::test]
+    async fn saved_answers_are_listed_and_removed_by_number_or_by_name() {
+        let [project, data] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let workspace = Workspace::at(project.path()).unwrap();
+        let saved = Saved::in_folder(data.path(), &workspace, true);
+        for rule in ["bash(make*)", "edit(a.rs)", "bash(ls\u{1b}[2J\n    9  x)"] {
+            saved.add(rule).unwrap();
+        }
+        let engine = Engine::new(Options {
+            workspace: workspace.clone(),
+            config: config::Config {
+                model: Some("claude".into()),
+                ..Default::default()
+            },
+            trusted: true,
+            store: SessionStore::new(workspace.state_dir(), Vec::new()),
+            resume: None,
+            approver: Arc::new(DenyAll),
+            saved: Some(saved.clone()),
+            live: LiveSink::null(),
+        });
+        let gate = engine.await.unwrap().gate();
+        let shown = permissions(&gate, "").unwrap();
+        assert!(shown.contains("Always allowed in this project:\n    1  bash(make*)\n"));
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert_eq!(shown.lines().count(), 5, "one line for each rule: {shown}");
+
+        for wrong in ["remove", "remove 0", "remove 9", "remove edit", "clear"] {
+            assert!(permissions(&gate, wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(saved.rules().unwrap().len(), 3);
+        permissions(&gate, "remove 1").unwrap();
+        permissions(&gate, "remove edit(a.rs)").unwrap();
+        assert_eq!(saved.rules().unwrap(), ["bash(ls\u{1b}[2J\n    9  x)"]);
+
+        std::fs::write(project.path().join(".mcp.json"), "{}").unwrap();
+        let shown = permissions(&gate, "").unwrap();
+        assert!(shown.contains("does not count"), "{shown}");
+        permissions(&gate, "remove 1").unwrap();
+        let shown = permissions(&gate, "").unwrap();
+        assert!(shown.contains("not answered"), "{shown}");
     }
 }

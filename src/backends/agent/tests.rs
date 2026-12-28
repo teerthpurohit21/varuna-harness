@@ -211,14 +211,40 @@ fn every_vendors_files_and_commands_have_the_same_names() {
     assert_eq!(shown(&agy), ["/work/plan.md"]);
 }
 
-#[test]
-fn what_claude_was_not_allowed_to_do_is_said() {
-    let line = r#"{"type":"result","result":"done","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"npm install"}}]}"#;
-    let (_, events) = replay("claude", line);
-    let told = events
-        .iter()
-        .any(|e| matches!(e, LiveEvent::Notice { text } if text.ends_with("needed: npm install")));
-    assert!(told);
+#[tokio::test]
+async fn all_that_an_agent_was_refused_is_one_plain_line() {
+    let claude = r#"{"type":"result","is_error":false,"result":"done","permission_denials":[
+        {"tool_name":"Bash","tool_input":{"command":"npm install\n--force"}},
+        {"tool_name":"Read","tool_input":{"file_path":"/srv/a.txt"}},
+        {"tool_name":"Read","tool_input":{"file_path":"/srv/a.txt"}},
+        {"tool_name":"WebSearch","tool_input":{}}]}"#;
+    let agy = r#"{"event":"result","result":{"status":"SUCCESS","response":"done","denied_actions":[{"display_name":"Bash"}]}}"#;
+    for (id, output, refused) in [
+        (
+            "claude",
+            claude,
+            "npm install --force, /srv/a.txt, WebSearch",
+        ),
+        ("agy", agy, "Bash"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let agent = printing(id, dir.path(), &output.replace("\n        ", ""));
+        let task = task(dir.path(), DelegateAccess::WorkspaceWrite);
+        let done = agent.run(task, LiveSink::new(sender), CancellationToken::new());
+        assert_eq!(done.await.unwrap().status, DelegateStatus::Completed);
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let LiveEvent::Notice { text } = event {
+                told.push(text);
+            }
+        }
+        let line = format!("{id} went on without this, because it was not allowed: {refused}");
+        assert_eq!(told, [line]);
+    }
+    let many: Vec<String> = (0..8).map(|n| format!("tool{n}")).collect();
+    let line = refusals(&many).unwrap();
+    assert_eq!(line, "tool0, tool1, tool2, tool3, tool4 and 3 more");
 }
 
 #[test]
@@ -292,11 +318,13 @@ fn agy_is_told_that_commands_are_refused() {
     assert!(!told("claude", DelegateAccess::WorkspaceWrite));
 }
 
-fn offered(running: usize) -> OfferedTools {
+fn offered(running: usize, approves: bool) -> OfferedTools {
     OfferedTools {
         command: "/bin/varuna".into(),
         args: vec!["mcp".into(), "connect".into(), "/tmp/a b.sock".into()],
+        approves,
         running: Arc::new(running.into()),
+        family: Default::default(),
     }
 }
 
@@ -312,7 +340,7 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
         args.join("\n")
     };
     use DelegateAccess::{ReadOnly, WorkspaceWrite};
-    let claude = line("claude", ReadOnly, Some(offered(0)));
+    let claude = line("claude", ReadOnly, Some(offered(0, false)));
     let server = r#"--mcp-config={"mcpServers":{"varuna":{"command":"/bin/varuna","args":["mcp","connect","/tmp/a b.sock"]}}}"#;
     assert!(claude.contains(server), "{claude}");
     // Exactly this tool and nothing else, or reading would become writing.
@@ -321,18 +349,26 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
         "{claude}"
     );
     assert!(!claude.contains("Bash("), "{claude}");
-    let asking = line("claude", DelegateAccess::Ask, Some(offered(0)));
-    assert!(asking.contains("--permission-prompt-tool\nmcp__varuna__approve"));
-    assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
+    // Whatever it may do, what else it wants is asked and not refused.
+    let asks = "--permission-prompt-tool\nmcp__varuna__approve";
+    assert!(!claude.contains("--permission-prompt-tool"), "{claude}");
+    for access in [ReadOnly, DelegateAccess::Ask, WorkspaceWrite] {
+        assert!(line("claude", access, Some(offered(0, true))).contains(asks));
+    }
+    // What it may do without a question is up to our rules, which claude does not know.
+    for access in [DelegateAccess::Ask, WorkspaceWrite] {
+        let asking = line("claude", access, Some(offered(0, true)));
+        assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
+    }
     // The others cannot ask, so there it means no more than reading.
     assert!(line("codex", DelegateAccess::Ask, None).contains("read-only"));
     assert!(line("agy", DelegateAccess::Ask, None).contains("plan"));
-    let claude = line("claude", WorkspaceWrite, Some(offered(0)));
+    let claude = line("claude", WorkspaceWrite, Some(offered(0, false)));
     assert!(
         claude.contains("Bash(") && claude.contains(",mcp__varuna__agent"),
         "{claude}"
     );
-    let codex = line("codex", ReadOnly, Some(offered(0)));
+    let codex = line("codex", ReadOnly, Some(offered(0, false)));
     for expected in [
         r#"mcp_servers.varuna.command="/bin/varuna""#,
         r#"mcp_servers.varuna.args=["mcp","connect","/tmp/a b.sock"]"#,
@@ -606,7 +642,7 @@ async fn an_agent_waiting_for_its_helpers_is_not_stuck() {
     let mut agent = fake(dir.path(), script);
     agent.idle = Duration::from_millis(200);
     let mut task = task(dir.path(), DelegateAccess::ReadOnly);
-    task.tools = Some(offered(1));
+    task.tools = Some(offered(1, false));
     let run = agent.run(task, LiveSink::null(), CancellationToken::new());
     assert_eq!(run.await.unwrap().status, DelegateStatus::Completed);
 }
@@ -693,7 +729,7 @@ fn printing(id: &str, dir: &Path, output: &str) -> CliAgent {
 fn refused(deny: &[&str], access: DelegateAccess) -> (Vec<String>, String) {
     let args = claude_args(&Delegation {
         deny: deny.iter().map(|rule| rule.to_string()).collect(),
-        tools: Some(offered(0)),
+        tools: Some(offered(0, false)),
         ..task(Path::new("/w"), access)
     });
     let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
@@ -901,4 +937,36 @@ async fn an_agent_that_was_killed_says_so() {
     let result = result.unwrap();
     assert_eq!(result.status, DelegateStatus::Failed);
     assert!(result.summary.contains("signal: 9"), "{}", result.summary);
+}
+
+#[test]
+fn the_list_of_codex_arrives_as_our_own() {
+    let line = |kind: &str, done: bool| {
+        let items =
+            json!([{"text": "read it", "completed": true}, {"text": "fix it", "completed": done}]);
+        json!({"type": kind, "item": {"id": "item_1", "type": "todo_list", "items": items}})
+            .to_string()
+    };
+    let lines = [line("item.started", false), line("item.updated", true)];
+    let (_, events) = replay("codex", &lines.join("\n"));
+    assert_eq!(tools(&events).0, ["todo", "todo"]);
+    let LiveEvent::ToolStart { call } = &events[0] else {
+        panic!("{events:?}")
+    };
+    let todos =
+        json!([{"text": "read it", "status": "done"}, {"text": "fix it", "status": "pending"}]);
+    assert_eq!(call.arguments["todos"], todos);
+}
+
+#[test]
+fn a_new_task_of_claude_comes_with_its_number() {
+    let content =
+        json!([{"type": "tool_result", "tool_use_id": "t", "content": "Task #7 created"}]);
+    let report = json!({"task": {"id": "7", "subject": "Fix it"}});
+    let line = json!({"type": "user", "message": {"content": content}, "tool_use_result": report});
+    let (_, events) = replay("claude", &line.to_string());
+    let LiveEvent::ToolEnd { result } = &events[0] else {
+        panic!("{events:?}")
+    };
+    assert_eq!(result.data["task"]["id"], "7");
 }

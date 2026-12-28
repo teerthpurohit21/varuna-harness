@@ -1,6 +1,7 @@
 //! Wrapped vendor agents: `claude -p`, `codex exec`, `agy -p`.
 
 pub mod account;
+mod approve;
 mod deny;
 mod parse;
 
@@ -16,12 +17,13 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::effort;
+use super::{effort, install};
 use crate::process::{self, End, Limits, clip};
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
 use crate::{Error, Result};
+pub use approve::Approve;
 use parse::Parsed;
 
 /// Linux takes 128 KiB in one argument, and Windows 32 KiB in all of them.
@@ -32,13 +34,37 @@ const MAX_TRACE: usize = 20 << 20;
 /// `agy models` goes to the network and takes about six seconds.
 const ASK_LIMIT: Duration = Duration::from_secs(20);
 const MAX_ANSWER: usize = 4 << 20;
+/// How many refused actions are named, and how long each may be.
+const MAX_REFUSALS: usize = 5;
+const MAX_REFUSAL: usize = 200;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// Ordinary build and test commands claude may run while editing; everything else is refused.
-const CLAUDE_COMMANDS: &str = "Bash(cargo build:*),Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),\
-Bash(cargo fmt:*),Bash(npm test:*),Bash(npm run:*),Bash(pnpm test:*),Bash(pnpm run:*),Bash(pytest:*),\
-Bash(python -m pytest:*),Bash(go build:*),Bash(go test:*),Bash(go vet:*),Bash(make:*),Bash(git status:*),\
-Bash(git diff:*),Bash(git log:*)";
+/// Ordinary builds and tests, which an agent that edits freely may run without a question.
+const BUILDS: [&str; 15] = [
+    "cargo build",
+    "cargo check",
+    "cargo test",
+    "cargo clippy",
+    "cargo fmt",
+    "npm test",
+    "npm run",
+    "pnpm test",
+    "pnpm run",
+    "pytest",
+    "python -m pytest",
+    "go build",
+    "go test",
+    "go vet",
+    "make",
+];
+/// Only looks, which our own rules know without a list.
+const LOOKS: [&str; 3] = ["git status", "git diff", "git log"];
+
+/// `BUILDS` as rules of ours.
+pub fn builds() -> impl Iterator<Item = String> {
+    let rules = |build| [format!("bash({build})"), format!("bash({build} *)")];
+    BUILDS.into_iter().flat_map(rules)
+}
 
 struct Cli {
     id: &'static str,
@@ -91,6 +117,10 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     ]
     .map(String::from)
     .into();
+    // One that asks us gets no permission here, or a rule of the user that says to ask would never be
+    // looked at.
+    let asks = task.tools.as_ref().is_some_and(|tools| tools.approves);
+    let free = task.access == DelegateAccess::WorkspaceWrite && !asks;
     match task.access {
         // Not plan mode: it swaps in a larger model and asks to leave the mode.
         DelegateAccess::ReadOnly => args.extend(
@@ -103,24 +133,25 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
             ]
             .map(String::from),
         ),
-        DelegateAccess::Ask => {
-            args.extend(["--permission-mode", "default"].map(String::from));
-            args.extend(["--permission-prompt-tool", "mcp__varuna__approve"].map(String::from));
-        }
-        DelegateAccess::WorkspaceWrite => {
-            args.extend(["--permission-mode", "acceptEdits"].map(String::from));
+        _ => {
+            let mode = if free { "acceptEdits" } else { "default" };
+            args.extend(["--permission-mode", mode].map(String::from));
         }
     }
     args.extend(deny::claude_args(&task.deny, &task.workdir));
     let mut allowed = Vec::new();
-    if task.access == DelegateAccess::WorkspaceWrite {
-        allowed.push(CLAUDE_COMMANDS);
+    if free {
+        let commands = BUILDS.iter().chain(&LOOKS);
+        allowed.extend(commands.map(|command| format!("Bash({command}:*)")));
     }
     if let Some(tools) = &task.tools {
         let server = json!({"command": tools.command, "args": tools.args});
         let config = json!({"mcpServers": {"varuna": server}});
         args.push(format!("--mcp-config={config}"));
-        allowed.push("mcp__varuna__agent");
+        if tools.approves {
+            args.extend(["--permission-prompt-tool", approve::OFFERED_AS].map(String::from));
+        }
+        allowed.push("mcp__varuna__agent".into());
     }
     if !allowed.is_empty() {
         args.push(format!("--allowedTools={}", allowed.join(",")));
@@ -274,8 +305,10 @@ fn signs_in(id: &str, name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// The program of the vendor `id`, without the user's API keys and with the account they picked.
-pub fn vendor(id: &str, program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = process::program(program);
+pub fn vendor(id: &str, program: impl AsRef<Path>) -> Command {
+    let program = program.as_ref();
+    let found = install::located(program);
+    let mut command = process::program(found.as_deref().unwrap_or(program));
     let ours = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
     let is_set = |name: &str| std::env::var_os(name).is_some();
     process::pass(
@@ -372,6 +405,25 @@ async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::Fi
     Some((path, file))
 }
 
+/// All that an agent was refused, once each and in one line. `None` when that is nothing.
+fn refusals(denied: &[String]) -> Option<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for what in denied {
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        let what = clip(&what, MAX_REFUSAL);
+        if !seen.contains(&what) {
+            seen.push(what);
+        }
+    }
+    let more = seen.len().saturating_sub(MAX_REFUSALS);
+    seen.truncate(MAX_REFUSALS);
+    let shown = seen.join(", ");
+    match more {
+        0 => (!shown.is_empty()).then_some(shown),
+        more => Some(format!("{shown} and {more} more")),
+    }
+}
+
 fn is_auth_failure(text: &str) -> bool {
     let text = text.to_lowercase();
     [
@@ -406,7 +458,7 @@ impl AgentBackend for CliAgent {
     }
 
     fn available(&self) -> bool {
-        process::find(&self.program).is_some()
+        install::located(&self.program).is_some()
     }
     fn prompt_limit(&self) -> usize {
         if self.cli.stdin_prompt {
@@ -474,6 +526,7 @@ impl AgentBackend for CliAgent {
                 total: task.timeout,
                 idle: Some(self.idle),
                 busy: &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
+                family: task.tools.as_ref().map(|tools| &tools.family),
             },
             &cancel,
             |line| {
@@ -501,6 +554,12 @@ impl AgentBackend for CliAgent {
         })?;
 
         let answered = !parsed.summary.trim().is_empty();
+        // Without an answer the reason why it failed says this.
+        if let Some(refused) = refusals(&parsed.denied).filter(|_| answered) {
+            live.notice(format!(
+                "{id} went on without this, because it was not allowed: {refused}"
+            ));
+        }
         let status = match finished.end {
             End::Cancelled => DelegateStatus::Cancelled,
             End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
@@ -546,10 +605,9 @@ impl AgentBackend for CliAgent {
                     )
                 }
                 None => {
-                    let refused = match parsed.denied.join(", ") {
-                        names if names.is_empty() => names,
-                        names => format!(" after it was refused: {names}"),
-                    };
+                    let refused = refusals(&parsed.denied)
+                        .map(|refused| format!(" after it was refused: {refused}"))
+                        .unwrap_or_default();
                     format!("{id} ended without a final answer{refused}\n{stderr}")
                 }
             };

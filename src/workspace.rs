@@ -12,6 +12,8 @@ pub const STATE_DIR: &str = ".varuna";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     root: PathBuf,
+    /// The project itself, when this is a copy of it that somebody works in.
+    original: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -27,7 +29,25 @@ impl Workspace {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical })
+        Ok(Self {
+            root: canonical,
+            original: None,
+        })
+    }
+
+    /// This project as somebody sees it who works in a copy of it.
+    pub fn copied_to(&self, copy: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            original: Some(self.root.clone()),
+            ..Self::at(copy)?
+        })
+    }
+
+    /// The project that this is a copy of.
+    pub fn original(&self) -> Option<Self> {
+        let root = self.original.clone()?;
+        let original = None;
+        Some(Self { root, original })
     }
 
     /// Walk up from `start` to the nearest `.git`, `varuna.toml` or `.varuna`; else use `start`.
@@ -46,6 +66,7 @@ impl Workspace {
             .map(Path::to_path_buf);
         Ok(Self {
             root: found.unwrap_or(here.root),
+            original: None,
         })
     }
 
@@ -97,15 +118,38 @@ impl Workspace {
         }
     }
 
+    /// Where a path leads, also outside of here. For what is only looked at.
+    pub fn place(&self, path: impl AsRef<Path>) -> PathBuf {
+        let joined = self.root.join(path);
+        let real = self.resolve(&joined).or_else(|_| real_path(&joined));
+        // Of a file that is not there nothing more is known.
+        real.unwrap_or(joined)
+    }
+
     /// Home, or anything above it: copying or indexing that would take in the user's whole life.
     pub fn is_wide(&self) -> bool {
         let home = dirs::home_dir().map(|home| real_path(&home).unwrap_or(home));
         is_wide(&self.root, home.as_deref())
     }
 
-    /// Path relative to the root, for display.
+    /// Whether a file belongs to the project: here, or where this is a copy of. What other agents do
+    /// there does not.
+    pub fn has(&self, path: &Path) -> bool {
+        let in_original = |original: Self| {
+            let real = original.resolve(path);
+            real.is_ok_and(|real| !real.starts_with(original.state_dir()))
+        };
+        self.resolve(path).is_ok() || self.original().is_some_and(in_original)
+    }
+
+    /// Path relative to the root, for display and for the rules. In a copy, a file of the original has
+    /// the name that it has there.
     pub fn relative<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
-        let shown = path.strip_prefix(&self.root).unwrap_or(path);
+        let mut roots = [Some(&self.root), self.original.as_ref()]
+            .into_iter()
+            .flatten();
+        let inside = roots.find_map(|root| path.strip_prefix(root).ok());
+        let shown = inside.unwrap_or(path);
         if cfg!(windows) {
             PathBuf::from(slashed(shown)).into()
         } else {
@@ -158,8 +202,7 @@ fn is_alias(part: Component) -> bool {
     cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' ']))
 }
 
-/// A link for a test. Windows wants to know what it leads to.
-#[cfg(test)]
+/// Windows wants to know what the link leads to, and lets not everybody make one.
 pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, link);
@@ -209,15 +252,69 @@ pub(crate) fn can_link() -> bool {
 const NO_LINKS: &str = "\nnote: Windows made no symbolic link, so the tests that need one checked nothing. \
 Turn on Developer Mode (Settings, System, For developers) or run as administrator.\n";
 
+/// Folders and files that tools fill again on their own and that nothing else reads, in lower case.
+pub(crate) const CACHES: [&str; 17] = [
+    STATE_DIR,
+    ".coverage",
+    ".dart_tool",
+    ".ds_store",
+    ".eggs",
+    ".gradle",
+    ".hypothesis",
+    ".next",
+    ".nox",
+    ".nyc_output",
+    ".tox",
+    ".turbo",
+    "_build",
+    "coverage",
+    "deriveddata",
+    "htmlcov",
+    "target",
+];
+const CACHE_ENDS: [&str; 7] = [
+    ".class",
+    ".log",
+    ".o",
+    ".obj",
+    ".pyc",
+    ".tmp",
+    ".tsbuildinfo",
+];
+
+/// Whether a folder or file with this name is a cache.
+pub(crate) fn is_cache(name: &str) -> bool {
+    let name = name.to_lowercase();
+    CACHES.contains(&name.as_str())
+        || name.trim_end_matches('_').ends_with("cache")
+        || CACHE_ENDS.iter().any(|end| name.ends_with(end))
+}
+
 /// An exclusive lock on a file. Excludes other processes and other handles in this one.
 pub(crate) struct FileLock(pub(crate) File);
 
 impl FileLock {
     /// Waits until the lock is free.
     pub(crate) fn wait(path: &Path) -> std::io::Result<Self> {
-        let file = File::create(path)?;
+        let file = Self::open(path)?;
         file.lock()?;
         Ok(Self(file))
+    }
+
+    /// Never emptied: a project can come with a link in its place.
+    fn open(path: &Path) -> std::io::Result<File> {
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false).open(path)
+    }
+
+    /// `None` when somebody else has it.
+    pub(crate) fn if_free(path: &Path) -> std::io::Result<Option<Self>> {
+        let file = Self::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 }
 
@@ -235,6 +332,22 @@ fn is_wide(root: &Path, home: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_empties_no_file_that_a_link_in_its_place_leads_to() {
+        if !can_link() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, lock) = (dir.path().join("mine.txt"), dir.path().join("x.lock"));
+        std::fs::write(&mine, "mine").unwrap();
+        symlink(&mine, &lock).unwrap();
+        let held = FileLock::wait(&lock).unwrap();
+        assert!(FileLock::if_free(&lock).unwrap().is_none());
+        drop(held);
+        assert!(FileLock::if_free(&lock).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+    }
 
     #[test]
     fn home_and_everything_above_it_is_wide() {

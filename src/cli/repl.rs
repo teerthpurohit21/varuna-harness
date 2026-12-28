@@ -7,35 +7,44 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::chat::{Chat, Did, or_cancelled};
-use super::commands::{self, ending, first_words, short, signed_in};
+use super::chat::{Chat, Did};
+use super::commands::{self, ending, first_words, short};
+use super::consent::{self, Why};
+use super::line::Line;
 use super::menu::{Item, Menu};
-use super::ui::{Format, Paint, plain, visible, yes_or_no};
-use super::{Context, OUTDATED, choose, logo, text};
+use super::panel::{Choice, Panel, Reply};
+use super::start::{open, opening_words};
+use super::todo::Todos;
+use super::ui::{Format, Paint, plain};
+use super::window::Opening;
+use super::{Context, choose, login};
 use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
 use crate::engine::{Engine, Stop, installed};
-use crate::permissions::trust;
 use crate::session::Event;
 use crate::vcs::{forge::untrusted, git};
-use crate::verify::Status;
+use crate::verify::{Ladder, Status};
 use crate::workspace::slashed;
-use crate::{BackendErrorKind, Error, Result, backends, extend, swarm};
+use crate::{Error, Result, backends, extend, swarm};
 
 const HELP: &[(&str, &str)] = &[
     ("/model", "pick who answers and how hard it thinks"),
     ("/effort", "only how hard it thinks"),
     (
         "/login",
-        "sign in: Claude, OpenAI, Antigravity or an API key",
+        "another way in: an agent, an account, a key, a free model",
     ),
     ("/review", "another vendor's agent reviews the changes"),
     ("/undo", "put the files back to before the last change"),
     ("/verify", "run every check"),
     ("/plan", "plan first, change nothing: /plan add dark mode"),
     ("/approve", "carry out the last plan"),
+    (
+        "/permissions",
+        "what you always allow here, and how to remove it",
+    ),
     (
         "/swarm",
         "split one goal across agents: /swarm port the tests",
@@ -46,36 +55,26 @@ const HELP: &[(&str, &str)] = &[
     ("/help", "this list, and the keys"),
     ("/exit", "leave, like ctrl-d"),
 ];
-/// One of them stands under the opening.
-const TIPS: &[(&str, &str)] = &[
-    (
-        "@",
-        "brings another agent into this chat, or points at a file",
-    ),
-    ("/model", "picks who answers and how hard it thinks"),
-    (
-        "shift-tab",
-        "goes from asking first to editing freely to only planning",
-    ),
-    ("/undo", "puts your files back to before the last change"),
-    ("/review", "lets another vendor's agent look over the work"),
-    (
-        "enter",
-        "works while it is busy too, your message waits its turn",
-    ),
-    (
-        "ctrl-o",
-        "shows the thinking and everything that was printed",
-    ),
-    ("/swarm", "splits one big goal across several agents"),
-];
 /// Longer than this and the box does without the branch.
 const GIT_LIMIT: Duration = Duration::from_millis(300);
 const KEYS: &[(&str, &str)] = &[
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
+    ("ctrl-t", "opens and folds the list of tasks"),
     ("alt-enter", "new line"),
+    (
+        "pgup pgdn",
+        "back and forth in the conversation, end goes back down",
+    ),
+    (
+        "down",
+        "opens an agent of a team, left and right go to the others",
+    ),
+    (
+        "mouse",
+        "the wheel scrolls, dragging copies, shift and drag selects as the terminal does",
+    ),
 ];
 const TEAM_HELP: &str = "
   @claude fix X @codex test Y   gives work to several at once, also @claude:opus:high
@@ -89,6 +88,47 @@ struct Session {
     cx: Context,
     engine: Engine,
     last_plan: Option<String>,
+    /// Set by a message that cannot go on before the folder is trusted.
+    need: Option<Need>,
+    /// The user was asked about running the project's checks.
+    asked_checks: bool,
+}
+
+/// Something that waits for trust in this folder.
+struct Need {
+    why: Why,
+    /// What to do after a yes: a command, or a message again.
+    then: Option<String>,
+    after_no: AfterNo,
+}
+
+enum AfterNo {
+    /// Give the words back, or they would be lost.
+    Hold,
+    Forget,
+    /// Do it all the same, as far as it goes without trust.
+    GoOn,
+}
+
+impl Need {
+    /// Words for an agent.
+    fn task(name: &str, line: &str) -> Self {
+        Self {
+            why: Why::agent(name),
+            then: Some(line.into()),
+            after_no: AfterNo::Hold,
+        }
+    }
+
+    /// Nothing but the trust, for files that are not those the user trusted, or after a yes in a question.
+    /// What was going on is not done again without the user, since it may be half done.
+    fn trust() -> Self {
+        Self {
+            why: Why::Files,
+            then: None,
+            after_no: AfterNo::Forget,
+        }
+    }
 }
 
 fn need_terminal(instead: &str) -> Result<()> {
@@ -105,18 +145,27 @@ fn need_terminal(instead: &str) -> Result<()> {
 pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
     need_terminal("`varuna auth add <provider>`")?;
     let mut chat = Chat::open(&cx.workspace)?;
-    let Some(source) = choose::login(&mut chat, &cx.config, way).await? else {
-        return Ok(ExitCode::SUCCESS);
+    let done = sign_in(&mut chat, &cx, way).await;
+    // The window goes with the chat, and everything it said goes with the window.
+    let said = chat.said();
+    chat.parting = Some(said.trim_end().into()).filter(|said: &String| !said.is_empty());
+    done.map(|()| ExitCode::SUCCESS)
+}
+
+async fn sign_in(chat: &mut Chat, cx: &Context, way: Option<&str>) -> Result<()> {
+    let Some(ready) = login::login(chat, &cx.config, way, "esc leaves").await? else {
+        return Ok(());
     };
     let now = cx.config.model.clone().unwrap_or_default();
-    if let Some(name) = choose::model(&mut chat, &cx, &now, Some(&source)).await? {
+    if let Some(name) = choose::after_login(chat, cx, &now, ready).await? {
         config::remember_model(&name)?;
-        chat.say(&match set_elsewhere(&cx) {
+        let line = match set_elsewhere(cx) {
             Some(line) => chat.paint.yellow(&line),
             None => format!("  varuna now uses {}", plain(&name)),
-        });
+        };
+        chat.say(&line);
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
@@ -132,12 +181,19 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     let Some(engine) = engine else {
         return Ok(ExitCode::SUCCESS);
     };
+    if cx.global.resume.is_some() {
+        recall(&mut chat, &cx, &engine)?;
+    }
     chat.names = names(&engine, &cx);
     let mut session = Session {
         cx,
         engine,
         last_plan: None,
+        need: None,
+        asked_checks: false,
     };
+    // A message that goes on after a question, and is on screen already.
+    let mut again: Option<String> = None;
     let root = session.cx.workspace.root().to_path_buf();
     let mut late = Some(tokio::spawn(late_names(root, session.cx.config.clone())));
     let mut here = place(session.cx.workspace.root()).await;
@@ -150,10 +206,12 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         }
         chat.mode = session.engine.policy.mode;
         chat.cost = cost(&session.engine);
+        chat.gate = Some(session.engine.gate());
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
-        let message = match chat.waiting() {
+        let is_new = again.is_none();
+        let message = match again.take().or_else(|| chat.waiting()) {
             Some(message) => message,
             None => tokio::select! {
                 did = chat.next() => match did {
@@ -172,202 +230,35 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                 }
             },
         };
-        chat.say(&echo(&chat, &message));
         if matches!(message.as_str(), "/exit" | "/quit") {
             break;
+        }
+        if is_new {
+            chat.echo(&message);
         }
         // A failed command or turn is shown and the session goes on.
         if let Err(error) = session.step(&mut chat, &message).await {
             session.trouble(&mut chat, &message, &error);
         }
+        let trusted = std::mem::take(&mut chat.trusted);
+        let need = session.need.take().or_else(|| trusted.then(Need::trust));
+        if let Some(need) = need.filter(|_| !chat.leaving) {
+            (session, again) = session.ask_for(&mut chat, need).await?;
+            if trusted && session.cx.trusted {
+                let text =
+                    "  this folder is trusted from here on, so its settings and checks count";
+                chat.say(&chat.paint.dim(text));
+            }
+        }
+        if again.is_none() {
+            chat.tell_the_end();
+        }
+        let said = |event: &Event| event.kind == "user_message";
+        let begun = session.engine.session.events().iter().any(said);
+        chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
     }
-    let said = |e: &Event| e.kind == "user_message";
-    if session.engine.session.events().iter().any(said) {
-        let id = session.engine.session.id();
-        let there = session.cx.global.dir.as_ref();
-        let there = there.map(|dir| format!("-C '{}' ", dir.display()));
-        let line = format!("\nvaruna {}--resume {id}", there.unwrap_or_default());
-        chat.say(&chat.paint.dim(&plain(&line)));
-    }
     Ok(ExitCode::SUCCESS)
-}
-
-/// The opening, the question about trust, and a sign-in when nothing can run yet.
-async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
-    let live = chat.live();
-    let size = (chat.columns(), chat.rows());
-    let agents = tokio::spawn(signed_in());
-    let mut words = opening_words(chat.paint);
-    let cancel = CancellationToken::new();
-    let resumed = cx.global.resume.is_some();
-    let light = |time| (!resumed).then(|| logo::moving(time, size, &words))?;
-    let mut engine = if cx.trusted {
-        let work = or_cancelled(&cancel, cx.engine(live.clone(), chat.approver()));
-        Some(chat.play(&cancel, work, light).await)
-    } else {
-        chat.play(&cancel, async {}, light).await;
-        None
-    };
-    if cancel.is_cancelled() {
-        chat.say("  stopped before it was ready");
-        return Ok(None);
-    }
-    let agents = agents.await.unwrap_or_default();
-    if let Some(last) = words.facts.last_mut() {
-        *last = agents_fact(chat.paint, &agents);
-    }
-    let card = logo::opening(logo::Colours::detect(), size, &words, 1.0);
-    chat.say(&card.join("\n"));
-    if engine.is_none() && !ask_trust(chat, cx).await? {
-        return Ok(None);
-    }
-    loop {
-        let result = match engine.take() {
-            Some(result) => result,
-            None => {
-                let work = cx.engine(live.clone(), chat.approver());
-                chat.wait(work).await
-            }
-        };
-        if chat.leaving {
-            return Ok(None);
-        }
-        match result {
-            Ok(mut engine) => {
-                if !settle(chat, cx, &mut engine, &agents).await? {
-                    return Ok(None);
-                }
-                if cx.global.resume.is_some() {
-                    recall(chat, cx, &engine)?;
-                }
-                return Ok(Some(engine));
-            }
-            // Nothing can run yet: no key, no agent, no local model.
-            Err(Error::Credential(_)) if cx.config.model.is_none() => {
-                chat.say("\nVaruna needs a model or an agent. Pick a way in, or start Ollama and come back.");
-                match choose::login(chat, &cx.config, None).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Ok(None),
-                    Err(error) => chat.say(&chat.paint.red(&plain(&error.to_string()))),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Ask whether this folder may run its own things. `false` when the user leaves instead.
-async fn ask_trust(chat: &mut Chat, cx: &mut Context) -> Result<bool> {
-    let root = visible(&home(cx.workspace.root()));
-    let again = match trust::is_outdated(&cx.workspace) {
-        true => format!("{OUTDATED}. Look at them first. "),
-        false => String::new(),
-    };
-    let title = format!(
-        "Do you trust {root}?\n{again}Claude, Codex and Antigravity only work in a folder you trust. Its own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent."
-    );
-    let choices = "y yes   n no, only API and local models work here   esc leaves";
-    loop {
-        let Some(answer) = chat.ask(&title, choices, false).await else {
-            return Ok(false);
-        };
-        let Some(yes) = yes_or_no(&answer) else {
-            continue;
-        };
-        if yes {
-            trust::set_trusted(&cx.workspace, true)?;
-            *cx = Context::load(cx.global.clone())?;
-        }
-        return Ok(true);
-    }
-}
-
-/// Do not start with an agent that is signed out: the user would only learn it after the first task.
-/// `false` when they want to leave.
-async fn settle(
-    chat: &mut Chat,
-    cx: &Context,
-    engine: &mut Engine,
-    agents: &[(String, bool)],
-) -> Result<bool> {
-    let Target::Agent(name) = engine.router.main() else {
-        return Ok(true);
-    };
-    let id = name.split(':').next().unwrap_or(name).to_owned();
-    let now = name.clone();
-    if !cx.trusted {
-        let line = format!("\n{} only works in a folder you trust.", plain(&id));
-        chat.say(&chat.paint.yellow(&line));
-        if let Some(name) = choose::model(chat, cx, &now, None).await? {
-            engine.router.set_main(Target::parse(&name)?);
-        }
-        return Ok(!chat.leaving);
-    }
-    if agents.iter().any(|(other, ready)| *other == id && *ready) {
-        return Ok(true);
-    }
-    let known = agents.iter().any(|(known, _)| *known == id);
-    if known && id == "claude" && account::all().await.len() > 1 {
-        let line = "\n  claude's sign-in is gone or ran out, but you have more than one account.";
-        chat.say(&chat.paint.yellow(line));
-        match choose::claude_account(chat).await {
-            Ok(Some(_)) => return Ok(true),
-            Ok(None) if chat.leaving => return Ok(false),
-            Ok(None) => {}
-            Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
-        }
-    }
-    let ready = agents.iter().find(|(_, ready)| *ready);
-    if let (Some((other, _)), None) = (ready, &cx.config.model) {
-        let level = backends::effort::split(&now).1;
-        let other = backends::effort::set(other, level);
-        engine.router.set_main(Target::Agent(other));
-        return Ok(true);
-    }
-    let how = match known {
-        true => "signed in",
-        false => "installed",
-    };
-    let line = format!("\n{} is not {how}. Pick a way in:", plain(&id));
-    chat.say(&chat.paint.yellow(&line));
-    match choose::login(chat, &cx.config, None).await {
-        Ok(Some(source)) if source != id => {
-            if let Some(name) = choose::model(chat, cx, &now, Some(&source)).await? {
-                engine.router.set_main(Target::parse(&name)?);
-                config::remember_model(&name)?;
-            }
-        }
-        Ok(_) => {}
-        Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
-    }
-    Ok(!chat.leaving)
-}
-
-/// Who is here, each with a light in its colour: on when it can start working.
-fn agents_fact(paint: Paint, agents: &[(String, bool)]) -> String {
-    let names = agents.iter().map(|(id, ready)| match ready {
-        true => format!("{} {id}", paint.agent(id, "●")),
-        false => paint.dim(&format!("○ {id} signed out")),
-    });
-    names.collect::<Vec<_>>().join("  ")
-}
-
-/// The last fact is written again once the agents have answered.
-fn opening_words(paint: Paint) -> logo::Words {
-    let agents = backends::agents().into_iter().filter(|a| a.available());
-    let agents: Vec<(String, bool)> = agents.map(|a| (a.id().into(), true)).collect();
-    let version = concat!("v", env!("CARGO_PKG_VERSION"));
-    let turn = usize::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-    let (key, what) = TIPS[turn % TIPS.len()];
-    logo::Words {
-        facts: vec![
-            paint.dim(version),
-            String::new(),
-            agents_fact(paint, &agents),
-        ],
-        tip: format!("{} {}", paint.accent(key), paint.dim(what)),
-    }
 }
 
 /// The folder, its branch, and whether something in it is not committed.
@@ -385,32 +276,48 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
-/// Where an earlier session stopped.
+/// Show an earlier conversation, all that was said in it and the tasks that remained.
 fn recall(chat: &mut Chat, cx: &Context, engine: &Engine) -> Result<()> {
     let events = cx.store().read(engine.session.id())?;
-    let (question, answer) = last_exchange(&events);
-    if let Some(question) = question {
-        chat.say(&echo(chat, first_words(&question, 400).as_str()));
-    }
-    if let Some(answer) = answer {
-        let shown = chat.view.reply(&answer);
-        chat.say(&shown);
+    chat.view.todos = Todos::of(&events);
+    for said in conversation(&events) {
+        match said {
+            Said::User(text) => chat.echo(&text),
+            Said::Agent(text) => chat.answer(&text),
+        }
     }
     Ok(())
 }
 
-fn last_exchange(events: &[Event]) -> (Option<String>, Option<String>) {
-    let last = |kind: &str, wanted: &dyn Fn(&Event) -> bool| {
-        let found = events.iter().rev().find(|e| e.kind == kind && wanted(e))?;
-        found.payload["text"].as_str().map(String::from)
-    };
-    (
-        last("user_message", &|e| e.payload["source"] == "user"),
-        last("assistant_message", &|e| e.payload["text"] != ""),
-    )
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    User(String),
+    Agent(String),
+}
+
+/// What the user and the agents said, without the notes that Varuna wrote to a model.
+fn conversation(events: &[Event]) -> Vec<Said> {
+    let said = events.iter().filter_map(|event| {
+        let text = event.payload["text"].as_str().filter(|t| !t.is_empty())?;
+        match event.kind.as_str() {
+            "user_message" if event.payload["source"] == "user" => Some(Said::User(text.into())),
+            "assistant_message" => Some(Said::Agent(text.into())),
+            _ => None,
+        }
+    });
+    said.collect()
 }
 
 impl Session {
+    /// How to go on with this chat after leaving it.
+    fn way_back(&self, paint: Paint) -> String {
+        let id = self.engine.session.id();
+        let there = self.cx.global.dir.as_ref();
+        let there = there.map(|dir| format!("-C '{}' ", dir.display()));
+        let command = format!("varuna {}--resume {id}", there.unwrap_or_default());
+        format!("{} {}", paint.dim("go on with this chat:"), plain(&command))
+    }
+
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
         let Some(command) = line.strip_prefix('/') else {
             self.talk(chat, line, Order::Typed(line)).await?;
@@ -422,15 +329,15 @@ impl Session {
         let rest = rest.trim();
         match name {
             "help" => {
-                /// Where the explanations begin.
-                const COLUMN: usize = 13;
+                /// Below the key, where the explanations go on.
+                const COLUMN: &str = "             ";
                 let paint = chat.paint;
                 for list in [HELP, KEYS] {
                     chat.say("");
                     for (key, what) in list {
                         let key = paint.accent(&format!("{key:<10}"));
-                        let line = format!("  {key} {}", paint.dim(what));
-                        chat.say(&text::wrap(&line, chat.columns(), COLUMN).join("\n"));
+                        let line = Line::words(paint.dim(what));
+                        chat.show(vec![line.behind(&format!("  {key} "), COLUMN)]);
                     }
                 }
                 chat.say(&paint.dim(TEAM_HELP));
@@ -457,9 +364,11 @@ impl Session {
             }
             "login" => {
                 let way = (!rest.is_empty()).then_some(rest);
-                if let Some(source) = choose::login(chat, &self.cx.config, way).await? {
+                if let Some(ready) =
+                    login::login(chat, &self.cx.config, way, "esc goes back").await?
+                {
                     let now = self.engine.router.main().label().to_owned();
-                    let picked = choose::model(chat, &self.cx, &now, Some(&source)).await?;
+                    let picked = choose::after_login(chat, &self.cx, &now, ready).await?;
                     if let Some(name) = picked {
                         self.switch(chat, &name).await?;
                     }
@@ -474,6 +383,13 @@ impl Session {
             "approve" => self.approve(chat).await?,
             "swarm" => self.swarm(chat, rest).await?,
             "review" => self.review(chat, rest).await?,
+            "verify" if self.checks_need_trust(&[]) => {
+                self.need = Some(Need {
+                    why: Why::Checks,
+                    then: Some(line.into()),
+                    after_no: AfterNo::GoOn,
+                });
+            }
             "verify" => {
                 let cancel = CancellationToken::new();
                 let live = chat.live();
@@ -490,17 +406,19 @@ impl Session {
                 let undone = self.engine.undo((!rest.is_empty()).then_some(rest)).await?;
                 chat.say(&format!("  {}", plain(&undone.to_string())));
             }
+            "permissions" => chat.say(&commands::permissions(&self.engine.gate(), rest)?),
             "resume" | "sessions" => self.resume(chat, rest).await?,
             "new" => {
                 let mut global = self.cx.global.clone();
                 global.resume = None;
                 global.model = Some(self.engine.router.main().label().to_owned());
                 self.restart(chat, global).await?;
-                chat.say(
-                    &chat
-                        .paint
-                        .dim("  a fresh chat. /resume goes back to an earlier one"),
-                );
+                chat.clear();
+                let mut words = opening_words(chat.paint);
+                words.tip = chat
+                    .paint
+                    .dim("a fresh chat. /resume goes back to an earlier one");
+                chat.opening = Some(Opening::new(words));
             }
             "cost" => {
                 let session = &self.engine.session;
@@ -543,7 +461,19 @@ impl Session {
     /// One turn. When it cannot even begin, `line` is held, so it must be what the user would type to
     /// get the same again. `false` then.
     async fn talk(&mut self, chat: &mut Chat, line: &str, order: Order<'_>) -> Result<bool> {
+        let agent = match (&order, self.engine.router.main()) {
+            (_, Target::Agent(name)) => Some(name.clone()),
+            // Several can be named, and the message says which.
+            (Order::Typed(text), _) if self.engine.starts_an_agent(text) => Some("An agent".into()),
+            _ => None,
+        };
+        if let Some(name) = agent.filter(|_| !self.cx.trusted) {
+            self.need = Some(Need::task(&name, line));
+            return Ok(false);
+        }
         let cancel = CancellationToken::new();
+        // Before the turn, which a second ctrl-c or a crash can end at any time.
+        chat.parting = Some(self.way_back(chat.paint));
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
             Order::Written(text) => {
@@ -555,14 +485,20 @@ impl Session {
             Ok(outcome) => outcome,
             Err(error) => {
                 chat.give_back(line);
+                chat.cut_short();
                 // The engine has already shown it as an event.
-                if let (true, Target::Agent(name)) = (signed_out(&error), self.engine.router.main())
+                if let (true, Target::Agent(name)) =
+                    (login::is_refused(&error), self.engine.router.main())
                 {
                     let id = backends::split(name).0.to_owned();
-                    if choose::again(chat, &id).await?.is_some() {
+                    chat.tell("You have to sign in again.");
+                    if login::again(chat, &id).await?.is_some() {
                         chat.release();
                         return Ok(false);
                     }
+                }
+                if matches!(error, Error::Trust(_)) {
+                    self.need = Some(Need::trust());
                 }
                 if let Some(hint) = way_out(&error) {
                     chat.say(&chat.paint.yellow(hint));
@@ -572,11 +508,11 @@ impl Session {
         };
         if outcome.stop != Stop::Done {
             chat.hold();
+            chat.cut_short();
         }
         // Why an agent failed is on screen already.
         if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
-            let shown = chat.view.reply(&outcome.text);
-            chat.say(&shown);
+            chat.answer(&outcome.text);
         }
         let planning = self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending;
         let planned = outcome.stop == Stop::Done && !outcome.text.trim().is_empty();
@@ -587,7 +523,50 @@ impl Session {
         if let Some(line) = ending(chat.paint, &self.cx, &outcome, true) {
             chat.say(&line);
         }
+        let changed = &outcome.changed;
+        if outcome.stop == Stop::Done && !changed.is_empty() && self.checks_need_trust(changed) {
+            self.need = Some(Need {
+                why: Why::Checks,
+                then: Some("/verify".into()),
+                after_no: AfterNo::Forget,
+            });
+        }
         Ok(true)
+    }
+
+    /// Whether this project has checks that only trust would let run, and the user can still be asked.
+    fn checks_need_trust(&self, changed: &[PathBuf]) -> bool {
+        let ladder = || Ladder::new(self.cx.workspace.clone(), self.cx.config.verify.clone());
+        !self.cx.trusted && !self.asked_checks && ladder().has_programs(changed)
+    }
+
+    /// Ask for the trust that something waits for. Returns the session, which a yes opens again, and
+    /// what to do next.
+    async fn ask_for(mut self, chat: &mut Chat, need: Need) -> Result<(Self, Option<String>)> {
+        self.asked_checks |= need.why == Why::Checks;
+        let trusted = match consent::ask(chat, &self.cx, &need.why).await {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                self.trouble(chat, "", &error);
+                None
+            }
+        };
+        let Some(trusted) = trusted else {
+            let then = match (need.after_no, need.then) {
+                (AfterNo::GoOn, then) => then,
+                (AfterNo::Hold, Some(line)) => {
+                    chat.give_back(&line);
+                    let hint = "  /model picks somebody who works here without that";
+                    chat.say(&chat.paint.yellow(hint));
+                    None
+                }
+                _ => None,
+            };
+            return Ok((self, then));
+        };
+        self.engine = consent::reopen(chat, &mut self.cx, trusted, self.engine).await?;
+        rename(chat, &self.engine, &self.cx);
+        Ok((self, need.then))
     }
 
     /// Also for the line under the box, which else changes only between messages.
@@ -609,19 +588,18 @@ impl Session {
                 self.set_mode(chat, before);
                 return talked.map(drop);
             }
-            let answer = chat.ask(
-                "Carry out this plan?",
-                "y yes   n not now   or type what to change",
-                false,
-            );
-            let Some(answer) = answer.await else {
-                break false;
-            };
-            if let Some(yes) = yes_or_no(&answer) {
-                break yes;
+            let choices = vec![
+                Choice::new("Carry it out", "y yes"),
+                Choice::new("Not now", "n no"),
+                Choice::new("Change it", "c change").say("what should be different?"),
+            ];
+            match chat.ask(Panel::new("Carry out this plan?", choices)).await {
+                Some(Reply::Said(wish)) => {
+                    chat.echo(&wish);
+                    task = wish;
+                }
+                answer => break answer == Some(Reply::Picked(0)),
             }
-            chat.say(&echo(chat, &answer));
-            task = answer;
         };
         self.set_mode(chat, before);
         if agreed {
@@ -653,11 +631,14 @@ impl Session {
                 "say what the swarm should do: /swarm port the tests".into(),
             ));
         }
-        commands::require_trust(&self.cx)?;
         let planner = match self.engine.router.main() {
             Target::Agent(name) => backends::split(name).0.to_owned(),
             Target::Model(_) => commands::swarm_planner(&self.cx.config.permissions.deny)?,
         };
+        if !self.cx.trusted {
+            self.need = Some(Need::task(&planner, &format!("/swarm {goal}")));
+            return Ok(());
+        }
         chat.say(
             &chat
                 .paint
@@ -674,10 +655,18 @@ impl Session {
             cancel.clone(),
         );
         let plan = chat.during(&cancel, work).await?;
-        chat.say(&commands::plan_text(&plan));
-        let title = format!("Start these agents?{}", chat.too_tall());
-        let answer = chat.ask(&title, "y yes   n no", false).await;
-        if answer.as_deref().and_then(yes_or_no) != Some(true) {
+        let text = commands::plan_text(&plan);
+        let choices = vec![
+            Choice::new("Start them", "y yes"),
+            Choice::new("No", "n no"),
+        ];
+        let panel = Panel::new("Start these agents?", choices);
+        let panel = panel.about(text.trim_matches('\n').lines().map(Line::said).collect());
+        let answer = chat.ask(panel).await;
+        // It stays to be read while they work.
+        chat.say(&text);
+        if answer != Some(Reply::Picked(0)) {
+            chat.say(&chat.paint.dim("  nothing was started"));
             return Ok(());
         }
         let cancel = CancellationToken::new();
@@ -688,6 +677,13 @@ impl Session {
     }
 
     async fn review(&mut self, chat: &mut Chat, by: &str) -> Result<()> {
+        if !self.cx.trusted {
+            self.need = Some(Need {
+                after_no: AfterNo::Forget,
+                ..Need::task("An agent", format!("/review {by}").trim_end())
+            });
+            return Ok(());
+        }
         let by = (!by.is_empty()).then(|| by.to_owned());
         let author = self.engine.router.main().label().to_owned();
         let in_charge = [author.clone()];
@@ -719,21 +715,19 @@ impl Session {
         let work = commands::review_now(&self.cx, &reviewer, None, live, cancel.clone());
         let review = chat.during(&cancel, work).await?;
         if !chat.view.spoke() {
-            let shown = chat.view.reply(&review.report);
-            chat.say(&shown);
+            chat.answer(&review.report);
         }
         chat.say(&format!("\n{}", commands::review_notes(&review)));
-        let title = format!("Send this to {author} to fix?");
-        let answer = chat
-            .ask(&title, "y yes   n no   or say what to fix", false)
-            .await;
-        let wish = match answer {
-            None => return Ok(()),
-            Some(answer) => match yes_or_no(&answer) {
-                Some(false) => return Ok(()),
-                Some(true) => String::new(),
-                None => format!("\n\nThe user adds: {answer}"),
-            },
+        let choices = vec![
+            Choice::new("Send it", "y yes"),
+            Choice::new("No", "n no"),
+            Choice::new("Say what to fix", "s say").say("what should be fixed?"),
+        ];
+        let title = format!("Send this to {} to fix?", plain(&author));
+        let wish = match chat.ask(Panel::new(&title, choices)).await {
+            Some(Reply::Picked(0)) => String::new(),
+            Some(Reply::Said(wish)) => format!("\n\nThe user adds: {wish}"),
+            _ => return Ok(()),
         };
         // Marked as a report, so it can also be held and sent again without starting whoever it names.
         let order = format!(
@@ -786,6 +780,7 @@ impl Session {
         // The session's own model, not the one this chat was started with.
         global.model = None;
         self.restart(chat, global).await?;
+        chat.clear();
         recall(chat, &self.cx, &self.engine)
     }
 
@@ -794,9 +789,11 @@ impl Session {
         // It was for the start. By now it is part of the model's name, if the user kept it.
         global.effort = None;
         let mut cx = Context::load(global)?;
-        // Said no before, or the folder's settings have changed. Leaving the question is no as well.
-        if !cx.trusted {
-            ask_trust(chat, &mut cx).await?;
+        // Said no before, or the folder's settings have changed.
+        if consent::is_due(&cx)
+            && let Some(trusted) = consent::ask(chat, &cx, &Why::Files).await?
+        {
+            cx = trusted;
         }
         self.engine = chat.wait(cx.engine(chat.live(), chat.approver())).await?;
         chat.view.context = None;
@@ -822,13 +819,20 @@ impl Session {
     /// Use another model from now on, and next time too.
     async fn switch(&mut self, chat: &mut Chat, name: &str) -> Result<()> {
         let target = Target::parse(name)?;
-        // Fail now, not on the next message.
+        // Before the question about trust, which would be for nothing.
         match &target {
             Target::Model(spec) => {
                 backends::model::build(spec, &self.cx.config).await?;
                 self.on_this_computer(spec).await?;
             }
             Target::Agent(name) => installed(backends::split(name).0).map(drop)?,
+        }
+        if matches!(target, Target::Agent(_)) && !self.cx.trusted {
+            self.need = Some(Need {
+                after_no: AfterNo::Forget,
+                ..Need::task(name, &format!("/model {name}"))
+            });
+            return Ok(());
         }
         self.cx.config.model = Some(name.to_owned());
         self.engine.router.set_main(target);
@@ -869,18 +873,29 @@ impl Session {
         });
     }
 
-    fn trouble(&self, chat: &mut Chat, line: &str, error: &Error) {
-        let text = match error {
-            Error::Cancelled => return chat.say(&chat.paint.yellow("  stopped")),
-            // A slip in a command is not a broken settings file.
-            Error::Config(text) | Error::Credential(text) => text.clone(),
-            other => other.to_string(),
-        };
-        chat.say(&chat.paint.red(&format!("  {}", plain(&text))));
+    fn trouble(&mut self, chat: &mut Chat, line: &str, error: &Error) {
+        if let Error::Cancelled = error {
+            return chat.say(&chat.paint.yellow("  stopped"));
+        }
+        chat.say(&refusal(chat.paint, error));
+        chat.cut_short();
+        if matches!(error, Error::Trust(_)) {
+            self.need = Some(Need::trust());
+        }
         if let Some(hint) = way_out(error).filter(|_| !line.starts_with("/login")) {
             chat.say(&chat.paint.yellow(hint));
         }
     }
+}
+
+/// Why a command did not work.
+pub(super) fn refusal(paint: Paint, error: &Error) -> String {
+    let text = match error {
+        // A slip in a command is not a broken settings file.
+        Error::Config(text) | Error::Credential(text) => text.clone(),
+        other => other.to_string(),
+    };
+    paint.red(&format!("  {}", plain(&text)))
 }
 
 /// Text for a turn, and whose words they are.
@@ -903,35 +918,9 @@ fn set_elsewhere(cx: &Context) -> Option<String> {
     })
 }
 
-fn signed_out(error: &Error) -> bool {
-    match error {
-        Error::Credential(_) => true,
-        Error::Backend { kind, .. } => *kind == BackendErrorKind::Auth,
-        _ => false,
-    }
-}
-
 fn way_out(error: &Error) -> Option<&'static str> {
-    if matches!(error, Error::Trust(_)) {
-        return Some("  /new asks about this folder again");
-    }
     let said = error.to_string().contains("/login");
-    (signed_out(error) && !said).then_some("  /login signs in, then send the message again")
-}
-
-fn echo(chat: &Chat, message: &str) -> String {
-    // The screen keeps the last column free, and the band as much on its right as on its left.
-    let wide = chat.columns().saturating_sub(1);
-    let message = plain(message);
-    let rows = message
-        .lines()
-        .flat_map(|line| text::wrap(line, wide.saturating_sub(4), 0));
-    let rows = rows.enumerate().map(|(n, row)| match n {
-        0 => format!("❯ {row}"),
-        _ => format!("  {row}"),
-    });
-    let rows: Vec<String> = rows.collect();
-    format!("\n{}\n", chat.paint.band(&rows, wide).join("\n"))
+    (login::is_refused(error) && !said).then_some("  /login signs in, then send the message again")
 }
 
 /// Who is in charge, and with which account when there are several.
@@ -969,14 +958,6 @@ fn cost(engine: &Engine) -> String {
         (false, false) if !billing.is_empty() => "paid by the token".into(),
         (false, false) => String::new(),
     }
-}
-
-fn home(path: &Path) -> String {
-    let short = dirs::home_dir().and_then(|home| {
-        let rest = path.strip_prefix(home).ok()?;
-        Some(format!("~/{}", slashed(rest)))
-    });
-    short.unwrap_or_else(|| path.display().to_string())
 }
 
 /// What `/` and `@` complete to.
@@ -1043,9 +1024,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::BackendErrorKind;
 
     #[test]
-    fn a_resumed_chat_shows_where_it_stopped() {
+    fn a_resumed_chat_shows_all_that_was_said() {
         let event = |kind: &str, payload| Event {
             schema_version: 1,
             event_id: String::new(),
@@ -1066,9 +1048,12 @@ mod tests {
             ),
             event("assistant_message", json!({"text": ""})),
         ];
-        let (question, answer) = last_exchange(&events);
-        assert_eq!(question.as_deref(), Some("second"));
-        assert_eq!(answer.as_deref(), Some("two"));
+        let (user, agent) = (
+            |t: &str| Said::User(t.into()),
+            |t: &str| Said::Agent(t.into()),
+        );
+        let all = [user("first"), agent("one"), user("second"), agent("two")];
+        assert_eq!(conversation(&events), all);
     }
 
     #[test]

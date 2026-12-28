@@ -5,7 +5,7 @@ use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
 /// Most errors reported for one file.
-const MAX_ERRORS: usize = 20;
+pub(crate) const MAX_ERRORS: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {

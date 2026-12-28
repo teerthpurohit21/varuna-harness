@@ -9,6 +9,7 @@ use crate::session::CostRecord;
 pub mod agent;
 pub mod choices;
 pub mod effort;
+pub mod install;
 pub mod model;
 
 /// All wrapped agents, installed or not.
@@ -20,6 +21,11 @@ pub fn agents() -> Vec<Arc<dyn AgentBackend>> {
 pub fn agent(name: &str) -> Option<Arc<dyn AgentBackend>> {
     let (id, _) = split(name);
     agents().into_iter().find(|a| a.id() == id)
+}
+
+/// Whether it stops before a change and waits for an answer. Models do, because they have our own tools.
+pub fn can_ask(name: &str) -> bool {
+    agent(name).is_none_or(|agent| agent.asks())
 }
 
 /// `claude:opus` is an agent and the model it should use, which may carry an effort (`opus:high`).

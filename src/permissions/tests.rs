@@ -307,13 +307,13 @@ fn suggested_rules_stay_narrow_and_work() {
         ("echo $(date)", "bash(echo $(date))"),
     ];
     for (command, rule) in cases {
-        let mut p = policy(Mode::Ask, &[], &[], &[]);
+        let p = policy(Mode::Ask, &[], &[], &[]);
         let subjects = [Subject::Exec(command.into())];
         assert_eq!(p.suggest_rule("bash", &subjects, &f.ws), rule);
         p.allow_for_session(rule.into());
         assert_eq!(exec(&p, &f.ws, command), Decision::Allow, "{command}");
     }
-    let mut p = policy(Mode::Ask, &["bash(ls a\\*b)"], &[], &[]);
+    let p = policy(Mode::Ask, &["bash(ls a\\*b)"], &[], &[]);
     assert!(asks(&exec(&p, &f.ws, "ls aXb > f")));
     let subjects = [Subject::Write(f.ws.root().join("src/[x].rs"))];
     let rule = p.suggest_rule("write", &subjects, &f.ws);
@@ -352,7 +352,7 @@ fn case_is_ignored_where_the_file_system_ignores_it() {
 fn a_session_approval_never_beats_a_deny_rule() {
     let f = fixture();
     let deny = ["bash(curl*)", "edit(src/gen/**)", "fetch(evil.com)"];
-    let mut p = policy(Mode::Ask, &[], &deny, &[]);
+    let p = policy(Mode::Ask, &[], &deny, &[]);
     for rule in [
         "bash",
         "bash(curl*)",
@@ -455,7 +455,7 @@ fn an_edit_rule_also_binds_the_shell() {
     // Without a deny rule, or with approval of exactly this command, there is nothing to ask.
     let open = policy(Mode::Ask, &["bash"], &["mcp__x__*"], &[]);
     assert_eq!(exec(&open, &f.ws, "rm $X"), Decision::Allow);
-    let mut exact = policy(Mode::Ask, &[], &["edit(src/gen/**)"], &[]);
+    let exact = policy(Mode::Ask, &[], &["edit(src/gen/**)"], &[]);
     exact.allow_for_session("bash(rm $X)".into());
     assert_eq!(exec(&exact, &f.ws, "rm $X"), Decision::Allow);
 
@@ -496,7 +496,7 @@ fn a_read_rule_follows_cd_dots_and_symlinks_in_the_shell() {
 fn approving_an_unclear_command_for_the_session_settles_it() {
     let f = fixture();
     for command in ["rm $X", "rm *.o", "ls | xargs rm", "echo x > a*"] {
-        let mut p = policy(Mode::Ask, &["bash"], &["edit(src/gen/**)"], &[]);
+        let p = policy(Mode::Ask, &["bash"], &["edit(src/gen/**)"], &[]);
         assert!(asks(&exec(&p, &f.ws, command)), "{command}");
         let rule = p.suggest_rule("bash", &[Subject::Exec(command.into())], &f.ws);
         p.allow_for_session(rule.clone());
@@ -811,8 +811,7 @@ fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
     ] {
         assert_eq!(exec(&open, &f.ws, command), Decision::Allow, "{command}");
     }
-    let mut p = open.clone();
-    p.allow_for_session("bash(grep -rn K .)".into());
+    let p = open.with("bash(grep -rn K .)".into());
     assert_eq!(exec(&p, &f.ws, "grep -rn K ."), Decision::Allow);
 
     std::fs::remove_file(root.join("certs/server.pem")).unwrap();
@@ -953,8 +952,7 @@ fn config_that_starts_programs_is_never_changed_silently() {
         let command = format!("echo x > {file}");
         assert_eq!(exec(&accept, &f.ws, &command), Decision::Allow, "{file}");
     }
-    let mut seen = accept.clone();
-    seen.allow_for_session("bash(cp x .mcp.json)".into());
+    let seen = accept.with("bash(cp x .mcp.json)".into());
     assert_eq!(exec(&seen, &f.ws, "cp x .mcp.json"), Decision::Allow);
 }
 
@@ -982,7 +980,7 @@ fn a_rule_for_always_allows_no_more_than_was_shown() {
         ("uv run python a.py", "uv run python -c x"),
         ("make test", "make deploy"),
     ] {
-        let mut p = policy(Mode::Ask, &[], &[], &[]);
+        let p = policy(Mode::Ask, &[], &[], &[]);
         let rule = p.suggest_rule("bash", &[Subject::Exec(seen.into())], &f.ws);
         p.allow_for_session(rule.clone());
         assert_eq!(exec(&p, &f.ws, seen), Decision::Allow, "{seen}: {rule}");
@@ -1520,5 +1518,143 @@ fn a_rule_can_keep_an_agent_from_being_used() {
     }
     for rule in ["agent(claude)", "bash", "read(codex)"] {
         assert!(check_agent("codex", &rules(rule)).is_ok(), "{rule}");
+    }
+}
+
+#[test]
+fn what_was_saved_loses_to_everything_that_forbids_or_asks() {
+    let f = fixture();
+    let root = f.ws.root();
+    let saved = [
+        "bash",
+        "edit",
+        "read",
+        "bash(cp x .mcp.json)",
+        "bash(rm -rf /)",
+        "edit(gen/**)",
+        "edit(.env)",
+        "bash(git push)",
+        "agent(claude)",
+    ];
+    let mut p = policy(
+        Mode::Ask,
+        &[],
+        &["edit(gen/**)", "agent(claude)"],
+        &["bash(git push*)"],
+    );
+    p.set_saved(saved.map(String::from).into());
+    let write =
+        |p: &Policy, file: &str| p.decide("edit", &[Subject::Write(root.join(file))], &f.ws);
+    assert_eq!(write(&p, "src/a.rs"), Decision::Allow);
+    assert_eq!(exec(&p, &f.ws, "make"), Decision::Allow);
+
+    let agent = [Subject::External("agent(claude)".into())];
+    for refused in [
+        write(&p, "gen/a.rs"),
+        write(&p, ".env"),
+        write(&p, ".git/config"),
+        exec(&p, &f.ws, "rm -rf /"),
+        exec(&p, &f.ws, "echo x > gen/a.rs"),
+        p.decide("agent", &agent, &f.ws),
+    ] {
+        assert!(denied(&refused), "{refused:?}");
+    }
+    for asked in [
+        exec(&p, &f.ws, "git push"),
+        write(&p, ".mcp.json"),
+        write(&p, ".claude/settings.json"),
+        // Exactly this was allowed once, but nobody has seen what is in `x` now.
+        exec(&p, &f.ws, "cp x .mcp.json"),
+        // Cannot be checked against the rule about `gen`.
+        exec(&p, &f.ws, "cp $X"),
+    ] {
+        assert!(asks(&asked), "{asked:?}");
+    }
+    p.mode = Mode::Plan;
+    assert!(denied(&write(&p, "src/a.rs")) && denied(&exec(&p, &f.ws, "make")));
+    p.mode = Mode::Ask;
+    p.plan_pending = true;
+    assert!(denied(&write(&p, "src/a.rs")) && denied(&exec(&p, &f.ws, "make")));
+}
+
+#[test]
+fn a_forgotten_answer_is_asked_again_everywhere() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let copy = p.clone();
+    p.allow_for_session("bash(make*)".into());
+    p.set_saved(vec!["bash(make*)".into(), "bash(touch*)".into()]);
+    assert_eq!(exec(&copy, &f.ws, "make"), Decision::Allow);
+    copy.forget("bash(make*)");
+    assert!(asks(&exec(&p, &f.ws, "make")));
+    assert_eq!(exec(&p, &f.ws, "touch x"), Decision::Allow);
+}
+
+/// The lists of trusted projects and of saved answers, when a project is so wide that they lie in it.
+#[test]
+fn the_users_own_lists_are_never_changed_in_silence() {
+    let f = fixture();
+    let p = policy(Mode::AcceptEdits, &["bash", "edit"], &[], &[]);
+    for file in [
+        crate::config::user_data_dir().join("allowed.json"),
+        crate::config::user_data_dir().join("trusted.json"),
+        crate::config::user_config_dir().join("config.toml"),
+    ] {
+        let write = p.decide("edit", &[Subject::Write(file.clone())], &f.ws);
+        assert!(asks(&write), "{write:?}");
+        let command = format!("cp x '{}'", file.display());
+        assert!(asks(&exec(&p, &f.ws, &command)), "{command}");
+    }
+}
+
+#[test]
+fn reading_outside_the_project_is_asked_also_through_a_link() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let read = |path: PathBuf| p.decide("Read", &[Subject::Read(path)], &f.ws);
+    assert_eq!(read(f.ws.root().join("src/a.rs")), Decision::Allow);
+    assert!(asks(&read("/srv/notes.txt".into())));
+    assert!(asks(&read(f.ws.root().join("../notes.txt"))));
+    if crate::workspace::can_link() {
+        let outside = tempfile::tempdir().unwrap();
+        crate::workspace::symlink(outside.path(), f.ws.root().join("out")).unwrap();
+        assert!(asks(&read(f.ws.root().join("out/notes.txt"))));
+    }
+}
+
+#[test]
+fn a_command_in_a_copy_may_only_look_at_the_users_own_files() {
+    let project = tempfile::tempdir().unwrap();
+    let project = Workspace::at(project.path()).unwrap();
+    let copy = project.state_dir().join("worktrees/x/claude");
+    std::fs::create_dir_all(&copy).unwrap();
+    let root = project.root().display();
+    for file in ["a.txt", ".env", ".varuna/other.txt"] {
+        std::fs::write(project.root().join(file), "x\n").unwrap();
+    }
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    let copy = project.copied_to(copy).unwrap();
+    let decide = |mode, command: String| {
+        let policy = Policy::new(mode, PermissionConfig::default(), false);
+        policy.decide("bash", &[Subject::Exec(command)], &copy)
+    };
+    for mode in [Mode::Plan, Mode::Ask] {
+        for command in [
+            format!("cat {root}/a.txt"),
+            "cat ../../../../a.txt".into(),
+            format!("grep -n x {root}/a.txt | head -5"),
+        ] {
+            assert_eq!(decide(mode, command.clone()), Decision::Allow, "{command}");
+        }
+        for command in [
+            format!("cat {root}/.env"),
+            // What other agents do is not the project.
+            format!("cat {root}/.varuna/other.txt"),
+            format!("cat {}", elsewhere.path().display()),
+            format!("cp a.txt {root}/a.txt"),
+            format!("cat a.txt > {root}/a.txt"),
+        ] {
+            assert_ne!(decide(mode, command.clone()), Decision::Allow, "{command}");
+        }
     }
 }

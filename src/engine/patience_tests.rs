@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::tests::{assert_ledger_closed, call, say, start, test_config};
 use super::*;
 use crate::BackendErrorKind::{self, *};
-use crate::permissions::Approval;
+use crate::permissions::{Approval, Wish};
 
 type Script = Vec<Result<BackendEvent>>;
 /// What a provider answers to its nth request, so long after the clock was stopped.
@@ -83,7 +83,7 @@ struct Watching;
 
 #[async_trait::async_trait]
 impl Approver for Watching {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> Approval {
+    async fn approve(&self, _: Wish) -> Approval {
         unreachable!("nothing here needs a yes")
     }
 }
@@ -115,6 +115,7 @@ impl Bench {
             store,
             resume: None,
             approver,
+            saved: None,
             live: LiveSink::new(sender),
         };
         let router = Router::new(config).await.unwrap();

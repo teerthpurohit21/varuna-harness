@@ -13,7 +13,7 @@ use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
-use crate::permissions::{Approver, DenyAll, trust};
+use crate::permissions::{Approver, DenyAll, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
@@ -21,17 +21,36 @@ use crate::{Error, Result, auth, eval};
 
 mod chat;
 mod choose;
+mod clipboard;
 mod commands;
+mod consent;
+mod edge;
 mod input;
+mod install;
 mod keys;
+mod line;
+mod live;
+mod login;
 mod logo;
 mod markdown;
 mod menu;
+mod mouse;
+mod notice;
+mod page;
+mod panel;
+mod question;
 mod repl;
+mod reply;
 mod screen;
+mod start;
+mod step;
+mod table;
+mod team;
 mod text;
+mod todo;
 pub mod ui;
 mod view;
+mod window;
 
 use ui::{Format, Ui};
 
@@ -86,7 +105,7 @@ impl Global {
 enum Command {
     /// Do one task and exit. Reads stdin when the prompt is "-"
     Run { prompt: Vec<String> },
-    /// Sign in: claude, openai, antigravity or api. Without a name it shows all four
+    /// Pick a way to begin: an agent, an account, a key, or a model on this computer
     Login { way: Option<String> },
     /// Split a goal across several agents, each in its own worktree. `swarm --resume` continues one that stopped
     Swarm {
@@ -220,6 +239,7 @@ enum McpCommand {
 const OUTDATED: &str = "This project's hooks, MCP servers or settings changed since you trusted it";
 
 /// Everything a command needs to know about where it runs.
+#[derive(Clone)]
 struct Context {
     global: Global,
     workspace: Workspace,
@@ -286,6 +306,7 @@ impl Context {
             store,
             resume,
             approver,
+            saved: Some(Saved::of(&self.workspace)),
             live,
         })
         .await?;
@@ -327,8 +348,8 @@ fn says_closed_pipe(error: &str) -> bool {
         .any(|code| error.ends_with(&format!("(os error {code})")))
 }
 
-pub async fn main() -> ExitCode {
-    crate::process::guard();
+/// What happens before the message about a crash is written.
+fn prepare_for_crashes() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let unwritten = info.payload().downcast_ref::<String>();
@@ -351,6 +372,11 @@ pub async fn main() -> ExitCode {
         screen::restore();
         report(info);
     }));
+}
+
+pub async fn main() -> ExitCode {
+    crate::process::guard();
+    prepare_for_crashes();
     let cli = Cli::parse();
     if account::named_outside().is_none() {
         account::choose(config::remembered_claude().map(account::Home::At));
@@ -417,26 +443,31 @@ fn cancel_on_ctrl_c(ui: Option<&Ui>) -> (CancellationToken, tokio::task::JoinHan
 }
 
 /// Ctrl-C, a closed terminal, or a request to end. All must stop the children too.
-/// Says whether it was Ctrl-C.
-async fn stop_signal() -> bool {
+/// Says whether it was Ctrl-C. On Unix it listens from the call on, and not only once it is waited for.
+fn stop_signal() -> impl Future<Output = bool> {
     #[cfg(unix)]
-    {
+    let signals = {
         use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut hangup), Ok(mut end)) = (
+        (
+            signal(SignalKind::interrupt()),
             signal(SignalKind::hangup()),
             signal(SignalKind::terminate()),
-        ) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return true,
-                _ = hangup.recv() => return false,
-                _ = end.recv() => return false,
-            }
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        if let (Ok(mut interrupt), Ok(mut hangup), Ok(mut end)) = signals {
+            return tokio::select! {
+                _ = interrupt.recv() => true,
+                _ = hangup.recv() => false,
+                _ = end.recv() => false,
+            };
         }
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        true
     }
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-    true
 }
 
 fn deny_all() -> Arc<dyn Approver> {

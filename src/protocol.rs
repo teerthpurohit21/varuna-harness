@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
+use crate::process::Family;
 use crate::verify::Evidence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,8 +217,28 @@ pub struct Delegation {
 pub struct OfferedTools {
     pub command: PathBuf,
     pub args: Vec<String>,
+    /// It has a tool that says whether another tool may run, for an agent that asks before it goes on.
+    pub approves: bool,
     /// Calls being worked on. The agent is silent meanwhile, but not stuck.
     pub running: Arc<AtomicUsize>,
+    /// The agent, once it runs. Only its own processes are answered.
+    pub family: Family,
+}
+
+/// One more of those calls, until this is dropped.
+pub struct Running<'a>(&'a AtomicUsize);
+
+impl<'a> Running<'a> {
+    pub fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +304,11 @@ pub trait AgentBackend: Send + Sync {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
     Text {
+        text: String,
+    },
+    /// The final answer of one agent of a team. It takes the place of what was shown while it wrote.
+    Answer {
+        agent: String,
         text: String,
     },
     Thinking {
@@ -366,6 +392,11 @@ impl LiveSink {
     /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
     pub fn for_agent(&self, agent: impl Into<String>) -> Self {
         Self(self.0.clone(), Some(agent.into()))
+    }
+
+    /// Whose events these are. `None` for the one that leads.
+    pub fn agent(&self) -> Option<&str> {
+        self.1.as_deref()
     }
 
     pub fn send(&self, event: LiveEvent) {

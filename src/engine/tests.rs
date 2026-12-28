@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 use super::*;
 use crate::BackendErrorKind;
-use crate::permissions::DenyAll;
+use crate::permissions::{DenyAll, Holds, Wish};
 
 pub(super) type Script = Vec<Result<BackendEvent>>;
 
@@ -60,7 +60,7 @@ pub(super) fn call(name: &str, arguments: Value) -> Script {
     calls(&[(name, arguments)])
 }
 
-fn calls(list: &[(&str, Value)]) -> Script {
+pub(super) fn calls(list: &[(&str, Value)]) -> Script {
     let mut script: Script = list
         .iter()
         // Every reply reuses id "0", as weak local models do.
@@ -76,7 +76,7 @@ fn calls(list: &[(&str, Value)]) -> Script {
     script
 }
 
-fn fails(kind: BackendErrorKind) -> Script {
+pub(super) fn fails(kind: BackendErrorKind) -> Script {
     vec![Err(Error::Backend {
         provider: "fake".into(),
         kind,
@@ -85,10 +85,10 @@ fn fails(kind: BackendErrorKind) -> Script {
     })]
 }
 
-struct Bench {
-    dir: tempfile::TempDir,
-    engine: Engine,
-    seen: Arc<StdMutex<Vec<Request>>>,
+pub(super) struct Bench {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) engine: Engine,
+    pub(super) seen: Arc<StdMutex<Vec<Request>>>,
 }
 
 pub(super) fn test_config() -> Config {
@@ -99,7 +99,7 @@ pub(super) fn test_config() -> Config {
     }
 }
 
-async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench {
+pub(super) async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
@@ -136,6 +136,7 @@ pub(super) async fn start(
         store,
         resume,
         approver: Arc::new(DenyAll),
+        saved: None,
         live: LiveSink::null(),
     };
     Engine::with_router(options, router).await.unwrap()
@@ -425,6 +426,7 @@ async fn a_check_that_crashes_goes_back_to_the_same_model() {
     let main = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
     ];
     let mut config = test_config();
@@ -439,7 +441,7 @@ async fn a_check_that_crashes_goes_back_to_the_same_model() {
     assert_eq!((count("attempt_failed"), count("escalated")), (2, 0));
 }
 
-fn edit2(old: &str, new: &str) -> Script {
+pub(super) fn edit2(old: &str, new: &str) -> Script {
     call("edit", json!({"path": "b.txt", "old": old, "new": new}))
 }
 
@@ -448,6 +450,7 @@ async fn gives_up_honestly_without_a_stronger_model() {
     let main = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
         say("done!"),
     ];
@@ -617,7 +620,7 @@ struct ApproveThenCancel(CancellationToken);
 
 #[async_trait]
 impl Approver for ApproveThenCancel {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         self.0.cancel();
         crate::permissions::Approval::Once
     }
@@ -636,7 +639,7 @@ async fn cancelling_after_approval_still_stops_the_write() {
     )
     .await;
     let cancel = CancellationToken::new();
-    b.engine.approver = Arc::new(ApproveThenCancel(cancel.clone()));
+    b.engine.consent.approver = Arc::new(ApproveThenCancel(cancel.clone()));
     let outcome = b.engine.turn("write", &cancel).await.unwrap();
     assert_eq!(outcome.stop, Stop::Cancelled);
     assert!(!b.dir.path().join("new.txt").exists());
@@ -786,6 +789,7 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
     let script = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
     ];
     let mut config = test_config();
@@ -804,6 +808,27 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
     );
 }
 
+#[tokio::test]
+async fn what_a_turn_broke_is_blamed_on_it_in_the_next_one_too() {
+    let script = vec![
+        write("b.txt", "bad"),
+        say("done"),
+        say("still done"),
+        write("c.txt", "more"),
+        say("done"),
+        edit2("bad", "good"),
+        say("repaired"),
+    ];
+    let mut config = test_config();
+    config.verify.test = Some("! grep bad b.txt".into());
+    let mut b = bench(config, script, vec![]).await;
+    let cancel = CancellationToken::new();
+    let first = b.engine.turn("make b", &cancel).await.unwrap();
+    assert_eq!(first.stop, Stop::VerifyFailed);
+    let second = b.engine.turn("fix it", &cancel).await.unwrap();
+    assert_eq!((second.stop, second.checks), (Stop::Done, Status::Passed));
+}
+
 fn stops(events: Vec<BackendEvent>, stop: StopReason) -> Script {
     events
         .into_iter()
@@ -816,7 +841,7 @@ fn text(s: &str) -> BackendEvent {
     BackendEvent::Text(s.into())
 }
 
-fn count(engine: &Engine, kind: &str) -> usize {
+pub(super) fn count(engine: &Engine, kind: &str) -> usize {
     engine
         .session
         .events()
@@ -1290,10 +1315,10 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
     struct Answers(Option<&'static str>);
     #[async_trait]
     impl Approver for Answers {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             unreachable!("a question needs no permission")
         }
-        async fn question(&self, _: &str, options: &[String]) -> Option<String> {
+        async fn question(&self, _: Option<&str>, _: &str, options: &[String]) -> Option<String> {
             assert_eq!(options, ["red", "blue"]);
             self.0.map(String::from)
         }
@@ -1310,7 +1335,7 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
             say("done"),
         ];
         let mut b = bench(test_config(), script, vec![]).await;
-        b.engine.approver = Arc::new(Answers(answer));
+        b.engine.consent.approver = Arc::new(Answers(answer));
         b.engine
             .turn("paint it", &CancellationToken::new())
             .await
@@ -1412,7 +1437,7 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
 async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
     let script = vec![write("b.txt", "bad"), say("All good."), say("Really.")];
     let mut config = test_config();
-    config.verify.check = Some("echo type error; false".into());
+    config.verify.check = Some("test ! -e b.txt || { echo type error; false; }".into());
     config.verify.test = Some("true".into());
     let mut b = bench(config, script, vec![]).await;
     let never = CancellationToken::new();
@@ -1425,7 +1450,7 @@ async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
     assert!(points.iter().all(|p| p.health != "passed"));
 }
 
-fn write(path: &str, content: &str) -> Script {
+pub(super) fn write(path: &str, content: &str) -> Script {
     call("write", json!({"path": path, "content": content}))
 }
 
@@ -1434,10 +1459,10 @@ struct DiesAsking(CancellationToken);
 
 #[async_trait]
 impl Approver for DiesAsking {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         unreachable!("only a question is asked here")
     }
-    async fn question(&self, _: &str, _: &[String]) -> Option<String> {
+    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
         self.0.cancel();
         std::future::pending().await
     }
@@ -1451,7 +1476,7 @@ async fn crashed(change: Script, next: Vec<Script>) -> Bench {
     let never = CancellationToken::new();
     b.engine.turn("first", &never).await.unwrap();
     let dead = CancellationToken::new();
-    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    b.engine.consent.approver = Arc::new(DiesAsking(dead.clone()));
     tokio::select! {
         biased;
         () = dead.cancelled() => {}
@@ -1721,6 +1746,7 @@ async fn lessons_count_only_in_a_trusted_project() {
             store: SessionStore::new(workspace.state_dir(), Vec::new()),
             resume: None,
             approver: Arc::new(DenyAll),
+            saved: None,
             live: LiveSink::null(),
         };
         let engine = Engine::new(options).await.unwrap();
@@ -1736,7 +1762,7 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
     let script = vec![cut, call("ask", ask), next, say("ok")];
     let mut b = bench(test_config(), script, vec![]).await;
     let (never, dead) = (CancellationToken::new(), CancellationToken::new());
-    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    b.engine.consent.approver = Arc::new(DiesAsking(dead.clone()));
     tokio::select! {
         biased;
         () = dead.cancelled() => {}
@@ -1751,13 +1777,14 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
 }
 
 #[tokio::test]
-async fn the_grep_tool_keeps_to_the_read_rules() {
+async fn our_searches_keep_to_the_read_rules() {
     let mut config = test_config();
     config.permissions.deny = vec!["read(private/**)".into()];
     config.permissions.ask = vec!["read(drafts/**)".into()];
     let script = vec![
         call("grep", json!({"pattern": "text"})),
         call("grep", json!({"pattern": "text", "path": "private"})),
+        call("glob", json!({"pattern": "**/x"})),
         say("done"),
     ];
     let mut b = bench(config, script, vec![]).await;
@@ -1782,6 +1809,9 @@ async fn the_grep_tool_keeps_to_the_read_rules() {
     assert!(!results[0].contains("/x:1:a text\n"), "{results:?}");
     assert!(results[0].contains("2 behind a read rule"), "{results:?}");
     assert!(results[1].contains("denied by the rule"), "{results:?}");
+    assert!(results[2].contains("open/x"), "{results:?}");
+    assert!(!results[2].contains("private/x"), "{results:?}");
+    assert!(results[2].contains("2 behind a read rule"), "{results:?}");
 }
 
 #[tokio::test]
@@ -1792,7 +1822,7 @@ async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
     struct Swap(std::path::PathBuf);
     #[async_trait]
     impl crate::permissions::Approver for Swap {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             std::fs::remove_dir(self.0.join("docs")).unwrap();
             crate::workspace::symlink(".git/hooks", self.0.join("docs")).unwrap();
             crate::permissions::Approval::Once
@@ -1813,10 +1843,79 @@ async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
     let root = b.engine.workspace.root().to_path_buf();
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-    b.engine.approver = Arc::new(Swap(root.clone()));
+    b.engine.consent.approver = Arc::new(Swap(root.clone()));
     b.engine
         .turn("write", &CancellationToken::new())
         .await
         .unwrap();
     assert!(!root.join(".git/hooks/pre-commit").exists());
+}
+
+#[tokio::test]
+async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() {
+    struct Always;
+    #[async_trait]
+    impl Approver for Always {
+        async fn approve(&self, Wish { rule, .. }: Wish) -> crate::permissions::Approval {
+            crate::permissions::Approval::Session(rule)
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let make = || {
+        let command = json!({"command": "sh -c 'echo x >> made.txt'"});
+        vec![call("bash", command), say("done")]
+    };
+    let mut config = test_config();
+    config.mode = Mode::Ask;
+    let mut b = bench(config.clone(), make(), vec![]).await;
+    let saved = Saved::in_folder(data.path(), &b.engine.workspace, true);
+    b.engine.consent.approver = Arc::new(crate::permissions::ForGood(Always));
+    b.engine.consent.saved = Some(saved.clone());
+    let never = CancellationToken::new();
+    b.engine.turn("make it", &never).await.unwrap();
+    let [rule] = &saved.rules().unwrap()[..] else {
+        panic!("one answer, one rule");
+    };
+    assert_eq!(
+        b.engine.gate().allowed().unwrap(),
+        [(rule.clone(), Holds::ForGood)]
+    );
+    drop(b.engine);
+
+    // From here on nobody is there to ask.
+    let root = b.dir.path().to_owned();
+    let made = async |saved: &Saved| {
+        let before = std::fs::read(root.join("made.txt")).unwrap().len();
+        let mut engine = start(
+            &root,
+            config.clone(),
+            make(),
+            vec![],
+            &Arc::default(),
+            None,
+            100_000,
+        )
+        .await;
+        engine.consent.saved = Some(saved.clone());
+        engine.turn("make it", &never).await.unwrap();
+        std::fs::read(root.join("made.txt")).unwrap().len() > before
+    };
+    assert!(made(&saved).await);
+
+    // A list that comes with the project is not looked at, and nor is one of another project.
+    let mine = std::fs::read(data.path().join("allowed.json")).unwrap();
+    for folder in [root.clone(), root.join(".varuna")] {
+        std::fs::write(folder.join("allowed.json"), &mine).unwrap();
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    let empty = Saved::in_folder(elsewhere.path(), &Workspace::at(&root).unwrap(), true);
+    assert!(!made(&empty).await);
+
+    let hook = root.join(".mcp.json");
+    std::fs::write(&hook, "{}").unwrap();
+    assert!(!made(&saved).await, "a pull ended the trust");
+    std::fs::remove_file(hook).unwrap();
+    assert!(made(&saved).await);
+    saved.remove(rule).unwrap();
+    assert!(!made(&saved).await);
 }

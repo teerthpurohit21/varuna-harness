@@ -6,29 +6,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
-use crate::permissions::{Approver, Policy, checkpoint};
+use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
-use crate::verify::{Evidence, Ladder, Rung, Status, verdict};
+use crate::verify::{Before, Evidence, Ladder, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
-mod consent;
+mod allowed;
 pub mod context;
 mod delegate;
 mod graph_tool;
 mod mention;
 mod model;
+mod old;
 mod patience;
 mod pipeline;
 pub mod prompt;
@@ -41,6 +43,7 @@ mod worker;
 
 pub(crate) use delegate::installed;
 use router::{Router, Target};
+pub use team::Gate;
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;
@@ -85,6 +88,8 @@ pub struct Options {
     pub store: SessionStore,
     pub resume: Option<String>,
     pub approver: Arc<dyn Approver>,
+    /// What the user allowed for good in this project. `None` where only the config counts.
+    pub saved: Option<Saved>,
     pub live: LiveSink,
 }
 
@@ -97,9 +102,13 @@ pub struct Engine {
     pub router: Router,
     trusted: bool,
     registry: Registry,
-    approver: Arc<dyn Approver>,
+    /// How to ask the user. Its policy and its sink are taken from here when it is used: `consent()`.
+    consent: Consent,
+    /// What was asked and answered, until the session has it.
+    decided: UnboundedReceiver<Value>,
     hooks: Hooks,
     ladder: Ladder,
+    before: Before,
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
     prompt: prompt::Prompt,
@@ -112,7 +121,7 @@ pub struct Engine {
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
     /// Agents the user allowed for the rest of this session, and whether to write too.
-    agents_allowed: Arc<Mutex<HashSet<(String, bool)>>>,
+    agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// Snapshot taken before the first change of this turn.
@@ -125,6 +134,7 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
     /// Tokens every request carries besides the messages: instructions and tool schemas.
@@ -166,6 +176,7 @@ impl Engine {
             store,
             resume,
             approver,
+            saved,
             live,
         } = options;
         // Helpers get it with the rest of the config, because the same person waits for them.
@@ -208,14 +219,26 @@ impl Engine {
                 registry.register(tool);
             }
         }
+        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
+        let plan_pending = config.require_plan && !approved;
+        let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
+        let (records, decided) = unbounded_channel();
+        let consent = Consent {
+            policy: policy.clone(),
+            workspace: workspace.clone(),
+            who: None,
+            approver,
+            saved,
+            turn: Arc::default(),
+            records,
+            live: live.clone(),
+        };
         let purse = purse::Purse::default();
         if trusted {
-            let tool = team::TeamTool::new(config.clone(), purse.clone());
+            let tool = team::TeamTool::new(config.clone(), purse.clone(), consent.clone());
             registry.register(Arc::new(tool));
         }
 
-        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
-        let plan_pending = config.require_plan && !approved;
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
         let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
@@ -231,8 +254,9 @@ impl Engine {
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
-            policy: Policy::new(config.mode, config.permissions.clone(), plan_pending),
+            policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
+            before: Before::new(workspace.clone(), live.clone()),
             state: Arc::default(),
             agents_allowed: Arc::default(),
             checkpoint: None,
@@ -240,6 +264,7 @@ impl Engine {
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: None,
             logged_model: String::new(),
@@ -252,7 +277,8 @@ impl Engine {
             router,
             trusted,
             registry,
-            approver,
+            consent,
+            decided,
             hooks,
             live,
             messages,
@@ -283,6 +309,19 @@ impl Engine {
     /// Run one user request to an end state. Always leaves the ledger closed.
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        let jobs = self.jobs(input);
+        self.purse.refill(self.config.max_turn_usd);
+        self.turn_with(input, jobs, cancel).await
+    }
+
+    /// Whether `turn` would start an agent with this message.
+    pub fn starts_an_agent(&self, input: &str) -> bool {
+        let named = self.jobs(input).is_ok_and(|jobs| !jobs.is_empty());
+        named || matches!(self.router.main(), Target::Agent(_))
+    }
+
+    /// What each agent that the message names has to do.
+    fn jobs(&self, input: &str) -> Result<Vec<Job>> {
         // `@openai/client.py:12` is a file when the project has it.
         let file = |name: &str| {
             let line = |c: char| c.is_ascii_digit() || c == '-';
@@ -293,9 +332,7 @@ impl Engine {
             name.contains('/') && self.workspace.root().join(path).exists()
         };
         let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        let jobs = mention::jobs(input, &known);
-        self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(input, jobs, cancel).await
+        mention::jobs(input, &known)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -316,10 +353,17 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        self.old = old::Old::NotAsked;
+        self.before.release();
         self.hooks
             .take_warnings()
             .into_iter()
             .for_each(|warning| self.live.notice(warning));
+        self.load_saved();
+        if self.trusted && !self.helper {
+            // The mode and the plan may be others than at the last turn.
+            self.registry.register(Arc::new(self.team_tool()));
+        }
         let jobs = self.close_interrupted().and(jobs);
         let model = self.router.main().label().to_string();
         if model != self.logged_model {
@@ -338,16 +382,30 @@ impl Engine {
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
         let outcome = match outcome {
-            Err(Error::Cancelled) => Ok(TurnOutcome {
-                stop: Stop::Cancelled,
-                text: String::new(),
-                changed: self.changed_this_turn().await,
-                checks: Status::Inconclusive,
-            }),
+            Err(Error::Cancelled) => {
+                self.drop_question()?;
+                Ok(TurnOutcome {
+                    stop: Stop::Cancelled,
+                    text: String::new(),
+                    changed: self.changed_this_turn().await,
+                    checks: Status::Inconclusive,
+                })
+            }
+            Err(error) if self.old.is_open() && !self.went_on().await => {
+                if is_sign_in(&error) {
+                    self.router.forget();
+                }
+                self.live.notice(format!(
+                    "The work is done. Only the question about what failed before got no answer: {error}"
+                ));
+                self.finish(Stop::Done, String::new(), Status::Skipped)
+                    .await
+            }
             other => other,
         };
         let outcome = self.note_changes().await.and(outcome);
         let outcome = self.record_owed().and(outcome);
+        let outcome = self.record_decided().and(outcome);
         match &outcome {
             Ok(done) => {
                 self.session.append(
@@ -465,7 +523,8 @@ impl Engine {
         let chat = context::transcript(&self.messages[start..], MAX_CHAT);
         (!chat.is_empty()).then(|| {
             format!(
-                "What was said in this chat before your task, for background. Other agents and models wrote parts of it.\n{}",
+                "What was said in this chat before your task, for background. Other agents and models wrote parts of it. \
+                Those turns are over: an agent that failed or was stopped there is not one that works now.\n{}",
                 untrusted("chat", &chat)
             )
         })
@@ -478,9 +537,13 @@ impl Engine {
         match checkpoint::create(&self.workspace, label, "unknown").await {
             Ok(point) => {
                 self.session.append("checkpoint", json!({"id": point.id}))?;
+                // After a change that no snapshot was taken for, this is not how the files were.
+                let is_start = !self.unsnapshotted;
+                self.before.start(is_start.then_some(&*point.id)).await;
                 self.checkpoint = Some(point.id);
             }
             Err(error) => {
+                self.before.start(None).await;
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
                     self.live
                         .notice(format!("No undo point for this change: {error}"));
@@ -508,22 +571,29 @@ impl Engine {
     /// A pass only counts for the files that were tested, so anything edited meanwhile takes it back.
     async fn finish(
         &mut self,
-        stop: Stop,
-        text: String,
+        mut stop: Stop,
+        mut text: String,
         mut checks: Status,
     ) -> Result<TurnOutcome> {
+        if let Some(ended) = self.left_alone(&text).await? {
+            stop = Stop::Done;
+            (text, checks) = ended;
+        }
         let tested = self.tested.take();
         let changed = self.changed_this_turn().await;
-        if checks == Status::Passed
-            && let (Some(tested), Some(now)) = (tested, &self.tested)
-        {
+        let mut settled = None;
+        if let (Some(tested), Some(now)) = (tested, &self.tested) {
             let moved = checkpoint::changed(&self.workspace, &tested, now).await?;
-            if moved.iter().any(|file| changed.contains(file)) {
+            let counts = matches!(checks, Status::Passed | Status::FailedBefore);
+            if counts && moved.iter().any(|file| changed.contains(file)) {
                 self.live.notice("Files changed while the checks ran, so their result does not count. Run /verify again.");
                 checks = Status::Inconclusive;
-            } else if moved.is_empty() {
-                checkpoint::create(&self.workspace, "checks passed", "passed").await?;
             }
+            settled = moved.is_empty().then_some(now.as_str());
+        }
+        self.before.finished(settled);
+        if checks == Status::Passed && settled.is_some() {
+            checkpoint::create(&self.workspace, "checks passed", "passed").await?;
         }
         if checks == Status::Passed {
             self.learn(&changed);
@@ -599,19 +669,29 @@ impl Engine {
     }
 
     /// Checks after an edit. They run the project's own code, so an untrusted project gets the parser only.
-    async fn check_edit(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+    async fn check_edit(
+        &mut self,
+        changed: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> Vec<Evidence> {
         self.checking("checking the changes");
+        let before = Some(&mut self.before);
         if self.trusted {
-            self.ladder.after_edit(changed, cancel).await
+            self.ladder.after_edit(changed, before, cancel).await
         } else {
-            vec![self.ladder.syntax(changed)]
+            vec![self.ladder.syntax_after(changed, before, cancel).await]
         }
     }
 
-    async fn check_tests(&self, changed: &[PathBuf], cancel: &CancellationToken) -> Vec<Evidence> {
+    async fn check_tests(
+        &mut self,
+        changed: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> Vec<Evidence> {
         if self.trusted {
             self.checking("running the tests");
-            return self.ladder.tests(changed, cancel).await;
+            let before = Some(&mut self.before);
+            return self.ladder.tests(changed, before, cancel).await;
         }
         vec![Evidence {
             rung: Rung::Test,
@@ -631,6 +711,7 @@ impl Engine {
         changed: &[PathBuf],
         cancel: &CancellationToken,
     ) -> Result<Vec<Evidence>> {
+        self.before.finishing();
         let mut evidence = Vec::new();
         // With no names the ladder reads every file there is. In a home folder that is far too many.
         if !changed.is_empty() || !self.workspace.is_wide() {
@@ -658,17 +739,18 @@ impl Engine {
                 evidence: item.clone(),
             });
         }
-        self.failed_tests.extend(
-            evidence
-                .iter()
-                .filter(|e| e.rung == Rung::Test && e.status == Status::Failed)
-                .cloned(),
-        );
+        self.remember_failed(evidence);
         self.session.append(
             "verification",
             json!({"call_id": call, "note": note, "evidence": evidence}),
         )?;
         Ok(())
+    }
+
+    fn remember_failed(&mut self, evidence: &[Evidence]) {
+        let failed = |e: &&Evidence| e.rung == Rung::Test && e.status == Status::Failed;
+        self.failed_tests
+            .extend(evidence.iter().filter(failed).cloned());
     }
 
     fn route(&mut self, role: Role, backend: &str, trigger: &str) -> Result<()> {
@@ -742,6 +824,19 @@ fn describe(evidence: &[Evidence]) -> String {
                 let output = redact_text(&item.output, &[]);
                 out.push_str(&format!(
                     "\n{rung}: FAILED ({})\n{}",
+                    item.command,
+                    prompt::cut(&output, 6_000)
+                ));
+            }
+            Status::FailedBefore => out.push_str(&format!(
+                "\n{rung}: fails as it did before your change ({}). Repair that only if it was asked for. {}",
+                item.command,
+                redact_text(item.output.lines().next().unwrap_or(""), &[])
+            )),
+            Status::Inconclusive if item.is_unclear() => {
+                let output = redact_text(&item.output, &[]);
+                out.push_str(&format!(
+                    "\n{rung}: unclear ({})\n{}",
                     item.command,
                     prompt::cut(&output, 6_000)
                 ));
@@ -932,6 +1027,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod old_tests;
 #[cfg(test)]
 mod patience_tests;
 #[cfg(test)]
