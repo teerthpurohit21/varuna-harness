@@ -68,6 +68,7 @@ pub enum TaskState {
     /// Finished without changing anything.
     NoChange,
     AgentFailed,
+    /// Its checks failed, or it changed a file that a rule forbids.
     VerifyFailed,
     /// The reviewing agent turned it down.
     Rejected,
