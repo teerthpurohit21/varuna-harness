@@ -58,6 +58,15 @@ const HELP: &[(&str, &str)] = &[
 /// Longer than this and the box does without the branch.
 const GIT_LIMIT: Duration = Duration::from_millis(300);
 const KEYS: &[(&str, &str)] = &[
+    (
+        "enter",
+        "sends. A model that works reads it at its next step. Alone: the first that waits goes there",
+    ),
+    (
+        "ctrl-x enter",
+        "while something runs: sends it when that is done",
+    ),
+    ("up", "takes back the last message that waits"),
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
@@ -329,12 +338,12 @@ impl Session {
         match name {
             "help" => {
                 /// Below the key, where the explanations go on.
-                const COLUMN: &str = "             ";
+                const COLUMN: &str = "               ";
                 let paint = chat.paint;
                 for list in [HELP, KEYS] {
                     chat.say("");
                     for (key, what) in list {
-                        let key = paint.accent(&format!("{key:<10}"));
+                        let key = paint.accent(&format!("{key:<12}"));
                         let line = Line::words(paint.dim(what));
                         chat.show(vec![line.behind(&format!("  {key} "), COLUMN)]);
                     }
@@ -471,6 +480,7 @@ impl Session {
             return Ok(false);
         }
         let cancel = CancellationToken::new();
+        self.engine.pending = chat.pending.clone();
         // Before the turn, which a second ctrl-c or a crash can end at any time.
         chat.parting = Some(self.way_back(chat.paint));
         let outcome = match order {

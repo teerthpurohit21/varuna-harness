@@ -266,10 +266,12 @@ async fn messages_wait_for_the_turn_and_come_back_when_it_is_stopped() {
 #[tokio::test]
 async fn up_takes_back_the_last_message_that_is_waiting() {
     let (mut chat, keys) = chat();
-    chat.queue.extend(["/verify".into(), "later".into()]);
+    for text in ["/verify", "later"] {
+        chat.pending.add(text, When::Afterwards);
+    }
     press(&keys, Up);
     catch_up(&mut chat).await;
-    assert_eq!((chat.input.text(), chat.queue.len()), ("later", 1));
+    assert_eq!((chat.input.text(), chat.pending.all().len()), ("later", 1));
 }
 
 /// The case that approved a command nobody had read: a sentence that happens to end in "y".

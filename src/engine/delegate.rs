@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 use super::team::{LeadServer, Note};
@@ -64,6 +65,7 @@ impl Engine {
         // For when the vendor has lost its side of the conversation.
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
         self.push_user(input, "user")?;
+        let reader = agent.takes_messages().then(|| self.reader());
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
         let access = gate.lead_access(name, agent.asks(), cancel).await;
@@ -94,7 +96,11 @@ impl Engine {
                 arguments: json!({"agent": name, "objective": objective, "access": access}),
             };
             self.session.emit_call(&call)?;
-            let (sender, mut session_ids) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, mut session_ids) = unbounded_channel();
+            let (read, mut messages) = unbounded_channel();
+            // Its answer about old failures decides whose they are, so nothing else may come in between.
+            let reader = reader.as_ref().filter(|_| !self.old.is_open());
+            let inbox = reader.map(|reader| reader.inbox(self.live.clone(), read));
             let task = Delegation {
                 objective: objective.clone(),
                 inputs: std::mem::take(&mut inputs),
@@ -107,6 +113,7 @@ impl Engine {
                 resume: self.agent_sessions.get(id).cloned(),
                 started: Some(sender),
                 tools: lead.as_ref().map(|lead| lead.offered.clone()),
+                messages: inbox,
             };
             let started = std::time::Instant::now();
             let mut run = agent.run(task, self.live.clone(), cancel.clone());
@@ -117,6 +124,7 @@ impl Engine {
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
+                    Some(message) = messages.recv() => self.said(&message)?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
@@ -124,6 +132,9 @@ impl Engine {
                 }
             };
             drop(run);
+            while let Ok(message) = messages.try_recv() {
+                self.said(&message)?;
+            }
             if let Some(lead) = lead {
                 for note in lead.close().await {
                     self.note(note)?;
@@ -145,6 +156,7 @@ impl Engine {
                     return Err(error);
                 }
             };
+            self.unanswered.clear();
             self.session.record_result(&synthetic(
                 &call.id,
                 outcome(result.status),

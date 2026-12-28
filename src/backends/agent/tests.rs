@@ -18,6 +18,7 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         resume: None,
         started: None,
         tools: None,
+        messages: None,
     }
 }
 

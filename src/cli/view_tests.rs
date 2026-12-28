@@ -813,3 +813,25 @@ fn a_file_has_no_live_row_so_the_reason_says_that_it_goes_on() {
     let expected = "  groq: no network; trying again\n  codex  codex: no network; trying again\n";
     assert_eq!(turn.end(), expected);
 }
+
+#[test]
+fn what_the_user_says_in_the_middle_stands_where_it_was_read() {
+    let mut turn = Turn::new();
+    turn.say("I look at the cart.\n");
+    turn.step("read", json!({"path": "a"}), Outcome::Success, "");
+    turn.send(&LiveEvent::Message {
+        text: "no, the shop".into(),
+    });
+    turn.say("Then the shop.\n");
+    let expected = [
+        "● I look at the cart.",
+        "",
+        "  read 1 file",
+        "",
+        "❯ no, the shop",
+        "",
+        "● Then the shop.",
+        "",
+    ];
+    assert_eq!(turn.end().split('\n').collect::<Vec<_>>(), expected);
+}

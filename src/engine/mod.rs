@@ -13,6 +13,7 @@ use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
+use crate::pending::Pending;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -37,6 +38,7 @@ pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod steer;
 mod team;
 pub mod undo;
 mod worker;
@@ -134,6 +136,10 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    /// What the user writes meanwhile. The chat puts it in.
+    pub(crate) pending: Pending,
+    /// What was read of it and has no answer yet.
+    unanswered: Vec<String>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -264,6 +270,8 @@ impl Engine {
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            pending: Pending::default(),
+            unanswered: Vec::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: None,
@@ -320,19 +328,8 @@ impl Engine {
         named || matches!(self.router.main(), Target::Agent(_))
     }
 
-    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
-        // `@openai/client.py:12` is a file when the project has it.
-        let file = |name: &str| {
-            let line = |c: char| c.is_ascii_digit() || c == '-';
-            let path = name
-                .rsplit_once(':')
-                .filter(|(_, end)| end.chars().all(line));
-            let path = path.map_or(name, |(path, _)| path);
-            name.contains('/') && self.workspace.root().join(path).exists()
-        };
-        let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        mention::jobs(input, &known)
+        mention::named(input, self.workspace.root(), &self.config)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -381,6 +378,7 @@ impl Engine {
             (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
+        let outcome = self.give_back(outcome);
         let outcome = match outcome {
             Err(Error::Cancelled) => {
                 self.drop_question()?;
@@ -1031,6 +1029,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod steer_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

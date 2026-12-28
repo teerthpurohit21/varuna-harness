@@ -10,6 +10,7 @@ use crate::cli::chat::tests::{
 };
 use crate::cli::logo::Colours;
 use crate::cli::screen::Screen;
+use crate::pending::When;
 use crate::protocol::LiveEvent;
 
 /// A turn that goes on, in which these things have happened.
@@ -205,7 +206,7 @@ async fn nothing_is_ever_wider_or_higher_than_the_window() {
     );
     working(&mut chat, vec![route("claude:opus"), text(&code)]).await;
     fits(&mut chat);
-    chat.queue.extend((0..5).map(|n| format!("message {n}")));
+    (0..5).for_each(|n| chat.pending.add(&format!("message {n}"), When::NextStep));
     fits(&mut chat);
     press(&keys, PageUp);
     catch_up(&mut chat).await;

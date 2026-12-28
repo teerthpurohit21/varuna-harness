@@ -56,6 +56,7 @@ impl Engine {
             Role::Edit
         };
         self.push_user(input, "user")?;
+        let reader = self.reader();
         // Reading a key can wait for the user to unlock the keyring.
         let ready = cancel.run_until_cancelled(self.router.for_role(role));
         let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
@@ -63,6 +64,8 @@ impl Engine {
         self.route(role, &spec, &trigger)?;
         let mut tier = Tier { spec, backend };
 
+        // With what the user adds to it on the way.
+        let mut task = input.to_owned();
         let mut wrote = BTreeSet::new();
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut escalated = false;
@@ -70,6 +73,7 @@ impl Engine {
         let mut repeats = Repeats::default();
 
         for step in 1..=self.config.max_steps {
+            self.hear(&reader, &mut task, cancel)?;
             let Some((reply, stop)) = self.call_model(&mut tier, role, cancel).await? else {
                 // A helper reports it as the reason why it stopped.
                 if !self.helper {
@@ -82,6 +86,7 @@ impl Engine {
                     .finish(Stop::Budget, String::new(), Status::Inconclusive)
                     .await;
             };
+            self.unanswered.clear();
             let Reply {
                 text,
                 mut calls,
@@ -115,12 +120,12 @@ impl Engine {
             });
 
             if !calls.is_empty() {
-                let answers = self.run_calls(&calls, input, cancel).await?;
+                let answers = self.run_calls(&calls, &task, cancel).await?;
                 let step_wrote = dedupe(answers.iter().flat_map(|a| a.wrote.clone()));
                 let mut results: Vec<ToolResult> = answers.into_iter().map(|a| a.result).collect();
                 if !step_wrote.is_empty() && self.old.is_open() {
                     let (diff, evidence) = self.take_old().await;
-                    attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+                    attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
                 }
                 if !step_wrote.is_empty() && !cancel.is_cancelled() {
                     let evidence = self.check_edit(&step_wrote, cancel).await;
@@ -167,7 +172,7 @@ impl Engine {
                     return self.finish(done, text, Status::Skipped).await;
                 }
                 let (diff, evidence) = self.take_old().await;
-                attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+                attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
             }
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
@@ -199,7 +204,7 @@ impl Engine {
                 return self.finish(done, text, checks).await;
             }
             let diff = self.turn_diff().await;
-            attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+            attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
             if attempts.len() < self.config.escalate_after.max(1) as usize
                 || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize)
             {
@@ -215,7 +220,7 @@ impl Engine {
             let Some((spec, backend)) = stronger else {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
-            let packet = escalation_packet(input, &attempts);
+            let packet = escalation_packet(&task, &attempts);
             self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.total_cost_usd()}))?;
             self.reset_context(&packet)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
