@@ -488,3 +488,13 @@ fn details_also_show_what_helpers_do() {
     let shown = "  a  started on codex\n  a  $ ls\n  a  read a.rs  no such file\n";
     assert_eq!(turn.end(), shown);
 }
+
+#[test]
+fn a_notice_stands_below_what_was_said_before_it() {
+    let mut turn = Turn::new();
+    turn.say("one\ntwo");
+    turn.send(&LiveEvent::Notice {
+        text: "careful".into(),
+    });
+    assert_eq!(turn.end(), "● one\n  two\n\n  careful\n");
+}

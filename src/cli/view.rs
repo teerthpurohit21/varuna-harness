@@ -391,7 +391,7 @@ impl View {
                         "↑ stronger model: {}, because the checks kept failing",
                         plain(backend)
                     );
-                    self.work(&paint.yellow(&line))
+                    self.remark(&paint.yellow(&line))
                 }
                 // Not a stronger model, so no arrow.
                 _ => {
@@ -399,7 +399,7 @@ impl View {
                         "now using {}, the other one is not answering",
                         plain(backend)
                     );
-                    self.work(&paint.yellow(&line))
+                    self.remark(&paint.yellow(&line))
                 }
             },
             // Whatever was being said is finished, and belongs above the checks.
@@ -411,13 +411,9 @@ impl View {
                 self.lead.doing.clear();
                 self.check(evidence)
             }
-            LiveEvent::Recovery { action } => self.work(&paint.yellow(&plain(action))),
-            LiveEvent::Notice { text } => self.work(&paint.dim(&plain(text))),
-            LiveEvent::Error { message } => {
-                let mut out = self.close_words();
-                out += &self.work(&paint.red(&plain(message)));
-                out
-            }
+            LiveEvent::Recovery { action } => self.remark(&paint.yellow(&plain(action))),
+            LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
+            LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
             // The answer or the table at the end gives the reason.
             LiveEvent::Task { id, state } => {
@@ -903,6 +899,11 @@ impl View {
             return String::new();
         }
         self.words(&open)
+    }
+
+    /// A line from Varuna itself, below what was said before it.
+    fn remark(&mut self, line: &str) -> String {
+        self.close_words() + &self.work(line)
     }
 
     /// A line about the work, after anything counted before it.
