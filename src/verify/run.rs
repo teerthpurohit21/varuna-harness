@@ -123,14 +123,11 @@ fn classify(job: &Job, exit: Option<i32>, signal: Option<i32>, text: &str) -> St
     let Some(code) = exit else {
         return Status::Inconclusive;
     };
-    let missing = code != 0
-        && (text.contains("no such command:")
-            || text.contains("is not installed for the toolchain")
-            || text.contains("' is not installed"));
-    if matches!(code, 126 | 127) || missing {
+    let command = job.command();
+    if matches!(code, 126 | 127) || (code != 0 && cargo_lacks_it(&command, text)) {
         return Status::Unavailable;
     }
-    if job.rung == Rung::Test && no_tests(&job.command(), code, text) {
+    if job.rung == Rung::Test && no_tests(&command, code, text) {
         return Status::Skipped;
     }
     if code != 0 || (job.output_fails && !text.trim().is_empty()) {
@@ -140,8 +137,39 @@ fn classify(job: &Job, exit: Option<i32>, signal: Option<i32>, text: &str) -> St
     }
 }
 
+/// The one program that a command line runs, after any `cd`. `None` when there may be more of them,
+/// so that the exit code may be about another one.
+fn only_program(command: &str) -> Option<&str> {
+    let (before, last) = command.rsplit_once("&&").unwrap_or(("", command));
+    let mut before = before.split("&&").map(str::trim);
+    let alone = before.all(|part| part.is_empty() || part.starts_with("cd "))
+        && !command
+            .replace("&&", "")
+            .contains([';', '|', '&', '\n', '`', '(']);
+    alone.then_some(last)
+}
+
+fn runs(command: &str, program: &str) -> bool {
+    let mut words = only_program(command).unwrap_or_default().split_whitespace();
+    words.any(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        name.strip_suffix(".exe").unwrap_or(name) == program
+    })
+}
+
+/// cargo or rustup says, before anything else, that a part of it is not installed.
+fn cargo_lacks_it(command: &str, text: &str) -> bool {
+    let first = text.lines().find(|line| !line.trim().is_empty());
+    runs(command, "cargo")
+        && first.is_some_and(|line| {
+            line.starts_with("error: no such command: ")
+                || (line.starts_with("error: ") && line.contains("' is not installed"))
+        })
+}
+
+/// With a failing exit code only when it is certain that nothing ran.
 fn no_tests(command: &str, code: i32, text: &str) -> bool {
-    if command.contains("pytest") {
+    if runs(command, "pytest") {
         return code == 5;
     }
     if command.starts_with("cargo test") {
@@ -156,11 +184,36 @@ fn no_tests(command: &str, code: i32, text: &str) -> bool {
         let lines = || text.lines().filter(|l| !l.trim().is_empty());
         return code == 0 && lines().all(|l| l.contains("[no test files]"));
     }
-    text.contains("No tests found")
-        || text.contains("No test files found")
-        || text
-            .lines()
-            .any(|l| matches!(l.trim(), "# tests 0" | "ℹ tests 0"))
+    if counts_tests(text) {
+        return false;
+    }
+    let phrases = ["No tests found", "No test files found"];
+    if code == 0 {
+        return phrases.iter().any(|phrase| text.contains(phrase))
+            || text
+                .lines()
+                .any(|l| matches!(l.trim(), "# tests 0" | "ℹ tests 0"));
+    }
+    // Jest and Vitest say so in a line of its own, and that this is why they fail.
+    let reason = format!("exiting with code {code}");
+    text.lines().map(str::trim).any(|line| {
+        line.ends_with(&reason) && phrases.iter().any(|phrase| line.starts_with(phrase))
+    })
+}
+
+/// A summary such as `3 failed` or `tests 7`.
+fn counts_tests(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.windows(2).any(|pair| {
+        let count = match pair {
+            [count, "passed" | "failed" | "passing" | "failing"] | ["tests", count] => count,
+            _ => return false,
+        };
+        count.parse::<u64>().is_ok_and(|count| count > 0)
+    })
 }
 
 /// Bounded, with the lines that name a problem moved to the front.
