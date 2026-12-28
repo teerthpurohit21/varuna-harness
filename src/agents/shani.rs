@@ -1,4 +1,4 @@
-//! Shani: redacted security planning and reports over an authorised local scope.
+//! Shani: redacted security reports over an authorised local scope.
 //! It reads named workspace files and returns values. It writes nothing and grants nothing.
 
 use std::path::{Path, PathBuf};
@@ -33,20 +33,6 @@ pub struct Finding {
     pub fix: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Boundary {
-    pub name: String,
-    pub paths: Vec<PathBuf>,
-    pub checks: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SecurityPlan {
-    pub changed: Vec<PathBuf>,
-    pub boundaries: Vec<Boundary>,
-    pub unassessed: Vec<String>,
-}
-
 /// There is deliberately no "safe" verdict: no findings only means these rules matched nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecurityReport {
@@ -63,100 +49,6 @@ const NOT_ASSESSED: [&str; 4] = [
     "known vulnerabilities in dependencies (no advisory database)",
     "data flow across files",
 ];
-
-const BOUNDARIES: [(&str, &[&str], &str); 7] = [
-    (
-        "authentication",
-        &["auth", "login", "oauth", "token", "session", "credential"],
-        "Check how identity is established, expired and revoked",
-    ),
-    (
-        "authorization",
-        &["permission", "policy", "acl", "role", "sandbox"],
-        "Check that every path fails closed",
-    ),
-    (
-        "process-execution",
-        &[
-            "exec",
-            "shell",
-            "bash",
-            "command",
-            "subprocess",
-            "tools",
-            "hook",
-        ],
-        "Check argument construction and child cleanup",
-    ),
-    (
-        "network",
-        &[
-            "http", "api", "server", "client", "mcp", "webhook", "backend",
-        ],
-        "Check TLS, input validation and untrusted responses",
-    ),
-    (
-        "persistence",
-        &["db", "sql", "store", "migration", "ledger"],
-        "Check parameterised queries and what is written to disk",
-    ),
-    (
-        "secrets",
-        &["secret", "key", "keyring", "env", "redact"],
-        "Check that no secret reaches logs or files",
-    ),
-    (
-        "supply-chain",
-        &[
-            "cargo",
-            "package",
-            "requirements",
-            "pyproject",
-            "go",
-            "lock",
-        ],
-        "Review added or changed dependencies",
-    ),
-];
-
-/// Pick the trust boundaries the changed paths touch.
-pub fn plan(changed: &[PathBuf]) -> SecurityPlan {
-    let mut changed = changed.to_vec();
-    changed.sort();
-    changed.dedup();
-    let boundaries = BOUNDARIES
-        .iter()
-        .filter_map(|(name, markers, check)| {
-            let paths: Vec<PathBuf> = changed
-                .iter()
-                .filter(|p| {
-                    if *name == "supply-chain" {
-                        return is_dependency_file(p);
-                    }
-                    let lower = p.to_string_lossy().to_lowercase();
-                    lower
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|part| {
-                            markers
-                                .iter()
-                                .any(|m| part == *m || part.strip_suffix('s') == Some(m))
-                        })
-                })
-                .cloned()
-                .collect();
-            (!paths.is_empty()).then(|| Boundary {
-                name: (*name).to_string(),
-                paths,
-                checks: vec![(*check).to_string()],
-            })
-        })
-        .collect();
-    SecurityPlan {
-        changed,
-        boundaries,
-        unassessed: NOT_ASSESSED.map(String::from).to_vec(),
-    }
-}
 
 struct Rule {
     id: &'static str,
@@ -258,7 +150,10 @@ pub fn scan(workspace: &Workspace, changed: &[PathBuf]) -> SecurityReport {
     let mut findings = Vec::new();
     let mut assessed = Vec::new();
     let mut unassessed: Vec<String> = NOT_ASSESSED.map(String::from).to_vec();
-    for requested in plan(changed).changed {
+    let mut changed = changed.to_vec();
+    changed.sort();
+    changed.dedup();
+    for requested in changed {
         let shown = requested.display().to_string();
         let Ok(path) = workspace.resolve(&requested) else {
             unassessed.push(format!("{shown}: outside the workspace, not read"));
@@ -424,18 +319,5 @@ mod tests {
         assert!(report.assessed.is_empty());
         assert_eq!(report.unassessed.len(), NOT_ASSESSED.len() + 3);
         assert_eq!(report.findings[0].rule, "dependency-change");
-    }
-
-    #[test]
-    fn plan_picks_boundaries_deterministically() {
-        let changed: Vec<PathBuf> = vec!["src/auth/mod.rs".into(), "Cargo.toml".into()];
-        let reversed: Vec<PathBuf> = changed.iter().rev().cloned().collect();
-        assert_eq!(plan(&changed), plan(&reversed));
-        let names: Vec<String> = plan(&changed)
-            .boundaries
-            .into_iter()
-            .map(|b| b.name)
-            .collect();
-        assert_eq!(names, ["authentication", "supply-chain"]);
     }
 }
