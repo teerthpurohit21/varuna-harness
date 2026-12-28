@@ -693,7 +693,14 @@ impl Session {
         );
         let (cancel, live) = (CancellationToken::new(), chat.live());
         let cx = &self.cx;
-        let work = swarm::plan(goal, &planner, &cx.workspace, live.clone(), cancel.clone());
+        let work = swarm::plan(
+            goal,
+            &planner,
+            &cx.workspace,
+            &cx.config,
+            live.clone(),
+            cancel.clone(),
+        );
         let plan = chat.during(&cancel, work).await?;
         chat.say(&commands::plan_text(&plan));
         let title = format!("Start these agents?{}", chat.too_tall());

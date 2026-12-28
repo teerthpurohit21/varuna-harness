@@ -301,21 +301,7 @@ pub async fn snapshot(dir: &Path) -> Result<String> {
 /// does not fit what is there now. Returns the files, relative to the top of the checkout.
 pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
-    let names = [
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        operand(from)?,
-        operand(to)?,
-    ];
-    let names = checked(&top, &names, &[], None).await?;
-    let files: Vec<PathBuf> = names
-        .trim_end_matches('\n')
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let files = differing(&top, &[operand(from)?, operand(to)?]).await?;
     if files.is_empty() {
         return Ok(files);
     }
@@ -340,6 +326,14 @@ pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let apply = ["apply", "--whitespace=nowarn", path_operand(&patch)?];
     run(&top, &apply).await?;
     Ok(files)
+}
+
+/// The files `git diff` names for `what`, a renamed one under both names.
+pub(crate) async fn differing(dir: &Path, what: &[&str]) -> Result<Vec<PathBuf>> {
+    let args = [&["diff", "--name-only", "--no-renames", "-z"][..], what].concat();
+    let names = checked(dir, &args, &[], None).await?;
+    let names = names.split('\0').filter(|name| !name.is_empty());
+    Ok(names.map(PathBuf::from).collect())
 }
 
 pub async fn changed_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -501,22 +495,6 @@ pub async fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<()
     run(repo, &args).await.map(drop)
 }
 
-async fn conflicts(dir: &Path) -> Result<Vec<PathBuf>> {
-    let out = checked(
-        dir,
-        &["diff", "--name-only", "--diff-filter=U", "-z"],
-        &[],
-        None,
-    )
-    .await?;
-    Ok(out
-        .trim_end_matches('\n')
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect())
-}
-
 /// Run a merge or rebase; on failure report the conflicted files and abort.
 async fn combine(dir: &Path, args: &[&str], abort: &str) -> Result<MergeOutcome> {
     let before = run(dir, &["rev-parse", "HEAD"]).await?;
@@ -530,7 +508,7 @@ async fn combine(dir: &Path, args: &[&str], abort: &str) -> Result<MergeOutcome>
             })
         }
         Err(error) => {
-            let files = conflicts(dir).await?;
+            let files = differing(dir, &["--diff-filter=U"]).await?;
             // Fails harmlessly when the operation never started.
             let _ = run(dir, &[abort, "--abort"]).await;
             if files.is_empty() {

@@ -288,3 +288,44 @@ async fn a_parser_alone_does_not_make_work_verified() {
     };
     assert_eq!(run(tested).await, "verified and merged");
 }
+
+#[tokio::test]
+async fn a_denied_file_sends_the_attempt_back_with_the_reason() {
+    // The project may be a folder of the repository, and its rules are written from there.
+    for project in ["", "pkg"] {
+        let dir = repo().await;
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+        let root = dir.path().join(project);
+        let agent = Arc::new(Fake::new(|task, n| {
+            put(&task.workdir, "ok.txt", "fine");
+            let denied = task.workdir.join("migrations/1.sql");
+            if n == 1 {
+                put(&task.workdir, "migrations/1.sql", "drop");
+            } else {
+                let _ = std::fs::remove_file(denied);
+            }
+            DelegateStatus::Completed
+        }));
+        let mut config = Config::default();
+        config.permissions.deny = vec!["edit(migrations/**)".into()];
+        let jobs = vec![job("claude", "tidy up")];
+        let (report, _) = team_with(&root, config.clone(), agent.clone(), jobs.clone()).await;
+        assert!(report.complete(), "{}", report.text());
+        assert_eq!(read(&root, "ok.txt"), "fine");
+        assert!(!root.join("migrations").exists());
+        let calls = agent.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "sent back once");
+        assert_eq!(calls[0].deny, ["edit(migrations/**)"]);
+        let told = calls[1].inputs.last().unwrap();
+        assert!(told.contains("migrations/1.sql") && told.contains("edit(migrations/**)"));
+
+        // Never put right: nothing of it lands.
+        let agent = Arc::new(Fake::new(|task, _| {
+            put(&task.workdir, "migrations/1.sql", "drop");
+            DelegateStatus::Completed
+        }));
+        let (report, _) = team_with(&root, config, agent, jobs).await;
+        assert!(!report.complete() && !root.join("migrations").exists());
+        assert!(report.text().contains("migrations/1.sql"));
+    }
+}

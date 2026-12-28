@@ -190,13 +190,14 @@ pub async fn plan(
     goal: &str,
     agent: &str,
     workspace: &Workspace,
+    config: &Config,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Plan> {
     let backend = backends::agent(agent).ok_or_else(|| {
         Error::Config(format!("unknown agent '{agent}'; use claude, codex or agy"))
     })?;
-    planner::plan(goal, backend.as_ref(), workspace, live, cancel).await
+    planner::plan(goal, backend.as_ref(), workspace, config, live, cancel).await
 }
 
 /// Run every task in its own worktree and merge verified work into a new `varuna/swarm-*` branch.

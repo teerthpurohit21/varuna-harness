@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Plan, Task, validate};
+use crate::config::Config;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation, LiveSink};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -31,6 +32,7 @@ pub(super) async fn plan(
     goal: &str,
     backend: &dyn AgentBackend,
     workspace: &Workspace,
+    config: &Config,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Plan> {
@@ -44,7 +46,7 @@ pub(super) async fn plan(
         objective: format!("{INSTRUCTIONS}{goal}"),
         inputs: Vec::new(),
         scope: Vec::new(),
-        deny: Vec::new(),
+        deny: config.permissions.deny.clone(),
         workdir: workspace.root().to_path_buf(),
         access: DelegateAccess::ReadOnly,
         timeout: TIMEOUT,

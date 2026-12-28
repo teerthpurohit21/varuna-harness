@@ -500,7 +500,8 @@ async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<s
     };
     eprintln!("{planner} is splitting the goal into tasks...");
     let (cancel, guard) = cancel_on_ctrl_c();
-    let plan = swarm::plan(goal, &planner, &cx.workspace, LiveSink::null(), cancel).await;
+    let live = LiveSink::null();
+    let plan = swarm::plan(goal, &planner, &cx.workspace, &cx.config, live, cancel).await;
     guard.abort();
     plan
 }

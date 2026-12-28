@@ -13,7 +13,8 @@ use super::journal::{Journal, Record, State};
 use super::leftover::unrecorded;
 use super::{AgentRun, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::backends::split;
-use crate::config::{Config, VerifyConfig};
+use crate::config::{Config, PermissionConfig, VerifyConfig};
+use crate::permissions::refused;
 use crate::process::clip;
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveEvent, LiveSink,
@@ -238,6 +239,7 @@ struct Swarm {
     /// Path of the workspace inside the repository.
     prefix: String,
     checks: Checks,
+    rules: PermissionConfig,
     /// Set when tasks need another agent's approval.
     reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
     journal: Journal,
@@ -345,7 +347,7 @@ impl Swarm {
             objective: work.record.task.objective.clone(),
             inputs,
             scope: work.record.task.scope.clone(),
-            deny: Vec::new(),
+            deny: self.rules.deny.clone(),
             workdir: work.workdir.clone(),
             access: if read_only {
                 DelegateAccess::ReadOnly
@@ -404,9 +406,11 @@ impl Swarm {
         }
         commit_all(work).await?;
         let range = format!("{integration_head}...HEAD");
-        let changed = !git::run(&work.worktree, &["diff", "--name-only", &range])
-            .await?
-            .is_empty();
+        let files = git::differing(&work.worktree, &[&range]).await?;
+        if let Some(why) = self.forbidden(work, &files)? {
+            return Ok(failed(TaskState::VerifyFailed, why, true));
+        }
+        let changed = !files.is_empty();
         // Before the checks, which leave things of their own.
         let made = unrecorded(&work.worktree, &range).await?;
         work.record.report.unrecorded = made.difference(&work.from_checks).cloned().collect();
@@ -439,6 +443,26 @@ impl Swarm {
             return Ok(refusal);
         }
         Ok(Attempt::Ready { changed })
+    }
+
+    /// Why an attempt cannot be taken: it changed files that a rule keeps from every agent.
+    fn forbidden(&self, work: &Work, changed: &[PathBuf]) -> Result<Option<String>> {
+        let copy = Workspace::at(&work.worktree)?;
+        let project = Workspace::at(&work.workdir)?;
+        // Rules name files from the project, which may be one folder of the repository.
+        let (inside, outside): (Vec<_>, Vec<_>) = changed
+            .iter()
+            .map(|file| copy.root().join(file))
+            .partition(|file| file.starts_with(project.root()));
+        let mut found = refused(&self.rules, &inside, &project);
+        found.extend(refused(&self.rules, &outside, &copy));
+        let why: Vec<String> = found.into_iter().map(|(_, why)| why).collect();
+        Ok((!why.is_empty()).then(|| {
+            format!(
+                "It changed files that no agent may change here. Undo that; the rest of the work can stay.\n{}",
+                why.join("\n")
+            )
+        }))
     }
 
     fn reviewer(&self, author: &dyn AgentBackend) -> Option<Arc<dyn AgentBackend>> {
@@ -479,7 +503,7 @@ impl Swarm {
                     untrusted(work.agent.id(), &claims)
                 ),
             ],
-            deny: Vec::new(),
+            deny: self.rules.deny.clone(),
             scope: Vec::new(),
             workdir: work.workdir.clone(),
             access: DelegateAccess::ReadOnly,
@@ -920,6 +944,7 @@ pub(super) async fn drive(
             project,
             timeout: Duration::from_secs(config.verify.timeout_secs.unwrap_or(VERIFY_TIMEOUT_SECS)),
         },
+        rules: config.permissions.clone(),
         reviewers: crew.reviewers,
         journal,
         root,
