@@ -190,16 +190,12 @@ pub(crate) async fn stream(
         }
         tokio::select! {
             () = cancel.cancelled() => break End::Cancelled,
-            _ = tick.tick(), if !exited && (limits.busy)() => deadline += TICK,
-            () = sleep_until(deadline) => {
-                if exited {
-                    break End::Exited;
+            _ = tick.tick(), if !exited => {
+                if (limits.busy)() {
+                    deadline += TICK;
                 }
-                if !(limits.busy)() {
-                    break End::TimedOut;
-                }
-                deadline = Instant::now() + TICK;
             }
+            () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
             () = sleep_until(stalled_at), if limits.idle.is_some() && !exited && out.is_some() => {
                 if !(limits.busy)() {
                     break End::Stalled;
@@ -532,5 +528,24 @@ mod tests {
         let busy = || started.elapsed() < a_while;
         assert_eq!(run("sleep 30", &busy).await, End::TimedOut);
         assert!(started.elapsed() > a_while);
+    }
+
+    #[tokio::test]
+    async fn the_clock_goes_on_where_it_stopped_when_a_silent_child_waited_for_us() {
+        let started = Instant::now();
+        let asked = || (500..2000).contains(&started.elapsed().as_millis());
+        let limits = Limits {
+            busy: &asked,
+            ..Limits::total(Duration::from_millis(1500))
+        };
+        let never = CancellationToken::new();
+        let command = shell("sh", "sleep 30").unwrap();
+        let (end, _) = stream(command, None, limits, &never, |_, _| {})
+            .await
+            .unwrap();
+        // Half a second before the question and a second after it. The question took one and a half.
+        assert_eq!(end, End::TimedOut);
+        let took = started.elapsed();
+        assert!((2600..3600).contains(&took.as_millis()), "{took:?}");
     }
 }
