@@ -1842,3 +1842,24 @@ binary cannot do.
 **Not tried:** On this Windows machine 41 tests fail because it may not create symlinks
 (error 1314), and `mcp::client::tests::timeout_notifies_and_drop_kills_the_group` timed
 out. Neither touches this change; the `research::` and `tools::fetch` tests pass.
+
+## 2026-12-28 - Narada: `fetch` on the native tier
+
+**Did:** `fetch` now reads a page through `research::retrieve` and returns Markdown with
+its links, not flat text. Its result data names the outcome, the tier, the title, both
+addresses and the time. Manvi chose to keep the one tool under the name `fetch`.
+**Why:** A research answer is cited by its links, and an evaluation has to count kinds
+of failure without reading prose.
+**Gotchas:**
+- A failed fetch is now `Ok` with `is_error` and `data.outcome` (`refused`,
+  `unreachable`, `timed_out`, `not_text`, `too_many_redirects`, `http_error`). Only a bad
+  address and a cancel are still `Err`. Do not match on the text.
+- `research/markdown.rs` works with patterns, not a parser. Code blocks and link
+  addresses are taken out first and put back last (`Kept`), so no later pass rewrites
+  them. The mark is a NUL, which is removed from what a page sent.
+- There is no `Retriever` trait yet, on purpose: the rules forbid a trait with one
+  implementation. It arrives with the Crawl4AI tier. `Tier` has one variant for the same
+  reason.
+- `web_search` and its tests are not written: they wait for the answers about SearXNG.
+**Not tried:** A real site. Every test uses a local fake server. The 42 failures on this
+Windows machine are the same tests as before the change.
