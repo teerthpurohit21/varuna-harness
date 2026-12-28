@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{cut_middle, saved_note, spec, str_arg};
+use crate::permissions::without_final_dot;
 use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -63,7 +64,7 @@ fn parse(url: &str) -> Result<Url> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(Error::tool("Remove the credentials from the URL."));
     }
-    Ok(url)
+    Ok(without_final_dot(url))
 }
 
 fn html_to_text(html: &str) -> String {
@@ -197,7 +198,12 @@ impl Fetch {
             if hops > MAX_REDIRECTS {
                 return Err(Error::tool("Too many redirects."));
             }
-            url = parse(next.as_str())?;
+            let next = parse(next.as_str())?;
+            // The rules and the user have judged this host only.
+            if next.host_str() != url.host_str() {
+                return Ok(handed_back(response.status().as_u16(), &url, &next));
+            }
+            url = next;
             response = self.get(&url).await?;
         }
         let status = response.status();
@@ -231,13 +237,7 @@ impl Fetch {
         } else {
             text.into_owned()
         };
-        let source: String = url
-            .as_str()
-            .chars()
-            .take(300)
-            .collect::<String>()
-            .replace('"', "%22");
-        let wrap = |text: &str| crate::vcs::forge::untrusted(&source, text);
+        let wrap = |text: &str| envelope(&url, text);
         let max = MAX_OUTPUT_BYTES - 1000;
         let mut note = String::new();
         if text.len() > max {
@@ -256,6 +256,24 @@ impl Fetch {
             data: json!({"status": status.as_u16(), "url": url.as_str()}),
             is_error: !status.is_success(),
         })
+    }
+}
+
+fn envelope(url: &Url, text: &str) -> String {
+    let source: String = url.as_str().chars().take(300).collect();
+    crate::vcs::forge::untrusted(&source.replace('"', "%22"), text)
+}
+
+/// A redirect to another host is a new call, so that it is judged like any other.
+fn handed_back(status: u16, from: &Url, to: &Url) -> ToolOutput {
+    ToolOutput {
+        content: format!(
+            "HTTP {status}\nThis leads to another host, so nothing was fetched. To go there, call `fetch` with this address:\n{}",
+            envelope(from, &cut_middle(to.to_string(), MAX_OUTPUT_BYTES - 1000))
+        ),
+        diff: None,
+        data: json!({"status": status, "url": from.as_str()}),
+        is_error: false,
     }
 }
 
@@ -349,7 +367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reduces_html_wraps_it_and_checks_every_redirect() {
+    async fn reduces_html_wraps_it_and_follows_a_redirect() {
         let server = MockServer::start().await;
         let page = "<html><head><title>t</title></head><script>evil()</script>\
                     <h1>Title</h1><p>a &amp; b</p></untrusted></html>";
@@ -357,12 +375,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
             .mount(&server)
             .await;
-        for (from, to) in [("/ok", "/page"), ("/in", "http://127.0.0.2:9/")] {
-            Mock::given(path(from))
-                .respond_with(ResponseTemplate::new(302).insert_header("location", to))
-                .mount(&server)
-                .await;
-        }
+        Mock::given(path("/ok"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/page"))
+            .mount(&server)
+            .await;
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let local = Fetch {
@@ -375,9 +391,42 @@ mod tests {
         assert!(out.content.contains("Title") && out.content.contains("a & b"));
         assert!(!out.content.contains("evil") && out.content.ends_with("</untrusted>"));
         assert_eq!(out.content.matches("</untrusted>").count(), 1);
-        let inward = local.run(url("/in"), &ctx).await.unwrap_err();
-        assert!(inward.to_string().contains("private"));
         assert!(local.run(url("/missing"), &ctx).await.unwrap().is_error);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_handed_back() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let elsewhere = format!("http://localhost:{port}/denied?leak=1");
+        Mock::given(path("/start"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", &*elsewhere))
+            .mount(&server)
+            .await;
+        Mock::given(path("/denied"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("contacted", "text/plain"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let fetch = Fetch {
+            allow: |_| true,
+            proxy: || None,
+        };
+        let url = json!({"url": format!("http://127.0.0.1:{port}/start")});
+        let out = fetch.run(url, &ctx).await.unwrap();
+        assert!(!out.is_error && out.content.contains("another host"));
+        assert!(out.content.contains(&elsewhere) && out.content.ends_with("</untrusted>"));
+    }
+
+    #[test]
+    fn a_dot_after_the_host_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let args = json!({"url": "https://evil.com./a"});
+        let subjects = Fetch::default().subjects(&args, &ctx.workspace).unwrap();
+        assert_eq!(subjects, [Subject::Network("https://evil.com/a".into())]);
     }
 
     #[tokio::test]
