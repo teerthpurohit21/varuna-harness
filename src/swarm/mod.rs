@@ -153,6 +153,12 @@ pub fn validate(plan: &Plan) -> Result<()> {
         if task.objective.trim().is_empty() {
             return refuse(format!("task '{id}' needs an objective"));
         }
+        // The shell would call an empty command a success.
+        if task.verify.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return refuse(format!(
+                "task '{id}' has an empty `verify`; leave it out to use the project's own checks"
+            ));
+        }
         if needs.insert(id, &task.needs).is_some() {
             return refuse(format!("task id '{id}' is used twice"));
         }

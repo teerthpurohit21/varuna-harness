@@ -1087,6 +1087,13 @@ fn validate_refuses_bad_plans() {
         (vec![needs("a", "b"), needs("b", "a")], "cycle"),
         (vec![needs("a", "a")], "cycle"),
         (vec![task("a", " ")], "objective"),
+        (
+            vec![Task {
+                verify: Some(" ".into()),
+                ..task("a", "o")
+            }],
+            "empty `verify`",
+        ),
     ] {
         let error = validate(&Plan { tasks }).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");

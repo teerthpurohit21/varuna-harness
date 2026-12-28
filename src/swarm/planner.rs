@@ -94,6 +94,7 @@ pub(super) async fn plan(
 /// The first JSON object or array in `text` that reads as a list of tasks.
 fn parse(text: &str) -> std::result::Result<Plan, String> {
     let mut why = "the reply contained no JSON".to_owned();
+    let mut refused = false;
     for (start, _) in text.char_indices().filter(|(_, c)| matches!(c, '{' | '[')) {
         let Some(Ok(value)) = serde_json::Deserializer::from_str(&text[start..])
             .into_iter::<Value>()
@@ -101,12 +102,18 @@ fn parse(text: &str) -> std::result::Result<Plan, String> {
         else {
             continue;
         };
-        let Some(items) = value.get("tasks").unwrap_or(&value).as_array() else {
+        let named = value.get("tasks");
+        let Some(items) = named.unwrap_or(&value).as_array() else {
             continue;
         };
         match tasks(items) {
             Ok(plan) => return Ok(plan),
-            Err(error) => why = error,
+            // The lists inside a refused plan are read next, and say nothing about it.
+            Err(error) if !refused => {
+                why = error;
+                refused = named.is_some();
+            }
+            Err(_) => {}
         }
     }
     Err(why)
@@ -119,8 +126,10 @@ fn tasks(items: &[Value]) -> std::result::Result<Plan, String> {
             let mut item = item.clone();
             // Models add fields such as "title"; `agent` stays the user's choice.
             if let Some(map) = item.as_object_mut() {
-                map.retain(|key, _| {
+                map.retain(|key, value| {
+                    let empty = value.as_str().is_some_and(|text| text.trim().is_empty());
                     ["id", "objective", "scope", "needs", "verify"].contains(&key.as_str())
+                        && !(key == "verify" && empty)
                 });
             }
             serde_json::from_value::<Task>(item).map_err(|e| format!("bad task: {e}"))
