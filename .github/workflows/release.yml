@@ -17,8 +17,9 @@ jobs:
             builds: x86_64-unknown-linux-musl=linux-x64
           - runner: ubuntu-24.04-arm
             builds: aarch64-unknown-linux-musl=linux-arm64
-          - runner: macos-latest
-            builds: aarch64-apple-darwin=darwin-arm64 x86_64-apple-darwin=darwin-x64
+          # Intel: the Macs with an Apple chip never started for this repository.
+          - runner: macos-26-intel
+            builds: x86_64-apple-darwin=darwin-x64 aarch64-apple-darwin=darwin-arm64
           - runner: windows-latest
             builds: x86_64-pc-windows-msvc=win32-x64
     runs-on: ${{ matrix.runner }}
@@ -50,7 +51,12 @@ jobs:
             mkdir -p "dist/$system"
             cp "target/$target/release/$varuna" "dist/$system/"
             file "dist/$system/$varuna"
-            "dist/$system/$varuna" --version
+            if [ "$RUNNER_ARCH-$system" = X64-darwin-arm64 ]; then
+              echo "::warning::$system was built but not started: this Mac has no Apple chip"
+              codesign --verify --verbose "dist/$system/$varuna"
+            else
+              "dist/$system/$varuna" --version
+            fi
           done
       - name: Test
         run: |

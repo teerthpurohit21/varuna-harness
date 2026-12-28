@@ -1867,3 +1867,17 @@ of failure without reading prose.
 - `web_search` and its tests are not written: they wait for the answers about SearXNG.
 **Not tried:** A real site. Every test uses a local fake server. The 42 failures on this
 Windows machine are the same tests as before the change.
+
+## 2026-12-28 - The Mac programs come from an Intel Mac
+
+**Did:** `feature/windows-support` is merged. The release workflow uses `macos-26-intel`.
+The trial run passed with it: 541 tests on the Mac, all five programs built, and the
+package installed on Linux and Windows. Nothing was published.
+**Open:** The program for Apple chips is built and signed there, but not started. Start
+it on a Mac with an Apple chip before publishing 0.3.0.
+**Gotchas:**
+- `macos-latest`, `macos-26`, `macos-15` and `macos-15-intel` never started in this
+  public repository: GitHub cancelled them after 15 minutes with no step run. In the
+  private archive `macos-latest` started within seconds. The cause is not known. To see
+  what starts today, run one tiny job per type.
+- The Intel Mac needs 18 minutes, 14 of them to build. That is not a hang.
