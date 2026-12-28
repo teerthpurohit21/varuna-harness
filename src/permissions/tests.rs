@@ -838,6 +838,8 @@ fn a_denial_sees_through_wrappers_and_shortened_flags() {
         "find /usr -name x -delete".into(),
         "find .. -delete".into(),
         "find . -delete".into(),
+        "find -delete".into(),
+        "find -type f -delete".into(),
         "find . -type f -exec rm {} +".into(),
         "find src/.. -delete".into(),
         format!("find {workspace} -delete"),

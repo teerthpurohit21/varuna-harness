@@ -410,11 +410,17 @@ fn find_deletes_widely(args: &[String], base: &Path, ws: &Workspace) -> bool {
     };
     let picks = args.iter().any(looks_for);
     let own = |place: &str| real_path(shell::place(base, place)).is_ok_and(|p| p == ws.root());
-    let places = args
+    let named = args
         .iter()
         .skip_while(|a| ["-H", "-L", "-P"].contains(&a.as_str()))
         .take_while(|a| !a.starts_with(['-', '(', '!']));
-    let mut wide = places.filter(|place| is_wide_target(place, base, ws));
+    let mut places: Vec<&str> = named.map(String::as_str).collect();
+    if places.is_empty() {
+        places.push(".");
+    }
+    let mut wide = places
+        .into_iter()
+        .filter(|place| is_wide_target(place, base, ws));
     deletes && wide.any(|place| !(picks && own(place)))
 }
 
