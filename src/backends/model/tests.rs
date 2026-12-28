@@ -493,6 +493,50 @@ async fn a_login_that_cannot_be_renewed_is_a_credential_error_or_the_next_creden
     }
 }
 
+#[tokio::test]
+async fn a_key_that_pays_instead_of_a_login_is_announced_once() {
+    let server = MockServer::start().await;
+    let refused = json!({"error": {"message": "token revoked"}});
+    for (secret, response) in [
+        ("access", ResponseTemplate::new(401).set_body_json(refused)),
+        ("sk", sse(&openai_answer())),
+        ("renewed", plan_answer()),
+    ] {
+        Mock::given(header("authorization", format!("Bearer {secret}").as_str()))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let start = |credentials| openai("openai/gpt-6-sol", &server, credentials);
+
+    let rejected = start(vec![login("access", 3600), key("sk")]);
+    let mut ended = start(vec![login("old", 0), key("sk")]);
+    ended.endpoint.load =
+        |_| Box::pin(async { Err(Error::Credential("the sign-in has ended".into())) });
+    let mut skipped = start(vec![key("sk")]);
+    skipped.endpoint.lost_login = Some("the keyring is locked".to_owned()).into();
+    for (adapter, reason) in [
+        (rejected, "token revoked"),
+        (ended, "the sign-in has ended"),
+        (skipped, "the keyring is locked"),
+    ] {
+        collect(&adapter).await.unwrap();
+        let told = adapter.notice().expect(reason);
+        assert!(told.contains(reason) && told.contains("id-2"), "{told}");
+        collect(&adapter).await.unwrap();
+        assert_eq!(adapter.notice(), None);
+    }
+
+    // Nothing was lost, or another login took over.
+    let first = vec![key("sk"), login("access", 3600)];
+    let second = vec![login("access", 3600), login("renewed", 3600)];
+    for credentials in [first, second] {
+        let adapter = start(credentials);
+        collect(&adapter).await.unwrap();
+        assert_eq!(adapter.notice(), None);
+    }
+}
+
 #[test]
 fn a_login_is_never_sent_to_a_proxy() {
     let settings = ProviderConfig {

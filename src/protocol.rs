@@ -167,6 +167,10 @@ pub trait ModelBackend: Send + Sync {
     fn on_plan(&self) -> bool {
         false
     }
+    /// What the user has to know about how the last answer was paid for. Given once.
+    fn notice(&self) -> Option<String> {
+        None
+    }
     /// Dropping the stream cancels the request.
     async fn stream(&self, request: Request) -> Result<EventStream>;
 }

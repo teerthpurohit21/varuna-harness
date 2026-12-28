@@ -92,6 +92,15 @@ pub struct Candidate {
     pub secret: Option<Secret>,
 }
 
+/// A provider's credentials in the order to try them.
+#[derive(Default)]
+pub struct Candidates {
+    /// The first one is read and usable.
+    pub usable: Vec<Candidate>,
+    /// Why a login that came before the first one is left out.
+    pub lost_login: Option<String>,
+}
+
 /// Provider ids that have a well-known environment variable.
 pub const ENV_KEYS: &[(&str, &str)] = &[
     ("anthropic", "ANTHROPIC_API_KEY"),
@@ -136,7 +145,7 @@ pub async fn resolve(provider: &str, selector: Option<&str>) -> Result<Vec<Crede
 }
 
 /// The same, but only the first one is read and known to be usable.
-pub async fn candidates(provider: &str, selector: Option<&str>) -> Result<Vec<Candidate>> {
+pub async fn candidates(provider: &str, selector: Option<&str>) -> Result<Candidates> {
     Store::system().candidates(provider, selector).await
 }
 

@@ -448,6 +448,8 @@ pub(super) struct Endpoint {
     credentials: Vec<Mutex<Candidate>>,
     /// Reads a secret, or gets a login's new access token. One lasts an hour, less than a session can.
     pub(super) load: Load,
+    /// Why a login could not be used. Told once, when a key answers in its place.
+    pub(super) lost_login: Mutex<Option<String>>,
     /// The credential that worked last, so a dead one costs one extra round trip, not one per step.
     preferred: AtomicUsize,
     failures: Arc<Failures>,
@@ -471,6 +473,7 @@ impl Endpoint {
             limits,
             credentials: credentials.into_iter().map(Mutex::new).collect(),
             load: |summary| Box::pin(crate::auth::load(summary)),
+            lost_login: Mutex::default(),
             preferred: AtomicUsize::new(0),
             failures: Arc::new(failures),
         })
@@ -478,10 +481,24 @@ impl Endpoint {
 
     /// The credential in use is a login, not a key.
     pub(super) fn on_login(&self) -> bool {
-        let at = self.preferred.load(Ordering::Relaxed);
-        self.credentials
-            .get(at)
-            .is_some_and(|held| lock(held).summary.is_login())
+        self.used().is_some_and(|used| used.is_login())
+    }
+
+    fn used(&self) -> Option<CredentialSummary> {
+        let held = self
+            .credentials
+            .get(self.preferred.load(Ordering::Relaxed))?;
+        Some(lock(held).summary.clone())
+    }
+
+    /// A key took over from a login, so from now on the user pays.
+    pub(super) fn notice(&self) -> Option<String> {
+        let key = self.used().filter(|used| !used.is_login())?;
+        let why = lock(&self.lost_login).take()?;
+        Some(format!(
+            "Your login could not be used, so {} pays from now on. Reason: {why}",
+            key.id
+        ))
     }
 
     async fn credential(&self, at: usize) -> Result<Option<Credential>> {
@@ -540,6 +557,7 @@ impl Endpoint {
                         ..
                     }),
                 ) => {
+                    self.note_lost(at, &error);
                     let first = rejected.take().unwrap_or(error);
                     tried += 1;
                     if tried == count {
@@ -565,6 +583,16 @@ impl Endpoint {
                     });
                 }
             }
+        }
+    }
+
+    fn note_lost(&self, at: usize, error: &Error) {
+        let held = self.credentials.get(at);
+        if held.is_some_and(|held| lock(held).summary.is_login()) {
+            *lock(&self.lost_login) = Some(match error {
+                Error::Credential(reason) => reason.clone(),
+                error => error.to_string(),
+            });
         }
     }
 

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::effort;
-use crate::auth::{Candidate, CredentialSummary};
+use crate::auth::{Candidate, Candidates, CredentialSummary};
 use crate::config::{Config, ProviderConfig};
 use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
 use crate::{Error, Result};
@@ -53,17 +53,15 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
         Err(Error::Credential(_))
             if settings.base_url.is_some() && settings.credential.is_none() =>
         {
-            Vec::new()
+            Candidates::default()
         }
         Err(error) => return Err(error),
     };
-    Ok(Arc::new(adapter(
-        spec,
-        &settings,
-        credentials,
-        None,
-        &root,
-    )?))
+    let mut adapter = adapter(spec, &settings, credentials.usable, None, &root)?;
+    if adapter.direct {
+        adapter.endpoint.lost_login = credentials.lost_login.into();
+    }
+    Ok(Arc::new(adapter))
 }
 
 /// Built in, or given an address in the config.
@@ -244,6 +242,10 @@ impl ModelBackend for Adapter {
 
     fn on_plan(&self) -> bool {
         self.plan && self.endpoint.on_login()
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.endpoint.notice()
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream> {

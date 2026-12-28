@@ -11,7 +11,8 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Candidate, Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt, fix,
+    Candidate, Candidates, Credential, CredentialSummary, ENV_KEYS, Registration, Secret, chatgpt,
+    fix,
 };
 use crate::{BackendErrorKind, Error, Result};
 
@@ -142,7 +143,7 @@ impl Store {
         selector: Option<&str>,
     ) -> Result<Vec<Credential>> {
         let mut usable = Vec::new();
-        for candidate in self.candidates(provider, selector).await? {
+        for candidate in self.candidates(provider, selector).await?.usable {
             // The first one is, so another that is not can be left out.
             if let Ok(secret) = self.secret(&candidate).await {
                 let summary = candidate.summary;
@@ -156,7 +157,7 @@ impl Store {
         self: &Arc<Self>,
         provider: &str,
         selector: Option<&str>,
-    ) -> Result<Vec<Candidate>> {
+    ) -> Result<Candidates> {
         let provider = provider.trim().to_lowercase();
         let environment = self.environment();
         let stored = match self.catalog() {
@@ -185,15 +186,27 @@ impl Store {
 
         let mut order = order.into_iter();
         let mut problems = Vec::new();
+        let mut lost_login = None;
         while let Some(mut first) = order.next() {
-            let id = &first.summary.id;
             match self.secret(&first).await {
                 Ok(secret) => {
                     first.secret = Some(secret);
-                    return Ok(std::iter::once(first).chain(order).collect());
+                    return Ok(Candidates {
+                        usable: std::iter::once(first).chain(order).collect(),
+                        lost_login,
+                    });
                 }
-                Err(Error::Credential(reason)) => problems.push(format!("{id}: {reason}")),
-                Err(error) => problems.push(format!("{id}: {error}")),
+                Err(error) => {
+                    let reason = match error {
+                        Error::Credential(reason) => reason,
+                        error => error.to_string(),
+                    };
+                    let problem = format!("{}: {reason}", first.summary.id);
+                    if first.summary.is_login() {
+                        lost_login.get_or_insert_with(|| problem.clone());
+                    }
+                    problems.push(problem);
+                }
             }
         }
         let detail = match problems.is_empty() {

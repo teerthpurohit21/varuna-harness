@@ -382,6 +382,9 @@ impl Engine {
 
     fn bill(&mut self, tier: &Tier, usage: Usage, elapsed: Duration) -> Result<()> {
         let backend = &tier.backend;
+        if let Some(text) = backend.notice() {
+            self.live.notice(text);
+        }
         let on_plan = backend.on_plan();
         let cost_usd = (!on_plan)
             .then(|| backends::price_usd(backend.provider(), backend.model(), &usage))

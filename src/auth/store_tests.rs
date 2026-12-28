@@ -175,7 +175,7 @@ async fn the_keyring_is_asked_only_for_the_credential_whose_turn_it_is() {
     }
     for (selector, first, reads) in [(None, "from-env", 0), (Some("work"), "saved-key", 1)] {
         memory.held().reads = 0;
-        let found = store.candidates("openai", selector).await.unwrap();
+        let found = store.candidates("openai", selector).await.unwrap().usable;
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].secret.as_ref().unwrap().bearer(), first);
         assert_eq!(memory.held().reads, reads);
@@ -251,6 +251,28 @@ async fn a_key_works_with_every_oauth_credential_revoked() {
     assert_eq!(
         ids(&store, "openai", Some("sub")).await,
         ["env:OPENAI_API_KEY"]
+    );
+}
+
+#[tokio::test]
+async fn a_login_that_gives_way_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = store(dir.path(), &memory, &env);
+    store.save("openai", "sub", oauth("revoked", -10)).unwrap();
+    store.save("openai", "lost", key("lost-key")).unwrap();
+    memory.held().values.remove("openai/lost");
+    let lost = async |selector| {
+        let found = store.candidates("openai", selector).await.unwrap();
+        found.lost_login.unwrap_or_default()
+    };
+    assert_eq!(lost(None).await, "", "the key comes first");
+    assert_eq!(lost(Some("lost")).await, "", "one key for another");
+    let why = lost(Some("sub")).await;
+    assert!(
+        why.contains("openai/sub") && why.contains("revoked"),
+        "{why}"
     );
 }
 

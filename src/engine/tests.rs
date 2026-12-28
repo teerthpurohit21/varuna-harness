@@ -786,6 +786,49 @@ fn count(engine: &Engine, kind: &str) -> usize {
 }
 
 #[tokio::test]
+async fn the_user_hears_who_pays_for_the_answer() {
+    struct Pays;
+    #[async_trait]
+    impl ModelBackend for Pays {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "main"
+        }
+        fn family(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                context_window: 100_000,
+                max_output: 1_000,
+                parallel_calls: true,
+                prompt_cache: false,
+                vision: false,
+                local: true,
+            }
+        }
+        fn notice(&self) -> Option<String> {
+            Some("your key pays".into())
+        }
+        async fn stream(&self, _: Request) -> Result<EventStream> {
+            Ok(futures::stream::iter(say("hello")).boxed())
+        }
+    }
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    b.engine.router.insert("fake/main", Arc::new(Pays));
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.live = LiveSink::new(send);
+    let stop = CancellationToken::new();
+    b.engine.turn("hello", &stop).await.unwrap();
+    let mut told = std::iter::from_fn(|| events.try_recv().ok());
+    assert!(
+        told.any(|event| matches!(event, LiveEvent::Notice { text } if text == "your key pays"))
+    );
+}
+
+#[tokio::test]
 async fn an_empty_reply_is_retried_and_never_counts_as_done() {
     let mut b = bench(test_config(), vec![say(" "), say("here")], vec![]).await;
     assert_eq!(
