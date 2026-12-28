@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::effort;
-use crate::auth::{Credential, CredentialSummary, Secret};
+use crate::auth::{Candidate, CredentialSummary};
 use crate::config::{Config, ProviderConfig};
 use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
 use crate::{Error, Result};
@@ -46,7 +46,8 @@ pub async fn build(spec: &str, config: &Config) -> Result<Arc<dyn ModelBackend>>
             &root,
         )?));
     }
-    let credentials = match crate::auth::resolve(provider, settings.credential.as_deref()).await {
+    let credentials = match crate::auth::candidates(provider, settings.credential.as_deref()).await
+    {
         Ok(found) => found,
         // A self-hosted server often needs no key. If this one does, it will say so.
         Err(Error::Credential(_))
@@ -134,7 +135,7 @@ struct Adapter {
 fn adapter(
     spec: &str,
     settings: &ProviderConfig,
-    credentials: Vec<Credential>,
+    credentials: Vec<Candidate>,
     installed: Option<ollama::Installed>,
     ollama_root: &str,
 ) -> Result<Adapter> {
@@ -156,13 +157,12 @@ fn adapter(
     let mut url =
         url.ok_or_else(|| Error::Config(format!("provider '{provider}' has no base_url")))?;
     let direct = settings.base_url.is_none();
-    let login = |credential: &Credential| matches!(credential.secret, Secret::OAuth { .. });
     // A login is for its own provider only, never for a proxy.
     let credentials: Vec<_> = credentials
         .into_iter()
-        .filter(|credential| direct || !login(credential))
+        .filter(|credential| direct || !credential.summary.is_login())
         .collect();
-    let plan = provider == "openai" && credentials.iter().any(login);
+    let plan = provider == "openai" && credentials.iter().any(|held| held.summary.is_login());
     // Several models take an effort together with tools only through Responses.
     let responses =
         direct && provider == "openai" && (responses::needed(model) || effort.is_some());

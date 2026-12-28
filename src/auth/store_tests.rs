@@ -165,6 +165,24 @@ async fn order_is_selector_then_environment_then_label() {
 }
 
 #[tokio::test]
+async fn the_keyring_is_asked_only_for_the_credential_whose_turn_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Memory::default();
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = store(dir.path(), &memory, &env);
+    for label in ["home", "work"] {
+        store.save("openai", label, key("saved-key")).unwrap();
+    }
+    for (selector, first, reads) in [(None, "from-env", 0), (Some("work"), "saved-key", 1)] {
+        memory.held().reads = 0;
+        let found = store.candidates("openai", selector).await.unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].secret.as_ref().unwrap().bearer(), first);
+        assert_eq!(memory.held().reads, reads);
+    }
+}
+
+#[tokio::test]
 async fn revoked_and_unreadable_credentials_fall_through_to_the_next() {
     let dir = tempfile::tempdir().unwrap();
     let memory = Memory::default();

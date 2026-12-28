@@ -57,8 +57,10 @@ impl Engine {
         } else {
             Role::Edit
         };
-        let (spec, backend) = self.router.for_role(role).await?;
         self.push_user(input, "user")?;
+        // Reading a key can wait for the user to unlock the keyring.
+        let ready = cancel.run_until_cancelled(self.router.for_role(role));
+        let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
         self.route(role, &spec, "default")?;
         let mut tier = Tier { spec, backend };
 
@@ -212,7 +214,8 @@ impl Engine {
             let stronger = if escalated || !escalates(&evidence) {
                 None
             } else {
-                self.router.escalation(&tier.spec).await
+                let stronger = cancel.run_until_cancelled(self.router.escalation(&tier.spec));
+                stronger.await.ok_or(Error::Cancelled)?
             };
             let Some((spec, backend)) = stronger else {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
@@ -323,7 +326,8 @@ impl Engine {
                     }
                 }
                 _ => {
-                    let Some((spec, backend)) = self.router.fallback(&tier.spec).await else { return Err(error) };
+                    let other = cancel.run_until_cancelled(self.router.fallback(&tier.spec));
+                    let Some((spec, backend)) = other.await.ok_or(Error::Cancelled)? else { return Err(error) };
                     self.recovery(&format!("{error}; switching provider"))?;
                     self.route(role, &spec, "availability")?;
                     *tier = Tier { spec, backend };
@@ -487,7 +491,8 @@ impl Engine {
     ) -> Result<String> {
         let tier = match self.config.roles.contains_key(&Role::Compact) {
             true => {
-                let (spec, backend) = self.router.for_role(Role::Compact).await?;
+                let ready = cancel.run_until_cancelled(self.router.for_role(Role::Compact));
+                let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
                 Tier { spec, backend }
             }
             false => Tier {

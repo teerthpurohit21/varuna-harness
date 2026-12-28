@@ -70,10 +70,26 @@ pub struct CredentialSummary {
     pub source: String,
 }
 
+impl CredentialSummary {
+    /// A plan the user signed in to, not a key.
+    pub fn is_login(&self) -> bool {
+        self.kind == "oauth"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Credential {
     pub summary: CredentialSummary,
     pub secret: Secret,
+}
+
+/// A credential whose turn may never come. Its secret is read only then, because that can mean waiting
+/// for the user to unlock the keyring.
+#[derive(Clone)]
+pub struct Candidate {
+    pub summary: CredentialSummary,
+    /// `None` until it is read with [`load`].
+    pub secret: Option<Secret>,
 }
 
 /// Provider ids that have a well-known environment variable.
@@ -119,6 +135,11 @@ pub async fn resolve(provider: &str, selector: Option<&str>) -> Result<Vec<Crede
     Store::system().resolve(provider, selector).await
 }
 
+/// The same, but only the first one is read and known to be usable.
+pub async fn candidates(provider: &str, selector: Option<&str>) -> Result<Vec<Candidate>> {
+    Store::system().candidates(provider, selector).await
+}
+
 /// Exact secret values currently reachable, for redaction. Never fails.
 pub fn known_secrets() -> Vec<String> {
     Store::system().known_secrets()
@@ -130,10 +151,10 @@ pub fn save(provider: &str, label: &str, secret: Secret) -> Result<CredentialSum
     Store::system().save(provider, label, secret)
 }
 
-/// The current value of a login whose access ran out while it was in use.
-pub async fn renew(summary: CredentialSummary) -> Result<Secret> {
-    let renewed = Store::system().load(&summary).await;
-    renewed.map_err(|error| match error {
+/// The secret of a saved credential, renewed first if it is a login whose access ran out.
+pub async fn load(summary: CredentialSummary) -> Result<Secret> {
+    let loaded = Store::system().load(&summary).await;
+    loaded.map_err(|error| match error {
         Error::Credential(reason) => Error::Credential(format!(
             "{}: {reason}; {}",
             summary.id,

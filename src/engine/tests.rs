@@ -452,6 +452,18 @@ async fn cancelling_closes_every_call() {
 }
 
 #[tokio::test]
+async fn a_turn_stopped_before_its_model_is_ready_keeps_the_message() {
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let outcome = b.engine.turn("hello", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(count(&b.engine, "routing"), 0);
+    let heard = matches!(&b.engine.messages[..], [Message::User { text }] if text == "hello");
+    assert!(heard, "{:?}", b.engine.messages);
+}
+
+#[tokio::test]
 async fn resumes_from_events_alone() {
     let script = vec![call("read", json!({"path": "a.txt"})), say("It says one.")];
     let b = {

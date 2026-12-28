@@ -16,8 +16,8 @@ use crate::protocol::{BackendEvent, Message, StopReason, ToolCall};
 
 const STALL: Duration = Duration::from_secs(10);
 
-fn key(secret: &str) -> Credential {
-    Credential {
+fn key(secret: &str) -> Candidate {
+    Candidate {
         summary: CredentialSummary {
             id: format!("id-{}", secret.len()),
             provider: "test".into(),
@@ -25,7 +25,15 @@ fn key(secret: &str) -> Credential {
             label: "test".into(),
             source: "env:TEST".into(),
         },
-        secret: Secret::Key(secret.into()),
+        secret: Some(Secret::Key(secret.into())),
+    }
+}
+
+/// Still in the keyring.
+fn unread() -> Candidate {
+    Candidate {
+        secret: None,
+        ..key("")
     }
 }
 
@@ -266,21 +274,75 @@ async fn a_rejected_key_falls_back_to_the_next_and_stays_there() {
     );
 }
 
+#[tokio::test]
+async fn a_later_credential_is_read_only_when_its_turn_comes() {
+    let server = MockServer::start().await;
+    for (secret, status) in [("sk-revoked", 401), ("sk-late", 403)] {
+        let error = json!({"error": {"type": "authentication_error", "message": format!("bad key {secret}")}});
+        Mock::given(header("authorization", format!("Bearer {secret}").as_str()))
+            .respond_with(ResponseTemplate::new(status).set_body_json(error))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(header("authorization", "Bearer sk-good"))
+        .respond_with(sse(&openai_answer()))
+        .mount(&server)
+        .await;
+    let with = |first: Candidate| {
+        let mut adapter = at("openai/gpt-6-sol", &server.uri(), &[], STALL);
+        let limits = adapter.endpoint.limits;
+        adapter.endpoint =
+            http::Endpoint::new("openai", adapter.endpoint.url, vec![first, unread()]).unwrap();
+        adapter.endpoint.limits = limits;
+        adapter
+    };
+
+    let mut adapter = with(key("sk-good"));
+    adapter.endpoint.load = |_| panic!("the first one works");
+    collect(&adapter).await.unwrap();
+
+    let mut adapter = with(key("sk-revoked"));
+    adapter.endpoint.load = |_| Box::pin(async { Ok(Secret::Key("sk-good\n".into())) });
+    collect(&adapter).await.unwrap();
+
+    // Without a second one, the user has to repair the one in use.
+    for load in [
+        (|_| Box::pin(async { Err(Error::Credential("locked".into())) })) as http::Load,
+        |_| Box::pin(async { Ok(Secret::Key("sk-late".into())) }),
+    ] {
+        let mut adapter = with(key("sk-revoked"));
+        adapter.endpoint.load = load;
+        let (kind, message, _) = failure(collect(&adapter).await);
+        assert_eq!(kind, BackendErrorKind::Auth);
+        assert!(message.contains("HTTP 401"), "{message}");
+    }
+
+    // One read late is kept out of errors like the others.
+    let mut adapter = with(unread());
+    adapter.endpoint.load = |_| Box::pin(async { Ok(Secret::Key("sk-late".into())) });
+    let (_, message, _) = failure(collect(&adapter).await);
+    assert!(
+        message.contains("[REDACTED]") && !message.contains("sk-late"),
+        "{message}"
+    );
+}
+
 /// A signed-in ChatGPT plan. `valid_for` is in seconds.
-fn login(access: &str, valid_for: i64) -> Credential {
+fn login(access: &str, valid_for: i64) -> Candidate {
     let mut credential = key("");
     credential.summary.id = "openai/chatgpt".into();
-    credential.secret = Secret::OAuth {
+    credential.summary.kind = "oauth".into();
+    credential.secret = Some(Secret::OAuth {
         access: access.into(),
         refresh: Some("refresh".into()),
         expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(valid_for)),
         registration: None,
-    };
+    });
     credential
 }
 
 /// Talks to `server` as if it were OpenAI itself.
-fn openai(model: &str, server: &MockServer, credentials: Vec<Credential>) -> Adapter {
+fn openai(model: &str, server: &MockServer, credentials: Vec<Candidate>) -> Adapter {
     let settings = ProviderConfig::default();
     let mut adapter = adapter(model, &settings, credentials, None, "").unwrap();
     let path = adapter
@@ -409,9 +471,10 @@ async fn a_login_that_runs_out_during_a_session_is_renewed_once() {
         .mount(&server)
         .await;
     let mut adapter = openai("openai/gpt-6-sol", &server, vec![login("old", 0)]);
-    adapter.endpoint.renew = |_| Box::pin(async { Ok(login("renewed-access", 3600).secret) });
+    adapter.endpoint.load =
+        |_| Box::pin(async { Ok(login("renewed-access", 3600).secret.unwrap()) });
     collect(&adapter).await.unwrap();
-    adapter.endpoint.renew = |_| panic!("the new one is still good");
+    adapter.endpoint.load = |_| panic!("the new one is still good");
     collect(&adapter).await.unwrap();
 }
 
@@ -421,7 +484,7 @@ async fn a_login_that_cannot_be_renewed_is_a_credential_error_or_the_next_creden
     for (others, answers) in [(vec![], false), (vec![key("sk")], true)] {
         let credentials = [vec![login("old", 0)], others].concat();
         let mut adapter = openai("openai/gpt-6-sol", &server, credentials);
-        adapter.endpoint.renew =
+        adapter.endpoint.load =
             |_| Box::pin(async { Err(Error::Credential("sign in again".into())) });
         match collect(&adapter).await {
             Ok(_) => assert!(answers),
