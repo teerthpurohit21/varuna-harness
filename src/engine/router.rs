@@ -159,13 +159,17 @@ fn names_provider(config: &Config, provider: &str) -> bool {
 }
 
 async fn default_target(config: &Config) -> Result<Target> {
-    if let Some(spec) = backends::model::usable(config).await.into_iter().next() {
+    if let Some(spec) = backends::model::preferred(config).await {
         return Ok(Target::Model(spec));
     }
     let deny = &config.permissions.deny;
     let usable = |a: &Arc<dyn AgentBackend>| a.available() && check_agent(a.id(), deny).is_ok();
     if let Some(agent) = backends::agents().into_iter().find(usable) {
         return Ok(Target::Agent(agent.id().into()));
+    }
+    // A key that may be there for another program: better than nothing.
+    if let Some(spec) = backends::model::usable(config).await.into_iter().next() {
+        return Ok(Target::Model(spec));
     }
     Err(Error::Credential(
         "nothing to run. Add a key with `varuna auth add <provider>`, start Ollama, or install and sign in to claude or codex"

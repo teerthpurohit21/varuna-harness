@@ -262,11 +262,38 @@ async fn nothing_left_names_the_exact_fix_and_an_empty_variable_counts_as_absent
         text.contains("run `varuna auth add deepseek` or set DEEPSEEK_API_KEY"),
         "{text}"
     );
-    let text = store.resolve("groq", None).await.unwrap_err().to_string();
-    assert!(text.ends_with("run `varuna auth add groq`"), "{text}");
+    let text = store.resolve("lan", None).await.unwrap_err().to_string();
+    assert!(text.ends_with("run `varuna auth add lan`"), "{text}");
     assert!(
         !missing.exists(),
         "reading must not create the data directory"
+    );
+}
+
+#[test]
+fn every_variable_of_a_provider_is_read_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [
+        ("GEMINI_API_KEY", "one"),
+        ("GOOGLE_API_KEY", "two"),
+        ("CO_API_KEY", "three"),
+        ("MODEL_API_KEY", "for whom?"),
+        ("ANTHROPIC_AUTH_TOKEN", "for a gateway"),
+        ("DIGITALOCEAN_ACCESS_TOKEN", "a whole account"),
+        ("VERCEL_OIDC_TOKEN", "a project"),
+    ];
+    let found = store(dir.path(), &Memory::default(), &env).list().unwrap();
+    let found = found
+        .iter()
+        .map(|one| (one.provider.as_str(), one.label.as_str()));
+    assert_eq!(
+        found.collect::<std::collections::BTreeSet<_>>(),
+        [
+            ("cohere", "CO_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("gemini", "GOOGLE_API_KEY"),
+        ]
+        .into()
     );
 }
 

@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use reqwest::header::AUTHORIZATION;
 
 use super::{Credential, Secret, fix};
+use crate::backends::model;
 use crate::{BackendErrorKind, Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -22,41 +24,63 @@ fn address<'a>(credential: &Credential, configured: Option<&'a str>) -> Option<&
 
 pub(super) async fn ask(credential: &Credential, base_url: Option<&str>) -> Result<()> {
     let provider = credential.summary.provider.as_str();
-    let (default_base, path) = match provider {
-        "anthropic" => ("https://api.anthropic.com", "/v1/models?limit=1"),
-        "openai" => ("https://api.openai.com/v1", "/models"),
-        "gemini" => (
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-            "/models",
-        ),
-        "deepseek" => ("https://api.deepseek.com", "/models"),
-        // Its model list is public and would accept any key.
-        "openrouter" => ("https://openrouter.ai/api/v1", "/key"),
-        _ => ("", "/models"),
-    };
-    let base = base_url.unwrap_or(default_base).trim_end_matches('/');
-    if base.is_empty() {
+    let Some(base) = model::address(provider, base_url) else {
         let message = "cannot test this key: the provider has no base_url in varuna.toml";
         return Err(Error::backend(
             provider,
             BackendErrorKind::InvalidRequest,
             message,
         ));
-    }
-
-    let request = client(provider)?.get(format!("{base}{path}"));
-    let request = match (provider, &credential.secret) {
-        ("anthropic", Secret::Key(key)) => request.header("x-api-key", key),
-        (_, secret) => request.bearer_auth(secret.bearer()),
     };
+    let base = base.trim_end_matches('/');
+    let path = match provider {
+        "anthropic" => "/models?limit=1",
+        // The model lists of these three are public and would accept any key.
+        "openrouter" => "/key",
+        "vercel-ai-gateway" => "/credits",
+        "venice" => "/api_keys/rate_limits",
+        _ => "/models",
+    };
+    // Its list is only in the older version.
+    let base = match base.strip_suffix("/v2") {
+        Some(root) if provider == "cohere" => format!("{root}/v1"),
+        _ => base.to_owned(),
+    };
+    let request = client(provider)?.get(format!("{base}{path}"));
     let request = match provider {
         "anthropic" => request.header("anthropic-version", "2026-10-21"),
         _ => request,
     };
-    let response = request
-        .send()
-        .await
-        .map_err(|error| failed(provider, error))?;
+    let send = async |request: reqwest::RequestBuilder| {
+        let sent = request.send().await;
+        sent.map_err(|error| failed(provider, error))
+    };
+    let with_key = request.try_clone().expect("no body");
+    let name = model::key_header(provider, base_url);
+    let with_key = match &credential.secret {
+        Secret::Key(key) if name != AUTHORIZATION => with_key.header(name, key),
+        secret => with_key.bearer_auth(secret.bearer()),
+    };
+    let known = ["anthropic", "openai", "gemini", "deepseek"].contains(&provider);
+    let response = if known || path != "/models" || !model::providers().any(|id| id == provider) {
+        send(with_key).await?
+    } else {
+        // Without a key the list must be refused, or it proves nothing about one.
+        let open = send(request).await?;
+        match open.status().as_u16() {
+            400 | 401 | 403 => send(with_key).await?,
+            200 | 404 => {
+                let message =
+                    "this provider has no free way to test a key, so its first answer will tell";
+                return Err(Error::backend(
+                    provider,
+                    BackendErrorKind::InvalidRequest,
+                    message,
+                ));
+            }
+            _ => open,
+        }
+    };
 
     let status = response.status();
     let retry_after = response.headers().get("retry-after");
@@ -67,9 +91,12 @@ pub(super) async fn ask(credential: &Credential, base_url: Option<&str>) -> Resu
                 .json()
                 .await
                 .map_err(|error| failed(provider, error))?;
-            // OpenAI answers a ChatGPT login with `models`.
-            let mut lists = ["data", "models"].iter().filter_map(|key| body.get(key));
-            if lists.any(|list| list.is_array() || list.is_object()) {
+            // OpenAI answers a ChatGPT login with `models`, and Together with a bare list.
+            let proof = ["data", "models", "balance"].iter().any(|key| {
+                let part = body.get(key);
+                part.is_some_and(|part| part.is_array() || part.is_object() || part.is_string())
+            });
+            if proof || body.is_array() {
                 return Ok(());
             }
             BackendErrorKind::Malformed
@@ -209,8 +236,9 @@ mod tests {
             ("openai", "/models"),
             ("gemini", "/models"),
             ("deepseek", "/models"),
-            ("groq", "/models"),
+            ("lan", "/models"),
             ("openrouter", "/key"),
+            ("venice", "/api_keys/rate_limits"),
         ] {
             let server = MockServer::start().await;
             let mock = Mock::given(method("GET")).and(path(route)).and(bearer());
@@ -283,6 +311,48 @@ mod tests {
         }
     }
 
+    /// `open` answers a request without a key, `held` one with it.
+    async fn list(open: ResponseTemplate, held: ResponseTemplate) -> (Result<()>, usize) {
+        let server = MockServer::start().await;
+        Mock::given(header("authorization", format!("Bearer {KEY}").as_str()))
+            .respond_with(held)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(open)
+            .mount(&server)
+            .await;
+        let result = probe(&credential("groq"), Some(&server.uri())).await;
+        let sent = server.received_requests().await.unwrap();
+        let held = |sent: &&wiremock::Request| sent.headers.contains_key("authorization");
+        (result, sent.iter().filter(held).count())
+    }
+
+    #[tokio::test]
+    async fn a_list_that_anyone_can_read_does_not_prove_a_key() {
+        let models = || ResponseTemplate::new(200).set_body_json(serde_json::json!([{"id": "m"}]));
+        let status = ResponseTemplate::new;
+        let (works, sent) = list(status(401), models()).await;
+        assert!(works.is_ok() && sent == 1, "{works:?}");
+        let (wrong, _) = list(status(403), status(401)).await;
+        assert!(matches!(wrong, Err(Error::Credential(_))), "{wrong:?}");
+        // Public, or not there at all: the key is neither sent nor called good or bad.
+        for open in [models(), status(404)] {
+            let (unknown, sent) = list(open, models()).await;
+            let text = unknown.unwrap_err().to_string();
+            assert!(text.contains("first answer") && sent == 0, "{text}");
+        }
+        let (late, _) = list(status(503), models()).await;
+        assert!(late.unwrap_err().to_string().contains("try again later"));
+    }
+
+    #[tokio::test]
+    async fn a_balance_proves_a_key() {
+        let balance =
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"balance": "95.50"}));
+        answer("vercel-ai-gateway", balance).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_rate_limit_says_when_to_retry() {
         let limited = ResponseTemplate::new(429).insert_header("retry-after", "7");
@@ -308,7 +378,7 @@ mod tests {
             }
         ));
 
-        let error = probe(&credential("groq"), None).await.unwrap_err();
+        let error = probe(&credential("lan"), None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::Backend {
