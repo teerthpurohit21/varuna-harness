@@ -16,7 +16,7 @@ use crate::engine::router::Target;
 use crate::engine::{Stop, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
-use crate::permissions::{Approver, checkpoint, trust};
+use crate::permissions::{Approver, Policy, checkpoint, trust};
 use crate::protocol::LiveSink;
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
@@ -318,13 +318,15 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         }
         Command::Mcp(McpCommand::Connect { .. }) => {}
         Command::Mcp(McpCommand::Serve { write }) => {
-            let registry = tools::builtin();
-            let registry = if write {
-                guarded(registry, &cx)
-            } else {
-                registry.read_only()
+            let registry = match write {
+                true => tools::builtin(),
+                false => tools::builtin().read_only(),
             };
-            mcp::server::serve_stdio(registry, cx.workspace.clone()).await?;
+            // As if not trusted: the project's files add to the user's rules and allow nothing by themselves.
+            let strict = config::load(&cx.workspace, &cx.global.overrides(), false)?.config;
+            // No session can approve a plan here.
+            let policy = Policy::new(cx.config.mode, strict.permissions, strict.require_plan);
+            mcp::server::serve_stdio(registry, cx.workspace.clone(), policy).await?;
         }
         Command::Acp => acp::serve_stdio(cx.global.overrides()).await?,
         Command::Eval(args) => {
@@ -967,62 +969,6 @@ async fn doctor(cx: &Context) -> Result<()> {
     let gh = crate::process::find(std::path::Path::new("gh")).is_some();
     println!("{} gh (for pull requests)", mark(gh));
     Ok(())
-}
-
-/// The MCP client on the other side cannot be asked, so anything that is not already allowed is refused.
-fn guarded(registry: tools::Registry, cx: &Context) -> tools::Registry {
-    let policy =
-        crate::permissions::Policy::new(cx.config.mode, cx.config.permissions.clone(), false);
-    let policy = Arc::new(policy);
-    let mut out = tools::Registry::default();
-    for spec in registry.specs() {
-        if let Some(tool) = registry.get(&spec.name) {
-            out.register(Arc::new(Guarded {
-                tool,
-                policy: policy.clone(),
-            }));
-        }
-    }
-    out
-}
-
-struct Guarded {
-    tool: Arc<dyn tools::Tool>,
-    policy: Arc<crate::permissions::Policy>,
-}
-
-#[async_trait::async_trait]
-impl tools::Tool for Guarded {
-    fn spec(&self) -> crate::protocol::ToolSpec {
-        self.tool.spec()
-    }
-    fn subjects(
-        &self,
-        args: &serde_json::Value,
-        workspace: &crate::workspace::Workspace,
-    ) -> Result<Vec<tools::Subject>> {
-        self.tool.subjects(args, workspace)
-    }
-    fn read_only(&self) -> bool {
-        self.tool.read_only()
-    }
-    async fn run(
-        &self,
-        args: serde_json::Value,
-        ctx: &tools::ToolCtx,
-    ) -> Result<tools::ToolOutput> {
-        use crate::permissions::Decision;
-        let subjects = self.tool.subjects(&args, &ctx.workspace)?;
-        match self
-            .policy
-            .decide(&self.tool.spec().name, &subjects, &ctx.workspace)
-        {
-            Decision::Allow => self.tool.run(args, ctx).await,
-            Decision::Deny(reason) | Decision::Ask(reason) => Err(Error::Permission(format!(
-                "{reason}. Allow it in varuna.toml first"
-            ))),
-        }
-    }
 }
 
 /// Every check, shown as it ends.

@@ -51,7 +51,7 @@ fn a_closed_pipe_is_not_a_success() {
 #[cfg(unix)]
 mod unix {
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
@@ -378,5 +378,77 @@ mod unix {
             out.status.success(),
             "whether that is a failure is for the caller to say"
         );
+    }
+
+    /// What another agent hears when it writes `made.txt` through `varuna mcp serve --write`.
+    fn write_through_mcp(place: &Place, args: &[&str]) -> (bool, String) {
+        let args = [&["mcp", "serve", "--write"], args].concat();
+        let mut command = place.varuna(&args);
+        let mut server = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let arguments = json!({"path": "made.txt", "content": "x"});
+        let params = json!({"name": "write", "arguments": arguments});
+        let request = json!({"id": 1, "method": "tools/call", "params": params});
+        let mut input = server.stdin.take().unwrap();
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        drop(input);
+        server.wait().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let made = place.project().join("made.txt");
+        assert_eq!(made.exists(), reply["result"]["isError"] == false);
+        let _ = std::fs::remove_file(&made);
+        (reply["result"]["isError"] == false, text.into())
+    }
+
+    #[test]
+    fn a_refusal_over_mcp_names_the_rule_and_the_file_that_would_allow_it() {
+        let place = Place::new();
+        let rule = "allow = [\"edit(made.txt)\"]";
+        place.write("varuna.toml", &format!("[permissions]\n{rule}\n"));
+        let place = place.trusted();
+        let (wrote, why) = write_through_mcp(&place, &[]);
+        let config = place.0.path().join("home/config.toml");
+        assert!(!wrote, "a project cannot widen what another agent may do");
+        assert!(why.contains(&format!("permissions.{rule}")), "{why}");
+        assert!(why.contains(&config.display().to_string()), "{why}");
+
+        std::fs::write(&config, format!("[permissions]\n{rule}\n")).unwrap();
+        assert!(write_through_mcp(&place, &[]).0);
+    }
+
+    #[test]
+    fn over_mcp_the_stricter_of_the_users_and_the_projects_rules_holds() {
+        let place = Place::new();
+        let free = ["--mode", "accept-edits"];
+        assert!(write_through_mcp(&place, &free).0);
+        place.write("varuna.toml", "require_plan = true\n");
+        let (wrote, why) = write_through_mcp(&place, &free);
+        assert!(!wrote && why.contains("plan"), "{why}");
+        // In a trusted folder the project's list takes the place of the user's everywhere else.
+        place.write(
+            "varuna.toml",
+            "[permissions]\ndeny = [\"edit(other.txt)\"]\n",
+        );
+        let config = place.0.path().join("home/config.toml");
+        std::fs::write(config, "[permissions]\ndeny = [\"edit(made.txt)\"]\n").unwrap();
+        let (wrote, why) = write_through_mcp(&place.trusted(), &free);
+        assert!(!wrote && why.contains("edit(made.txt)"), "{why}");
+    }
+
+    #[test]
+    fn a_refusal_over_mcp_offers_no_rule_that_would_not_help() {
+        let place = Place::new();
+        place.write("varuna.toml", "[permissions]\nask = [\"edit(made.txt)\"]\n");
+        let (wrote, why) = write_through_mcp(&place, &["--mode", "accept-edits"]);
+        assert!(!wrote && why.contains("the ask rule"), "{why}");
+        assert!(!why.contains("permissions.allow"), "{why}");
     }
 }
