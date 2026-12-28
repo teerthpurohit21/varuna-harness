@@ -113,7 +113,7 @@ pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
         config::remember_model(&name)?;
         chat.say(&match set_elsewhere(&cx) {
             Some(line) => chat.paint.yellow(&line),
-            None => format!("  varuna now uses {name}"),
+            None => format!("  varuna now uses {}", plain(&name)),
         });
     }
     Ok(ExitCode::SUCCESS)
@@ -891,7 +891,8 @@ fn set_elsewhere(cx: &Context) -> Option<String> {
     let picked = ["default", "the model you picked last", "command line"];
     (!picked.contains(&source.as_str())).then(|| {
         format!(
-            "  only for now: {source} sets the model for the next start, so change it there too"
+            "  only for now: {} sets the model for the next start, so change it there too",
+            plain(source)
         )
     })
 }
