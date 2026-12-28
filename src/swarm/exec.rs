@@ -735,6 +735,18 @@ impl Swarm {
                 work.record.task.id
             ));
         }
+        // The user is told to look for it on the branch.
+        if !finished
+            && let Some(copy) = work.record.report.worktree.clone()
+            && commit_all(&work).await.is_err()
+        {
+            let report = &mut work.record.report;
+            report.branch = None;
+            report.note.push_str(&format!(
+                "\nIt could not be committed, so its files are only in {}.",
+                copy.display()
+            ));
+        }
         self.save(&work);
         self.live.send(LiveEvent::Task {
             id: work.record.task.id.clone(),

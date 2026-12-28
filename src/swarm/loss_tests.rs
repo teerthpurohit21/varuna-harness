@@ -329,3 +329,42 @@ async fn a_denied_file_sends_the_attempt_back_with_the_reason() {
         assert!(report.text().contains("migrations/1.sql"));
     }
 }
+
+#[tokio::test]
+async fn what_a_stopped_or_failed_part_did_is_on_the_branch_that_is_named() {
+    for stopped in [true, false] {
+        let dir = repo().await;
+        let root = dir.path();
+        let (started, mut waiting) = unbounded_channel();
+        let agent = Arc::new(Fake {
+            hang: stopped.then_some(started),
+            ..Fake::new(move |task, n| {
+                writes(task, n);
+                DelegateStatus::Failed
+            })
+        });
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            if waiting.recv().await.is_some() {
+                stopper.cancel();
+            }
+        });
+        let workspace = Workspace::at(root).unwrap();
+        let report = team(
+            vec![job("claude", "a.txt=WORK")],
+            &workspace,
+            &Config::default(),
+            vec![agent],
+            LiveSink::null(),
+            cancel,
+        )
+        .await
+        .unwrap();
+        let branch = report.swarm.tasks[0].branch.as_ref().unwrap();
+        assert!(report.text().contains(&format!("kept on branch {branch}")));
+        let work = show(root, branch, "a.txt").await;
+        assert_eq!(work.as_deref(), Some("WORK"), "stopped: {stopped}");
+        assert!(!root.join("a.txt").exists());
+    }
+}
