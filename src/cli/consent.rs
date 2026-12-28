@@ -13,7 +13,7 @@ use super::{Context, OUTDATED};
 use crate::Result;
 use crate::backends::{self, install as programs};
 use crate::engine::Engine;
-use crate::permissions::trust;
+use crate::permissions::trust::{self, Seen};
 use crate::workspace::slashed;
 
 /// What needs the yes. The yes itself is for all of it.
@@ -25,6 +25,8 @@ pub(super) enum Why {
     Agent(String),
     /// The project's own checks run its code.
     Checks,
+    /// A yes of the user is to hold in later chats too.
+    Kept,
 }
 
 impl Why {
@@ -37,39 +39,47 @@ impl Why {
 
 /// Whether the folder has something that a yes would switch on, now that nobody has asked for an agent.
 pub(super) fn is_due(cx: &Context) -> bool {
-    let there = || !trust::look(&cx.workspace).found.is_empty();
-    !cx.trusted && (trust::is_outdated(&cx.workspace) || there())
+    let seen = trust::look(&cx.workspace);
+    !cx.trusted && (seen.outdated || !seen.found.is_empty())
 }
 
-/// Ask. After a yes, the same context with the folder's settings in it; anything else is a no.
+/// Ask, unless there was a yes already, such as in a question of an agent. After a yes, the same context
+/// with the folder's settings in it; anything else is a no.
 pub(super) async fn ask(chat: &mut Chat, cx: &Context, why: &Why) -> Result<Option<Context>> {
     loop {
-        let seen = trust::look(&cx.workspace);
-        let outdated = trust::is_outdated(&cx.workspace);
-        let root = visible(&home(cx.workspace.root()));
-        let choices = vec![
-            Choice::new("Yes, trust it", "y yes"),
-            Choice::new("No, go on without", "n no"),
-        ];
-        let panel = Panel::new("Do you trust this folder?", choices)
-            .about(reasons(chat.paint, &root, why, &seen.found, outdated))
-            .at(Some(1))
-            .escaping_to(1);
-        if chat.ask(panel).await != Some(Reply::Picked(0)) {
-            return Ok(None);
-        }
-        trust::trust_seen(&cx.workspace, seen)?;
+        // Files that change while the question is open are not in the yes. Then it is asked again.
         let fresh = Context::load(cx.global.clone())?;
         if fresh.trusted {
             return Ok(Some(fresh));
         }
-        // Its files changed while the question was open, and the yes was not for that.
+        let seen = trust::look(&cx.workspace);
+        let panel = panel(chat.paint, cx.workspace.root(), why, &seen);
+        if chat.ask(panel).await != Some(Reply::Picked(0)) {
+            return Ok(None);
+        }
+        trust::trust_seen(&cx.workspace, seen)?;
     }
 }
 
-fn reasons(paint: Paint, root: &str, why: &Why, found: &[&str], outdated: bool) -> Lines {
+/// The question itself. Only the first choice is a yes.
+pub(super) fn panel(paint: Paint, root: &Path, why: &Why, seen: &Seen) -> Panel {
+    let no = match why {
+        Why::Kept => "No, go back",
+        _ => "No, go on without",
+    };
+    let choices = vec![
+        Choice::new("Yes, trust it", "y yes"),
+        Choice::new(no, "n no"),
+    ];
+    Panel::new("Do you trust this folder?", choices)
+        .about(reasons(paint, &visible(&home(root)), why, seen))
+        .at(Some(1))
+        .escaping_to(1)
+}
+
+fn reasons(paint: Paint, root: &str, why: &Why, seen: &Seen) -> Lines {
     let mut lines = vec![Line::words(paint.bold(root)), Line::blank()];
-    if outdated {
+    if seen.outdated {
         let text = format!("{OUTDATED}. Look at them first.");
         lines.push(Line::words(paint.yellow(&text)));
     }
@@ -81,8 +91,11 @@ fn reasons(paint: Paint, root: &str, why: &Why, found: &[&str], outdated: bool) 
         Why::Checks => lines.push(Line::words(
             "This project has checks of its own, such as tests. They run its code, so Varuna runs them after a change only in a folder that you trust. Agents can work here then too.",
         )),
+        Why::Kept => lines.push(Line::words(
+            "An answer is kept for later chats only in a folder that you trust. The yes is for more than this answer: agents can work here then, and the project's own checks run after a change.",
+        )),
     }
-    lines.push(Line::words(match found {
+    lines.push(Line::words(match seen.found.as_slice() {
         [] => "The folder brings no settings of its own now. If some appear, Varuna asks again.".into(),
         found => format!(
             "It brings {}. With a yes they take effect: they can start programs, and decide what runs without asking and where your API keys are sent.",
@@ -113,7 +126,7 @@ pub(super) async fn reopen(
 ) -> Result<Engine> {
     let id = engine.session.id().to_owned();
     let model = engine.router.main().label().to_owned();
-    let mode = engine.policy.mode;
+    let (mode, before) = (engine.policy.mode, engine.gate());
     // The file of a chat is open for one writer only.
     drop(engine);
     let mut engine = match again(chat, &cx, &id, &model).await {
@@ -130,6 +143,7 @@ pub(super) async fn reopen(
     };
     old.config.model = Some(model);
     engine.set_mode(mode);
+    engine.go_on_from(&before);
     chat.view.context = None;
     Ok(engine)
 }
@@ -151,12 +165,13 @@ mod tests {
     use super::super::text::Fit;
     use super::*;
 
-    fn told(why: &Why, found: &[&str], outdated: bool) -> String {
+    fn told(why: &Why, found: &[&'static str], outdated: bool) -> String {
         let fit = Fit {
             room: 300,
             edge: None,
         };
-        let lines = reasons(Paint::none(), "~/shop", why, found, outdated);
+        let seen = Seen::of(found, outdated);
+        let lines = reasons(Paint::none(), "~/shop", why, &seen);
         let rows = lines.iter().flat_map(|line| line.rows(Paint::none(), fit));
         rows.map(|row| row.text).collect::<Vec<_>>().join("\n")
     }

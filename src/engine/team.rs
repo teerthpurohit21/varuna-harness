@@ -184,8 +184,8 @@ struct No {
 /// Whether agents may start, and what they may do then. Shared by a chat turn and the tool that starts
 /// others.
 #[derive(Clone)]
-pub(super) struct Gate {
-    consent: Consent,
+pub struct Gate {
+    pub(super) consent: Consent,
     /// Whom the user always lets start in this chat, also where a rule says to ask.
     allowed: Arc<Mutex<HashSet<String>>>,
 }
@@ -213,7 +213,7 @@ impl Gate {
 
     /// For agents that would work without a question for each change. That question comes once, before
     /// they start, and for all of them together.
-    pub async fn access(
+    pub(super) async fn access(
         &self,
         names: &[String],
         work: Work,
@@ -238,7 +238,7 @@ impl Gate {
     }
 
     /// Where a no leaves them nothing to do, so then they do not start.
-    pub async fn may_start(
+    pub(super) async fn may_start(
         &self,
         names: &[String],
         work: Work,
@@ -352,16 +352,16 @@ impl Gate {
             },
         };
         let reason = says(&unsure, self.consent.policy.mode);
-        let lasts = |rule: &String| {
+        let for_later = |rule: &String| {
             let subject = Subject::External(rule.clone());
-            self.consent.lasts(rule, &call, &[subject])
+            self.consent.is_for_later(rule, &call, &[subject])
         };
         let wish = Wish {
             who: self.consent.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
             rule: rule.clone(),
-            lasts: rules.iter().all(lasts),
+            lasts: self.consent.lasts(rules.iter().all(for_later)),
         };
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),
@@ -369,13 +369,15 @@ impl Gate {
         };
         match approval {
             Approval::Once => self.consent.record(&call, "approved_once", &reason),
-            Approval::Session(_) => {
+            Approval::Session(_) | Approval::Always(_) => {
                 self.consent.record(&call, "approved_session", &rule);
                 self.lock().extend(ids.iter().map(|id| (*id).to_owned()));
                 for rule in rules {
                     self.consent.policy.allow_for_session(rule.clone());
-                    let subject = Subject::External(rule.clone());
-                    self.consent.keep(&rule, &call, &[subject]);
+                    if let Approval::Always(_) = approval {
+                        let subject = Subject::External(rule.clone());
+                        self.consent.keep(&rule, &call, &[subject]);
+                    }
                 }
             }
             Approval::Deny(why) => {
@@ -782,11 +784,19 @@ impl LeadServer {
 }
 
 impl Engine {
-    pub(super) fn gate(&self) -> Gate {
+    pub fn gate(&self) -> Gate {
         Gate {
             consent: self.consent(),
             allowed: Arc::clone(&self.agents_allowed),
         }
+    }
+
+    /// The same chat was open before, and what the user allowed until it ends still holds.
+    pub fn go_on_from(&self, before: &Gate) {
+        for rule in before.consent.policy.session_rules() {
+            self.policy.allow_for_session(rule);
+        }
+        self.gate().lock().extend(before.lock().iter().cloned());
     }
 
     pub(super) fn team_tool(&self) -> TeamTool {

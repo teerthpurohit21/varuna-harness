@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Approval, Approver, Decision, Policy, Saved, Wish};
+use super::{Approval, Approver, Decision, Lasts, Policy, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -72,14 +72,16 @@ impl Consent {
             who: self.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
-            lasts: self.lasts(&rule, call, request.subjects),
+            lasts: self.lasts(self.is_for_later(&rule, call, request.subjects)),
             rule,
         };
-        match self.approver.approve(wish).await {
+        let approval = self.approver.approve(wish).await;
+        let for_later = matches!(approval, Approval::Always(_));
+        match approval {
             Approval::Once => self.record(call, "approved_once", &reason),
-            Approval::Session(rule) => {
+            Approval::Session(rule) | Approval::Always(rule) => {
                 self.record(call, "approved_session", &rule);
-                self.allow(&rule, call, request.subjects);
+                self.allow(&rule, call, request.subjects, for_later);
             }
             Approval::Deny(why) => {
                 self.record(call, "denied_by_user", &why);
@@ -96,11 +98,21 @@ impl Consent {
         self.approver.question(who, text, options).await
     }
 
-    /// Whether an "always" to this is also for later chats.
-    pub fn lasts(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) -> bool {
-        let saved = self.saved.as_ref().filter(|_| self.approver.lasts());
+    /// How long an "always" can hold. `for_later` when later chats would not ask about it again.
+    pub fn lasts(&self, for_later: bool) -> Lasts {
+        match &self.saved {
+            Some(saved) if for_later && self.approver.lasts() => match saved.counts() {
+                true => Lasts::ForGood,
+                false => Lasts::OnceTrusted(saved.clone()),
+            },
+            _ => Lasts::ThisChat,
+        }
+    }
+
+    /// Whether this rule would answer the same call in a later chat.
+    pub fn is_for_later(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) -> bool {
         let later = self.policy.in_a_later_chat(rule);
-        saved.is_some_and(Saved::counts) && self.asked_again(&later, call, subjects).is_none()
+        self.asked_again(&later, call, subjects).is_none()
     }
 
     /// `None` when a rule allows it, and an error when one refuses it.
@@ -128,20 +140,20 @@ impl Consent {
         )
     }
 
-    fn allow(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) {
+    fn allow(&self, rule: &str, call: &ToolCall, subjects: &[Subject], for_later: bool) {
         self.policy.allow_for_session(rule.to_owned());
         match self.asked_again(&self.policy, call, subjects) {
             Some(why) => self.live.notice(format!(
                 "This is asked every time, also in this chat: {why}"
             )),
-            None => self.keep(rule, call, subjects),
+            None if for_later => self.keep(rule, call, subjects),
+            None => {}
         }
     }
 
-    /// For later chats too, when that is what the user was asked. What they would ask about all the
-    /// same is not kept, and said.
+    /// For later chats too. What they would ask about all the same is not kept, and said.
     pub fn keep(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) {
-        let Some(saved) = self.saved.as_ref().filter(|_| self.approver.lasts()) else {
+        let Some(saved) = &self.saved else {
             return;
         };
         let later = self.policy.in_a_later_chat(rule);

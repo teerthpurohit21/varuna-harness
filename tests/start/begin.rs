@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, read};
 
@@ -231,6 +231,125 @@ fn a_change_in_a_project_with_checks_asks_once_whether_they_may_run() {
     assert!(read(&checked).contains("test"));
     terminal.press("\u{4}");
     assert!(terminal.end().0.success());
+}
+
+/// Answers the open question with "always", the one after it with `how_long`, and says yes to the
+/// folder when that is asked.
+fn always(terminal: &mut Terminal, how_long: &str) {
+    settle();
+    terminal.press("a\r");
+    terminal.press_until("", "Always allow?");
+    settle();
+    terminal.press(&format!("{how_long}\r"));
+    if how_long == KEEP {
+        let shown = terminal.press_until("", QUESTION);
+        assert!(shown.contains("kept for later chats"), "{shown}");
+        settle();
+        terminal.press("y\r");
+    }
+}
+
+const KEEP: &str = "k";
+const THIS_CHAT: &str = "y";
+
+/// A command that has to be asked about, and leaves this file.
+fn make(name: &str) -> Value {
+    call("bash", json!({"command": format!("echo x > {name}")}))
+}
+
+#[test]
+fn an_always_in_a_plain_folder_holds_in_the_next_chat_after_a_yes_to_the_folder() {
+    let place = Place::new();
+    let said = |text: &str| json!({"content": text});
+    let answers = vec![make("a"), said("First."), make("a"), said("Second.")];
+    let model = Model::saying(answers);
+    let mut terminal = model.chat(&place);
+    terminal.press("go\r");
+    terminal.press_until("", "[Allow once]");
+    always(&mut terminal, KEEP);
+    terminal.press_until("", "First.");
+    assert!(place.is_trusted());
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
+
+    std::fs::remove_file(place.project().join("a")).unwrap();
+    let mut terminal = model.chat(&place);
+    terminal.press("go\r");
+    // A question would stay open, and this would never come.
+    terminal.press_until("", "Second.");
+    assert!(place.project().join("a").exists());
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
+}
+
+#[test]
+fn what_was_allowed_until_the_chat_ends_outlives_the_yes_to_the_folder() {
+    let place = Place::new();
+    let said = |text: &str| json!({"content": text});
+    let answers = vec![make("a"), make("b"), said("First."), make("a")];
+    let model = Model::saying([answers, vec![said("Second.")]].concat());
+    let mut terminal = model.chat(&place);
+    terminal.press("go\r");
+    terminal.press_until("", "[Allow once]");
+    always(&mut terminal, THIS_CHAT);
+    terminal.press_until("", "echo x > b");
+    terminal.press_until("", "[Allow once]");
+    always(&mut terminal, KEEP);
+    terminal.press_until("", "First.");
+    std::fs::remove_file(place.project().join("a")).unwrap();
+    terminal.press("again\r");
+    terminal.press_until("", "Second.");
+    assert!(place.project().join("a").exists());
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
+}
+
+#[test]
+fn trust_given_in_the_middle_of_a_turn_starts_hooks_with_the_next_message() {
+    let place = Place::new();
+    std::fs::create_dir(place.project().join(".claude")).unwrap();
+    let hook = json!([{"hooks": [{"type": "command", "command": "echo x >> hooked"}]}]);
+    let settings = json!({"hooks": {"PostToolUse": hook}});
+    place.write(".claude/settings.json", &settings.to_string());
+    let hooked = place.project().join("hooked");
+    let said = |text: &str| json!({"content": text});
+    let model = Model::saying(vec![make("a"), said("First."), make("a"), said("Second.")]);
+    let mut terminal = model.start(&place);
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    terminal.press("go\r");
+    terminal.press_until("", "[Allow once]");
+    always(&mut terminal, KEEP);
+    let shown = terminal.press_until("", "trusted from here on");
+    assert!(shown.contains("First.") && !hooked.exists(), "{shown}");
+    terminal.press("again\r");
+    terminal.press_until("", "Second.");
+    assert_eq!(read(&hooked), "x\n");
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
+}
+
+#[test]
+fn trust_given_in_the_middle_of_a_turn_lets_the_checks_run_after_it() {
+    let place = Place::new();
+    place.write("package.json", r#"{"scripts": {"test": "x"}}"#);
+    place.program("bin/npm", "#!/bin/sh\necho \"$@\" >> \"$HOME/checked\"\n");
+    let checked = place.0.path().join("home/checked");
+    let model = Model::saying(vec![
+        call("write", json!({"path": "a.js", "content": "let a = 1;\n"})),
+        json!({"content": "All done."}),
+    ]);
+    let mut terminal = model.chat(&place);
+    terminal.press("make it\r");
+    terminal.press_until("", "[Allow once]");
+    always(&mut terminal, KEEP);
+    // Nobody is asked for the same trust twice.
+    terminal.press_until("", "checks passed");
+    assert!(read(&checked).contains("test"));
+    terminal.press_until("\u{4}", "varuna --resume ");
+    terminal.end();
 }
 
 #[test]

@@ -8,7 +8,7 @@ use crate::cli::logo::Words;
 use crate::cli::panel::Choice;
 use crate::cli::text::{Row, width};
 use crate::cli::window::MAX_COMMANDS;
-use crate::permissions::{Approval, Wish};
+use crate::permissions::{Approval, Lasts, Saved, Wish};
 use crate::protocol::ToolCall;
 
 /// A chat whose keys come from the test and whose screen nobody sees.
@@ -48,6 +48,10 @@ pub async fn catch_up(chat: &mut Chat) -> Option<Did> {
 }
 
 pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
+    ask_for(chat, Lasts::ForGood)
+}
+
+fn ask_for(chat: &Chat, lasts: Lasts) -> tokio::task::JoinHandle<Approval> {
     let approver = chat.approver();
     tokio::spawn(async move {
         let call = ToolCall {
@@ -55,9 +59,8 @@ pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
             name: "bash".into(),
             arguments: json!({"command": "cargo publish"}),
         };
-        approver
-            .approve(Wish::new(&call, "not on the list", "bash(cargo publish)"))
-            .await
+        let wish = Wish::new(&call, "not on the list", "bash(cargo publish)");
+        approver.approve(Wish { lasts, ..wish }).await
     })
 }
 
@@ -178,8 +181,40 @@ async fn always_is_confirmed_in_a_second_step_that_must_be_seen_too() {
     wait(&mut chat);
     press(&keys, Enter);
     catch_up(&mut chat).await;
-    let rule = Approval::Session("bash(cargo publish)".into());
+    let rule = Approval::Always("bash(cargo publish)".into());
     assert_eq!(answer.await.unwrap(), rule);
+    assert!(!chat.trusted);
+}
+
+#[tokio::test]
+async fn keeping_an_always_goes_on_to_the_folder_and_each_step_must_be_seen() {
+    let files = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let project = Workspace::at(files[0].path()).unwrap();
+    let saved = Saved::in_folder(files[1].path(), &project, false);
+    let (mut chat, keys) = chat();
+    let answer = ask_for(&chat, Lasts::OnceTrusted(saved.clone()));
+    for (step, keys_for_it) in [
+        ("Permission required", [Char('a'), Enter]),
+        ("Always allow?", [Char('k'), Enter]),
+        ("Do you trust this folder?", [Char('y'), Enter]),
+    ] {
+        catch_up(&mut chat).await;
+        // What is already on its way when a step appears is not for it.
+        for key in keys_for_it {
+            press(&keys, key);
+        }
+        catch_up(&mut chat).await;
+        let shown = seen(&mut chat);
+        assert!(shown.contains(step), "{step}: {shown}");
+        assert!(!answer.is_finished() && !chat.trusted);
+        wait(&mut chat);
+        press(&keys, keys_for_it[0]);
+        press(&keys, keys_for_it[1]);
+    }
+    catch_up(&mut chat).await;
+    let rule = Approval::Always("bash(cargo publish)".into());
+    assert_eq!(answer.await.unwrap(), rule);
+    assert!(chat.trusted && saved.counts());
 }
 
 #[tokio::test]
@@ -382,6 +417,17 @@ async fn ctrl_c_in_a_borrowed_terminal_does_not_leave_the_chat() {
     chat.beside(guest()).await.unwrap();
     let left = catch_up(&mut chat).await;
     assert_eq!(left, Some(Did::Leave), "a closed terminal does");
+}
+
+/// Closing the terminal ends the other program as well, and that can be seen first.
+#[tokio::test]
+async fn a_terminal_that_closes_as_the_other_program_ends_is_still_noticed() {
+    for _ in 0..32 {
+        let (mut chat, _keys) = chat();
+        chat.stop = Box::pin(std::future::ready(false));
+        chat.beside(std::future::ready(())).await.unwrap();
+        assert_eq!(catch_up(&mut chat).await, Some(Did::Leave));
+    }
 }
 
 /// A program that waits for input nobody can type would keep Varuna alive for ever.

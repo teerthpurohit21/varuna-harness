@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,9 @@ pub struct Chat {
     /// How the last work ended, for a user who is elsewhere. `None` when they stopped it themselves.
     ended: Option<&'static str>,
     pub(super) busy: bool,
+    /// The user said in a question that they trust the folder. What that switches on waits for the end
+    /// of the turn that asked.
+    pub trusted: bool,
     /// The terminal closed, or the user wants out in the middle of a turn.
     pub leaving: bool,
     /// What the terminal says when the chat has gone, however it ends. The conversation is not in there.
@@ -173,6 +176,7 @@ impl Chat {
             folder: root.file_name().unwrap_or_default().display().to_string(),
             ended: None,
             busy: false,
+            trusted: false,
             leaving: false,
             parting: None,
             live: LiveSink::new(live),
@@ -450,7 +454,11 @@ impl Chat {
         let result = self.beside(work).await;
         // It may have stopped in the middle of a line, and the next words out here are ours.
         let _ = write!(std::io::stdout(), "\r\n");
-        self.screen.resume()?;
+        if let Err(error) = self.screen.resume() {
+            // The terminal has gone, and without keys nobody could ever end the chat.
+            self.leaving = true;
+            return Err(error);
+        }
         self.keys = Some(keys());
         result
     }
@@ -470,11 +478,12 @@ impl Chat {
                 }
             }
         };
-        self.stop = if limit.is_some() {
-            Box::pin(std::future::ready(false))
-        } else {
-            Box::pin(stop_signal())
-        };
+        // A terminal that closes ends the other program too, and its end may be seen before the signal.
+        // The new listener is there before the old one is asked for the last time, so none gets lost.
+        let before = std::mem::replace(&mut self.stop, Box::pin(stop_signal()));
+        if limit.is_some() || before.now_or_never() == Some(false) {
+            self.stop = Box::pin(std::future::ready(false));
+        }
         result
     }
 
@@ -769,7 +778,12 @@ impl Chat {
         match after {
             After::Open(asked) => self.seat = Seat::Asked(asked),
             After::Told(answer) => return Some(Did::Told(answer)),
-            After::Done { lines, call } => {
+            After::Done {
+                lines,
+                call,
+                trusted,
+            } => {
+                self.trusted |= trusted;
                 self.card(lines);
                 if let Some((id, allowed)) = call {
                     self.view

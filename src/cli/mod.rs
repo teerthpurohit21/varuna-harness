@@ -443,26 +443,31 @@ fn cancel_on_ctrl_c(ui: Option<&Ui>) -> (CancellationToken, tokio::task::JoinHan
 }
 
 /// Ctrl-C, a closed terminal, or a request to end. All must stop the children too.
-/// Says whether it was Ctrl-C.
-async fn stop_signal() -> bool {
+/// Says whether it was Ctrl-C. On Unix it listens from the call on, and not only once it is waited for.
+fn stop_signal() -> impl Future<Output = bool> {
     #[cfg(unix)]
-    {
+    let signals = {
         use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut hangup), Ok(mut end)) = (
+        (
+            signal(SignalKind::interrupt()),
             signal(SignalKind::hangup()),
             signal(SignalKind::terminate()),
-        ) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return true,
-                _ = hangup.recv() => return false,
-                _ = end.recv() => return false,
-            }
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        if let (Ok(mut interrupt), Ok(mut hangup), Ok(mut end)) = signals {
+            return tokio::select! {
+                _ = interrupt.recv() => true,
+                _ = hangup.recv() => false,
+                _ = end.recv() => false,
+            };
         }
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        true
     }
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-    true
 }
 
 fn deny_all() -> Arc<dyn Approver> {

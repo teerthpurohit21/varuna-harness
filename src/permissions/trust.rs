@@ -112,22 +112,49 @@ pub fn set_trusted(workspace: &Workspace, trusted: bool) -> Result<()> {
 pub struct Seen {
     /// The files and folders of the list above that are here.
     pub found: Vec<&'static str>,
+    /// The user trusted it as it was before, and not as it is now.
+    pub outdated: bool,
     fingerprint: String,
+}
+
+#[cfg(test)]
+impl Seen {
+    pub fn of(found: &[&'static str], outdated: bool) -> Self {
+        Self {
+            found: found.to_vec(),
+            outdated,
+            fingerprint: String::new(),
+        }
+    }
 }
 
 /// Look at the folder before asking about it.
 pub fn look(workspace: &Workspace) -> Seen {
+    look_in(&crate::config::user_data_dir(), workspace)
+}
+
+pub(super) fn look_in(dir: &Path, workspace: &Workspace) -> Seen {
     let mut names = Vec::new();
     let fingerprint = read_config(workspace.root(), |name| names.push(PathBuf::from(name)));
     let mut found = EXECUTABLE_CONFIG.to_vec();
     found.retain(|entry| names.iter().any(|name| name.starts_with(entry)));
-    Seen { found, fingerprint }
+    let before = load(dir)
+        .ok()
+        .and_then(|mut all| all.remove(workspace.root()));
+    Seen {
+        found,
+        outdated: before.is_some_and(|before| before != fingerprint),
+        fingerprint,
+    }
 }
 
 /// Trust what was seen, and nothing that came while the user was reading.
 pub fn trust_seen(workspace: &Workspace, seen: Seen) -> Result<()> {
-    let dir = crate::config::user_data_dir();
-    save_in(&dir, workspace, Some(seen.fingerprint))
+    trust_seen_in(&crate::config::user_data_dir(), workspace, seen)
+}
+
+pub(super) fn trust_seen_in(dir: &Path, workspace: &Workspace, seen: Seen) -> Result<()> {
+    save_in(dir, workspace, Some(seen.fingerprint))
 }
 
 fn load(dir: &Path) -> Result<Trusted> {

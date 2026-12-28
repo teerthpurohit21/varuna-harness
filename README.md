@@ -73,8 +73,9 @@ The bottom edge says how much it asks first, and the colour of the box says the
 same.
 
 Whether you trust the folder is asked once, when it matters: before an agent
-works there, or when the folder brings settings, hooks or servers of its own.
-Until you say yes, none of them is used.
+works there, when the folder brings settings, hooks or servers of its own, or
+when an answer of yours is to be kept for later chats. Until you say yes, none
+of them is used and nothing is kept.
 
 | Key | What it does |
 |---|---|
@@ -119,10 +120,11 @@ What you will see that other harnesses do not show:
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
   once, always allow it, or reject it and say what to do instead. "Always" first
-  shows exactly what would run without asking from now on in this project. A
-  question takes no answer before you had time to see it, so a half-written
-  message, or the click that brought the window to the front, cannot approve
-  anything.
+  shows exactly what would run without asking from now on in this project. In a
+  folder that you have not trusted, it holds until the chat ends, or for good if
+  you say there that you trust the folder. A question takes no answer before you
+  had time to see it, so a half-written message, or the click that brought the
+  window to the front, cannot approve anything.
 - **`/permissions`** lists what you always allow, and removes it. That is kept
   outside the project and never beats a rule that denies or asks.
 - **`/review`**, by an agent of a different vendor than the one who wrote it.

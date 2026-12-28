@@ -42,6 +42,7 @@ mod worker;
 
 pub(crate) use delegate::installed;
 use router::{Router, Target};
+pub use team::Gate;
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;

@@ -120,9 +120,9 @@ impl Need {
         }
     }
 
-    /// The folder's files are not those that the user trusted. What was going on is not done again
-    /// without the user, since it may be half done.
-    fn changed() -> Self {
+    /// Nothing but the trust, for files that are not those the user trusted, or after a yes in a question.
+    /// What was going on is not done again without the user, since it may be half done.
+    fn trust() -> Self {
         Self {
             why: Why::Files,
             then: None,
@@ -239,8 +239,15 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         if let Err(error) = session.step(&mut chat, &message).await {
             session.trouble(&mut chat, &message, &error);
         }
-        if let Some(need) = session.need.take() {
+        let trusted = std::mem::take(&mut chat.trusted);
+        let need = session.need.take().or_else(|| trusted.then(Need::trust));
+        if let Some(need) = need.filter(|_| !chat.leaving) {
             (session, again) = session.ask_for(&mut chat, need).await?;
+            if trusted && session.cx.trusted {
+                let text =
+                    "  this folder is trusted from here on, so its settings and checks count";
+                chat.say(&chat.paint.dim(text));
+            }
         }
         if again.is_none() {
             chat.tell_the_end();
@@ -490,7 +497,7 @@ impl Session {
                     }
                 }
                 if matches!(error, Error::Trust(_)) {
-                    self.need = Some(Need::changed());
+                    self.need = Some(Need::trust());
                 }
                 if let Some(hint) = way_out(&error) {
                     chat.say(&chat.paint.yellow(hint));
@@ -875,7 +882,7 @@ impl Session {
         chat.say(&chat.paint.red(&format!("  {}", plain(&text))));
         chat.cut_short();
         if matches!(error, Error::Trust(_)) {
-            self.need = Some(Need::changed());
+            self.need = Some(Need::trust());
         }
         if let Some(hint) = way_out(error).filter(|_| !line.starts_with("/login")) {
             chat.say(&chat.paint.yellow(hint));
