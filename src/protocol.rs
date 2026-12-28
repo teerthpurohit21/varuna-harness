@@ -234,13 +234,20 @@ pub enum DelegateStatus {
 pub struct DelegationResult {
     pub agent: String,
     pub status: DelegateStatus,
-    /// The agent's final message, bounded.
+    /// The agent's final message, bounded. Of a run that did not complete: why, an empty line, and what it said.
     pub summary: String,
     pub session_ref: Option<String>,
     pub usage: Option<Usage>,
     pub exit_code: Option<i32>,
     /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
     pub trace_path: Option<PathBuf>,
+}
+
+impl DelegationResult {
+    /// Why a run did not complete, without what the agent said before.
+    pub fn reason(&self) -> &str {
+        self.summary.split("\n\n").next().unwrap_or_default()
+    }
 }
 
 /// A task-level vendor agent that owns its own loop. Never used for a single step.

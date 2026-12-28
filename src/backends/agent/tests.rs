@@ -775,10 +775,18 @@ async fn a_run_without_its_last_event_has_failed_and_keeps_what_was_said() {
         let run = agent.run(task, LiveSink::null(), CancellationToken::new());
         let result = run.await.unwrap();
         assert_eq!(result.status, DelegateStatus::Failed, "{id}");
-        let (why, said) = result.summary.split_once('\n').unwrap();
+        let (why, said) = result.summary.split_once("\n\n").unwrap();
         assert!(why.contains("before it was done"), "{id}: {why}");
-        assert!(said.contains("I will look first."), "{id}: {said}");
+        assert_eq!(result.reason(), why, "{id}");
+        assert_eq!(said, "I will look first.", "{id}");
     }
+}
+
+#[tokio::test]
+async fn the_reason_is_whole_when_an_agent_prints_empty_lines() {
+    let script = "echo 'no model' >&2; echo >&2; echo 'pick another' >&2; exit 3";
+    let (_dir, result) = run_fake(script, |_| {}).await;
+    assert_eq!(result.unwrap().reason(), "no model\npick another");
 }
 
 #[tokio::test]

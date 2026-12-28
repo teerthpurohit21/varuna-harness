@@ -161,19 +161,14 @@ impl Engine {
                 inputs.push(undone);
             }
 
+            // What the agent said before is on screen already, so only the reason follows.
+            let why = result.reason().to_owned();
             let text = result.summary;
             match result.status {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
                 DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
-                    // What the agent said before is on screen already, so only the reason follows.
-                    let why = match result.status {
-                        DelegateStatus::TimedOut => text.lines().next().unwrap_or_default(),
-                        _ => &text,
-                    };
-                    self.live.send(LiveEvent::Error {
-                        message: why.to_owned(),
-                    });
+                    self.live.send(LiveEvent::Error { message: why });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
                         .await;

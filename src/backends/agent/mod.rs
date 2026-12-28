@@ -515,7 +515,7 @@ impl AgentBackend for CliAgent {
                 ("ran longer than", task.timeout)
             };
             summary = format!(
-                "{id} {why} {} minutes and was stopped.\n{summary}",
+                "{id} {why} {} minutes and was stopped.\n\n{summary}",
                 limit.as_secs() / 60
             );
         }
@@ -548,7 +548,8 @@ impl AgentBackend for CliAgent {
                     self.cli.login
                 )));
             }
-            summary = format!("{}\n{}", why.trim_end(), said.unwrap_or_default());
+            let why: Vec<&str> = why.lines().filter(|l| !l.trim().is_empty()).collect();
+            summary = format!("{}\n\n{}", why.join("\n"), said.unwrap_or_default());
             summary.truncate(summary.trim_end().len());
         }
         Ok(DelegationResult {
