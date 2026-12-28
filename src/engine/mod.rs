@@ -31,6 +31,7 @@ mod graph_tool;
 mod mention;
 mod model;
 mod old;
+mod patience;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -170,7 +171,7 @@ impl Engine {
     pub async fn with_router(options: Options, router: Router) -> Result<Self> {
         let Options {
             workspace,
-            config,
+            mut config,
             trusted,
             store,
             resume,
@@ -178,6 +179,9 @@ impl Engine {
             saved,
             live,
         } = options;
+        // Helpers get it with the rest of the config, because the same person waits for them.
+        let usual = patience::usual(approver.attended()).as_secs();
+        config.max_wait_secs.get_or_insert(usual);
         let session = match &resume {
             Some(id) => store.resume(id)?,
             None => store.create()?,
@@ -305,6 +309,19 @@ impl Engine {
     /// Run one user request to an end state. Always leaves the ledger closed.
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        let jobs = self.jobs(input);
+        self.purse.refill(self.config.max_turn_usd);
+        self.turn_with(input, jobs, cancel).await
+    }
+
+    /// Whether `turn` would start an agent with this message.
+    pub fn starts_an_agent(&self, input: &str) -> bool {
+        let named = self.jobs(input).is_ok_and(|jobs| !jobs.is_empty());
+        named || matches!(self.router.main(), Target::Agent(_))
+    }
+
+    /// What each agent that the message names has to do.
+    fn jobs(&self, input: &str) -> Result<Vec<Job>> {
         // `@openai/client.py:12` is a file when the project has it.
         let file = |name: &str| {
             let line = |c: char| c.is_ascii_digit() || c == '-';
@@ -315,9 +332,7 @@ impl Engine {
             name.contains('/') && self.workspace.root().join(path).exists()
         };
         let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        let jobs = mention::jobs(input, &known);
-        self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(input, jobs, cancel).await
+        mention::jobs(input, &known)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -1014,6 +1029,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod old_tests;
+#[cfg(test)]
+mod patience_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

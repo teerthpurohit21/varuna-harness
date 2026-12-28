@@ -271,14 +271,20 @@ fn a_long_command_can_be_read_to_its_end() {
     let first = show(&mut panel, 60, 12);
     assert_eq!(first.len(), 12);
     assert!(first[1].contains("$ step 1 "), "{first:#?}");
-    assert!(first[8].contains("rows 1 to 7 of 40"), "{first:#?}");
+    assert!(
+        first[8].contains("rows 1 to 7 of 40, ↓ shows the rest"),
+        "{first:#?}"
+    );
     let drawn = panel.draw(Paint::none(), 60, 12);
     for _ in 0..40 {
         panel.scroll(1, Paint::none(), 60, drawn.body.len());
     }
     let last = show(&mut panel, 60, 12);
     assert!(last[7].contains("$ step 40 "), "{last:#?}");
-    assert!(last[8].contains("rows 34 to 40 of 40"), "{last:#?}");
+    assert!(
+        last[8].contains("rows 34 to 40 of 40, ↑ shows the rest"),
+        "{last:#?}"
+    );
 }
 
 #[test]

@@ -151,6 +151,69 @@ async fn always_is_kept_only_when_the_user_was_asked_about_later_chats() {
     assert_eq!(desk.kept(), ["bash(make*)"]);
 }
 
+/// Trusts the project while it is asked, as a chat does, and answers with an "always" of this kind.
+struct Trusts(fn(String) -> Approval);
+
+#[async_trait]
+impl Approver for Trusts {
+    async fn approve(&self, wish: Wish) -> Approval {
+        let Lasts::OnceTrusted(project) = wish.lasts else {
+            panic!("it says {:?}", wish.lasts)
+        };
+        assert!(project.trust(project.look()).unwrap());
+        (self.0)(wish.rule)
+    }
+
+    fn lasts(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn trust_during_the_question_keeps_an_always_and_nothing_less() {
+    let approvers = [Trusts(Approval::Session), Trusts(Approval::Always)];
+    for (approver, kept) in approvers.into_iter().zip([&[][..], &["bash(make)"]]) {
+        let mut desk = Desk::new(Arc::new(approver), PermissionConfig::default());
+        let data = tempfile::tempdir().unwrap();
+        let project = Saved::in_folder(data.path(), &desk.consent.workspace, false);
+        desk.consent.saved = Some(project);
+        run(&desk.consent, "make").await.unwrap();
+        run(&desk.consent, "make").await.unwrap();
+        assert_eq!(desk.kept(), kept);
+        assert!(desk.told().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn trust_is_not_offered_where_it_would_not_make_an_always_last() {
+    let desk = |approver: Arc<dyn Approver>| {
+        let mut desk = Desk::new(approver, PermissionConfig::default());
+        let project = desk.consent.workspace.clone();
+        let saved = Saved::in_folder(desk._files[1].path(), &project, false);
+        desk.consent.saved = Some(saved);
+        desk
+    };
+    let lasts = |desk: &Desk, rule: &str, command: &str| {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        };
+        let subjects = [Subject::Exec(command.into())];
+        let consent = &desk.consent;
+        consent.lasts(consent.is_for_later(rule, &call, &subjects))
+    };
+    let asks_for_good = desk(Arc::new(ForGood(DenyAll)));
+    let changes_config = ("bash(cp x .mcp.json)", "cp x .mcp.json");
+    let kept = lasts(&asks_for_good, "bash(make)", "make");
+    assert!(matches!(kept, Lasts::OnceTrusted(_)), "{kept:?}");
+    let kept = lasts(&asks_for_good, changes_config.0, changes_config.1);
+    assert!(matches!(kept, Lasts::ThisChat), "{kept:?}");
+    // An editor that only knows a yes for the session.
+    let kept = lasts(&desk(Arc::new(DenyAll)), "bash(make)", "make");
+    assert!(matches!(kept, Lasts::ThisChat), "{kept:?}");
+}
+
 #[tokio::test]
 async fn once_and_no_are_never_kept() {
     let user = User::ready(&[Approval::Once, Approval::Deny("use tabs".into())]);

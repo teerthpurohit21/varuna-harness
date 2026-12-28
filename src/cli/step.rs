@@ -13,6 +13,38 @@ pub struct Track {
     /// Finished steps not worth a line each.
     pub quiet: BTreeMap<&'static str, usize>,
     pub doing: String,
+    pub wait: Option<Wait>,
+}
+
+/// Its model cannot be reached now, and is asked again by itself.
+pub struct Wait {
+    reason: String,
+    /// `None` when nobody said when.
+    until: Option<Instant>,
+    attempt: u32,
+}
+
+impl Wait {
+    pub fn new(reason: &str, seconds: u64, attempt: u32, now: Instant) -> Self {
+        let pause = Some(seconds).filter(|seconds| *seconds > 0);
+        Self {
+            reason: reason.into(),
+            until: pause.and_then(|seconds| now.checked_add(Duration::from_secs(seconds))),
+            attempt,
+        }
+    }
+
+    pub fn doing(&self, now: Instant) -> String {
+        // Rounded up, as the seconds were when they were sent.
+        let left =
+            |until: Instant| until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+        let when = match self.until.map(left) {
+            None => String::new(),
+            Some(0) => " now".into(),
+            Some(left) => format!(" in {}", clock(Duration::from_secs(left))),
+        };
+        format!("trying again{when} · attempt {}", self.attempt)
+    }
 }
 
 pub struct Running {
@@ -54,6 +86,11 @@ impl Track {
         }
     }
 
+    /// Whether it waits for this reason already, so that it needs no line of its own again.
+    pub fn waits_for(&self, reason: &str) -> bool {
+        self.wait.as_ref().is_some_and(|wait| wait.reason == reason)
+    }
+
     pub fn end(&mut self, id: &str) -> Option<Running> {
         let at = self.running.iter().position(|r| r.call.id == id)?;
         Some(self.running.remove(at))
@@ -83,6 +120,8 @@ pub enum Kind {
     Change,
     Run,
     Team,
+    /// It keeps the list of tasks, which is shown by itself.
+    Todo,
     Other,
 }
 
@@ -105,6 +144,12 @@ impl Kind {
             | "replace_file_content" => Self::Change,
             "bash" | "command_execution" | "run_command" | "shell" => Self::Run,
             "agent" => Self::Team,
+            // The same name on a server may be a list of something else.
+            "todo" | "todowrite" | "taskcreate" | "taskupdate" | "tasklist" | "taskget"
+                if name == call.name =>
+            {
+                Self::Todo
+            }
             _ => Self::Other,
         }
     }
@@ -116,6 +161,7 @@ impl Kind {
             Self::Change => "editing",
             Self::Run => "running",
             Self::Team => "waiting for",
+            Self::Todo => "planning",
             Self::Other => "using",
         }
     }

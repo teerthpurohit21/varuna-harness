@@ -4,8 +4,9 @@ use serde_json::json;
 use super::*;
 use crate::cli::screen;
 use crate::cli::text::Fit;
-use crate::permissions::Wish;
+use crate::permissions::{Lasts, Saved, Wish};
 use crate::protocol::ToolCall;
+use crate::workspace::Workspace;
 
 fn question(name: &str, arguments: Value, reason: &str, rule: &str) -> (Asked, Waits) {
     let (answer, waits) = oneshot::channel();
@@ -47,7 +48,7 @@ fn printed(lines: &Lines) -> String {
 
 fn done(after: After) -> (String, Option<(String, bool)>) {
     match after {
-        After::Done { lines, call } => (printed(&lines), call),
+        After::Done { lines, call, .. } => (printed(&lines), call),
         _ => panic!("still open"),
     }
 }
@@ -147,42 +148,180 @@ fn always_shows_what_it_allows_and_asks_once_more() {
     // It says something new, so a second Enter right after the first does not confirm it.
     assert!(!sure.settled(Duration::MAX));
     let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
-    let rule = Approval::Session("bash(cargo publish)".into());
+    let rule = Approval::Always("bash(cargo publish)".into());
     assert_eq!(waits.try_recv().unwrap(), rule);
     assert!(card.ends_with("╰ yes, and always in this project: bash(cargo publish)\n"));
 }
 
 #[test]
 fn what_is_asked_every_time_has_no_always() {
-    for reply in [Reply::Said(String::new()), Reply::Picked(1)] {
+    let ask = || {
         let edit = json!({"path": ".mcp.json", "content": "{}"});
         let why = "write: write .mcp.json, and this file can start programs or allow more";
-        let (mut asked, _waits) = question("write", edit, why, "");
-        let shown = seen(&mut asked);
-        assert!(shown.contains("[Allow once]  Reject"), "{shown}");
-        assert!(shown.contains("asked every time"), "{shown}");
-        if let After::Done { call, .. } = asked.answered(reply, Paint::none()) {
-            assert!(matches!(call, Some((_, false))));
-        }
-    }
+        question("write", edit, why, "")
+    };
+    let (mut asked, _waits) = ask();
+    let shown = seen(&mut asked);
+    assert!(shown.contains("[Allow once]  Reject"), "{shown}");
+    assert!(shown.contains("asked every time"), "{shown}");
+    let After::Done { call, .. } = asked.answered(Reply::Said(String::new()), Paint::none()) else {
+        panic!("a no is an answer");
+    };
+    assert!(matches!(call, Some((_, false))));
+
+    // The place where "always" stands otherwise.
+    let (asked, _waits) = ask();
+    let mut again = open(asked.answered(Reply::Picked(1), Paint::none()));
+    assert!(seen(&mut again).contains("[Allow once]  Reject"));
 }
 
 #[test]
 fn an_always_that_ends_with_the_chat_says_so() {
-    let (mut asked, _waits) = publish();
-    let To::Approver { question, .. } = &mut asked.to else {
-        panic!("another question")
-    };
-    question.wish.lasts = false;
+    let (asked, _waits) = publish_for(Lasts::ThisChat);
     let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
     let shown = seen(&mut sure);
-    assert!(shown.contains("until this chat ends"), "{shown}");
+    assert!(
+        shown.contains("Until this chat ends, this runs without asking:"),
+        "{shown}"
+    );
     assert!(
         !shown.contains("project") && !shown.contains("Saved"),
         "{shown}"
     );
     let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
-    assert!(card.ends_with("╰ yes, and always until this chat ends: bash(cargo publish)\n"));
+    assert!(card.ends_with("╰ yes, until this chat ends: bash(cargo publish)\n"));
+}
+
+fn publish_for(lasts: Lasts) -> (Asked, Waits) {
+    let (mut asked, waits) = publish();
+    let To::Approver { question, .. } = &mut asked.to else {
+        panic!("another question")
+    };
+    question.wish.lasts = lasts;
+    (asked, waits)
+}
+
+/// A folder that nobody has trusted yet, and a question in it whose "always" is being confirmed.
+struct Untrusted {
+    files: [tempfile::TempDir; 2],
+    saved: Saved,
+    waits: Waits,
+}
+
+impl Untrusted {
+    fn new() -> (Self, Asked) {
+        let files = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let project = Workspace::at(files[0].path()).unwrap();
+        let saved = Saved::in_folder(files[1].path(), &project, false);
+        let (asked, waits) = publish_for(Lasts::OnceTrusted(saved.clone()));
+        let sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+        let folder = Self {
+            files,
+            saved,
+            waits,
+        };
+        (folder, sure)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.files[0].path().join(name), text).unwrap();
+    }
+
+    fn nothing_is_allowed(&mut self) {
+        assert!(self.waits.try_recv().is_err());
+        assert!(!self.saved.counts());
+    }
+}
+
+#[test]
+fn without_trust_an_always_can_still_end_with_the_chat() {
+    let (mut folder, mut sure) = Untrusted::new();
+    let shown = seen(&mut sure);
+    for part in [
+        "How long may this run without asking?",
+        "[Until this chat ends]",
+        "Keep it for this project",
+        "Cancel",
+        "trust",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
+    let rule = Approval::Session("bash(cargo publish)".into());
+    assert_eq!(folder.waits.try_recv().unwrap(), rule);
+    assert!(card.ends_with("╰ yes, until this chat ends: bash(cargo publish)\n"));
+    assert!(!folder.saved.counts());
+}
+
+#[test]
+fn an_always_is_kept_after_a_yes_to_the_folder() {
+    let (mut folder, sure) = Untrusted::new();
+    folder.write(".mcp.json", "{}");
+    let mut trust = open(sure.answered(Reply::Picked(1), Paint::none()));
+    folder.nothing_is_allowed();
+    let shown = seen(&mut trust);
+    for part in [
+        "Do you trust this folder?",
+        "It brings .mcp.json",
+        "An answer is kept for later chats only",
+        "[No, go back]",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(!trust.settled(Duration::MAX), "it has to be read first");
+    let After::Done { lines, trusted, .. } = trust.answered(Reply::Picked(0), Paint::none()) else {
+        panic!("still open")
+    };
+    let rule = Approval::Always("bash(cargo publish)".into());
+    assert_eq!(folder.waits.try_recv().unwrap(), rule);
+    assert!(trusted && folder.saved.counts());
+    let card = printed(&lines);
+    let told = "╰ yes, and always in this project, which you trust now: bash(cargo publish)\n";
+    assert!(card.ends_with(told), "{card}");
+}
+
+#[test]
+fn a_no_to_the_folder_goes_back_and_allows_nothing() {
+    for no in [Reply::Picked(1), Reply::Back] {
+        let (mut folder, sure) = Untrusted::new();
+        let trust = open(sure.answered(Reply::Picked(1), Paint::none()));
+        let mut sure = open(trust.answered(no, Paint::none()));
+        folder.nothing_is_allowed();
+        let shown = seen(&mut sure);
+        assert!(shown.contains("[Until this chat ends]"), "{shown}");
+        // Or a second Enter, meant for the no, would be a yes here.
+        assert!(!sure.settled(Duration::MAX));
+    }
+}
+
+#[test]
+fn a_yes_does_not_count_for_what_came_while_it_was_asked() {
+    let (mut folder, sure) = Untrusted::new();
+    let trust = open(sure.answered(Reply::Picked(1), Paint::none()));
+    folder.write(".mcp.json", "{}");
+    let mut again = open(trust.answered(Reply::Picked(0), Paint::none()));
+    folder.nothing_is_allowed();
+    let shown = seen(&mut again);
+    assert!(
+        shown.contains("settings changed since") && shown.contains("It brings .mcp.json"),
+        "{shown}"
+    );
+    done(again.answered(Reply::Picked(0), Paint::none()));
+    assert!(folder.saved.counts());
+}
+
+#[test]
+fn trust_that_cannot_be_saved_allows_nothing_and_says_why() {
+    let (mut folder, sure) = Untrusted::new();
+    let trust = open(sure.answered(Reply::Picked(1), Paint::none()));
+    std::fs::write(folder.files[1].path().join("trusted.json"), "junk").unwrap();
+    let mut sure = open(trust.answered(Reply::Picked(0), Paint::none()));
+    folder.nothing_is_allowed();
+    let shown = seen(&mut sure);
+    assert!(
+        shown.contains("trusted.json") && shown.contains("[Until this chat ends]"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -192,6 +331,8 @@ fn not_so_sure_goes_back_to_the_question() {
         let sure = open(asked.answered(Reply::Picked(1), Paint::none()));
         let mut again = open(sure.answered(reply, Paint::none()));
         assert!(seen(&mut again).contains("△ Permission required"));
+        // Or a second Enter, meant for the no, would be a yes here.
+        assert!(!again.settled(Duration::MAX));
         assert!(waits.try_recv().is_err());
         done(again.answered(Reply::Picked(0), Paint::none()));
         assert_eq!(waits.try_recv().unwrap(), Approval::Once);

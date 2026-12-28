@@ -39,9 +39,21 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Once,
-    /// Also allow this exact rule from now on: for how long, `Approver::lasts` says.
+    /// Also allow this exact rule from now on, until the chat ends.
     Session(String),
+    /// In later chats of this project too, wherever `Wish::lasts` says that this is possible.
+    Always(String),
     Deny(String),
+}
+
+/// How long an "always" can hold.
+#[derive(Debug, Clone)]
+pub enum Lasts {
+    ThisChat,
+    /// In later chats of this project too.
+    ForGood,
+    /// The same, as soon as the user trusts this project.
+    OnceTrusted(Saved),
 }
 
 /// A call that needs a yes.
@@ -54,8 +66,18 @@ pub struct Wish {
     pub reason: String,
     /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
-    /// Whether that is for later chats too.
-    pub lasts: bool,
+    pub lasts: Lasts,
+}
+
+impl Wish {
+    /// What an "always" means as long as nobody was asked to trust the project.
+    pub fn always(&self) -> Approval {
+        let rule = self.rule.clone();
+        match self.lasts {
+            Lasts::OnceTrusted(_) => Approval::Session(rule),
+            Lasts::ThisChat | Lasts::ForGood => Approval::Always(rule),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -67,7 +89,7 @@ impl Wish {
             call: call.clone(),
             reason: reason.into(),
             rule: rule.into(),
-            lasts: true,
+            lasts: Lasts::ForGood,
         }
     }
 }
@@ -87,10 +109,15 @@ pub trait Approver: Send + Sync {
         None
     }
 
-    /// Whether it asks about "always" as something for good in this project. Otherwise the user only
-    /// said yes for one session, and nothing may outlive that.
+    /// Whether it can ask about "always" as something for good in this project. Otherwise the user only
+    /// says yes for one session, and nothing may outlive that.
     fn lasts(&self) -> bool {
         false
+    }
+
+    /// Somebody sees what happens and can stop it.
+    fn attended(&self) -> bool {
+        true
     }
 }
 
@@ -102,7 +129,10 @@ pub struct ForGood<A>(pub A);
 #[async_trait]
 impl<A: Approver> Approver for ForGood<A> {
     async fn approve(&self, wish: Wish) -> Approval {
-        self.0.approve(wish).await
+        match self.0.approve(wish).await {
+            Approval::Session(rule) => Approval::Always(rule),
+            other => other,
+        }
     }
 
     async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
@@ -125,6 +155,10 @@ impl Approver for DenyAll {
             rule => format!("; allow it with permissions.allow = [\"{rule}\"]"),
         };
         Approval::Deny(format!("{reason}. This run cannot ask{way_out}"))
+    }
+
+    fn attended(&self) -> bool {
+        false
     }
 }
 

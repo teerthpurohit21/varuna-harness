@@ -5,10 +5,10 @@
 //! `packages/core/src/permission/saved.ts` and `PermissionPolicy.fallback` in `permission/policy.ts` (MIT).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::store::Store;
-use super::trust;
+use super::trust::{self, Seen};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -46,7 +46,7 @@ impl Saved {
 
     /// In a folder of a test, which says whether the project is trusted.
     #[cfg(test)]
-    pub fn in_folder(dir: &std::path::Path, project: &Workspace, trusted: bool) -> Self {
+    pub fn in_folder(dir: &Path, project: &Workspace, trusted: bool) -> Self {
         trust::set_in(dir, project, trusted).unwrap();
         Self {
             dir: dir.into(),
@@ -63,6 +63,21 @@ impl Saved {
     /// Whether they count: a pull can bring another program into a project, and then its trust ends.
     pub fn counts(&self) -> bool {
         trust::trusted_in(&self.dir, &self.project)
+    }
+
+    pub fn folder(&self) -> &Path {
+        self.project.root()
+    }
+
+    /// The project as it is now, to ask whether the user trusts it.
+    pub fn look(&self) -> Seen {
+        trust::look_in(&self.dir, &self.project)
+    }
+
+    /// Trusts what was seen. Says whether that is still how the project is, or else it does not count.
+    pub fn trust(&self, seen: Seen) -> Result<bool> {
+        trust::trust_seen_in(&self.dir, &self.project, seen)?;
+        Ok(self.counts())
     }
 
     pub fn add(&self, rule: &str) -> Result<()> {

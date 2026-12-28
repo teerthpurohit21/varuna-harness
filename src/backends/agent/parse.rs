@@ -1,6 +1,6 @@
 //! Tolerant readers for each CLI's NDJSON. Unknown events and fields are ignored.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
@@ -20,6 +20,8 @@ pub(super) struct Parsed {
     pub finished: bool,
     /// The model of the last request and how many tokens it carried.
     carried: Option<(String, u64)>,
+    /// How often the agent has said that it waits for its provider, since the last sign of life.
+    pub waits: u32,
     /// What was refused during the run: the command, the file, or else the name of the tool.
     pub denied: Vec<String>,
 }
@@ -58,6 +60,16 @@ fn claude_usage(usage: &Value) -> Usage {
         cache_read_tokens: count(usage, "cache_read_input_tokens"),
         cache_write_tokens: count(usage, "cache_creation_input_tokens"),
     }
+}
+
+/// The agent asks its provider again by itself. `seconds` is 0 when it does not say when.
+fn waiting(parsed: &mut Parsed, live: &LiveSink, reason: &str, seconds: u64) {
+    parsed.waits += 1;
+    live.send(LiveEvent::Waiting {
+        reason: clip(reason, MAX_TOOL_OUTPUT),
+        seconds,
+        attempt: parsed.waits,
+    });
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -120,8 +132,13 @@ fn claude_diff(report: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| clip(&(head + &lines.join("\n")), MAX_DIFF))
 }
 
-fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<String>) {
-    let result = ToolResult {
+fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
+    let result = result(id, failed, content);
+    live.send(LiveEvent::ToolEnd { result });
+}
+
+fn result(id: &str, failed: bool, content: &str) -> ToolResult {
+    ToolResult {
         call_id: id.into(),
         outcome: if failed {
             Outcome::Error
@@ -129,17 +146,34 @@ fn end(live: &LiveSink, id: &str, failed: bool, content: &str, diff: Option<Stri
             Outcome::Success
         },
         content: clip(content, MAX_TOOL_OUTPUT),
-        diff,
+        diff: None,
         data: Value::Null,
-    };
-    live.send(LiveEvent::ToolEnd { result });
+    }
 }
 
 pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
     if let Some(id) = event["session_id"].as_str() {
         parsed.session = Some(id.into());
     }
-    match text(event, "type") {
+    let kind = text(event, "type");
+    // It writes that it gave up in the form of an answer.
+    if ["stream_event", "assistant", "user"].contains(&kind)
+        && event["is_api_error_message"] != true
+    {
+        parsed.waits = 0;
+    }
+    match kind {
+        "system" if text(event, "subtype") == "api_retry" => {
+            let reason = match event["error_status"].as_u64() {
+                Some(status) => {
+                    let error = text(event, "error").replace('_', " ");
+                    format!("claude was told: {error} (HTTP {status})")
+                }
+                None => "claude gets no answer from its service".into(),
+            };
+            let pause = count(event, "retry_delay_ms").div_ceil(1_000);
+            waiting(parsed, live, &reason, pause);
+        }
         "stream_event" => {
             let delta = &event["event"]["delta"];
             match text(delta, "type") {
@@ -180,8 +214,14 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                             _ => String::new(),
                         };
                         let failed = block["is_error"].as_bool() == Some(true);
-                        let diff = claude_diff(&event["tool_use_result"]);
-                        end(live, text(block, "tool_use_id"), failed, &content, diff);
+                        let mut result = result(text(block, "tool_use_id"), failed, &content);
+                        let report = &event["tool_use_result"];
+                        result.diff = claude_diff(report);
+                        // What later changes of a new task call it.
+                        if let Some(id) = report["task"]["id"].as_str() {
+                            result.data = json!({"task": {"id": id}});
+                        }
+                        live.send(LiveEvent::ToolEnd { result });
                     }
                     _ => {}
                 }
@@ -232,22 +272,21 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
 pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
     let item = &event["item"];
     let id = text(item, "id");
+    // An item can also be a warning about the connection.
+    if item.is_object() && item["type"] != "error" {
+        parsed.waits = 0;
+    }
     match (text(event, "type"), text(item, "type")) {
         ("thread.started", _) => parsed.session = event["thread_id"].as_str().map(Into::into),
         ("item.started", "command_execution") => {
-            start(
-                live,
-                id,
-                "bash",
-                serde_json::json!({ "command": item["command"] }),
-            );
+            start(live, id, "bash", json!({ "command": item["command"] }));
         }
         ("item.started", "mcp_tool_call") => {
             start(live, id, text(item, "tool"), item["arguments"].clone())
         }
         ("item.completed", "command_execution") => {
             let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
-            end(live, id, failed, text(item, "aggregated_output"), None);
+            end(live, id, failed, text(item, "aggregated_output"));
         }
         ("item.completed", "mcp_tool_call") => {
             end(
@@ -255,7 +294,6 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                 id,
                 text(item, "status") == "failed",
                 &item["result"].to_string(),
-                None,
             );
         }
         ("item.completed", "file_change") => {
@@ -263,8 +301,23 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             for (n, change) in changes.enumerate() {
                 let id = format!("{id}_{n}");
                 start(live, &id, "edit", change.clone());
-                end(live, &id, text(item, "status") == "failed", "", None);
+                end(live, &id, text(item, "status") == "failed", "");
             }
+        }
+        // The whole list each time. It does not say which one is being done.
+        ("item.started" | "item.updated" | "item.completed", "todo_list") => {
+            let items = item["items"].as_array().into_iter().flatten();
+            let todos = items.map(|item| {
+                let is_done = item["completed"].as_bool() == Some(true);
+                json!({"text": item["text"], "status": if is_done { "done" } else { "pending" }})
+            });
+            start(
+                live,
+                id,
+                "todo",
+                json!({"todos": todos.collect::<Vec<_>>()}),
+            );
+            end(live, id, false, "");
         }
         ("item.completed", "agent_message") => {
             parsed.set_summary(text(item, "text"));
@@ -297,7 +350,16 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
         ("turn.failed", _) => {
             parsed.error = Some(clip(text(&event["error"], "message"), MAX_TOOL_OUTPUT))
         }
-        ("error", _) => parsed.error = Some(clip(text(event, "message"), MAX_TOOL_OUTPUT)),
+        ("error", _) => {
+            let message = text(event, "message");
+            parsed.error = Some(clip(message, MAX_TOOL_OUTPUT));
+            // "Reconnecting... 2/5 (why)", and "Reconnecting... waiting for network (why)".
+            if let Some(what) = message.strip_prefix("Reconnecting... ") {
+                let why = what.split_once('(').map_or(what, |(_, why)| why);
+                let why = why.strip_suffix(')').unwrap_or(why);
+                waiting(parsed, live, &format!("codex: {why}"), 0);
+            }
+        }
         _ => {}
     }
 }
@@ -323,10 +385,10 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                         text(step, "tool_name"),
                         renamed(&step["tool_info"]["parameters"]),
                     ),
-                    "DONE" => end(live, &id, false, "", None),
+                    "DONE" => end(live, &id, false, ""),
                     _ => {
                         let error = &step["tool_info"]["error"];
-                        end(live, &id, true, text(error, "message"), None);
+                        end(live, &id, true, text(error, "message"));
                     }
                 }
             }

@@ -5,10 +5,13 @@ use std::io::Write;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use crossterm::event::{DisableBracketedPaste, PopKeyboardEnhancementFlags};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableFocusChange, PopKeyboardEnhancementFlags,
+};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, terminal};
 
+use super::notice::Desktop;
 use super::text::{self, Joint, Row};
 use crate::Result;
 
@@ -24,6 +27,9 @@ pub struct Screen {
     size: (usize, usize),
     active: bool,
     picture: Picture,
+    desktop: Desktop,
+    /// Whether the user is at this window. `None` until the terminal says so, and some never do.
+    in_front: Option<bool>,
     /// How the terminal was before Varuna. A program that borrowed it may leave it in another state.
     #[cfg(unix)]
     before: Option<libc::termios>,
@@ -35,6 +41,8 @@ impl Screen {
             size: (80, 24),
             active: false,
             picture: Picture::default(),
+            desktop: Desktop::find(|name| std::env::var_os(name)),
+            in_front: None,
             #[cfg(unix)]
             before: mode(),
         };
@@ -49,6 +57,8 @@ impl Screen {
             size: (columns, rows),
             active: false,
             picture: Picture::default(),
+            desktop: Desktop::default(),
+            in_front: None,
             #[cfg(unix)]
             before: None,
         }
@@ -71,6 +81,20 @@ impl Screen {
     pub fn bell(&self) {
         if self.active {
             write("\x07");
+        }
+    }
+
+    pub fn is_in_front(&mut self, in_front: bool) {
+        self.in_front = Some(in_front);
+    }
+
+    /// Tell a user who is known to be elsewhere. Not every terminal does it.
+    pub fn tell(&self, title: &str, text: &str) {
+        if self.active
+            && self.in_front == Some(false)
+            && let Some(message) = self.desktop.message(title, text)
+        {
+            write(&message);
         }
     }
 
@@ -107,8 +131,10 @@ impl Screen {
         keep_line_ends();
         // From here on the terminal has to be given back, also if the rest of this fails.
         self.active = true;
+        // Whoever came or went in the meantime was not reported to us.
+        self.in_front = None;
         let mut out = std::io::stdout();
-        execute!(out, EnterAlternateScreen)?;
+        execute!(out, EnterAlternateScreen, EnableFocusChange)?;
         // On Windows the marks around a paste would arrive as typed keys, see `keys`. A terminal keeps the
         // keyboard's mode for each screen, so this comes after entering ours.
         #[cfg(unix)]
@@ -154,6 +180,7 @@ pub fn restore() {
     let _ = execute!(
         out,
         crossterm::cursor::Show,
+        DisableFocusChange,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );

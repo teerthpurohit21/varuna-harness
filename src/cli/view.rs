@@ -10,9 +10,10 @@ use serde_json::Value;
 use super::line::{Line, Lines};
 use super::logo::{self, Colours, SMALL_WIDTH};
 use super::reply::{MARGIN, Reply};
-use super::step::{Kind, Running, Track, changed_lines, clock, took, totals};
+use super::step::{Kind, Running, Track, Wait, changed_lines, clock, took, totals};
 use super::team::Team;
 use super::text::{self, Fit};
+use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::verify::{Evidence, Rung, Status};
@@ -49,7 +50,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub struct View {
     paint: Paint,
-    colours: Colours,
+    pub(super) colours: Colours,
     root: PathBuf,
     /// Who the words come from.
     speaker: String,
@@ -64,6 +65,7 @@ pub struct View {
     thought: String,
     lead: Track,
     pub team: Team,
+    pub todos: Todos,
     checks: Vec<String>,
     /// Checks this project does not have, already mentioned.
     told: HashSet<&'static str>,
@@ -109,6 +111,7 @@ impl View {
             thought: String::new(),
             lead: Track::default(),
             team: Team::default(),
+            todos: Todos::default(),
             checks: Vec::new(),
             told: HashSet::new(),
             hidden: String::new(),
@@ -135,6 +138,7 @@ impl View {
         self.started = Some(now);
         self.lead = Track::default();
         self.team.begin();
+        self.todos.begin();
         // Until it is known who answers, whatever is asked comes from Varuna.
         self.speaker.clear();
         self.next_reply();
@@ -161,6 +165,7 @@ impl View {
     pub fn clear(&mut self) {
         self.reply = Reply::default();
         self.team = Team::default();
+        self.todos = Todos::default();
         self.hidden.clear();
         self.context = None;
     }
@@ -265,6 +270,13 @@ impl View {
     /// The lines this event adds to the conversation.
     pub fn event(&mut self, event: &LiveEvent, now: Instant) -> Lines {
         let paint = self.paint;
+        let of_another = matches!(
+            event,
+            LiveEvent::Agent { .. } | LiveEvent::Answer { .. } | LiveEvent::Task { .. }
+        );
+        if !of_another && !matches!(event, LiveEvent::Waiting { .. }) {
+            self.lead.wait = None;
+        }
         match event {
             LiveEvent::Text { text } => {
                 let mut out = self.close_steps();
@@ -320,6 +332,18 @@ impl View {
                 self.check(evidence)
             }
             LiveEvent::Recovery { action } => self.remark(&paint.yellow(&plain(action))),
+            LiveEvent::Waiting {
+                reason,
+                seconds,
+                attempt,
+            } => {
+                let told = self.lead.waits_for(reason);
+                self.lead.wait = Some(Wait::new(reason, *seconds, *attempt, now));
+                match told {
+                    true => Lines::new(),
+                    false => self.remark(&self.unreached(reason)),
+                }
+            }
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
@@ -375,6 +399,8 @@ impl View {
         let mut lines: Vec<String> = texts.collect();
         if self.started.is_some() {
             lines.push(String::new());
+            let most = self.todos.most(true, rows);
+            lines.extend(self.todos.rows(self.paint, width, most, ""));
             lines.extend(self.team.roster(self.paint, width, now, None));
             lines.extend(self.busy(now, (width, rows)));
         }
@@ -390,7 +416,7 @@ impl View {
         let paint = self.paint;
         let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
         let clock = paint.dim(&format!("{}   {} stops", clock(time), self.stop_key));
-        let parts = [self.doing(), self.lead.counts()];
+        let parts = [self.doing(now), self.lead.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         let doing = parts.join(" · ");
         if self.colours == Colours::Few || width < ROOM.0 || rows < ROOM.1 {
@@ -419,7 +445,10 @@ impl View {
         format!("{} ", self.paint.agent(&self.speaker, "●"))
     }
 
-    pub fn doing(&self) -> String {
+    pub fn doing(&self, now: Instant) -> String {
+        if let Some(wait) = &self.lead.wait {
+            return wait.doing(now);
+        }
         let Some(running) = self.lead.running.last() else {
             return self.lead.doing.clone();
         };
@@ -449,7 +478,8 @@ impl View {
 
     fn routed(&mut self, backend: &str, trigger: &str, now: Instant) -> Lines {
         let line = match trigger {
-            "default" => {
+            // The name of the model is in view all the time, and `run` tells about the variable itself.
+            _ if trigger == "default" || trigger.starts_with("env:") => {
                 self.speaker = backend.into();
                 return Lines::new();
             }
@@ -469,6 +499,12 @@ impl View {
             _ => format!("now using {backend}, the other one is not answering"),
         };
         self.remark(&self.paint.yellow(&line))
+    }
+
+    /// Why a model is not answering. Without a live row this has to say that it goes on by itself.
+    fn unreached(&self, reason: &str) -> String {
+        let goes_on = if self.raw { "; trying again" } else { "" };
+        self.paint.yellow(&format!("{}{goes_on}", plain(reason)))
     }
 
     /// A piece of what a command prints while it runs.
@@ -519,6 +555,7 @@ impl View {
                 Kind::Search => self.quietly("searched"),
                 Kind::Other => self.quietly("other"),
                 Kind::Team => Lines::new(),
+                Kind::Todo => self.planned(&running.call, result),
                 // The question has shown it, and said yes.
                 Kind::Change if running.asked => Lines::new(),
                 Kind::Change => self.change(&head, result),
@@ -533,6 +570,18 @@ impl View {
             _ => format!("failed {time}"),
         };
         self.output(running, result, &paint.red(&how))
+    }
+
+    /// The list of tasks stands below the conversation, and goes into it once everything is done.
+    fn planned(&mut self, call: &ToolCall, result: &ToolResult) -> Lines {
+        let changed = self.todos.hear(call, result);
+        if !changed || !(self.details || self.todos.is_over()) {
+            return Lines::new();
+        }
+        let before = self.close_work();
+        let gap = self.reply.work().then(Line::blank);
+        let list = self.todos.listed(self.paint);
+        before.into_iter().chain(gap).chain(list).collect()
     }
 
     /// What a step printed, between what it was and how it ended.
@@ -747,6 +796,7 @@ impl View {
             _ => None,
         };
         let call = call.map(|running| running.call.clone());
+        let told = matches!(event, LiveEvent::Waiting { reason, .. } if member.view.lead.waits_for(reason));
         member.hear(event, now);
         let paint = self.paint;
         let name = paint.agent(&member.name, &member.name);
@@ -772,6 +822,7 @@ impl View {
             }
             LiveEvent::Notice { text } => paint.dim(&plain(text)),
             LiveEvent::Recovery { action } => paint.yellow(&plain(action)),
+            LiveEvent::Waiting { reason, .. } if !told => self.unreached(reason),
             LiveEvent::Error { message } => paint.red(&plain(message)),
             _ => return Lines::new(),
         };

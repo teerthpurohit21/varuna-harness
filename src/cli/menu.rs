@@ -12,6 +12,12 @@ pub struct Item {
     /// Values the left and right keys go through, such as effort levels.
     pub dial: Vec<String>,
     pub turned: usize,
+    /// The heading it stands under. Items with the same one follow each other.
+    group: &'static str,
+    /// Other words that find it.
+    terms: String,
+    /// Not in the list until something is typed.
+    only_found: bool,
 }
 
 impl Item {
@@ -21,6 +27,22 @@ impl Item {
             note: plain(&note.into()),
             ..Self::default()
         }
+    }
+
+    pub fn under(mut self, heading: &'static str) -> Self {
+        self.group = heading;
+        self
+    }
+
+    pub fn found_by(mut self, terms: impl Into<String>) -> Self {
+        self.terms = terms.into();
+        self
+    }
+
+    /// For what would make the list too long to look through.
+    pub fn only_found(mut self) -> Self {
+        self.only_found = true;
+        self
     }
 }
 
@@ -46,6 +68,13 @@ impl Menu {
             at: start,
             ..Self::default()
         }
+    }
+
+    /// As if the user had typed this.
+    pub fn searching(mut self, words: &str) -> Self {
+        self.filter = plain(words);
+        self.at = 0;
+        self
     }
 
     pub fn filter(&self) -> &str {
@@ -87,8 +116,8 @@ impl Menu {
             .map(str::to_lowercase)
             .collect();
         let fits = |item: &Item| {
-            let text = format!("{} {}", item.label, item.note).to_lowercase();
-            words.iter().all(|word| text.contains(word))
+            let text = format!("{} {} {}", item.label, item.note, item.terms).to_lowercase();
+            (!item.only_found || !words.is_empty()) && words.iter().all(|word| text.contains(word))
         };
         let all = self.items.iter().enumerate();
         all.filter(|(_, item)| fits(item)).map(|(i, _)| i).collect()
@@ -130,22 +159,42 @@ impl Menu {
         };
     }
 
-    /// At most `most` items around the highlighted one, with a line saying how many more there are.
+    /// At most `most` rows around the highlighted item, with a line saying how many more items there are.
     pub fn rows(&self, paint: Paint, most: usize) -> Vec<String> {
         let shown = self.shown();
         if shown.is_empty() {
             return vec![paint.dim("  nothing matches")];
         }
-        let from = (self.at + 1).saturating_sub(most);
-        let visible = shown.iter().enumerate().skip(from).take(most);
-        let wide = visible
-            .clone()
-            .map(|(_, i)| text::width(&self.items[*i].label));
-        let wide = wide.max().unwrap_or(0);
+        // Items by their place, and the headings between them.
+        let mut lines: Vec<(Option<usize>, &Item)> = Vec::new();
+        let mut group = "";
+        for (place, i) in shown.iter().enumerate() {
+            let item = &self.items[*i];
+            if item.group != group {
+                group = item.group;
+                lines.push((None, item));
+            }
+            lines.push((Some(place), item));
+        }
+        let current = lines.iter().position(|(place, _)| *place == Some(self.at));
+        let from = (current.unwrap_or(0) + 1).saturating_sub(most);
+        let visible = lines.get(from..).unwrap_or_default();
+        let visible = &visible[..visible.len().min(most)];
+        // A heading with nothing below it says nothing.
+        let visible = match visible {
+            [rest @ .., (None, _)] if !rest.is_empty() => rest,
+            all => all,
+        };
+        let items = visible.iter().filter(|(place, _)| place.is_some());
+        let hidden = shown.len() - items.clone().count();
+        let wide = items.map(|(_, item)| text::width(&item.label)).max();
         let mut rows: Vec<String> = visible
-            .map(|(place, i)| self.row(&self.items[*i], place == self.at, wide, paint))
+            .iter()
+            .map(|(place, item)| match place {
+                Some(place) => self.row(item, *place == self.at, wide.unwrap_or(0), paint),
+                None => paint.dim(item.group),
+            })
             .collect();
-        let hidden = shown.len() - rows.len();
         if hidden > 0 {
             rows.push(paint.dim(&format!("  {hidden} more, type to search")));
         }
@@ -235,5 +284,45 @@ mod tests {
         press(&mut menu, KeyCode::Up);
         let rows = menu.rows(Paint::none(), 2);
         assert_eq!(rows, ["  c  ", "› d  ", "  2 more, type to search"]);
+    }
+
+    fn grouped() -> Menu {
+        let items = [("a", "Now"), ("b", "Now"), ("c", "Later")];
+        let items = items.map(|(label, group)| Item::new(label, "").under(group));
+        Menu::new(items.into(), 0)
+    }
+
+    #[test]
+    fn a_heading_stands_above_its_group_and_cannot_be_picked() {
+        let mut menu = grouped();
+        let rows = menu.rows(Paint::none(), 9);
+        assert_eq!(rows, ["Now", "› a  ", "  b  ", "Later", "  c  "]);
+        press(&mut menu, KeyCode::Down);
+        press(&mut menu, KeyCode::Down);
+        assert_eq!(press(&mut menu, KeyCode::Enter), Answer::Picked(2));
+    }
+
+    #[test]
+    fn headings_take_room_but_none_stands_alone_at_the_end() {
+        let mut menu = grouped();
+        let last = "  1 more, type to search";
+        assert_eq!(menu.rows(Paint::none(), 4), ["Now", "› a  ", "  b  ", last]);
+        press(&mut menu, KeyCode::Up);
+        let rows = menu.rows(Paint::none(), 2);
+        assert_eq!(rows, ["Later", "› c  ", "  2 more, type to search"]);
+        assert_eq!(menu.rows(Paint::none(), 1)[0], "› c  ");
+    }
+
+    #[test]
+    fn some_items_are_only_found_by_searching_also_by_other_words() {
+        let hidden = Item::new("Groq", "").found_by("key").only_found();
+        let mut menu = Menu::new(vec![Item::new("API key", ""), hidden], 0);
+        assert_eq!(menu.rows(Paint::none(), 5), ["› API key  "]);
+        press(&mut menu, KeyCode::Char('k'));
+        assert_eq!(menu.rows(Paint::none(), 5).len(), 2);
+        "ey gro".chars().for_each(|c| {
+            press(&mut menu, KeyCode::Char(c));
+        });
+        assert_eq!(press(&mut menu, KeyCode::Enter), Answer::Picked(1));
     }
 }

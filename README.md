@@ -21,15 +21,18 @@ varuna doctor                   # what is installed, signed in and ready
 
 From the source, with Rust 1.91 or newer: `cargo install --path . --root ~/.local`.
 
-Nothing else is required if `claude`, `codex` or `agy` is installed and signed
-in. Otherwise `varuna login` shows the four ways in: a Claude account, an
-OpenAI account, an Antigravity account, or an API key. Ollama needs none.
+Then start `varuna` in a project. If nothing on your computer can work yet, it
+lists the ways to begin, and what works right now stands first: your ChatGPT
+account, a free model, a key of one of 22 providers, or a model on this
+computer. For `claude`, `codex`, `agy` and Ollama it shows the maker's own
+install command, runs it only after your yes, and goes on to the sign-in.
+[Accounts](#accounts) says what the free ways do with your text.
 
 ## Use
 
 ```bash
 cd your-project
-varuna                     # the chat; it asks once whether you trust the folder
+varuna                     # the chat
 varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna swarm "add CSV export with tests and docs"
@@ -56,15 +59,26 @@ Settings live in `varuna.toml` (shared), `varuna.local.toml` (yours) and your
 user config folder. `varuna config` shows each value and where it came from. A
 turn stops after 5 dollars of metered cost, helper models included; change
 `max_turn_usd` to allow more. Agents on a subscription and models without a known
-price do not count, and Varuna says so once for such a model.
+price do not count, and Varuna says so once for such a model. Without a network, or
+when a provider is busy, Varuna waits and goes on by itself: an hour at most for one
+answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
+stops it.
 
 ## The chat
 
-Everything finished is ordinary text you can scroll and copy. Only the few
-lines at the bottom move: what is going on, and your box. The top edge of the
-box says who answers, in which folder and branch, how full the conversation is
-(for Claude and for models with a key) and what it costs. The bottom edge says
-how much it asks first, and the colour of the box says the same.
+The chat has the whole window. Your box stays at the bottom, and answers appear
+above it while they are written, also those of several agents at once. What was
+in your terminal before is there again when you leave.
+
+The top edge of the box says who answers, in which folder and branch, how full
+the conversation is (for Claude and for models with a key) and what it costs.
+The bottom edge says how much it asks first, and the colour of the box says the
+same.
+
+Whether you trust the folder is asked once, when it matters: before an agent
+works there, when the folder brings settings, hooks or servers of its own, or
+when an answer of yours is to be kept for later chats. Until you say yes, none
+of them is used and nothing is kept.
 
 | Key | What it does |
 |---|---|
@@ -75,14 +89,29 @@ how much it asks first, and the colour of the box says the same.
 | Esc | stops (twice when several agents work) |
 | Shift-Tab | asks first, edits freely, or plan only |
 | Ctrl-O | shows thinking and whole outputs |
+| Ctrl-T | opens and folds the list of tasks, when the model keeps one |
+| Page Up, Page Down, the wheel | go back and forth in the conversation |
+| End | in an empty box: back down to the newest line |
+| Down | in an empty box, when several agents work: opens one of them. Left and Right go to the others |
 | Alt-Enter | starts a new line |
 | Ctrl-D | leaves, and prints how to come back |
 
+Drag with the mouse to copy: the text is on the clipboard when you let go. Hold
+Shift while you drag to select as your terminal does it. A click opens an agent
+or folds the list of tasks.
+
+When you are in another window, a message on your desktop says that the work is
+done, has stopped, or needs an answer. It never says what is in the chat. The
+terminal shows it, so it must be one that can: kitty, foot, Ghostty, WezTerm,
+Warp, iTerm2, Konsole, Windows Terminal and some others. In tmux it needs
+`set -g focus-events on` and `set -g allow-passthrough all`. The terminal's bell
+rings everywhere when something is asked, and after more than 20 seconds of work.
+
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
-`/login` opens the four ways in. With several Claude accounts on one computer
-(`~/.claude`, `~/.claude-work`, ...) it also lists them, and the choice is
-remembered. When a sign-in has run out, the list opens by itself and your
+`/login` opens the list of all ways in. With several Claude accounts on one
+computer (`~/.claude`, `~/.claude-work`, ...) it also lists them, and the choice
+is remembered. When a sign-in has run out, the list opens by itself and your
 message is sent again afterwards.
 
 What you will see that other harnesses do not show:
@@ -93,9 +122,13 @@ What you will see that other harnesses do not show:
   them" and an agent works on them; from then on they count as its own.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
-  works beside others. `y` allows it once, `a` allows it from now on in this
-  project, `n` or a typed reason refuses. A question waits until you have
-  stopped typing, so a half-written message cannot approve anything.
+  works beside others. Choose with the arrows and press Enter, or click: allow it
+  once, always allow it, or reject it and say what to do instead. "Always" first
+  shows exactly what would run without asking from now on in this project. In a
+  folder that you have not trusted, it holds until the chat ends, or for good if
+  you say there that you trust the folder. A question takes no answer before you
+  had time to see it, so a half-written message, or the click that brought the
+  window to the front, cannot approve anything.
 - **`/permissions`** lists what you always allow, and removes it. That is kept
   outside the project and never beats a rule that denies or asks.
 - **`/review`**, by an agent of a different vendor than the one who wrote it.
@@ -230,18 +263,29 @@ for on its first line.
 
 ## Accounts
 
-`varuna login` leads to all of these:
+`varuna login`, or `/login` in the chat, leads to all of these:
 
 | Account | How it is used |
 |---|---|
 | Claude | through `claude`, which does its own sign-in. Anthropic does not allow other programs to offer it |
 | OpenAI | through `codex`, or directly with the ChatGPT sign-in that OpenAI offers to open-source and local apps |
 | Antigravity | through `agy`, which does its own sign-in |
-| API key | Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter and others, billed by the token |
+| API key | 22 providers, such as Anthropic, OpenAI, Gemini, DeepSeek and OpenRouter, billed by the token. Type to search, also by a model's name: `kimi`, `glm`, `grok`. The list says where each key comes from |
+| None | Ollama, with a model on this computer |
 
-Varuna never takes the login of a vendor's program or poses as it. OpenRouter
-also offers a browser login (`varuna auth login openrouter`). Ollama needs no
-account.
+Two ways cost nothing and send your text to others, and Varuna says so before
+you begin:
+
+- **OpenRouter's free models**, after a sign-in in the browser: 50 requests a
+  day. The companies that run them may keep what you send and train on it.
+- **Gemini's free quota**, with a key from Google AI Studio. Google uses what you
+  send to improve its products, and people may read it. It is for work, not for
+  private fun, and not for the EEA, Switzerland and the UK.
+
+Do not use either for private code. A model on your own computer sends nothing
+away.
+
+Varuna never takes the login of a vendor's program or poses as it.
 
 If `OPENAI_API_KEY` is set, it is used before the ChatGPT login and costs money
 per token. To use the plan first, put this in `varuna.toml`:

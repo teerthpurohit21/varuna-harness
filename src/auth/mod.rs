@@ -11,6 +11,7 @@ mod chatgpt;
 mod login;
 mod parts;
 mod probe;
+pub mod providers;
 mod store;
 
 pub use probe::probe;
@@ -97,29 +98,20 @@ pub struct Candidate {
 /// A provider's credentials in the order to try them.
 #[derive(Default)]
 pub struct Candidates {
-    /// The first one is read and usable.
+    /// The first one is read and usable, unless `unrenewed` is set.
     pub usable: Vec<Candidate>,
+    /// Why the first one, a login, could not be renewed just now, such as without a network. It keeps
+    /// its place, because a key costs money, and is renewed when it is used.
+    pub unrenewed: Option<Error>,
     /// Why a login that came before the first one is left out.
     pub lost_login: Option<String>,
 }
-
-/// Provider ids that have a well-known environment variable.
-pub const ENV_KEYS: &[(&str, &str)] = &[
-    ("anthropic", "ANTHROPIC_API_KEY"),
-    ("openai", "OPENAI_API_KEY"),
-    ("gemini", "GEMINI_API_KEY"),
-    ("deepseek", "DEEPSEEK_API_KEY"),
-    ("openrouter", "OPENROUTER_API_KEY"),
-];
 
 /// How long the user has to finish a browser login. OpenRouter's code lasts ten minutes.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn env_key(provider: &str) -> Option<&'static str> {
-    ENV_KEYS
-        .iter()
-        .find(|(id, _)| *id == provider)
-        .map(|(_, name)| *name)
+    providers::find(provider)?.env.first().copied()
 }
 
 /// The end of a credential error: the exact next step.
@@ -236,7 +228,7 @@ mod tests {
             text.contains("`claude`") && text.contains("varuna auth add"),
             "{text}"
         );
-        let error = login("groq", &nothing).await.unwrap_err();
-        assert!(error.to_string().contains("run `varuna auth add groq`"));
+        let error = login("lan", &nothing).await.unwrap_err();
+        assert!(error.to_string().contains("run `varuna auth add lan`"));
     }
 }

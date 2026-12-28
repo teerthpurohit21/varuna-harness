@@ -26,6 +26,13 @@ globset = "0.4"
 ignore = "0.4"
 keyring-core = "1"
 libc = "0.2"
+# Pinned: version 0.1 changes its interface. No transport of its own: ours carries its requests.
+opencode-ai = { version = "=0.1.1", default-features = false, features = [
+    "alibaba", "anthropic", "anthropic-compatible", "baseten", "cerebras", "cohere", "deepinfra",
+    "deepseek", "digitalocean", "fireworks", "google", "groq", "meta", "minimax", "mistral",
+    "moonshot", "openai", "openai-compatible", "openrouter", "togetherai", "venice",
+    "vercel-ai-gateway", "xai", "zai",
+] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 ring = "0.17"
@@ -50,6 +57,7 @@ tree-sitter-typescript = "0.23"
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
 
 # Where logins are kept, one store per system. `keyring` puts them together but still brings a zbus with
 # RUSTSEC-2026-0724.
@@ -64,6 +72,7 @@ windows-native-keyring-store = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 vt100 = "0.18.1"
 wiremock = "0.6"
 

@@ -10,7 +10,7 @@ use crate::cli::text::{Row, width};
 use crate::cli::window::MAX_COMMANDS;
 use crate::config::Config;
 use crate::engine::{Engine, Options};
-use crate::permissions::{Approval, Decision, DenyAll, Saved, Wish};
+use crate::permissions::{Approval, Decision, DenyAll, Lasts, Saved, Wish};
 use crate::protocol::ToolCall;
 use crate::session::SessionStore;
 use crate::tools::Subject;
@@ -52,6 +52,10 @@ pub async fn catch_up(chat: &mut Chat) -> Option<Did> {
 }
 
 pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
+    ask_for(chat, Lasts::ForGood)
+}
+
+fn ask_for(chat: &Chat, lasts: Lasts) -> tokio::task::JoinHandle<Approval> {
     let approver = chat.approver();
     tokio::spawn(async move {
         let call = ToolCall {
@@ -59,9 +63,8 @@ pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
             name: "bash".into(),
             arguments: json!({"command": "cargo publish"}),
         };
-        approver
-            .approve(Wish::new(&call, "not on the list", "bash(cargo publish)"))
-            .await
+        let wish = Wish::new(&call, "not on the list", "bash(cargo publish)");
+        approver.approve(Wish { lasts, ..wish }).await
     })
 }
 
@@ -182,8 +185,40 @@ async fn always_is_confirmed_in_a_second_step_that_must_be_seen_too() {
     wait(&mut chat);
     press(&keys, Enter);
     catch_up(&mut chat).await;
-    let rule = Approval::Session("bash(cargo publish)".into());
+    let rule = Approval::Always("bash(cargo publish)".into());
     assert_eq!(answer.await.unwrap(), rule);
+    assert!(!chat.trusted);
+}
+
+#[tokio::test]
+async fn keeping_an_always_goes_on_to_the_folder_and_each_step_must_be_seen() {
+    let files = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let project = Workspace::at(files[0].path()).unwrap();
+    let saved = Saved::in_folder(files[1].path(), &project, false);
+    let (mut chat, keys) = chat();
+    let answer = ask_for(&chat, Lasts::OnceTrusted(saved.clone()));
+    for (step, keys_for_it) in [
+        ("Permission required", [Char('a'), Enter]),
+        ("Always allow?", [Char('k'), Enter]),
+        ("Do you trust this folder?", [Char('y'), Enter]),
+    ] {
+        catch_up(&mut chat).await;
+        // What is already on its way when a step appears is not for it.
+        for key in keys_for_it {
+            press(&keys, key);
+        }
+        catch_up(&mut chat).await;
+        let shown = seen(&mut chat);
+        assert!(shown.contains(step), "{step}: {shown}");
+        assert!(!answer.is_finished() && !chat.trusted);
+        wait(&mut chat);
+        press(&keys, keys_for_it[0]);
+        press(&keys, keys_for_it[1]);
+    }
+    catch_up(&mut chat).await;
+    let rule = Approval::Always("bash(cargo publish)".into());
+    assert_eq!(answer.await.unwrap(), rule);
+    assert!(chat.trusted && saved.counts());
 }
 
 #[tokio::test]
@@ -386,6 +421,17 @@ async fn ctrl_c_in_a_borrowed_terminal_does_not_leave_the_chat() {
     chat.beside(guest()).await.unwrap();
     let left = catch_up(&mut chat).await;
     assert_eq!(left, Some(Did::Leave), "a closed terminal does");
+}
+
+/// Closing the terminal ends the other program as well, and that can be seen first.
+#[tokio::test]
+async fn a_terminal_that_closes_as_the_other_program_ends_is_still_noticed() {
+    for _ in 0..32 {
+        let (mut chat, _keys) = chat();
+        chat.stop = Box::pin(std::future::ready(false));
+        chat.beside(std::future::ready(())).await.unwrap();
+        assert_eq!(catch_up(&mut chat).await, Some(Did::Leave));
+    }
 }
 
 /// A program that waits for input nobody can type would keep Varuna alive for ever.
@@ -709,4 +755,85 @@ async fn ctrl_d_during_the_opening_leaves() {
     let opening = chat.during(&cancel, cancel.cancelled());
     let ended = tokio::time::timeout(Duration::from_secs(5), opening).await;
     assert!(ended.is_ok() && chat.leaving);
+}
+
+/// The chat works, and its model has a list of five tasks.
+pub fn with_tasks(chat: &mut Chat) {
+    let status = ["done", "done", "in_progress", "pending", "pending"];
+    let items = status.iter().enumerate();
+    let items = items.map(|(n, status)| json!({"text": format!("task {n}"), "status": status}));
+    let call = ToolCall {
+        id: "1".into(),
+        name: "todo".into(),
+        arguments: json!({"todos": items.collect::<Vec<_>>()}),
+    };
+    let result =
+        serde_json::from_value(json!({"call_id": "1", "outcome": "success", "content": ""}));
+    chat.busy = true;
+    chat.view.begin(Instant::now());
+    for event in [
+        LiveEvent::ToolStart { call },
+        LiveEvent::ToolEnd {
+            result: result.unwrap(),
+        },
+    ] {
+        chat.view.event(&event, Instant::now());
+    }
+}
+
+#[tokio::test]
+async fn a_key_folds_the_list_of_tasks() {
+    let (mut chat, keys) = chat();
+    with_tasks(&mut chat);
+    assert!(seen(&mut chat).contains("[ ] task 4"));
+    hold(&keys, Char('t'), KeyModifiers::CONTROL);
+    catch_up(&mut chat).await;
+    let folded = seen(&mut chat);
+    assert!(folded.contains("2 of 5 done") && folded.contains("[•] task 2"));
+    assert!(!folded.contains("task 4"), "{folded}");
+}
+
+#[tokio::test]
+async fn a_small_window_keeps_one_row_for_the_list_of_tasks() {
+    let (mut chat, _keys) = chat();
+    chat.screen = Screen::off(60, 14);
+    with_tasks(&mut chat);
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("2 of 5 done") && !shown.contains("task 4"),
+        "{shown}"
+    );
+    chat.busy = false;
+    chat.screen = Screen::off(100, 30);
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("2 of 5 done") && !shown.contains("task 4"),
+        "after the turn: {shown}"
+    );
+}
+
+#[tokio::test]
+async fn without_a_list_the_key_says_so() {
+    let (mut chat, keys) = chat();
+    hold(&keys, Char('t'), KeyModifiers::CONTROL);
+    catch_up(&mut chat).await;
+    assert!(seen(&mut chat).contains("there is no list of tasks"));
+}
+
+#[tokio::test]
+async fn what_brought_the_window_to_the_front_answers_nothing() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    keys.send(Event::FocusLost).unwrap();
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    keys.send(Event::FocusGained).unwrap();
+    press(&keys, KeyCode::Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished(), "the user had not seen it yet");
+    wait(&mut chat);
+    press(&keys, KeyCode::Enter);
+    catch_up(&mut chat).await;
+    assert!(matches!(answer.await.unwrap(), Approval::Once));
 }

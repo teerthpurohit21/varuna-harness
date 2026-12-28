@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,7 @@ use super::page::Page;
 use super::panel::{Panel, Reply};
 use super::question::{After, Asked};
 use super::repl::refusal;
-use super::screen::Screen;
+use super::screen::{self, Screen};
 use super::ui::{Asking, Paint, Prompter, plain};
 use super::view::View;
 use super::window::{Areas, Opening};
@@ -93,7 +93,14 @@ pub struct Chat {
     pub gate: Option<Gate>,
     pub(super) hint: Option<(String, Instant)>,
     last_key: Instant,
+    /// The name of the project's folder.
+    folder: String,
+    /// How the last work ended, for a user who is elsewhere. `None` when they stopped it themselves.
+    ended: Option<&'static str>,
     pub(super) busy: bool,
+    /// The user said in a question that they trust the folder. What that switches on waits for the end
+    /// of the turn that asked.
+    pub trusted: bool,
     /// The terminal closed, or the user wants out in the middle of a turn.
     pub leaving: bool,
     /// What the terminal says when the chat has gone, however it ends. The conversation is not in there.
@@ -171,7 +178,10 @@ impl Chat {
             gate: None,
             hint: None,
             last_key: Instant::now(),
+            folder: root.file_name().unwrap_or_default().display().to_string(),
+            ended: None,
             busy: false,
+            trusted: false,
             leaving: false,
             parting: None,
             live: LiveSink::new(live),
@@ -203,6 +213,11 @@ impl Chat {
             self.view.shown(&line);
             self.show(vec![line]);
         }
+    }
+
+    /// Everything in the window so far, for a terminal that keeps it.
+    pub fn said(&self) -> String {
+        self.page.printed(self.paint, screen::size().0)
     }
 
     /// What the user wrote, as part of the conversation.
@@ -343,6 +358,7 @@ impl Chat {
         if begun.elapsed() > LONG {
             self.screen.bell();
         }
+        self.ended = (!cancel.is_cancelled()).then_some("It is done.");
         self.clear_seat();
         self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
         result
@@ -416,6 +432,7 @@ impl Chat {
     /// Ask the user something. `None` when they went back.
     pub async fn ask(&mut self, panel: Panel) -> Option<Reply> {
         self.popup = None;
+        self.tell("There is a question for you.");
         self.seat = Seat::Asked(Box::new(Asked::by_chat(panel)));
         while !self.leaving {
             if let Did::Told(answer) = self.next().await {
@@ -424,6 +441,29 @@ impl Chat {
         }
         self.seat = Seat::Typing;
         None
+    }
+
+    /// The last work ended before it was done.
+    pub fn cut_short(&mut self) {
+        self.ended = self.ended.and(Some("It stopped before it was done."));
+    }
+
+    /// Nothing goes on without the user now. Say so if they are elsewhere.
+    pub fn tell_the_end(&mut self) {
+        if let Some(how) = self
+            .ended
+            .take()
+            .filter(|_| self.queue.is_empty() || self.held)
+        {
+            self.tell(how);
+        }
+    }
+
+    /// A message for a user who is elsewhere. It can be read on a locked screen, so it says nothing of
+    /// what is in the chat.
+    pub fn tell(&self, text: &str) {
+        self.screen
+            .tell(&format!("Varuna in {}", self.folder), text);
     }
 
     /// Give the terminal to another program and take it back afterwards. `what` it is stands above it.
@@ -435,7 +475,11 @@ impl Chat {
         let result = self.beside(work).await;
         // It may have stopped in the middle of a line, and the next words out here are ours.
         let _ = write!(std::io::stdout(), "\r\n");
-        self.screen.resume()?;
+        if let Err(error) = self.screen.resume() {
+            // The terminal has gone, and without keys nobody could ever end the chat.
+            self.leaving = true;
+            return Err(error);
+        }
         self.keys = Some(keys());
         result
     }
@@ -455,11 +499,12 @@ impl Chat {
                 }
             }
         };
-        self.stop = if limit.is_some() {
-            Box::pin(std::future::ready(false))
-        } else {
-            Box::pin(stop_signal())
-        };
+        // A terminal that closes ends the other program too, and its end may be seen before the signal.
+        // The new listener is there before the old one is asked for the last time, so none gets lost.
+        let before = std::mem::replace(&mut self.stop, Box::pin(stop_signal()));
+        if limit.is_some() || before.now_or_never() == Some(false) {
+            self.stop = Box::pin(std::future::ready(false));
+        }
         result
     }
 
@@ -564,6 +609,7 @@ impl Chat {
         let asked = match asking {
             Asking::Approval(question) => {
                 let who = self.view.asker(question.wish.who.as_deref()).to_owned();
+                self.tell(&format!("{who} needs your permission."));
                 let careful = !self.input.text().is_empty();
                 Asked::permission(question, &who, careful, paint)
             }
@@ -573,8 +619,9 @@ impl Chat {
                 options,
                 answer,
             } => {
-                let who = self.view.asker(who.as_deref());
-                Asked::by_model(&text, options, answer, who, paint)
+                let who = self.view.asker(who.as_deref()).to_owned();
+                self.tell(&format!("{who} has a question for you."));
+                Asked::by_model(&text, options, answer, &who, paint)
             }
         };
         self.screen.bell();
@@ -605,6 +652,17 @@ impl Chat {
                 None
             }
             Event::Mouse(event) => self.mouse(&event),
+            Event::FocusLost => {
+                self.screen.is_in_front(false);
+                None
+            }
+            Event::FocusGained => {
+                self.screen.is_in_front(true);
+                if let Seat::Asked(asked) = &mut self.seat {
+                    asked.seen_anew();
+                }
+                None
+            }
             Event::Resize(..) => {
                 self.drag = None;
                 self.screen.resized();
@@ -629,6 +687,12 @@ impl Chat {
             } else {
                 "showing the short form from now on"
             });
+            return None;
+        }
+        if control && key.code == KeyCode::Char('t') {
+            if !self.fold_todos() {
+                self.hint("there is no list of tasks to open");
+            }
             return None;
         }
         #[cfg(unix)]
@@ -735,7 +799,12 @@ impl Chat {
         match after {
             After::Open(asked) => self.seat = Seat::Asked(asked),
             After::Told(answer) => return Some(Did::Told(answer)),
-            After::Done { lines, call } => {
+            After::Done {
+                lines,
+                call,
+                trusted,
+            } => {
+                self.trusted |= trusted;
                 self.card(lines);
                 if let Some((id, allowed)) = call {
                     self.view

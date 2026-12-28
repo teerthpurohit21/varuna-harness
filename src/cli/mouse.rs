@@ -156,9 +156,13 @@ impl Chat {
         });
         let text = text.flatten().filter(|text| !text.trim().is_empty());
         if let Some(text) = text {
-            self.screen.copy(&text);
-            self.copying = Some(tokio::spawn(async move { clipboard::copy(&text).await }));
+            self.copy(text);
         }
+    }
+
+    pub(super) fn copy(&mut self, text: String) {
+        self.screen.copy(&text);
+        self.copying = Some(tokio::spawn(async move { clipboard::copy(&text).await }));
     }
 
     fn click(&mut self, (column, row): (usize, usize)) -> Option<Did> {
@@ -168,6 +172,10 @@ impl Chat {
         }
         if self.areas.roster.contains(&row) {
             self.open_agent(self.areas.first_agent + row - self.areas.roster.start);
+            return None;
+        }
+        if self.areas.todos.contains(&row) {
+            self.fold_todos();
             return None;
         }
         if self.areas.page.contains(&row) && self.opened.is_none() {
