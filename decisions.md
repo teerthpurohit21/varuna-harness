@@ -1346,3 +1346,28 @@ have yet. The image is pinned by digest after an advisory and release review.
 - *Drop Crawl4AI.* Rejected: it loses pages that need JavaScript and reverses more of
   the approved decision than the rewrite requires.
 - *Keep the Python extra.* Rejected: there is no Python package left to hang it on.
+
+## Varuna stays the base and takes opencode's code into it (2026-12-29)
+
+**Decision:** opencode is the baseline for the experience. Varuna is not rebuilt on top of
+it. We use its code inside ours: the published Rust library `opencode-ai` becomes the way
+Varuna talks to models, and logic that exists only in TypeScript is translated into Rust.
+Teerth approved this on 2026-12-29: "yes we can and their typescript thing we can replicate
+it in rust ... logics are important". The same day: no shortcuts, the long route.
+
+**Rationale:** opencode is MIT, covers far more providers and cases, and handles requests
+more completely (20 gaps were listed that day). Writing all of it again would be slower and
+worse. Its working part is a TypeScript server, though, so taking the whole repository over
+would drop or rewrite about 47,000 lines of Rust and undo the one-file install.
+
+**Consequences:** copied or translated parts name their source file, and `THIRD_PARTY.md`
+and `licenses/opencode.txt` carry the notice. The library is young (0.1.1), so its version is
+pinned and it stays behind `ModelBackend`: the loop, the log and the eval never see its types.
+Our permissions, secrets, checks and cost limit stay ours. Not taken: opencode's name, its
+sign-in ids, its place on Google's list, and its free models, which "require OpenCode".
+
+**Alternatives considered:**
+- *Take the whole repository over.* Rejected: everything at once, but a TypeScript product
+  that follows a very large project, not Varuna.
+- *Use its Rust window.* Not possible alone: unreleased, and it needs the TypeScript server.
+- *Write everything ourselves.* Rejected by the owner.
