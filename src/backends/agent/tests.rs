@@ -604,10 +604,14 @@ fn an_edit_by_claude_comes_with_its_diff() {
         diff.unwrap()
     };
     let hunk = json!({"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-hi", "+hello"]});
-    let edited = diff(json!({"structuredPatch": [hunk]}));
-    assert_eq!(edited.as_deref(), Some("@@ -1,1 +1,1 @@\n-hi\n+hello"));
-    let created = json!({"type": "create", "structuredPatch": [], "content": "a\nb\n"});
-    assert_eq!(diff(created).as_deref(), Some("+a\n+b"));
+    let edited = diff(json!({"filePath": "/w/x.rs", "structuredPatch": [hunk]}));
+    let head = "--- a//w/x.rs\n+++ b//w/x.rs\n";
+    assert_eq!(edited, Some(format!("{head}@@ -1,1 +1,1 @@\n-hi\n+hello")));
+    let created = json!({"type": "create", "filePath": "/w/x.rs", "structuredPatch": [], "content": "a\nb\n"});
+    assert_eq!(
+        diff(created),
+        Some(format!("{head}@@ -0,0 +1,2 @@\n+a\n+b"))
+    );
     assert_eq!(diff(json!("Error: no")), None);
 }
 
