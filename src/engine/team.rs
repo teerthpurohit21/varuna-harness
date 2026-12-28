@@ -13,7 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::consent::Consent;
-use super::delegate::skill_texts;
+use super::delegate::{skill_texts, still_trusted};
 use super::purse::Purse;
 use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
@@ -50,6 +50,7 @@ async fn run(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<TeamReport> {
+    still_trusted(workspace)?;
     let mut agents = backends::agents();
     for job in &jobs {
         let new = agents.iter().all(|a| a.id() != job.agent);
@@ -81,15 +82,15 @@ pub(super) struct Gate {
     plan_pending: bool,
     /// The rules alone: allow, deny, or nothing said.
     rules: Policy,
-    allowed: Arc<Mutex<HashSet<String>>>,
+    allowed: Arc<Mutex<HashSet<(String, bool)>>>,
     approver: Arc<dyn Approver>,
     live: LiveSink,
     workspace: Workspace,
 }
 
 impl Gate {
-    /// For the agent that leads a turn. One that can ask before each change is not asked about here,
-    /// or saying hello would need a permission.
+    /// For the agent that leads a turn. One that can ask before each change is not asked about here
+    /// unless a rule says so, or saying hello would need a permission.
     pub async fn lead_access(
         &self,
         name: &str,
@@ -97,22 +98,28 @@ impl Gate {
         cancel: &CancellationToken,
     ) -> Result<(DelegateAccess, Option<Value>)> {
         let names = [name.to_owned()];
-        let unsure = !self.unsure(&names)?.is_empty();
+        let unsure = !self.unsure(&names, true)?.is_empty();
         if asks && unsure && self.mode == Mode::Ask && !self.plan_pending {
-            return Ok((DelegateAccess::Ask, None));
+            let permission = self.may_read(&names, cancel).await?;
+            return Ok((DelegateAccess::Ask, permission));
         }
         self.access(&names, cancel).await
     }
 
-    /// The agents that neither a rule nor the user has allowed. A denied one is an error.
-    fn unsure<'a>(&self, names: &'a [String]) -> Result<Vec<&'a str>> {
+    /// The agents that need a question first. A denied one is an error. In itself only writing needs
+    /// one, and only in ask mode; a rule that says to ask always counts.
+    fn unsure<'a>(&self, names: &'a [String], writes: bool) -> Result<Vec<&'a str>> {
+        let mut rules = self.rules.clone();
+        if !writes || self.mode != Mode::Ask {
+            rules.allow_for_session(NAME.into());
+        }
         let mut unsure: Vec<&str> = Vec::new();
         for name in names {
             let (id, _) = split(name);
             let subject = Subject::External(format!("{NAME}({id})"));
-            match self.rules.decide(NAME, &[subject], &self.workspace) {
+            match rules.decide(NAME, &[subject], &self.workspace) {
                 Decision::Deny(why) => return Err(Error::Permission(why)),
-                Decision::Ask(_) if !unsure.contains(&id) && !self.is_allowed(id) => {
+                Decision::Ask(_) if !unsure.contains(&id) && !self.is_allowed(id, writes) => {
                     unsure.push(id);
                 }
                 _ => {}
@@ -128,18 +135,58 @@ impl Gate {
         names: &[String],
         cancel: &CancellationToken,
     ) -> Result<(DelegateAccess, Option<Value>)> {
-        let unsure = self.unsure(names)?;
-        if self.plan_pending {
-            self.live
-                .notice("No plan is approved yet, so agents can only read.");
-            return Ok((DelegateAccess::ReadOnly, None));
+        if self.plan_pending || self.mode == Mode::Plan {
+            let permission = self.may_read(names, cancel).await?;
+            if self.plan_pending {
+                self.live
+                    .notice("No plan is approved yet, so agents can only read.");
+            }
+            return Ok((DelegateAccess::ReadOnly, permission));
         }
-        match self.mode {
-            Mode::Plan => return Ok((DelegateAccess::ReadOnly, None)),
-            Mode::AcceptEdits => return Ok((DelegateAccess::WorkspaceWrite, None)),
-            Mode::Ask if unsure.is_empty() => return Ok((DelegateAccess::WorkspaceWrite, None)),
-            Mode::Ask => {}
+        let unsure = self.unsure(names, true)?;
+        if unsure.is_empty() {
+            return Ok((DelegateAccess::WorkspaceWrite, None));
         }
+        let what = "edit files and run build commands here";
+        let (approval, record) = self.ask(names, &unsure, what, true, cancel).await?;
+        let access = if let Approval::Deny(_) = approval {
+            let who = unsure.join(" and ");
+            self.live.notice(format!("{who} will only read this time."));
+            DelegateAccess::ReadOnly
+        } else {
+            DelegateAccess::WorkspaceWrite
+        };
+        Ok((access, Some(record)))
+    }
+
+    /// For agents that will only read. A no leaves them nothing to do, so then they do not start.
+    pub async fn may_read(
+        &self,
+        names: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Option<Value>> {
+        let unsure = self.unsure(names, false)?;
+        if unsure.is_empty() {
+            return Ok(None);
+        }
+        let what = "read this project";
+        match self.ask(names, &unsure, what, false, cancel).await? {
+            (Approval::Deny(why), _) => Err(Error::Permission(format!(
+                "{} was not started. {why}",
+                unsure.join(" and ")
+            ))),
+            (_, record) => Ok(Some(record)),
+        }
+    }
+
+    async fn ask(
+        &self,
+        names: &[String],
+        unsure: &[&str],
+        what: &str,
+        writes: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(Approval, Value)> {
         let rules: Vec<String> = unsure.iter().map(|id| format!("{NAME}({id})")).collect();
         let rule = rules.join(" ");
         let call = ToolCall {
@@ -147,33 +194,25 @@ impl Gate {
             name: NAME.into(),
             arguments: json!({"agents": names}),
         };
-        let who = unsure.join(" and ");
         let verb = if unsure.len() == 1 { "wants" } else { "want" };
-        let reason = format!("{who} {verb} to edit files and run build commands here");
+        let reason = format!("{} {verb} to {what}", unsure.join(" and "));
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),
             approval = self.approver.approve(&call, &reason, &rule) => approval,
         };
         let record =
             json!({"call_id": rule, "decision": format!("{approval:?}"), "reason": reason});
-        let access = match approval {
-            Approval::Once => DelegateAccess::WorkspaceWrite,
-            Approval::Session(_) => {
-                let mut allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
-                allowed.extend(unsure.into_iter().map(String::from));
-                DelegateAccess::WorkspaceWrite
-            }
-            Approval::Deny(_) => {
-                self.live.notice(format!("{who} will only read this time."));
-                DelegateAccess::ReadOnly
-            }
-        };
-        Ok((access, Some(record)))
+        if let Approval::Session(_) = approval {
+            let mut allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+            allowed.extend(unsure.iter().map(|id| ((*id).to_owned(), writes)));
+        }
+        Ok((approval, record))
     }
 
-    fn is_allowed(&self, id: &str) -> bool {
+    /// Who may write may also read.
+    fn is_allowed(&self, id: &str, writes: bool) -> bool {
         let allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
-        allowed.contains(id)
+        allowed.contains(&(id.to_owned(), true)) || allowed.contains(&(id.to_owned(), writes))
     }
 }
 
@@ -182,7 +221,7 @@ pub(super) enum Note {
     Team {
         call: ToolCall,
         result: Box<ToolResult>,
-        permission: Option<Value>,
+        permissions: Vec<Value>,
     },
     Permission {
         record: Value,
@@ -269,15 +308,19 @@ impl TeamTool {
 
     async fn lead_run(&self, lead: &Lead, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let mut jobs = self.jobs(&args)?;
-        let writers: Vec<String> = jobs
-            .iter()
-            .filter(|j| !j.read_only)
-            .map(|j| j.agent.clone())
-            .collect();
-        let mut permission = None;
         let mut access = lead.ceiling;
-        if access != DelegateAccess::ReadOnly && !writers.is_empty() {
-            (access, permission) = lead.gate.access(&writers, &ctx.cancel).await?;
+        let (mut readers, mut writers) = (Vec::new(), Vec::new());
+        for job in &jobs {
+            let reads = job.read_only || access == DelegateAccess::ReadOnly;
+            let names = if reads { &mut readers } else { &mut writers };
+            names.push(job.agent.clone());
+        }
+        let mut permissions = Vec::new();
+        permissions.extend(lead.gate.may_read(&readers, &ctx.cancel).await?);
+        if !writers.is_empty() {
+            let (granted, permission) = lead.gate.access(&writers, &ctx.cancel).await?;
+            access = granted;
+            permissions.extend(permission);
         }
         for job in &mut jobs {
             job.read_only |= access == DelegateAccess::ReadOnly;
@@ -299,7 +342,7 @@ impl TeamTool {
         let _ = lead.notes.send(Note::Team {
             call,
             result: Box::new(result),
-            permission,
+            permissions,
         });
         output
     }
@@ -501,9 +544,9 @@ impl Engine {
             Note::Team {
                 call,
                 result,
-                permission,
+                permissions,
             } => {
-                if let Some(permission) = permission {
+                for permission in permissions {
                     self.session.append("permission", permission)?;
                 }
                 self.session.emit_call(&call)?;

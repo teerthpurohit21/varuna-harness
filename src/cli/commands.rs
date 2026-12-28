@@ -742,7 +742,8 @@ pub(super) async fn review_now(
     cancel: CancellationToken,
 ) -> Result<review::Review> {
     let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
-    review::review(&cx.workspace, &ladder, reviewer, base, live, cancel).await
+    let deny = &cx.config.permissions.deny;
+    review::review(&cx.workspace, &ladder, reviewer, base, deny, live, cancel).await
 }
 
 /// What Varuna itself found, apart from the reviewer's opinion.

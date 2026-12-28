@@ -470,6 +470,56 @@ async fn only_an_agent_that_asks_gets_the_tool_for_it() {
 }
 
 #[tokio::test]
+async fn a_denied_agent_is_not_started_to_read_either() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut config = config(&server);
+    config.permissions.deny = vec!["agent(local/one)".into()];
+    let engine = chat(dir.path(), config, vec![]).await;
+    for access in [DelegateAccess::ReadOnly, DelegateAccess::WorkspaceWrite] {
+        let lead = engine.serve_lead(access).unwrap();
+        let task = json!([{"agent": "local/one", "task": "look", "read_only": true}]);
+        let result = ask_lead(&lead, task).await;
+        assert_eq!(result["isError"], true, "{result}");
+        lead.close().await;
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_ask_rule_for_an_agent_holds_in_every_mode() {
+    let dir = repo().await;
+    let mut config = test_config();
+    config.permissions.ask = vec!["agent(codex)".into()];
+    let mut engine = chat(dir.path(), config, vec![]).await;
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let no = Approval::Deny("no".into());
+    engine.approver = Arc::new(Answer(no, asked.clone()));
+    let stop = CancellationToken::new();
+    let access = async |engine: &Engine, name: &str| {
+        let names = [name.to_owned()];
+        engine.gate().access(&names, &stop).await.map(|a| a.0)
+    };
+    let write = DelegateAccess::WorkspaceWrite;
+    assert_eq!(access(&engine, "claude").await.unwrap(), write);
+    assert!(asked.lock().unwrap().is_empty());
+    let read = DelegateAccess::ReadOnly;
+    assert_eq!(access(&engine, "codex").await.unwrap(), read);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    // To read is all it could do here, so a no leaves nothing to start.
+    engine.set_mode(Mode::Plan);
+    let refused = access(&engine, "codex").await;
+    assert!(matches!(refused, Err(Error::Permission(_))), "{refused:?}");
+    assert_eq!(access(&engine, "claude").await.unwrap(), read);
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    // Asking before each change is not what the rule says.
+    engine.set_mode(Mode::Ask);
+    let refused = engine.gate().lead_access("codex", true, &stop).await;
+    assert!(matches!(refused, Err(Error::Permission(_))), "{refused:?}");
+}
+
+#[tokio::test]
 async fn an_agent_is_told_the_summary_that_took_the_place_of_the_chat() {
     let dir = repo().await;
     let script = vec![say("## Goal\nSUMMARY OF DECISIONS")];
@@ -531,6 +581,44 @@ async fn a_reading_helper_is_asked_for_an_answer_and_not_for_a_plan() {
     assert!(system.contains("only read"), "{system}");
 }
 
+#[tokio::test]
+async fn nothing_an_agent_asks_for_is_left_out_of_the_question() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask).unwrap();
+    let input =
+        json!({"command": "make", "description": "Builds it", "dangerouslyDisableSandbox": true});
+    may(&lead, "Bash", input).await;
+    let asked = asked.lock().unwrap().remove(0);
+    assert!(
+        asked.contains("run `make`") && asked.contains("dangerouslyDisableSandbox: true"),
+        "{asked}"
+    );
+    assert!(!asked.contains("Builds it"), "{asked}");
+    lead.close().await;
+}
+
+#[tokio::test]
+async fn a_rule_about_edits_covers_notebooks() {
+    let dir = repo().await;
+    let mut config = test_config();
+    config.permissions.deny = vec!["edit(kept/**)".into()];
+    let mut engine = chat(dir.path(), config, vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let lead = engine.serve_lead(DelegateAccess::Ask).unwrap();
+    for (path, answer) in [("kept/a.ipynb", "deny"), ("b.ipynb", "allow")] {
+        let input = json!({"notebook_path": path, "new_source": "x"});
+        assert_eq!(may(&lead, "NotebookEdit", input).await["behavior"], answer);
+    }
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    lead.close().await;
+}
+
 /// The first request works and is paid for; the second one is turned down.
 async fn turned_down() -> MockServer {
     let server = MockServer::start().await;
@@ -569,6 +657,29 @@ async fn a_worker_that_ends_in_an_error_is_still_paid_for() {
     assert_eq!(tokens.sum::<u64>(), 900);
 }
 
+/// Stands for a hook or a server that changed after the user had trusted the project.
+fn lose_trust(engine: &Engine) {
+    std::fs::write(engine.workspace.state_dir().join("outdated"), "").unwrap();
+}
+
+#[tokio::test]
+async fn no_agent_starts_once_the_project_changed_what_it_runs() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    lose_trust(&engine);
+    let never = CancellationToken::new();
+    let team = engine.turn("@local/one write it", &never).await;
+    assert!(matches!(team, Err(Error::Trust(_))), "{team:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Not a real one, so that nothing starts here if this goes wrong.
+    engine
+        .router
+        .set_main(router::Target::Agent("nobody".into()));
+    let lead = engine.turn("write it", &never).await;
+    assert!(matches!(lead, Err(Error::Trust(_))), "{lead:?}");
+}
+
 #[tokio::test]
 async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
     let dir = repo().await;
@@ -598,4 +709,35 @@ async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
     assert!(engine.purse.is_empty());
     engine.record_owed().unwrap();
     assert_eq!(engine.session.total_cost_usd(), "0.8");
+}
+
+#[tokio::test]
+async fn what_an_agent_changed_against_a_deny_rule_is_put_back_and_named() {
+    let dir = repo().await;
+    let mut config = test_config();
+    config.permissions.deny = vec!["edit(kept/**)".into()];
+    let mut engine = chat(dir.path(), config, vec![]).await;
+    std::fs::create_dir(dir.path().join("kept")).unwrap();
+    let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+    write("kept/old.sql", "mine");
+    engine.ensure_checkpoint("go").await.unwrap();
+    assert_eq!(engine.put_back_refused("codex").await.unwrap(), None);
+
+    for file in ["kept/old.sql", "kept/new.sql", "free.txt"] {
+        write(file, "theirs");
+    }
+    let said = engine.put_back_refused("codex").await.unwrap().unwrap();
+    assert_eq!(read(dir.path(), "kept/old.sql"), "mine");
+    assert!(!dir.path().join("kept/new.sql").exists());
+    assert_eq!(read(dir.path(), "free.txt"), "theirs");
+    for part in ["codex", "old.sql", "new.sql", "edit(kept/**)", "put back"] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(!said.contains("free.txt"), "{said}");
+
+    let kept = said.split('"').nth(1).unwrap();
+    let mut git = tokio::process::Command::new("git");
+    git.args(["--git-dir=.varuna/checkpoints", "show", kept]);
+    let shown = git.current_dir(dir.path()).output().await.unwrap();
+    assert_eq!(shown.stdout, b"theirs", "{said}");
 }

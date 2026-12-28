@@ -18,6 +18,8 @@ use crate::{Error, Result, backends};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_DIFF_BYTES: usize = 120_000;
+/// For what an agent's adapter puts around the text.
+const WRAPPING: usize = 1_024;
 /// Longest list of files put in a prompt or a notice.
 const MAX_LISTED: usize = 200;
 
@@ -49,12 +51,14 @@ pub fn pick_reviewer(authors: &[String], signed_in: &[String]) -> Result<String>
         })
 }
 
-/// Read-only. Reviews uncommitted work, or everything since the branch left `base`.
+/// Read-only. Reviews uncommitted work, or everything since the branch left `base`. `deny` are the
+/// user's rules, which hold for the reviewer too.
 pub async fn review(
     workspace: &Workspace,
     ladder: &Ladder,
     reviewer: &str,
     base: Option<&str>,
+    deny: &[String],
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Review> {
@@ -90,13 +94,6 @@ pub async fn review(
                 .into(),
         ));
     }
-    let (shown, left_out) = select(&files, &security);
-    if !left_out.is_empty() {
-        live.notice(format!(
-            "Not shown to {reviewer} in full:\n{}",
-            some(&left_out, 20, "\n")
-        ));
-    }
     let context = vec![
         describe(&evidence),
         format!(
@@ -108,10 +105,24 @@ pub async fn review(
             serde_json::to_string_pretty(&security)?
         ),
     ];
-    let task = Delegation {
+    let limit = agent.prompt_limit().saturating_sub(WRAPPING);
+    let (task, left_out) = fitting(&files, &security, limit, |shown, left_out| Delegation {
         model: backends::split(reviewer).1.map(str::to_owned),
-        ..brief(root, &shown, &left_out, context)
-    };
+        deny: deny.to_vec(),
+        ..brief(root, shown, left_out, context.clone())
+    })
+    .ok_or_else(|| {
+        Error::Other(format!(
+            "{reviewer} takes at most {limit} bytes, and the checks and the list of files alone are longer. Name another reviewer, such as claude or codex"
+        ))
+    })?;
+    if !left_out.is_empty() {
+        live.notice(format!(
+            "Not shown to {reviewer} in full:\n{}",
+            some(&left_out, 20, "\n")
+        ));
+    }
+    delegate::still_trusted(workspace)?;
     let result = agent.run(task, live.clone(), cancel).await?;
     let report = finished(reviewer, result)?;
     let unconfirmed = unconfirmed(&report, workspace, &files);
@@ -355,12 +366,44 @@ fn generated(path: &str) -> Option<&'static str> {
     }
 }
 
-/// The diff text that fits a prompt, in whole hunks, and what was left out of it.
-fn select(files: &[FileDiff], security: &shani::SecurityReport) -> (String, Vec<String>) {
+/// The task with as much of the change as `limit` bytes of prompt can hold, and what was left out.
+/// `None` when even none of it is too much.
+fn fitting(
+    files: &[FileDiff],
+    security: &shani::SecurityReport,
+    limit: usize,
+    task: impl Fn(&str, &[String]) -> Delegation,
+) -> Option<(Delegation, Vec<String>)> {
+    let mut room = MAX_DIFF_BYTES;
+    loop {
+        let (shown, left_out) = select(files, security, room);
+        let task = task(&shown, &left_out);
+        let length = task
+            .inputs
+            .iter()
+            .map(|input| input.len() + 3)
+            .sum::<usize>();
+        let over = (task.objective.len() + length).saturating_sub(limit);
+        if over == 0 {
+            return Some((task, left_out));
+        }
+        if room == 0 {
+            return None;
+        }
+        // Below what is shown now, so that every round leaves out at least one part more.
+        room = room.min(shown.len()).saturating_sub(over);
+    }
+}
+
+/// The diff text that fits into `room` bytes, in whole hunks, and what was left out of it.
+fn select(
+    files: &[FileDiff],
+    security: &shani::SecurityReport,
+    mut room: usize,
+) -> (String, Vec<String>) {
     let mut order: Vec<usize> = (0..files.len()).collect();
     // Smallest first, so one huge file does not push out all the others.
     order.sort_by_key(|&i| files[i].len());
-    let mut room = MAX_DIFF_BYTES;
     let (mut shown, mut left_out) = (Vec::new(), Vec::new());
     for i in order {
         let file = &files[i];
@@ -581,7 +624,8 @@ mod tests {
             section("src/small.rs", &[(3, 2)]),
         ]
         .concat();
-        let (shown, left_out) = select(&split(&diff), &scan(dir.path(), &[]));
+        let nothing = scan(dir.path(), &[]);
+        let (shown, left_out) = select(&split(&diff), &nothing, MAX_DIFF_BYTES);
         assert!(shown.len() <= MAX_DIFF_BYTES);
         assert!(shown.contains("+new src/small.rs 3") && shown.contains("+new src/huge.rs 1\n"));
         assert_eq!(
@@ -597,6 +641,32 @@ mod tests {
                 "src/one_hunk.rs (+9000 -9000): too large, not shown: lines 1-9000",
             ]
         );
+    }
+
+    #[test]
+    fn the_whole_prompt_fits_an_agent_with_a_limit_and_the_rest_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff: String = (0..40)
+            .map(|n| section(&format!("src/f{n}.rs"), &[(1, 60)]))
+            .collect();
+        let (files, nothing) = (split(&diff), scan(dir.path(), &[]));
+        let context = vec!["[verification]".to_owned() + &"\ntests: passed".repeat(50)];
+        let task = |shown: &str, left_out: &[String]| {
+            brief(Path::new("/w"), shown, left_out, context.clone())
+        };
+        let size = |task: &Delegation| task.objective.len() + task.inputs.concat().len();
+
+        let (all, left_out) = fitting(&files, &nothing, usize::MAX, task).unwrap();
+        assert!(left_out.is_empty());
+        let limit = size(&all) / 2;
+        let (some, left_out) = fitting(&files, &nothing, limit, task).unwrap();
+        assert!(size(&some) <= limit && size(&some) > limit / 2);
+        let shown = some.inputs[0].matches("diff --git").count();
+        assert!(shown > 0 && !left_out.is_empty());
+        assert_eq!(shown + left_out.len(), 40);
+        assert!(some.inputs[0].contains(&left_out[0]));
+
+        assert!(fitting(&files, &nothing, 100, task).is_none());
     }
 
     #[test]
@@ -617,7 +687,8 @@ mod tests {
             .map(|n| section(n, &[(1, 1)]))
             .collect::<String>()
             + &format!("+{key}\n");
-        let (shown, left_out) = select(&split(&diff), &scan(dir.path(), &names));
+        let found = scan(dir.path(), &names);
+        let (shown, left_out) = select(&split(&diff), &found, MAX_DIFF_BYTES);
         assert_eq!(shown.matches("diff --git").count(), 1);
         assert!(
             shown.contains("+new src/a.rs 1")
