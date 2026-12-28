@@ -1791,3 +1791,13 @@ says what changed for users. Not published.
   first in the PATH. The real ones are easily started by accident.
 **Not tried:** Windows and Mac (only GitHub can build those), the real agents, a real
 keyring, and typing a hidden key on Windows.
+
+## 2026-12-28 - The review fixes on Windows
+
+**Did:** Pushed the review fixes to `main`. The first run on Windows failed twice, both times
+in the tests: helpers that only Unix tests use, and a native path in a `bash` command.
+**Gotchas:**
+- In a test, write a path into a command with `slashed`. Bash drops the backslashes of an
+  unquoted `C:\Users\x`, so the command names another place, and some tests pass by luck.
+- `cargo test` stops after the first test program that fails. GitHub now uses `--no-fail-fast`,
+  because `tests/start.rs` was not run at all.

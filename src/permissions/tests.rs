@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::slashed;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -113,7 +114,7 @@ fn only_harmless_commands_run_by_default() {
 fn builtin_denies_hold_in_every_mode_and_under_allow_all() {
     let f = fixture();
     let p = policy(Mode::AcceptEdits, &["bash"], &[], &[]);
-    let home = dirs::home_dir().map(|h| format!("rm -rf {}", h.display()));
+    let home = dirs::home_dir().map(|h| format!("rm -rf {}", slashed(&h)));
     for bad in [
         "rm -rf /",
         "rm -fr /*",
@@ -822,7 +823,7 @@ fn a_denial_sees_through_wrappers_and_shortened_flags() {
     let f = fixture();
     let p = policy(Mode::AcceptEdits, &["bash"], &["bash(curl*)"], &[]);
     let open = policy(Mode::AcceptEdits, &["bash"], &[], &[]);
-    let workspace = f.ws.root().display().to_string();
+    let workspace = slashed(f.ws.root());
     for bad in [
         "sudo -u root rm -rf /".to_string(),
         "sudo -nu root rm -rf /".into(),
@@ -1424,7 +1425,7 @@ fn an_allowed_look_outside_the_project_can_go_through_a_pipe() {
     let other = tempfile::tempdir().unwrap();
     std::fs::write(other.path().join("notes.txt"), "a").unwrap();
     let rule = policy(Mode::Ask, &["bash(cat *)", "bash(rg *)"], &[], &[]);
-    let place = other.path().display();
+    let place = slashed(other.path());
     for command in [
         format!("cat {place}/n*.txt | head"),
         format!("rg a {place} | head"),

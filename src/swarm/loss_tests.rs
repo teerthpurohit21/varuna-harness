@@ -6,6 +6,7 @@ use super::*;
 use crate::config::VerifyConfig;
 use crate::protocol::LiveEvent;
 
+#[cfg(unix)]
 fn sh(dir: &Path, script: &str) -> String {
     let out = std::process::Command::new("sh")
         .args(["-c", script])
@@ -17,6 +18,7 @@ fn sh(dir: &Path, script: &str) -> String {
 }
 
 /// A repository in which the user is in the middle of something.
+#[cfg(unix)]
 async fn busy() -> tempfile::TempDir {
     let dir = repo().await;
     std::fs::write(dir.path().join("base.txt"), "MY EDIT\n").unwrap();
@@ -27,6 +29,7 @@ async fn busy() -> tempfile::TempDir {
 }
 
 /// Everything of the user's that a swarm could spoil.
+#[cfg(unix)]
 fn users(root: &Path) -> String {
     sh(
         root,
@@ -36,6 +39,7 @@ fn users(root: &Path) -> String {
 }
 
 /// A task whose check runs `script`, a file that its agent wrote.
+#[cfg(unix)]
 fn checked(id: &str, objective: &str, script: &'static str) -> (Task, Arc<Fake>) {
     let agent = Arc::new(Fake::new(move |task, n| {
         std::fs::write(task.workdir.join("test.sh"), script).unwrap();
