@@ -21,7 +21,7 @@ use crate::protocol::{
 use crate::redaction::redact_text;
 use crate::vcs::forge::untrusted;
 use crate::vcs::git::{self, MergeOutcome};
-use crate::verify::{self, Evidence, Ladder, Status};
+use crate::verify::{self, Evidence, Ladder, Rung, Status};
 use crate::workspace::{STATE_DIR, Workspace, slashed};
 use crate::{Error, Result};
 
@@ -70,6 +70,37 @@ fn rejected(evidence: &[Evidence]) -> bool {
             Status::Failed | Status::TimedOut | Status::Signalled
         )
     })
+}
+
+/// What merged work can be called. That it parses says nothing about whether it works.
+fn proof(evidence: &[Evidence]) -> String {
+    let proves = |e: &Evidence| e.status == Status::Passed && e.rung != Rung::Syntax;
+    let fine = |e: &Evidence| matches!(e.status, Status::Passed | Status::Skipped);
+    if evidence.iter().any(proves) && evidence.iter().all(fine) {
+        return "verified and merged".into();
+    }
+    let rungs = |passed: bool| {
+        let some = evidence
+            .iter()
+            .filter(|e| (e.status == Status::Passed) == passed);
+        let mut names: Vec<_> = some
+            .map(|e| format!("{:?}", e.rung).to_lowercase())
+            .collect();
+        names.dedup();
+        if names.is_empty() {
+            names.push("nothing".into());
+        }
+        names.join(", ")
+    };
+    format!(
+        "merged, but not verified (passed: {}; did not run: {}). Set `verify` on the task",
+        rungs(true),
+        if evidence.is_empty() {
+            "any check".into()
+        } else {
+            rungs(false)
+        }
+    )
 }
 
 /// What a retry is told about the failed checks.
@@ -585,10 +616,7 @@ impl Swarm {
         let evidence = self.checks.run(&work.record.task, &dir, &self.cancel).await;
         tidy(&self.integration, &self.branch).await?;
         let why = rejected(&evidence).then(|| failures(&evidence));
-        let verified = evidence.iter().any(|e| e.status == Status::Passed)
-            && evidence
-                .iter()
-                .all(|e| matches!(e.status, Status::Passed | Status::Skipped));
+        let proof = proof(&evidence);
         self.record(work, evidence);
         if self.cancel.is_cancelled() {
             return Ok(failed(
@@ -601,11 +629,7 @@ impl Swarm {
             let why = format!("failed after merging with other tasks:\n{why}");
             return Ok(failed(TaskState::VerifyFailed, why, true));
         }
-        work.record.report.note = if verified {
-            "verified and merged".into()
-        } else {
-            "merged, but no check proved it: set `verify` on the task".into()
-        };
+        work.record.report.note = proof;
         Ok(Attempt::Ready { changed: true })
     }
 
@@ -1081,7 +1105,6 @@ pub(super) async fn drive(
 #[cfg(test)]
 mod failure_text {
     use super::*;
-    use crate::verify::Rung;
 
     #[test]
     fn says_how_each_check_ended_in_plain_words() {

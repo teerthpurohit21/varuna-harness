@@ -148,4 +148,19 @@ mod tests {
                 .contains("at least one")
         );
     }
+
+    #[test]
+    fn a_refused_plan_is_sent_back_with_its_own_error() {
+        let cycle = r#"{"tasks":[{"id":"a","objective":"o","needs":["b"]},{"id":"b","objective":"o","needs":["a"]}]}"#;
+        assert!(parse(cycle).unwrap_err().contains("cycle"));
+        let bad_id =
+            r#"[1] {"tasks":[{"id":"Add_CSV","objective":"o","scope":["src/a"],"needs":[]}]}"#;
+        assert!(parse(bad_id).unwrap_err().contains("Add_CSV"));
+    }
+
+    #[test]
+    fn an_empty_check_is_no_check() {
+        let plan = parse(r#"{"tasks":[{"id":"a","objective":"o","verify":" "}]}"#).unwrap();
+        assert_eq!(plan.tasks[0].verify, None);
+    }
 }

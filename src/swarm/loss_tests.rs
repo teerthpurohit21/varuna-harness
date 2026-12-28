@@ -262,3 +262,29 @@ async fn build_output_and_what_the_checks_leave_do_not_keep_a_copy() {
     assert_eq!(report.tasks[0].worktree, None, "{}", report.tasks[0].note);
     assert_eq!((worktrees(root).await, branches(root).await), (1, 1));
 }
+
+#[tokio::test]
+async fn a_parser_alone_does_not_make_work_verified() {
+    let dir = repo().await;
+    let root = dir.path();
+    git::tests::commit(root, "old.js", "const a = 1;\n").await;
+    let run = async |config: VerifyConfig| {
+        let agent = Arc::new(Fake::new(writes));
+        let ladder = exec::project_ladder(config);
+        let tasks = vec![task("a", "notes.md=anything")];
+        let report = start(root, vec![agent], tasks, ladder).await;
+        report.tasks[0].note.clone()
+    };
+    let note = run(VerifyConfig::default()).await;
+    assert!(!note.contains("verified and merged"), "{note}");
+    assert!(
+        note.contains("passed: syntax")
+            && note.contains("did not run: format, lint, diagnostics, test"),
+        "{note}"
+    );
+    let tested = VerifyConfig {
+        test: Some("true".into()),
+        ..VerifyConfig::default()
+    };
+    assert_eq!(run(tested).await, "verified and merged");
+}
