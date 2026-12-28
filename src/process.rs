@@ -383,6 +383,11 @@ impl Ends {
         self.dropped += excess;
     }
 
+    /// Some of it was too much to keep.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.dropped > 0
+    }
+
     pub(crate) fn text(mut self) -> String {
         if self.dropped > 0 {
             let note = format!("\n[... {} bytes omitted ...]\n", self.dropped);

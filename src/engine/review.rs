@@ -13,7 +13,7 @@ use crate::permissions::check_agent;
 use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::vcs::{forge::untrusted, git};
-use crate::verify::Ladder;
+use crate::verify::{Before, Evidence, Ladder};
 use crate::workspace::{Workspace, without_root};
 use crate::{Error, Result, backends};
 
@@ -87,7 +87,7 @@ pub async fn review(
         Err(_) => Vec::new(),
     };
     let plan = yama::plan("Review the current change", &names, &dependents);
-    let evidence = ladder.full(&cancel).await;
+    let evidence = check(workspace, ladder, base, &live, &cancel).await?;
     for item in &evidence {
         live.send(LiveEvent::Verify {
             evidence: item.clone(),
@@ -151,19 +151,43 @@ pub async fn review(
 }
 
 /// The diff and the changed paths, new files included.
+/// Every check, with what was wrong before the change told apart.
+async fn check(
+    workspace: &Workspace,
+    ladder: &Ladder,
+    base: Option<&str>,
+    live: &LiveSink,
+    cancel: &CancellationToken,
+) -> Result<Vec<Evidence>> {
+    let root = workspace.root();
+    let since = match base {
+        Some(base) => Some(fork_point(root, base).await?),
+        // Without a commit everything belongs to the change.
+        None => git::run(root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .ok(),
+    };
+    let mut before = since.map(|id| Before::commit(workspace.clone(), live.clone(), &id));
+    Ok(ladder.full(before.as_mut(), cancel).await)
+}
+
+/// Where the branch left `base`: later work there would otherwise show up as removed here.
+async fn fork_point(root: &Path, base: &str) -> Result<String> {
+    if base.starts_with('-') {
+        return Err(Error::Config(format!("'{base}' is not a git ref")));
+    }
+    git::run(root, &["merge-base", base, "HEAD"]).await.map_err(|e| {
+        Error::Config(format!(
+            "cannot compare with '{base}': no commit in common with HEAD ({e}). Check the name, or fetch it"
+        ))
+    })
+}
+
 async fn changes(root: &Path, base: Option<&str>) -> Result<(String, Vec<PathBuf>)> {
     let Some(base) = base else {
         return Ok((git::diff(root).await?, git::changed_files(root).await?));
     };
-    if base.starts_with('-') {
-        return Err(Error::Config(format!("'{base}' is not a git ref")));
-    }
-    // From the fork point: later work on `base` would otherwise show up as removed here.
-    let fork = git::run(root, &["merge-base", base, "HEAD"]).await.map_err(|e| {
-        Error::Config(format!(
-            "cannot compare with '{base}': no commit in common with HEAD ({e}). Check the name, or fetch it"
-        ))
-    })?;
+    let fork = fork_point(root, base).await?;
     let mut diff = git::run(
         root,
         &[
@@ -603,6 +627,31 @@ mod tests {
         let (live, stop) = (LiveSink::null(), CancellationToken::new());
         let refused = review(&workspace, &ladder, "codex/gpt-5", None, &deny, live, stop).await;
         assert!(matches!(refused, Err(Error::Permission(why)) if why.contains("agent(codex)")));
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_hears_what_failed_before_the_change() {
+        let dir = repo().await;
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let config = crate::config::VerifyConfig {
+            lint: Some("grep -n bad old.txt; exit 1".into()),
+            test: Some("! grep -n bad new.txt".into()),
+            ..Default::default()
+        };
+        let ladder = Ladder::new(workspace.clone(), config);
+        let (live, cancel) = (LiveSink::null(), CancellationToken::new());
+        commit(dir.path(), "old.txt", "bad\n").await;
+        let base = commit(dir.path(), "new.txt", "fine\n").await;
+        std::fs::write(dir.path().join("new.txt"), "bad\n").unwrap();
+        for (base, is_committed) in [(None, false), (Some(base.as_str()), true)] {
+            if is_committed {
+                commit(dir.path(), "new.txt", "bad\n").await;
+            }
+            let evidence = check(&workspace, &ladder, base, &live, &cancel).await;
+            let told = describe(&evidence.unwrap());
+            assert!(told.contains("lint: fails as it did before"), "{told}");
+            assert!(told.contains("test: FAILED"), "{told}");
+        }
     }
 
     #[test]

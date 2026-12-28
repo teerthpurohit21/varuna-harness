@@ -14,11 +14,11 @@ use tokio::time::MissedTickBehavior;
 use super::line::Lines;
 use super::live::Live;
 use super::logo::Colours;
-use super::question::{about, from_now_on};
+use super::question::{about, from_now_on, how_long};
 use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
-use crate::permissions::{Approval, Approver};
+use crate::permissions::{Approval, Approver, Wish};
 use crate::protocol::{LiveEvent, LiveSink, ToolCall};
 use crate::{Error, Result};
 
@@ -30,9 +30,7 @@ pub enum Format {
 }
 
 pub struct Question {
-    pub call: ToolCall,
-    pub reason: String,
-    pub rule: String,
+    pub wish: Wish,
     pub answer: oneshot::Sender<Approval>,
 }
 
@@ -62,20 +60,23 @@ impl Ui {
                     Some(event) = events.recv() => painter.event(&event),
                     Some(question) = asked.recv() => {
                         painter.pause();
-                        let call = match &question {
-                            Asking::Approval(question) => question.call.id.clone(),
-                            Asking::Open { .. } => String::new(),
+                        let (who, call) = match &question {
+                            Asking::Approval(Question { wish, .. }) => {
+                                (wish.who.clone(), wish.call.id.clone())
+                            }
+                            Asking::Open { who, .. } => (who.clone(), String::new()),
                         };
-                        let who = painter.view.asker(&call);
+                        let name = painter.view.asker(who.as_deref()).to_owned();
                         let allowed = tokio::task::spawn_blocking(move || match question {
-                            Asking::Approval(question) => ask(question, &who),
-                            Asking::Open { text, options, answer } => {
-                                ask_open(&text, &options, answer);
+                            Asking::Approval(question) => ask(question, &name),
+                            Asking::Open { text, options, answer, .. } => {
+                                ask_open(&name, &text, &options, answer);
                                 true
                             }
                         })
                         .await;
-                        painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
+                        let allowed = allowed.unwrap_or(false);
+                        painter.view.answered(who.as_deref(), &call, allowed, Instant::now());
                     }
                     Some(done) = flushes.recv() => {
                         let last = painter.view.end(Instant::now());
@@ -118,6 +119,7 @@ pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
 pub enum Asking {
     Approval(Question),
     Open {
+        who: Option<String>,
         text: String,
         options: Vec<String>,
         answer: oneshot::Sender<String>,
@@ -126,14 +128,13 @@ pub enum Asking {
 
 #[async_trait]
 impl Approver for Prompter {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    fn lasts(&self) -> bool {
+        true
+    }
+
+    async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question {
-            call: call.clone(),
-            reason: reason.into(),
-            rule: rule.into(),
-            answer,
-        };
+        let question = Question { wish, answer };
         if self.0.send(Asking::Approval(question)).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
@@ -142,10 +143,11 @@ impl Approver for Prompter {
             .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
 
-    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
+    async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
         let (answer, wait) = oneshot::channel();
         self.0
             .send(Asking::Open {
+                who: who.map(String::from),
                 text: text.into(),
                 options: options.to_vec(),
                 answer,
@@ -203,10 +205,10 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
     Some(line)
 }
 
-fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
+fn ask_open(who: &str, text: &str, options: &[String], answer: oneshot::Sender<String>) {
     let mut question = format!(
         "\n{} {}\n",
-        Paint::on_terminal().yellow("Question:"),
+        Paint::on_terminal().yellow(&format!("Question from {}:", plain(who))),
         plain(text)
     );
     for (number, option) in options.iter().enumerate() {
@@ -251,16 +253,17 @@ fn decide(
     mut read: impl FnMut(&str) -> Option<String>,
 ) -> Approval {
     let asked = format!(
-        "\n{}\n{}  [y] once   [a] always in this project   [n] no, or type why: ",
+        "\n{}\n{}  [y] once   [a] always {}   [n] no, or type why: ",
         paint.yellow("Permission required"),
-        indented(about(question, who, paint), paint)
+        indented(about(question, who, paint), paint),
+        how_long(question)
     );
     let sure = format!(
         "\n{}  [y] confirm   [n] back: ",
         indented(from_now_on(question, paint), paint)
     );
     while let Some(line) = read(&asked) {
-        let reply = approval(&line, &question.rule);
+        let reply = approval(&line, &question.wish.rule);
         if !matches!(reply, Approval::Session(_)) {
             return reply;
         }
@@ -725,7 +728,8 @@ fn redraws() -> bool {
 /// Who a call hands tasks to, such as "claude:opus, codex".
 pub(crate) fn helpers(call: &ToolCall) -> Option<String> {
     let tasks = call.arguments["tasks"].as_array()?;
-    let names: Vec<&str> = tasks.iter().filter_map(|t| t["agent"].as_str()).collect();
+    let agents = tasks.iter().filter_map(|t| t["agent"].as_str());
+    let names = crate::swarm::names(agents.map(str::trim));
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -777,7 +781,7 @@ mod tests {
             arguments: json!({}),
         };
         assert!(matches!(
-            Prompter(sender).approve(&call, "", "").await,
+            Prompter(sender).approve(Wish::new(&call, "", "")).await,
             Approval::Deny(_)
         ));
     }
@@ -793,14 +797,13 @@ mod tests {
 
     /// What was asked, and what the typed lines lead to.
     fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi"}),
+        };
         let question = Question {
-            call: ToolCall {
-                id: "1".into(),
-                name: "bash".into(),
-                arguments: json!({"command": "echo hi"}),
-            },
-            reason: "bash: run this command".into(),
-            rule: "bash(echo hi)".into(),
+            wish: Wish::new(&call, "bash: run this command", "bash(echo hi)"),
             answer: oneshot::channel().0,
         };
         let (mut lines, mut asked) = (lines.iter(), Vec::new());

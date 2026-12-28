@@ -519,6 +519,8 @@ impl Bench {
             store: SessionStore::new(&self.sessions, self.secrets.clone()),
             resume: None,
             approver: Arc::new(DenyAll),
+            // What one user allowed must not change what is measured.
+            saved: None,
             live: LiveSink::null(),
         })
         .await?;
@@ -567,7 +569,7 @@ impl Bench {
             ..VerifyConfig::default()
         };
         let evidence = Ladder::new(workspace.clone(), command)
-            .tests(&[], cancel)
+            .tests(&[], None, cancel)
             .await
             .pop();
         if let Some(evidence) = evidence {
@@ -618,7 +620,7 @@ fn judge(evidence: &Evidence, command: &str, root: &Path) -> (RunOutcome, String
     let outcome = match evidence.status {
         Status::Passed => RunOutcome::Passed,
         Status::Failed if module_missing(command, &evidence.output) => RunOutcome::Infrastructure,
-        Status::Failed => RunOutcome::Failed,
+        Status::Failed | Status::FailedBefore => RunOutcome::Failed,
         // Exit 126 or 127. A script the task was meant to create is the model's miss, not ours.
         Status::Unavailable if names_missing_file(command, root) => RunOutcome::Failed,
         Status::Unavailable => RunOutcome::Infrastructure,

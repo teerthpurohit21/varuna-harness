@@ -113,14 +113,18 @@ message is sent again afterwards.
 What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
-  says so, and is never counted as passed.
+  says so, and is never counted as passed. What already failed before the change
+  is shown, but not held against it.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
-- **Questions in place**, one for each real change, also when Claude leads.
-  Choose with the arrows and press Enter, or click: allow it once, always allow
-  it, or reject it and say what to do instead. "Always" first shows exactly what
-  would run without asking from now on in this project. A question takes no answer
-  before you had time to see it, so a half-written message, or the click that
-  brought the window to the front, cannot approve anything.
+- **Questions in place**, one for each real change, also when Claude leads or
+  works beside others. Choose with the arrows and press Enter, or click: allow it
+  once, always allow it, or reject it and say what to do instead. "Always" first
+  shows exactly what would run without asking from now on in this project. A
+  question takes no answer before you had time to see it, so a half-written
+  message, or the click that brought the window to the front, cannot approve
+  anything.
+- **`/permissions`** lists what you always allow, and removes it. That is kept
+  outside the project and never beats a rule that denies or asks.
 - **`/review`**, by an agent of a different vendor than the one who wrote it.
 
 ## Several agents in one chat
@@ -132,6 +136,9 @@ work at the same time:
 @claude:opus fix the login bug @codex write tests for the cart @agy explain the build
 @claude @codex is this migration safe?
 ```
+
+With `then` before a name, that agent waits for the ones before it and gets
+their whole answers: `@claude explain the build, then @agy draw it as a page`.
 
 A name is `claude`, `codex` or `agy`, one of them with a model
 (`claude:haiku`), or `provider/model` for a model you have a key for. Each

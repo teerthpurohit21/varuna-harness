@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::team::{LeadServer, Note};
-use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
+use super::{Engine, Stop, TurnOutcome, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
 #[cfg(not(test))]
@@ -33,14 +33,25 @@ impl Engine {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
-        let (id, model) = split(name);
+        let id = split(name).0;
         if !self.trusted {
             return Err(Error::Trust(format!(
                 "{id} loads this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it"
             )));
         }
         still_trusted(&self.workspace)?;
-        let agent = installed(id)?;
+        self.work_of(installed(id)?, name, input, cancel).await
+    }
+
+    /// The agent works on the task until its checks pass or it had all its tries.
+    pub(super) async fn work_of(
+        &mut self,
+        agent: Arc<dyn AgentBackend>,
+        name: &str,
+        input: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        let (id, model) = split(name);
         let mut inputs: Vec<String> = self.chat_since(Some(id)).into_iter().collect();
         let (mut skills, new) = self.skills_for(id);
         inputs.extend(skill_texts(&new));
@@ -55,17 +66,16 @@ impl Engine {
         self.push_user(input, "user")?;
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
-        let (mut access, asked) = gate.lead_access(name, agent.asks(), cancel).await?;
-        if let Some(asked) = asked {
-            self.session.append("permission", asked)?;
-        }
+        let access = gate.lead_access(name, agent.asks(), cancel).await;
+        self.record_decided()?;
+        let mut access = access?;
 
         let mut objective = input.to_string();
         let mut failures = 0;
         loop {
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
-                .serve_lead(access)
+                .serve_lead(access, agent.asks())
                 .inspect_err(|e| {
                     self.live
                         .notice(format!("{id} cannot ask you or start other agents: {e}"))
@@ -76,6 +86,7 @@ impl Engine {
             }
             if access != DelegateAccess::ReadOnly {
                 self.ensure_checkpoint(input).await?;
+                self.ran_commands = true;
             }
             let call = ToolCall {
                 id: format!("agent_{}", uuid::Uuid::new_v4().simple()),
@@ -107,6 +118,9 @@ impl Engine {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
                     Some(note) = noted(&mut lead) => self.note(note)?,
+                    Some(decided) = self.decided.recv() => {
+                        self.session.append("permission", decided)?;
+                    }
                 }
             };
             drop(run);
@@ -115,6 +129,7 @@ impl Engine {
                     self.note(note)?;
                 }
             }
+            self.record_decided()?;
             let undone = match access {
                 DelegateAccess::ReadOnly => None,
                 _ => self.put_back_refused(id).await?,
@@ -174,6 +189,13 @@ impl Engine {
                         .await;
                 }
             }
+            if self.old.is_open() {
+                if !self.went_on().await {
+                    return self.finish(Stop::Done, text, Status::Skipped).await;
+                }
+                self.take_old().await;
+                failures += 1;
+            }
             let changed = self.changed_this_turn().await;
             if changed.is_empty() && !self.unsnapshotted {
                 return Ok(TurnOutcome {
@@ -186,6 +208,14 @@ impl Engine {
             let evidence = self.check_all(&changed, cancel).await?;
             let checks = verdict(&evidence);
             failures += u32::from(checks == Status::Failed);
+            if checks != Status::Failed
+                && self.ran_commands
+                && let Some(question) = self.ask_about_old(&text, checks).await?
+            {
+                objective = question;
+                still_trusted(&self.workspace)?;
+                continue;
+            }
             if checks != Status::Failed || failures >= self.config.escalate_after.max(1) {
                 let stop = if checks == Status::Failed {
                     Stop::VerifyFailed
@@ -194,10 +224,7 @@ impl Engine {
                 };
                 return self.finish(stop, text, checks).await;
             }
-            objective = format!(
-                "The checks failed after your change. Fix the cause. If a failure existed before your change, say so and stop.\n\n{}",
-                describe(&evidence)
-            );
+            objective = self.repair(&evidence);
             self.push_user(&objective, "verify")?;
             still_trusted(&self.workspace)?;
         }

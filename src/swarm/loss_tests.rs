@@ -72,6 +72,7 @@ async fn team_with(
     let (sender, mut live) = unbounded_channel();
     let report = team(
         jobs,
+        Audience::User,
         &workspace,
         &config,
         vec![agent],
@@ -382,6 +383,37 @@ async fn a_parser_alone_does_not_make_work_verified() {
 }
 
 #[tokio::test]
+async fn a_task_answers_only_for_what_it_broke() {
+    let dir = repo().await;
+    let root = dir.path();
+    git::tests::commit(root, "old.txt", "bad\n").await;
+    let run = async |test: &str, tasks: Vec<Task>| {
+        let agent = Arc::new(Fake::new(writes));
+        let config = VerifyConfig {
+            test: Some(test.into()),
+            ..VerifyConfig::default()
+        };
+        start(root, vec![agent], tasks, exec::project_ladder(config)).await
+    };
+    let report = run("grep -n bad old.txt; exit 1", vec![task("a", "a.txt=A")]).await;
+    let task_a = &report.tasks[0];
+    assert_eq!(task_a.state, TaskState::Merged, "{}", task_a.note);
+    let note = &task_a.note;
+    assert!(note.contains("not verified"), "{note}");
+    assert!(note.contains("failed before as well: test"), "{note}");
+
+    // Each of the two is fine alone.
+    let both = "! (test -e a.txt && test -e b.txt)";
+    let after = Task {
+        needs: vec!["a".into()],
+        ..task("b", "b.txt=B")
+    };
+    let report = run(both, vec![task("a", "a.txt=A"), after]).await;
+    let states: Vec<_> = report.tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Merged, TaskState::VerifyFailed]);
+}
+
+#[tokio::test]
 async fn a_denied_file_sends_the_attempt_back_with_the_reason() {
     // The project may be a folder of the repository, and its rules are written from there.
     for project in ["", "pkg"] {
@@ -491,6 +523,7 @@ async fn what_a_stopped_or_failed_part_did_is_on_the_branch_that_is_named() {
         let workspace = Workspace::at(root).unwrap();
         let report = team(
             vec![job("claude", "a.txt=WORK")],
+            Audience::User,
             &workspace,
             &Config::default(),
             vec![agent],
@@ -553,6 +586,7 @@ async fn a_killed_chat_turn_is_not_what_resume_takes() {
         let jobs = vec![job("claude", "y.txt=1")];
         team(
             jobs,
+            Audience::User,
             &workspace,
             &Config::default(),
             vec![agent],

@@ -42,6 +42,10 @@ const HELP: &[(&str, &str)] = &[
     ("/plan", "plan first, change nothing: /plan add dark mode"),
     ("/approve", "carry out the last plan"),
     (
+        "/permissions",
+        "what you always allow here, and how to remove it",
+    ),
+    (
         "/swarm",
         "split one goal across agents: /swarm port the tests",
     ),
@@ -394,6 +398,7 @@ impl Session {
                 let undone = self.engine.undo((!rest.is_empty()).then_some(rest)).await?;
                 chat.say(&format!("  {}", plain(&undone.to_string())));
             }
+            "permissions" => chat.say(&commands::permissions(&self.engine, rest)?),
             "resume" | "sessions" => self.resume(chat, rest).await?,
             "new" => {
                 let mut global = self.cx.global.clone();

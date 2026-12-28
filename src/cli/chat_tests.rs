@@ -8,7 +8,7 @@ use crate::cli::logo::Words;
 use crate::cli::panel::Choice;
 use crate::cli::text::{Row, width};
 use crate::cli::window::MAX_COMMANDS;
-use crate::permissions::Approval;
+use crate::permissions::{Approval, Wish};
 use crate::protocol::ToolCall;
 
 /// A chat whose keys come from the test and whose screen nobody sees.
@@ -56,7 +56,7 @@ pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
             arguments: json!({"command": "cargo publish"}),
         };
         approver
-            .approve(&call, "not on the list", "bash(cargo publish)")
+            .approve(Wish::new(&call, "not on the list", "bash(cargo publish)"))
             .await
     })
 }
@@ -314,7 +314,8 @@ async fn asks(chat: &mut Chat, name: &str, arguments: serde_json::Value, reason:
         arguments,
     };
     let (approver, reason) = (chat.approver(), reason.to_owned());
-    let answer = tokio::spawn(async move { approver.approve(&call, &reason, "rule").await });
+    let answer =
+        tokio::spawn(async move { approver.approve(Wish::new(&call, &reason, "rule")).await });
     let question = tokio::time::timeout(Duration::from_secs(5), chat.asked.recv()).await;
     chat.asked(question.unwrap().unwrap());
     answer

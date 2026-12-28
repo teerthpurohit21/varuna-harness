@@ -7,52 +7,25 @@ use ignore::WalkBuilder;
 
 use crate::Result;
 use crate::vcs::git;
-use crate::workspace::{STATE_DIR, slashed};
+use crate::workspace::{is_cache, slashed};
 
-/// Folders and files that tools make again on their own, in lower case. All others may be work.
-const MADE_AGAIN: [&str; 32] = [
-    STATE_DIR,
-    ".coverage",
-    ".dart_tool",
-    ".ds_store",
-    ".eggs",
-    ".gradle",
-    ".hypothesis",
-    ".next",
-    ".nox",
+/// What else than caches tools make again on their own, in lower case. All others may be work.
+const MADE_AGAIN: [&str; 15] = [
     ".nuxt",
-    ".nyc_output",
     ".output",
     ".svelte-kit",
     ".terraform",
-    ".tox",
-    ".turbo",
     ".venv",
-    "_build",
     "bin",
     "bower_components",
     "build",
-    "coverage",
-    "deriveddata",
     "dist",
-    "htmlcov",
     "node_modules",
     "obj",
     "out",
     "pods",
-    "target",
     "vendor",
     "venv",
-];
-const MADE_AGAIN_ENDS: [&str; 8] = [
-    ".class",
-    ".egg-info",
-    ".log",
-    ".o",
-    ".obj",
-    ".pyc",
-    ".tmp",
-    ".tsbuildinfo",
 ];
 
 /// Ignored files, whole ignored folders, and repositories of their own that came in with `range`.
@@ -134,10 +107,8 @@ fn ignored_in(copy: &Path, repository: &str) -> Vec<String> {
 
 fn made_again(copy: &Path, path: &str) -> bool {
     let known = |part: &str| {
-        let part = part.to_lowercase();
-        MADE_AGAIN.contains(&part.as_str())
-            || part.trim_end_matches('_').ends_with("cache")
-            || MADE_AGAIN_ENDS.iter().any(|end| part.ends_with(end))
+        let lower = part.to_lowercase();
+        is_cache(part) || MADE_AGAIN.contains(&lower.as_str()) || lower.ends_with(".egg-info")
     };
     // Cargo and others mark such a folder themselves.
     path.split('/').any(known) || copy.join(path).join("CACHEDIR.TAG").exists()

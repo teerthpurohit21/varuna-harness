@@ -194,8 +194,16 @@ impl View {
         lines.collect()
     }
 
-    /// The user has answered the question about this call. Only now does it start, or it never does.
-    pub fn answered(&mut self, call_id: &str, allowed: bool, now: Instant) {
+    /// The user has answered the question of `who` about this call. Only now does it start, or it never
+    /// does. Agents number their calls themselves, so the number alone can be of another one.
+    pub fn answered(&mut self, who: Option<&str>, call_id: &str, allowed: bool, now: Instant) {
+        // The question stood between what came before and what follows.
+        self.reply.work();
+        let member = who.and_then(|who| self.team.find(who));
+        if let Some(member) = member.and_then(|at| self.team.get_mut(at)) {
+            // The question was not on its page.
+            return member.view.lead.restart(call_id, now, false);
+        }
         // The question was on the terminal, so a file knows nothing of it.
         let seen = !self.raw;
         // The question has said already that it was not allowed.
@@ -203,31 +211,15 @@ impl View {
             .running
             .retain(|r| allowed || !seen || r.call.id != call_id);
         self.lead.restart(call_id, now, seen);
-        for member in self.team.iter_mut() {
-            // The question was not on its page.
-            member.view.lead.restart(call_id, now, false);
-        }
-        // The question stood between what came before and what follows.
-        self.reply.work();
     }
 
-    /// Who wants to do this, by the full name. Everyone it could be, rather than the wrong one.
-    pub fn asker(&self, call_id: &str) -> String {
-        let mut names = self.team.asks(call_id);
-        if names.is_empty() || self.runs(call_id) {
-            names.insert(
-                0,
-                match self.speaker.as_str() {
-                    "" => "varuna",
-                    speaker => speaker,
-                },
-            );
+    /// The name of whoever asks. `None` is the one that leads the turn.
+    pub fn asker<'a>(&'a self, who: Option<&'a str>) -> &'a str {
+        match (who, self.speaker.as_str()) {
+            (Some(who), _) => who,
+            (None, "") => "varuna",
+            (None, speaker) => speaker,
         }
-        names.join(" or ")
-    }
-
-    pub fn runs(&self, call_id: &str) -> bool {
-        self.lead.find(call_id).is_some()
     }
 
     /// A finished reply that did not arrive piece by piece.

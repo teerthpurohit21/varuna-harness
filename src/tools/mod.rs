@@ -30,6 +30,11 @@ pub const MAX_OUTPUT_BYTES: usize = 30_000;
 pub enum Subject {
     /// Resolved, inside the workspace.
     Read(PathBuf),
+    /// Every file below a folder, or those whose names fit one of these patterns.
+    Search {
+        folder: PathBuf,
+        only: Vec<String>,
+    },
     Write(PathBuf),
     Exec(String),
     Network(String),
@@ -131,17 +136,18 @@ impl Registry {
     }
 }
 
-/// read, ls, glob, grep, edit, write, bash, todo, fetch, web_search. `grep` leaves out what the
-/// `read` rules cover.
+/// read, ls, glob, grep, edit, write, bash, todo, fetch, web_search. `glob` and `grep` leave out what
+/// the `read` rules cover.
 pub fn builtin(rules: &PermissionConfig, research: &ResearchConfig) -> Registry {
     let mut registry = Registry::default();
+    let kept: Vec<String> = rules.deny.iter().chain(&rules.ask).cloned().collect();
     let tools: [Arc<dyn Tool>; 10] = [
         Arc::new(read::Read),
         Arc::new(search::Ls),
-        Arc::new(search::Glob),
-        Arc::new(search::Grep {
-            rules: rules.deny.iter().chain(&rules.ask).cloned().collect(),
+        Arc::new(search::Glob {
+            rules: kept.clone(),
         }),
+        Arc::new(search::Grep { rules: kept }),
         Arc::new(edit::Edit),
         Arc::new(edit::Write),
         Arc::new(bash::Bash::default()),

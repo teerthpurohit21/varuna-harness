@@ -4,18 +4,18 @@ use serde_json::json;
 use super::*;
 use crate::cli::screen;
 use crate::cli::text::Fit;
+use crate::permissions::Wish;
 use crate::protocol::ToolCall;
 
 fn question(name: &str, arguments: Value, reason: &str, rule: &str) -> (Asked, Waits) {
     let (answer, waits) = oneshot::channel();
+    let call = ToolCall {
+        id: "1".into(),
+        name: name.into(),
+        arguments,
+    };
     let question = Question {
-        call: ToolCall {
-            id: "1".into(),
-            name: name.into(),
-            arguments,
-        },
-        reason: reason.into(),
-        rule: rule.into(),
+        wish: Wish::new(&call, reason, rule),
         answer,
     };
     let asked = Asked::permission(question, "claude:sonnet", false, Paint::none());
@@ -153,6 +153,24 @@ fn always_shows_what_it_allows_and_asks_once_more() {
 }
 
 #[test]
+fn an_always_that_ends_with_the_chat_says_so() {
+    let (mut asked, _waits) = publish();
+    let To::Approver { question, .. } = &mut asked.to else {
+        panic!("another question")
+    };
+    question.wish.lasts = false;
+    let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+    let shown = seen(&mut sure);
+    assert!(shown.contains("until this chat ends"), "{shown}");
+    assert!(
+        !shown.contains("project") && !shown.contains("Saved"),
+        "{shown}"
+    );
+    let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
+    assert!(card.ends_with("╰ yes, and always until this chat ends: bash(cargo publish)\n"));
+}
+
+#[test]
 fn not_so_sure_goes_back_to_the_question() {
     for reply in [Reply::Picked(1), Reply::Back] {
         let (asked, mut waits) = publish();
@@ -199,8 +217,8 @@ fn every_kind_of_rule_is_spelled_out() {
     assert_eq!(says("fetch(docs.rs)"), "every page from\ndocs.rs");
     assert_eq!(says("Read"), "every use of\nRead");
     assert_eq!(
-        says("agent(claude:opus) agent(codex)"),
-        "giving work to\nclaude:opus\ncodex"
+        says("agent(claude) agent(codex)"),
+        "claude may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely.\ncodex may start, also on its own. It changes files and runs commands without asking."
     );
     assert!(says("bash(cargo test*)").ends_with("in the place of *\ncargo test*"));
     assert_eq!(

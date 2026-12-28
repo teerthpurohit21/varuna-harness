@@ -258,7 +258,7 @@ fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
         trigger: "named_by_user".into(),
     });
     let read = call("Read", json!({"file_path": "/work/src/a.rs"}));
-    turn.send(&from("claude-opus", LiveEvent::ToolStart { call: read }));
+    turn.send(&from("claude:opus", LiveEvent::ToolStart { call: read }));
     turn.send(&from("codex", LiveEvent::TurnEnd));
     let live = turn.view.live(turn.now + Duration::from_secs(72), SIZE);
     let live: Vec<String> = live.iter().map(|l| l.trim_end().into()).collect();
@@ -352,12 +352,12 @@ fn every_answer_of_a_team_stands_once_under_its_agents_name() {
     let mut turn = Turn::new();
     turn.send(&team("claude:opus + codex"));
     turn.send(&from(
-        "claude-opus",
+        "claude:opus",
         LiveEvent::Text {
             text: "draft".into(),
         },
     ));
-    turn.send(&answer("claude-opus", "fixed\n\n## codex\nnot codex"));
+    turn.send(&answer("claude:opus", "fixed\n\n## codex\nnot codex"));
     turn.send(&answer("codex", "tested"));
     let shown = "● claude:opus\n  fixed\n\n  codex\n  not codex\n\n● codex\n  tested\n";
     assert_eq!(turn.end(), shown);
@@ -368,11 +368,11 @@ fn every_answer_of_a_team_stands_once_under_its_agents_name() {
 fn a_section_that_cannot_be_opened_does_not_say_so() {
     let mut turn = Turn::new();
     turn.send(&team("claude:opus + codex"));
-    let (id, state) = ("claude-opus".into(), "started on claude:opus".into());
+    let (id, state) = ("claude:opus".into(), "started on claude:opus".into());
     turn.view.details = true;
     turn.send(&LiveEvent::Task { id, state });
     let text = "line\n".repeat(20);
-    turn.send(&from("claude-opus", LiveEvent::Text { text }));
+    turn.send(&from("claude:opus", LiveEvent::Text { text }));
     let live = turn.view.live(turn.now, (60, 40)).join("\n");
     assert!(live.contains("● claude:opus  14 more above\n"), "{live}");
     assert!(turn.end().contains("claude:opus  started on"));
@@ -431,7 +431,7 @@ fn a_change_that_was_just_read_in_the_question_is_not_shown_again() {
         let mut turn = Turn::new();
         turn.start("Edit", json!({"file_path": "/work/a.rs"}));
         if asked {
-            turn.view.answered("1", true, turn.now);
+            turn.view.answered(None, "1", true, turn.now);
         }
         turn.send(&LiveEvent::ToolEnd {
             result: result(Outcome::Success, "", Some(diff)),
@@ -469,7 +469,7 @@ fn details_also_show_what_another_program_printed() {
 fn a_step_the_user_said_no_to_is_not_reported_again() {
     let mut turn = Turn::new();
     turn.start("Bash", json!({"command": "rm -r x"}));
-    turn.view.answered("1", false, turn.now);
+    turn.view.answered(None, "1", false, turn.now);
     turn.send(&LiveEvent::ToolEnd {
         result: result(Outcome::Error, "the user said no", None),
     });
@@ -514,7 +514,7 @@ fn the_time_a_question_waited_is_not_the_commands_time() {
     let mut turn = Turn::new();
     turn.start("bash", json!({"command": "x"}));
     turn.now += Duration::from_secs(90);
-    turn.view.answered("1", true, turn.now);
+    turn.view.answered(None, "1", true, turn.now);
     turn.now += Duration::from_secs(2);
     turn.send(&LiveEvent::ToolEnd {
         result: result(Outcome::Success, "", None),
@@ -523,11 +523,22 @@ fn the_time_a_question_waited_is_not_the_commands_time() {
 }
 
 #[test]
+fn two_helpers_with_one_name_are_two() {
+    let mut turn = Turn::new();
+    let task = |agent: &str| json!({"agent": agent, "task": "x"});
+    let tasks = [task("claude"), task("codex"), task("claude")];
+    turn.start("agent", json!({ "tasks": tasks }));
+    let team = &turn.view.team;
+    let names = (0..team.len()).filter_map(|at| Some(team.get(at)?.name.as_str()));
+    assert_eq!(names.collect::<Vec<_>>(), ["claude", "codex", "claude-2"]);
+}
+
+#[test]
 fn a_helper_that_failed_does_not_read_as_done() {
     let mut turn = Turn::new();
     let name = "openrouter/some-vendor/a-very-long-model-name";
     turn.view.join(name, turn.now);
-    let id = "openrouter-some-vendor-a-very-long-m".into();
+    let id = name.into();
     turn.send(&from(name, LiveEvent::TurnEnd));
     let state = "Failed".into();
     turn.send(&LiveEvent::Task { id, state });
@@ -559,23 +570,27 @@ fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
     });
     turn.start("agent", json!({"tasks": [{"agent": "codex", "task": "x"}]}));
     turn.say("## codex\nIt is done.\n");
-    assert_eq!(turn.view.asker("x"), "claude");
+    assert_eq!(turn.view.asker(None), "claude");
 }
 
 /// Each agent numbers its calls itself.
 #[test]
-fn agents_with_the_same_number_for_a_call_are_both_named() {
+fn an_answer_is_for_the_agent_that_asked_and_not_for_one_with_the_same_number() {
     let mut turn = Turn::new();
-    let asks = |agent: &str, id: &str| {
+    for agent in ["claude", "codex"] {
         let mut call = call("bash", json!({"command": "ls"}));
-        call.id = id.into();
-        from(agent, LiveEvent::ToolStart { call })
+        call.id = "1".into();
+        turn.send(&from(agent, LiveEvent::ToolStart { call }));
+    }
+    turn.now += Duration::from_secs(60);
+    turn.view.answered(Some("codex"), "1", true, turn.now);
+    let since = |turn: &Turn, agent: &str| {
+        let at = turn.view.team.find(agent).unwrap();
+        let running = turn.view.team.get(at).unwrap().view.lead.find("1").unwrap();
+        turn.now - running.since
     };
-    turn.send(&asks("claude", "1"));
-    turn.send(&asks("codex", "1"));
-    turn.send(&asks("codex", "2"));
-    assert_eq!(turn.view.asker("1"), "claude or codex");
-    assert_eq!(turn.view.asker("2"), "codex");
+    assert_eq!(since(&turn, "codex"), Duration::ZERO);
+    assert_eq!(since(&turn, "claude"), Duration::from_secs(60));
 }
 
 #[test]

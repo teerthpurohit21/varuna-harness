@@ -9,6 +9,7 @@ use super::line::{Line, Lines};
 use super::panel::{Choice, Panel, Reply};
 use super::text;
 use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
+use crate::backends;
 use crate::permissions::Approval;
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
@@ -120,6 +121,14 @@ impl Asked {
         )
     }
 
+    /// Who asked, as in `Wish`.
+    pub fn agent(&self) -> Option<String> {
+        match &self.to {
+            To::Approver { question, .. } => question.wish.who.clone(),
+            _ => None,
+        }
+    }
+
     /// It is on screen now.
     pub fn shown(&mut self) {
         self.since.get_or_insert_with(Instant::now);
@@ -210,7 +219,7 @@ impl Asked {
                 (Reply::Said(why), _) => self.denied(&why, paint),
                 (Reply::Picked(0), false) => self.allowed(Approval::Once, paint),
                 (Reply::Picked(0), true) => {
-                    let rule = question.rule.clone();
+                    let rule = question.wish.rule.clone();
                     self.allowed(Approval::Session(rule), paint)
                 }
                 (Reply::Picked(1), false) => {
@@ -240,12 +249,13 @@ impl Asked {
         let told = match &approval {
             Approval::Session(rule) => {
                 let what = in_short(&visible(rule));
-                paint.green(&format!("yes, and always in this project: {what}"))
+                let how_long = how_long(&question);
+                paint.green(&format!("yes, and always {how_long}: {what}"))
             }
             _ => paint.green("yes, once"),
         };
         let lines = card(paint, about(&question, &who, paint), &told);
-        let id = question.call.id.clone();
+        let id = question.wish.call.id.clone();
         // Nobody waits any more when the task was stopped meanwhile, and then nothing runs.
         let allowed = question.answer.send(approval).is_ok();
         After::Done {
@@ -266,7 +276,7 @@ impl Asked {
             ),
         };
         let lines = card(paint, about(&question, &who, paint), &paint.red(&told));
-        let id = question.call.id.clone();
+        let id = question.wish.call.id.clone();
         // As above.
         let _ = question.answer.send(Approval::Deny(answer));
         After::Done {
@@ -305,31 +315,42 @@ fn always(question: &Question, who: &str, paint: Paint) -> Panel {
 
 /// Exactly what would be allowed for good.
 pub fn from_now_on(question: &Question, paint: Paint) -> Lines {
-    let rule = visible(&question.rule);
-    let mut lines = vec![Line::words(
-        "From now on this runs in this project without asking:",
-    )];
-    lines.push(Line::blank());
-    if question.call.name == "agent" {
-        // Reading and writing are allowed apart.
-        lines.push(Line::said(&paint.bold(&wish(question))));
-    }
+    let rule = visible(&question.wish.rule);
+    let how_long = how_long(question);
+    let first = match question.wish.call.name.as_str() {
+        "agent" => format!("From now on {how_long}, without asking:"),
+        _ => format!("From now on this runs {how_long} without asking:"),
+    };
+    let mut lines = vec![Line::words(first), Line::blank()];
     lines.extend(meaning(&rule).into_iter().map(|line| match line {
         Meaning::Words(text) => Line::said(&text),
         Meaning::Exact(text) => Line::code(paint.bold(&paint.yellow(&text))).behind("  ", "  "),
     }));
-    if let Value::String(_) = question.call.arguments["cwd"] {
+    if let Value::String(_) = question.wish.call.arguments["cwd"] {
         // The rule holds the command alone.
         lines.push(Line::words(
             "in any folder, not only in the one it asks for now",
         ));
     }
     lines.push(Line::blank());
+    let saved = if question.wish.lasts {
+        "Saved as the rule"
+    } else {
+        "This is the rule"
+    };
     lines.push(Line::words(paint.dim(&format!(
-        "Saved as the rule {}. A rule that forbids something still wins.",
+        "{saved} {}. A rule that forbids something still wins.",
         one_line(&rule)
     ))));
     lines
+}
+
+/// Where an "always" holds.
+pub fn how_long(question: &Question) -> &'static str {
+    match question.wish.lasts {
+        true => "in this project",
+        false => "until this chat ends",
+    }
 }
 
 enum Meaning {
@@ -341,12 +362,17 @@ enum Meaning {
 fn meaning(rule: &str) -> Vec<Meaning> {
     if rule.starts_with("agent(") {
         // One rule for each of them.
-        let names = rule.split(") ").map(|one| {
+        let each = rule.split(") ").map(|one| {
             let name = one.strip_prefix("agent(").unwrap_or(one);
-            Meaning::Exact(one_line(name.strip_suffix(')').unwrap_or(name)))
+            let name = name.strip_suffix(')').unwrap_or(name);
+            let name = one_line(name);
+            let may = match backends::can_ask(&name) {
+                true => format!("{name} may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely."),
+                false => format!("{name} may start, also on its own. It changes files and runs commands without asking."),
+            };
+            Meaning::Words(may)
         });
-        let words = Meaning::Words("giving work to".into());
-        return [words].into_iter().chain(names).collect();
+        return each.collect();
     }
     let inside = rule.strip_suffix(')').and_then(|rule| rule.split_once('('));
     let Some((tool, what)) = inside else {
@@ -389,16 +415,16 @@ fn in_short(rule: &str) -> String {
 
 /// What it wants to do: `edit a.rs`.
 fn wish(question: &Question) -> String {
-    let reason = why_asked(&question.call, &question.reason);
-    let what = reason.strip_prefix(&format!("{}: ", question.call.name));
+    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let what = reason.strip_prefix(&format!("{}: ", question.wish.call.name));
     what.map_or(reason.clone(), String::from)
 }
 
 /// The whole command, or the change itself: this is what gets approved, so nothing is left out.
 fn subject(question: &Question, paint: Paint) -> Lines {
-    let change = matches!(question.call.name.as_str(), "edit" | "write");
+    let change = matches!(question.wish.call.name.as_str(), "edit" | "write");
     let wish = wish(question);
-    let preview = preview(&question.call).unwrap_or_default();
+    let preview = preview(&question.wish.call).unwrap_or_default();
     let mut lines = preview
         .lines()
         .map(|line| line.strip_prefix("  ").unwrap_or(line))
@@ -420,8 +446,8 @@ fn subject(question: &Question, paint: Paint) -> Lines {
 
 /// The question as it stays in the conversation: `claude wants to run this command`.
 pub fn about(question: &Question, who: &str, paint: Paint) -> Lines {
-    let reason = why_asked(&question.call, &question.reason);
-    let sentence = match reason.strip_prefix(&format!("{}: ", question.call.name)) {
+    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let sentence = match reason.strip_prefix(&format!("{}: ", question.wish.call.name)) {
         Some(what) => format!("{who} wants to {what}"),
         // Anything else is a sentence already.
         None => reason,

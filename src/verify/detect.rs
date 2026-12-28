@@ -25,6 +25,17 @@ pub(super) enum Kind {
 
 const KINDS: [Kind; 4] = [Kind::Cargo, Kind::Node, Kind::Python, Kind::Go];
 
+/// Where a Python project names the programs that it is worked on with.
+const PYTHON_LISTS: [&str; 7] = [
+    ".pre-commit-config.yaml",
+    "Pipfile",
+    "noxfile.py",
+    "pyproject.toml",
+    "setup.cfg",
+    "setup.py",
+    "tox.ini",
+];
+
 impl Kind {
     fn manifests(self) -> &'static [&'static str] {
         match self {
@@ -40,7 +51,24 @@ impl Kind {
         }
     }
 
-    fn of_source(path: &Path) -> Option<Self> {
+    /// Whether what a check of this rung says can depend on the file. What reads more than its own
+    /// language says yes: a build can take in any file, and a script of a project can check any.
+    fn reads(self, rung: Rung, file: &Path) -> bool {
+        let ending = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        match (self, rung) {
+            (Self::Python, Rung::Format | Rung::Lint | Rung::Diagnostics) => {
+                matches!(ending, "py" | "pyi" | "ipynb" | "toml" | "cfg" | "ini")
+                    || is_requirements(name)
+                    || matches!(name, "pyrightconfig.json" | "Pipfile")
+            }
+            (Self::Cargo, Rung::Format) => matches!(ending, "rs" | "toml"),
+            (Self::Go, Rung::Format) => ending == "go",
+            _ => true,
+        }
+    }
+
+    pub(super) fn of_source(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "rs" => Some(Self::Cargo),
             "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" => {
@@ -114,15 +142,15 @@ pub(super) fn jobs(
     changed: &[PathBuf],
     rung: Rung,
 ) -> Vec<Job> {
+    if !changed.is_empty() && !changed.iter().any(|file| kind.reads(rung, file)) {
+        return Vec::new();
+    }
+    let scope = changed.iter().map(|f| f.strip_prefix(root).unwrap_or(f));
+    let scope: Vec<PathBuf> = scope.map(Path::to_path_buf).collect();
     let job = |argv: Vec<String>| Job {
-        rung,
-        argv,
-        dir: dir.to_path_buf(),
-        scope: changed
-            .iter()
-            .map(|f| f.strip_prefix(root).unwrap_or(f).to_path_buf())
-            .collect(),
-        output_fails: false,
+        kind: Some(kind),
+        scope: scope.clone(),
+        ..Job::new(rung, argv, dir)
     };
     let words = |line: &str| job(line.split(' ').map(String::from).collect());
     match kind {
@@ -130,7 +158,8 @@ pub(super) fn jobs(
             Rung::Format => vec![words("cargo fmt --check")],
             Rung::Lint => vec![words("cargo clippy --all-targets")],
             Rung::Diagnostics => vec![words("cargo check --all-targets")],
-            Rung::Test => vec![words("cargo test")],
+            // Without the flag the tests of a target are not run after one that fails.
+            Rung::Test => vec![words("cargo test --no-fail-fast")],
             Rung::Syntax => vec![],
         },
         Kind::Go => match rung {
@@ -152,52 +181,41 @@ pub(super) fn jobs(
                 if whole || packages.is_empty() {
                     vec![words("go test ./...")]
                 } else {
-                    let mut argv = vec!["go".to_string(), "test".to_string()];
-                    argv.extend(packages);
-                    vec![job(argv)]
+                    vec![Job {
+                        targets: packages.into_iter().collect(),
+                        ..words("go test")
+                    }]
                 }
             }
             _ => vec![],
         },
         Kind::Python => {
-            let local = |tool: &str| {
-                [dir, root]
-                    .iter()
-                    .map(|d| d.join(VENV).join(tool))
-                    .find(|p| find(p).is_some())
-                    .map(|p| p.display().to_string())
-            };
-            let tool = |name: &str| local(name).unwrap_or_else(|| name.to_string());
+            let places = [dir, root];
             let argv = |name: &str, args: &[&str]| {
-                job(std::iter::once(tool(name))
-                    .chain(args.iter().map(|a| a.to_string()))
-                    .collect())
+                let tool = local(places, name).unwrap_or_else(|| name.to_string());
+                let args = args.iter().map(|a| a.to_string());
+                job(std::iter::once(tool).chain(args).collect())
+            };
+            // Being installed on this computer says nothing about the project.
+            let used = |name: &str, args: &[&str]| {
+                uses(places, name)
+                    .then(|| argv(name, args))
+                    .into_iter()
+                    .collect()
             };
             match rung {
-                Rung::Format => vec![argv("ruff", &["format", "--check", "."])],
-                Rung::Lint => vec![argv("ruff", &["check", "."])],
-                Rung::Diagnostics => {
-                    let wants_mypy = dir.join("mypy.ini").is_file()
-                        || std::fs::read_to_string(dir.join("pyproject.toml"))
-                            .is_ok_and(|t| t.contains("[tool.mypy"));
-                    let has = |name: &str| local(name).is_some() || find(Path::new(name)).is_some();
-                    if wants_mypy || (!has("pyright") && has("mypy")) {
-                        vec![argv("mypy", &["."])]
-                    } else {
-                        vec![argv("pyright", &[])]
-                    }
-                }
+                Rung::Format => used("ruff", &["format", "--check", "."]),
+                Rung::Lint => used("ruff", &["check", "."]),
+                Rung::Diagnostics => [used("mypy", &["."]), used("pyright", &[])].concat(),
                 Rung::Test => {
                     // Only a change made entirely of test files says which tests are affected.
                     let narrow = !changed.is_empty()
                         && changed.iter().all(|f| is_python_test(f) && f.is_file());
-                    let mut job = argv("pytest", &[]);
+                    // Without the flag no test runs at all when one file cannot be read.
+                    let mut job = argv("pytest", &["--continue-on-collection-errors"]);
                     if narrow {
-                        job.argv.extend(
-                            changed
-                                .iter()
-                                .filter_map(|f| f.strip_prefix(dir).ok().map(slashed)),
-                        );
+                        let names = changed.iter().filter_map(|f| f.strip_prefix(dir).ok());
+                        job.targets = names.map(slashed).collect();
                     }
                     vec![job]
                 }
@@ -206,6 +224,62 @@ pub(super) fn jobs(
         }
         Kind::Node => node(root, dir, rung).map(job).into_iter().collect(),
     }
+}
+
+/// The program in the environment of the project, when it has it.
+fn local(places: [&Path; 2], tool: &str) -> Option<String> {
+    let mut found = places.iter().map(|dir| dir.join(VENV).join(tool));
+    let found = found.find(|path| find(path).is_some())?;
+    Some(found.display().to_string())
+}
+
+/// Whether the project says that it is checked with this tool: by a setting for it, by naming it, or
+/// by having it in its environment.
+fn uses(places: [&Path; 2], tool: &str) -> bool {
+    let settings: &[&str] = match tool {
+        "mypy" => &["mypy.ini", ".mypy.ini"],
+        "pyright" => &["pyrightconfig.json"],
+        "ruff" => &["ruff.toml", ".ruff.toml"],
+        _ => &[],
+    };
+    let lists = |dir: &Path| {
+        let inside = [dir.to_path_buf(), dir.join("requirements")];
+        let entries = inside.into_iter().filter_map(|dir| dir.read_dir().ok());
+        let files = entries.flatten().flatten().map(|entry| entry.path());
+        let is_list = |path: &PathBuf| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            let in_folder = path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("requirements"));
+            name.is_some_and(|name| {
+                PYTHON_LISTS.contains(&name)
+                    || is_requirements(name)
+                    || (in_folder && name.ends_with(".txt"))
+            })
+        };
+        files.filter(is_list).collect::<Vec<_>>()
+    };
+    places.iter().any(|dir| {
+        settings.iter().any(|name| dir.join(name).is_file())
+            || lists(dir).iter().any(|path| {
+                // A list that cannot be read names nothing that anybody could use.
+                std::fs::read_to_string(path).is_ok_and(|text| names(&text, tool))
+            })
+    }) || local(places, tool).is_some()
+}
+
+fn is_requirements(name: &str) -> bool {
+    name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in"))
+}
+
+/// `mypy>=1` and `[tool.mypy]` name mypy. `mypy-extensions` and a remark do not.
+fn names(list: &str, tool: &str) -> bool {
+    let of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    list.lines().any(|line| {
+        let said = line.trim_start();
+        let said = said.split_once(" #").map_or(said, |(said, _)| said);
+        !said.starts_with('#') && said.split(|c| !of_name(c)).any(|word| word == tool)
+    })
 }
 
 fn is_python_test(path: &Path) -> bool {
