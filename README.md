@@ -251,6 +251,21 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+### Building on Windows
+
+Rust alone is not enough there. You also need:
+
+- **Visual Studio 2022 Build Tools** with the "Desktop development with C++"
+  workload. Rust links with Microsoft's `link.exe` and the Windows SDK, and
+  some packages compile C. Without it the build stops with
+  ``linking with `link.exe` failed``.
+  `winget install Microsoft.VisualStudio.2022.BuildTools` gets the installer.
+- **Git for Windows**, for the tests too: its bash runs their commands.
+- **`python3`** on the `PATH`. Some tests start small helpers with it.
+- **Developer Mode** (Settings, System, For developers), or a terminal run as
+  administrator. Windows lets no one else make a symbolic link, and the tests
+  that need one fail with "A required privilege is not held by the client".
+
 Provider keys stay in the environment or the OS keyring, never in the
 repository.
 
