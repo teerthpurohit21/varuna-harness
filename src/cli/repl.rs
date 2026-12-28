@@ -465,15 +465,6 @@ impl Session {
                     }
                 }
             }
-            "mode" => {
-                let mode = match rest {
-                    "plan" => Mode::Plan,
-                    "ask" => Mode::Ask,
-                    "accept-edits" | "edits" => Mode::AcceptEdits,
-                    _ => return Err(Error::Config("modes: plan, ask, accept-edits".into())),
-                };
-                self.engine.set_mode(mode);
-            }
             "plan" if rest.is_empty() => {
                 return Err(Error::Config(
                     "say what to plan: /plan add dark mode".into(),
@@ -510,24 +501,6 @@ impl Session {
                         .paint
                         .dim("  a fresh chat. /resume goes back to an earlier one"),
                 );
-            }
-            "details" => {
-                let shown = chat.view.toggle_details();
-                chat.say(&shown);
-                chat.hint(if chat.view.details {
-                    "showing everything"
-                } else {
-                    "showing the short form"
-                });
-            }
-            "todos" => {
-                let todos = self.engine.todos();
-                if todos.is_empty() {
-                    chat.say("  there is no list now");
-                }
-                for todo in todos {
-                    chat.say(&format!("  [{}] {}", todo.status, plain(&todo.text)));
-                }
             }
             "cost" => {
                 let session = &self.engine.session;
