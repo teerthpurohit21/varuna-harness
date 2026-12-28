@@ -1019,15 +1019,22 @@ pub(super) async fn verify_now(
     live: &LiveSink,
     cancel: &CancellationToken,
 ) -> Status {
-    let evidence = Ladder::new(cx.workspace.clone(), cx.config.verify.clone())
-        .full(cancel)
-        .await;
+    let ladder = Ladder::new(cx.workspace.clone(), cx.config.verify.clone());
+    let evidence = if cx.trusted {
+        ladder.full(cancel).await
+    } else {
+        live.notice("This folder is not trusted, so only the syntax is checked. `varuna trust` turns the other checks on.");
+        vec![ladder.syntax(&[])]
+    };
     for item in &evidence {
         live.send(crate::protocol::LiveEvent::Verify {
             evidence: item.clone(),
         });
     }
-    verdict(&evidence)
+    match verdict(&evidence) {
+        Status::Passed | Status::Skipped if !cx.trusted => Status::Inconclusive,
+        result => result,
+    }
 }
 
 #[cfg(test)]

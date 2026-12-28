@@ -453,6 +453,26 @@ mod unix {
     }
 
     #[test]
+    fn a_folder_that_is_not_trusted_is_only_parsed() {
+        let place = Place::new();
+        place.write("Cargo.toml", "[package]\nname = \"x\"\n");
+        place.write("ok.rs", "fn a() {}\n");
+        let verify = || {
+            let args = ["verify", "--output-format", "json"];
+            let out = place.varuna(&args).output().unwrap();
+            (out.status.code(), said(&out.stdout))
+        };
+        let (status, shown) = verify();
+        assert!(shown.contains("`varuna trust`"), "{shown}");
+        assert!(shown.contains("\"rung\":\"syntax\""), "{shown}");
+        assert!(!shown.contains("cargo"), "{shown}");
+        assert_eq!(status, Some(1), "what did not run has not passed");
+
+        assert!(place.varuna(&["trust"]).output().unwrap().status.success());
+        assert!(verify().1.contains("cargo"));
+    }
+
+    #[test]
     fn ctrl_c_at_a_hidden_key_gives_the_terminal_back() {
         let place = Place::new();
         let command = place.varuna(&["auth", "add", "openai"]);
