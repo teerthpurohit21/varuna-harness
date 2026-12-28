@@ -16,6 +16,8 @@ pub(super) struct Parsed {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub auth_failed: bool,
+    /// The event that ends a run has come. Without it the run was cut off.
+    pub finished: bool,
     /// The model of the last request and how many tokens it carried.
     carried: Option<(String, u64)>,
     /// Actions the vendor refused during the run.
@@ -186,6 +188,7 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             let denials = &event["permission_denials"];
             parsed.denied = names(denials, "tool_name");
             for denial in denials.as_array().into_iter().flatten() {
+            parsed.finished = true;
                 let input = &denial["tool_input"];
                 let keys = ["command", "file_path", "url"];
                 let what = keys
@@ -281,6 +284,7 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             // A transient "error" event is not fatal when the turn then completes.
             parsed.error = None;
             let usage = &event["usage"];
+            parsed.finished = true;
             let cached = count(usage, "cached_input_tokens");
             parsed.set_usage(
                 Usage {
@@ -333,6 +337,7 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             let result = &event["result"];
             parsed.denied = names(&result["denied_actions"], "display_name");
             // Text before a refusal is not an answer.
+            parsed.finished = true;
             if !text(result, "response").is_empty() || !parsed.denied.is_empty() {
                 parsed.set_summary(text(result, "response"));
             }

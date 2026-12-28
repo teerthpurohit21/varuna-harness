@@ -24,8 +24,10 @@ use crate::protocol::{
 use crate::{Error, Result};
 use parse::Parsed;
 
-/// One argument is limited to 128 KiB by the kernel.
-const MAX_ARGUMENT: usize = 100 << 10;
+/// Linux takes 128 KiB in one argument, and Windows 32 KiB in all of them.
+const MAX_ARGUMENT: usize = if cfg!(windows) { 24 << 10 } else { 100 << 10 };
+/// For what `prompt` puts around a task that is as long as `prompt_limit` says it may be.
+const FRAME: usize = 2 << 10;
 const MAX_TRACE: usize = 20 << 20;
 /// `agy models` goes to the network and takes about six seconds.
 const ASK_LIMIT: Duration = Duration::from_secs(20);
@@ -109,9 +111,9 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
             args.extend(["--permission-mode", "acceptEdits"].map(String::from));
         }
     }
+    args.extend(deny::claude_args(&task.deny, &task.workdir));
     let mut allowed = Vec::new();
     if task.access == DelegateAccess::WorkspaceWrite {
-    args.extend(deny::claude_args(&task.deny, &task.workdir));
         allowed.push(CLAUDE_COMMANDS);
     }
     if let Some(tools) = &task.tools {
@@ -435,18 +437,16 @@ impl AgentBackend for CliAgent {
         let prompt = prompt(self.cli, &task);
         let input = if self.cli.stdin_prompt {
             Some(prompt.into_bytes())
+        } else if prompt.len() > MAX_ARGUMENT + FRAME {
+            return Err(Error::Other(format!(
+                "This task is too long for {id}: {} KiB, and it takes {}. Name files instead of quoting them, split the task, or give it to claude or codex.",
+                prompt.len() >> 10,
+                MAX_ARGUMENT >> 10
+            )));
         } else {
-            command.arg(format!("--print={}", clip(&prompt, MAX_ARGUMENT)));
+            command.arg(format!("--print={prompt}"));
             None
         };
-
-        let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
-        let mut traced = 0;
-        let mut parsed = Parsed::default();
-        let waiting = task.tools.as_ref().map(|t| Arc::clone(&t.running));
-        let finished = process::lines(
-            command,
-            input,
         let untold = deny::untold(id, &task.deny, &task.workdir);
         // A conversation that goes on has been through this.
         if task.resume.is_none() && !untold.is_empty() {
@@ -455,6 +455,14 @@ impl AgentBackend for CliAgent {
                 untold.join(", ")
             ));
         }
+
+        let (trace_path, mut trace) = open_trace(&task.workdir, id).await.unzip();
+        let mut traced = 0;
+        let mut parsed = Parsed::default();
+        let waiting = task.tools.as_ref().map(|t| Arc::clone(&t.running));
+        let finished = process::lines(
+            command,
+            input,
             Limits {
                 total: task.timeout,
                 idle: Some(self.idle),
@@ -489,7 +497,12 @@ impl AgentBackend for CliAgent {
         let status = match finished.end {
             End::Cancelled => DelegateStatus::Cancelled,
             End::TimedOut | End::Stalled => DelegateStatus::TimedOut,
-            End::Exited if finished.status.success() && parsed.error.is_none() && answered => {
+            End::Exited
+                if finished.status.success()
+                    && parsed.finished
+                    && parsed.error.is_none()
+                    && answered =>
+            {
                 DelegateStatus::Completed
             }
             End::Exited => DelegateStatus::Failed,
@@ -508,18 +521,26 @@ impl AgentBackend for CliAgent {
         }
         if status == DelegateStatus::Failed {
             let stderr = clip(finished.stderr.trim(), 4 << 10);
+            // Of a run that was cut off this is all there is.
+            let said = (!parsed.finished || parsed.error.is_none()).then_some(summary);
             let why = match parsed.error {
                 Some(error) => error,
-                None if finished.status.success() => {
+                None if !finished.status.success() && stderr.is_empty() => {
+                    format!("{id} ended and gave no reason ({}).", finished.status)
+                }
+                None if !finished.status.success() => stderr,
+                None if !parsed.finished => {
+                    format!(
+                        "{id} stopped before it was done, so this is not its whole answer. {stderr}"
+                    )
+                }
+                None => {
                     let refused = match parsed.denied.join(", ") {
                         names if names.is_empty() => names,
                         names => format!(" after it was refused: {names}"),
                     };
                     format!("{id} ended without a final answer{refused}\n{stderr}")
-                        .trim_end()
-                        .to_owned()
                 }
-                None => stderr,
             };
             if parsed.auth_failed || is_auth_failure(&why) {
                 return Err(Error::Credential(format!(
@@ -527,9 +548,8 @@ impl AgentBackend for CliAgent {
                     self.cli.login
                 )));
             }
-            if !why.is_empty() {
-                summary = why;
-            }
+            summary = format!("{}\n{}", why.trim_end(), said.unwrap_or_default());
+            summary.truncate(summary.trim_end().len());
         }
         Ok(DelegationResult {
             agent: id.into(),

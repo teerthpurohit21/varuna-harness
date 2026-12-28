@@ -749,3 +749,74 @@ async fn deny_rules_that_an_agent_cannot_be_told_are_named_when_it_starts() {
         "{told:?}"
     );
 }
+
+#[tokio::test]
+async fn a_run_without_its_last_event_has_failed_and_keeps_what_was_said() {
+    for (id, output) in [
+        (
+            "codex",
+            "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"I will look first.\"}}",
+        ),
+        (
+            "agy",
+            r#"{"event":"step_update","step_update":{"text_delta":"I will look first."}}"#,
+        ),
+    ] {
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = printing(id, dir.path(), output);
+        let task = task(dir.path(), DelegateAccess::WorkspaceWrite);
+        let run = agent.run(task, LiveSink::null(), CancellationToken::new());
+        let result = run.await.unwrap();
+        assert_eq!(result.status, DelegateStatus::Failed, "{id}");
+        let (why, said) = result.summary.split_once('\n').unwrap();
+        assert!(why.contains("before it was done"), "{id}: {why}");
+        assert!(said.contains("I will look first."), "{id}: {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_run_of_every_vendor_is_complete() {
+    for (id, output) in [
+        ("claude", include_str!("fixtures/claude.jsonl")),
+        ("codex", include_str!("fixtures/codex.jsonl")),
+        ("agy", include_str!("fixtures/agy.jsonl")),
+    ] {
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = printing(id, dir.path(), output);
+        let task = task(dir.path(), DelegateAccess::WorkspaceWrite);
+        let run = agent.run(task, LiveSink::null(), CancellationToken::new());
+        assert_eq!(run.await.unwrap().status, DelegateStatus::Completed, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_too_long_for_agy_is_refused_and_never_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = printing("agy", dir.path(), include_str!("fixtures/agy.jsonl"));
+    let mut task = task(dir.path(), DelegateAccess::ReadOnly);
+    // As much as it says it takes still fits, with what is added around it.
+    task.inputs = vec!["x".repeat(agent.prompt_limit() - task.objective.len())];
+    let run = |task| agent.run(task, LiveSink::null(), CancellationToken::new());
+    if cfg!(unix) {
+        let fits = run(task.clone()).await.unwrap();
+        assert_eq!(fits.status, DelegateStatus::Completed);
+    }
+    task.inputs.push("x".repeat(10 << 10));
+    let error = run(task).await.unwrap_err().to_string();
+    assert!(error.contains("too long for agy"), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_that_was_killed_says_so() {
+    let (_dir, result) = run_fake("kill -9 $$", |_| {}).await;
+    let result = result.unwrap();
+    assert_eq!(result.status, DelegateStatus::Failed);
+    assert!(result.summary.contains("signal: 9"), "{}", result.summary);
+}
