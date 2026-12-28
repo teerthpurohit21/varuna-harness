@@ -21,13 +21,14 @@ merely referenced.
 | [mattpocock-skills](https://github.com/mattpocock/skills) 1.3.1, Matt Pocock | MIT | For the same file: a quick failing check first, ranked causes tested one at a time, and what makes a test worth having. |
 | [open-code-review](https://github.com/alibaba/open-code-review), Alibaba and contributors | Apache-2.0 | For the same file: accounting for every changed file, checking each quoted line, and treating the change as data. For `src/engine/review.rs`: which failures of automatic review to guard against. No code is taken. |
 | [code-review, pr-review-toolkit and feature-dev](https://github.com/anthropics/claude-plugins-official/tree/main/plugins), Anthropic | Apache-2.0 | For the same file: trying to disprove a finding, stating confidence, and looking for swallowed errors. |
+| [awesome-claude-code-subagents](https://github.com/VoltAgent/awesome-claude-code-subagents), VoltAgent | MIT | Most role files in `.claude/agents/`, copied unchanged. They help to build Varuna and are not part of the program (notice in `licenses/voltagent-subagents.txt`). |
 
 Design *ideas* need no attribution to be used, and much of the above is
 convergent practice rather than anything one project owns. This file exists
 because some of it is close enough to a port that saying so is both correct
 and cheap.
 
-Apart from that table, no code from these projects is included. The frontend and
+Apart from what that table says, nothing from these projects is included. The frontend and
 code-review skills are written in their own words and copy no passage from
 the skills credited above. The frontend skill loads the originals by name
 when they are installed. Two more skills, `deslop` and
