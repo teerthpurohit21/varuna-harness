@@ -1278,3 +1278,115 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
     assert_eq!(format!("{messages:?}"), format!("{:?}", [user("one")]));
     assert!(!take_back(&mut messages, "other"));
 }
+
+fn write(path: &str, content: &str) -> Script {
+    call("write", json!({"path": path, "content": content}))
+}
+
+/// The process dies while the user is being asked something.
+struct DiesAsking(CancellationToken);
+
+#[async_trait]
+impl Approver for DiesAsking {
+    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        unreachable!("only a question is asked here")
+    }
+    async fn question(&self, _: &str, _: &[String]) -> Option<String> {
+        self.0.cancel();
+        std::future::pending().await
+    }
+}
+
+/// A finished turn that wrote `one.txt`, then one in which the process died after `change`. Opened again.
+async fn crashed(change: Script, next: Vec<Script>) -> Bench {
+    let ask = json!({"question": "Go on?", "options": ["yes", "no"]});
+    let script = vec![write("one.txt", "1"), say("ok"), change, call("ask", ask)];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("first", &never).await.unwrap();
+    let dead = CancellationToken::new();
+    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    tokio::select! {
+        biased;
+        () = dead.cancelled() => {}
+        done = b.engine.turn("second", &never) => panic!("{done:?}"),
+    }
+    let id = b.engine.session.id().to_string();
+    let Bench { dir, engine, seen } = b;
+    drop(engine);
+    let (config, resume) = (test_config(), Some(id));
+    let engine = start(dir.path(), config, next, vec![], &seen, resume, 100_000).await;
+    Bench { dir, engine, seen }
+}
+
+#[tokio::test]
+async fn after_a_crash_undo_names_what_it_would_take_and_takes_nothing() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
+    let mine = b.dir.path().join("mine.txt");
+    std::fs::write(&mine, "an hour of my work").unwrap();
+    let said = b.engine.undo(None).await.map(|u| u.to_string());
+    assert!(mine.exists(), "{said:?}");
+    let error = said.unwrap_err().to_string();
+    assert!(
+        error.contains("b.txt") && error.contains("mine.txt"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_crash_can_be_undone_later_and_so_can_those_before_it() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![say("hi")]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("what did you do?", &never).await.unwrap();
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    assert!(error.contains("b.txt"), "{error}");
+    let id = error.rsplit(' ').next().unwrap();
+    b.engine.undo(Some(id)).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("one.txt") && !there("b.txt"));
+    b.engine.undo(None).await.unwrap();
+    assert!(!b.dir.path().join("one.txt").exists());
+}
+
+#[tokio::test]
+async fn a_message_that_fails_at_once_does_not_hide_the_turn_that_was_cut_off() {
+    let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
+    let nowhere = Target::Model("nowhere/x".into());
+    b.engine.router.set_main(nowhere);
+    let never = CancellationToken::new();
+    b.engine.turn("hello", &never).await.unwrap_err();
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    let id = error.rsplit(' ').next().unwrap();
+    b.engine.undo(Some(id)).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("one.txt") && !there("b.txt"), "{error}");
+}
+
+#[tokio::test]
+async fn a_crash_that_changed_nothing_is_no_turn_to_undo() {
+    let miss = json!({"path": "a.txt", "old": "nowhere", "new": "x"});
+    let mut b = crashed(call("edit", miss), vec![]).await;
+    b.engine.undo(None).await.unwrap();
+    assert!(!b.dir.path().join("one.txt").exists());
+}
+
+#[tokio::test]
+async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
+    let ask = json!({"question": "Go on?", "options": ["yes", "no"]});
+    let (cut, next) = (write("b.txt", "b"), write("c.txt", "c"));
+    let script = vec![cut, call("ask", ask), next, say("ok")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let (never, dead) = (CancellationToken::new(), CancellationToken::new());
+    b.engine.approver = Arc::new(DiesAsking(dead.clone()));
+    tokio::select! {
+        biased;
+        () = dead.cancelled() => {}
+        done = b.engine.turn("first", &never) => panic!("{done:?}"),
+    }
+    b.engine.turn("second", &never).await.unwrap();
+    b.engine.undo(None).await.unwrap();
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("b.txt") && !there("c.txt"));
+    let error = b.engine.undo(None).await.unwrap_err().to_string();
+    assert!(error.contains("b.txt"), "{error}");
+}
