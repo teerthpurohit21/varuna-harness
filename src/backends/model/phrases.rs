@@ -100,6 +100,19 @@ pub(super) fn rate_limit(text: &str) -> bool {
     YES.is_match(text)
 }
 
+/// The account may not use the model. Only meaningful on a 403, which also means a bad key.
+pub(super) fn no_access(text: &str) -> bool {
+    static YES: LazyLock<RegexSet> = LazyLock::new(|| {
+        set(&[
+            r"access to (?:the |this )?(?:requested )?model\b",
+            r"\bmodel\b.*\bnot have access to it",
+            r"\bmodel\b.*\bnot (?:available|enabled|allowed|permitted|supported)\b",
+            r"not (?:allowed|permitted|authorized) to (?:use|access|sample from) .*\bmodel\b",
+        ])
+    });
+    YES.is_match(text)
+}
+
 /// The provider's rules, not the request's shape, are the problem.
 pub(super) fn policy(text: &str) -> bool {
     static YES: LazyLock<RegexSet> = LazyLock::new(|| {

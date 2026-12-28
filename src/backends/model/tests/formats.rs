@@ -1284,6 +1284,121 @@ async fn the_makers_own_formats_say_how_they_ended() {
     }
 }
 
+/// Every call needs its result, and a result names its call by the id.
+#[tokio::test]
+async fn two_calls_with_one_id_are_both_kept_under_different_ids() {
+    let start = |index: u64, block: Value| json!({"type": "content_block_start", "index": index, "content_block": block});
+    let stop = |index: u64| json!({"type": "content_block_stop", "index": index});
+    let claude = |index: u64, name: &str, arguments: &str| {
+        vec![
+            start(
+                index,
+                json!({"type": "tool_use", "id": "same", "name": name, "input": {}}),
+            ),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+            stop(index),
+        ]
+    };
+    let gpt = |index: u64, name: &str, arguments: &str| {
+        let whole = json!({"type": "function_call", "id": format!("fc_{index}"), "call_id": "same",
+            "name": name, "arguments": arguments, "status": "completed"});
+        let mut first = whole.clone();
+        first["arguments"] = json!("");
+        vec![item("added", index, &first), item("done", index, &whole)]
+    };
+    let gemini = |index: u64, name: &str, arguments: &str| {
+        vec![
+            step(
+                index,
+                json!({"type": "function_call", "id": "same", "name": name, "arguments": {}}),
+            ),
+            step_delta(
+                index,
+                json!({"type": "arguments_delta", "arguments": arguments}),
+            ),
+            step_stop(index),
+        ]
+    };
+    let twice = |one: &dyn Fn(u64, &str, &str) -> Vec<Value>| {
+        [
+            one(0, "read", "{\"path\":\"a.rs\"}"),
+            one(1, "ls", "{\"p\":1}"),
+        ]
+        .concat()
+    };
+    // Both begin before either ends.
+    let mut woven = twice(&gpt);
+    woven.swap(1, 2);
+    let done = interaction(&json!({"status": "requires_action"}));
+    for (spec, events, end) in [
+        (OPUS, twice(&claude), message_end("tool_use").to_vec()),
+        (GPT, twice(&gpt), vec![ended(None)]),
+        (GPT, woven, vec![ended(None)]),
+        (GEMINI, twice(&gemini), vec![done]),
+    ] {
+        let events = run(own, spec, &[events, end].concat()).await;
+        let calls = calls(&events);
+        let mut asked: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.arguments.clone()))
+            .collect();
+        asked.sort_by_key(|(name, _)| *name);
+        let wanted = [("ls", json!({"p": 1})), ("read", json!({"path": "a.rs"}))];
+        assert_eq!(asked, wanted, "{spec}");
+        assert_ne!(calls[0].id, calls[1].id, "{spec}");
+
+        // The next request answers both.
+        let body = said(own, spec, after(&stored(&events))).await.to_string();
+        for call in &calls {
+            assert!(body.matches(&call.id).count() >= 2, "{spec}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_gemini_added_later_is_passed_over() {
+    let words = |index: u64, text: &str| {
+        vec![
+            step(index, json!({"type": "model_output"})),
+            step_delta(index, json!({"type": "text", "text": text})),
+        ]
+    };
+    let events = [
+        vec![
+            step(
+                0,
+                json!({"type": "map_lookup", "query": {"near": "here"}, "content": [{"type": "map"}]}),
+            ),
+            step_delta(0, json!({"type": "map_tile", "data": "AAAA"})),
+            step_delta(0, json!({"type": "text", "text": "not for the reader"})),
+            step_stop(0),
+        ],
+        words(1, "Go "),
+        // A part of a known step can be new as well.
+        vec![step_delta(1, json!({"type": "mood", "mood": "calm"}))],
+        vec![step_delta(1, json!({"type": "text", "text": "left"})), step_stop(1)],
+        vec![interaction(&json!({}))],
+    ]
+    .concat();
+    let events = run(own, GEMINI, &events).await;
+    let said: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            BackendEvent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["Go ", "left"]);
+    let last = BackendEvent::Stop(StopReason::EndTurn);
+    assert_eq!(events.last(), Some(&last));
+
+    // One that is broken is not one that is new.
+    let broken = [step(0, json!({})), interaction(&json!({}))];
+    let broken = heard(own, GEMINI, hello(), &broken).await;
+    assert_eq!(failure(broken).0, BackendErrorKind::Malformed);
+}
+
 #[tokio::test]
 async fn an_answer_is_asked_for_twice_only_when_gemini_wants_that() {
     let words = |index: u64, text: &str| {

@@ -574,6 +574,37 @@ async fn a_key_that_pays_instead_of_a_login_is_announced_once() {
     }
 }
 
+#[tokio::test]
+async fn an_account_that_may_not_use_the_model_makes_way_for_the_next() {
+    let server = MockServer::start().await;
+    let error = json!({"error": {"code": "model_not_found", "type": "invalid_request_error",
+        "message": "Project `p` does not have access to model `gpt-6-sol`"}});
+    for secret in ["sk-work", "plan-token"] {
+        Mock::given(header("authorization", format!("Bearer {secret}").as_str()))
+            .respond_with(ResponseTemplate::new(403).set_body_json(&error))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(header("authorization", "Bearer sk-own"))
+        .respond_with(plan_answer())
+        .mount(&server)
+        .await;
+    let with = |credentials| openai("openai/gpt-6-sol", &server, credentials);
+
+    collect(&with(vec![key("sk-work"), key("sk-own")]))
+        .await
+        .unwrap();
+    // The key costs money, so its owner has to hear why it is used.
+    let adapter = with(vec![login("plan-token", 3600), key("sk-own")]);
+    collect(&adapter).await.unwrap();
+    let told = adapter.notice().unwrap();
+    assert!(told.contains("access to model"), "{told}");
+
+    let (kind, message, _) = failure(collect(&with(vec![key("sk-work")])).await);
+    assert_eq!(kind, BackendErrorKind::NoAccess);
+    assert!(!message.contains("Reconnect"), "{message}");
+}
+
 #[test]
 fn a_login_is_never_sent_to_a_proxy() {
     let settings = ProviderConfig {
@@ -1221,10 +1252,10 @@ fn settings_override_known_limits() {
         |settings: &ProviderConfig| capabilities("anthropic", "claude-opus-5-6", settings, None);
     assert_eq!(
         (read(&settings).context_window, read(&settings).max_output),
-        (1_000_000, 32_000)
+        (1_000_000, 128_000)
     );
-    settings.max_output = Some(100_000);
-    assert_eq!(read(&settings).max_output, 100_000);
+    settings.max_output = Some(400_000);
+    assert_eq!(read(&settings).max_output, 400_000);
     settings.context_window = Some(50_000);
     assert_eq!(
         (read(&settings).context_window, read(&settings).max_output),
@@ -1232,6 +1263,25 @@ fn settings_override_known_limits() {
     );
     settings.max_output = Some(9);
     assert_eq!(read(&settings).max_output, 9);
+}
+
+#[test]
+fn the_listed_limit_of_an_answer_counts_unless_it_is_most_of_the_window() {
+    for (provider, model, want) in [
+        ("anthropic", "claude-opus-5-6", 128_000),
+        ("gemini", "gemini-4-neon", 65_536),
+        // 262,144 of 262,144.
+        ("mistral", "mistral-medium-latest", 32_000),
+        // 393,216 of 1,048,576.
+        ("deepseek", "deepseek-v4-pro", 256_000),
+    ] {
+        let read = capabilities(provider, model, &ProviderConfig::default(), None);
+        assert_eq!(read.max_output, want, "{provider}/{model}");
+    }
+    assert_eq!(longest_answer(20_000, 10_000), 10_000);
+    assert_eq!(longest_answer(100_000, 50_000), 50_000, "half is a limit");
+    assert_eq!(longest_answer(100_000, 50_001), 32_000);
+    assert_eq!(longest_answer(8_192, 8_192), 8_192);
 }
 
 #[tokio::test]

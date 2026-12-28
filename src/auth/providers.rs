@@ -16,7 +16,7 @@ pub struct Provider {
     /// The maker's own page where a key is made, when it names one.
     pub keys: Option<&'static str>,
     /// Variables that can hold the key. The first one is what we tell people; every one is read, and
-    /// hidden from commands.
+    /// hidden from commands by `process::is_private`.
     pub env: &'static [&'static str],
 }
 

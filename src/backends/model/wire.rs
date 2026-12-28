@@ -3,7 +3,7 @@
 //! The library reads correct streams well. Here errors keep their own words, dead connections are
 //! noticed, and the tool calls of careless servers are put in order.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -58,6 +58,8 @@ struct Wire {
     body: Option<BoxStream<'static, reqwest::Result<Vec<u8>>>>,
     sse: Sse,
     calls: Vec<Call>,
+    /// Gemini's steps of a kind that the library does not know.
+    skipped: HashSet<u64>,
     ready: VecDeque<String>,
     /// An event arrived, and not only headers or keep-alive bytes.
     begun: bool,
@@ -80,6 +82,7 @@ pub(super) fn body<T: From<Vec<u8>> + Send + 'static>(
         body: Some(body),
         sse: Sse::default(),
         calls: Vec::new(),
+        skipped: HashSet::new(),
         ready: VecDeque::new(),
         begun: false,
         failures,
@@ -170,6 +173,9 @@ impl Wire {
         }
         let name = event["type"].as_str().or(event["event_type"].as_str());
         let name = name.unwrap_or_default().to_owned();
+        if self.is_new_to_us(&name, &event) {
+            return false;
+        }
         match name.as_str() {
             "message_start" => {
                 lock(&self.seen).usage = Some(claude_usage(&event["message"]["usage"]));
@@ -197,6 +203,33 @@ impl Wire {
                 | "response.failed"
                 | "interaction.completed"
         )
+    }
+
+    /// Google adds kinds of steps, and of parts in them, and the library fails the whole answer over one
+    /// that it does not know.
+    fn is_new_to_us(&mut self, name: &str, event: &Value) -> bool {
+        const STEPS: [&str; 3] = ["thought", "model_output", "function_call"];
+        const PARTS: [&str; 5] = [
+            "text",
+            "text_annotation_delta",
+            "arguments_delta",
+            "thought_signature",
+            "thought_summary",
+        ];
+        let is_new =
+            |kind: &Value, known: &[&str]| kind.as_str().is_some_and(|kind| !known.contains(&kind));
+        let index = event["index"].as_u64().unwrap_or_default();
+        match name {
+            "step.start" if is_new(&event["step"]["type"], &STEPS) => {
+                self.skipped.insert(index);
+                true
+            }
+            "step.delta" => {
+                self.skipped.contains(&index) || is_new(&event["delta"]["type"], &PARTS)
+            }
+            "step.stop" => self.skipped.contains(&index),
+            _ => false,
+        }
     }
 
     /// Puts an event of Chat Completions into the form that every server should send.

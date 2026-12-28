@@ -232,9 +232,18 @@ fn adapter(
     })
 }
 
-/// The longest answer to ask for, unless the config says more. The prompt has to fit beside it, and many
-/// models list their whole window as the limit of an answer.
-const LONGEST_ANSWER: u32 = 32_000;
+/// The longest answer to ask for when the config does not say, from what the catalogue lists. The two
+/// numbers are opencode's, from `packages/core/src/session/model-request.ts`.
+fn longest_answer(window: u32, listed: u32) -> u32 {
+    /// No answer needs more, whatever the model allows.
+    const LONGEST: u32 = 256_000;
+    /// opencode asks for this much when no limit is known.
+    const USUAL: u32 = 32_000;
+    // Many models list all or most of their window. That says "whatever is left" and is no limit, and
+    // asking for it leaves no room for the prompt.
+    let real = listed <= window / 2;
+    listed.min(if real { LONGEST } else { USUAL })
+}
 
 fn capabilities(
     provider: &str,
@@ -256,7 +265,7 @@ fn capabilities(
         context_window,
         max_output: settings
             .max_output
-            .unwrap_or(output.min(LONGEST_ANSWER))
+            .unwrap_or(longest_answer(window, output))
             .min(context_window),
         local,
     }

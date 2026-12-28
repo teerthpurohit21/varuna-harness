@@ -162,10 +162,17 @@ pub(crate) fn withheld() -> Vec<String> {
     names
 }
 
-/// The provider keys are never passed on: an agent would leave the user's plan and bill the key.
+/// With one of these, an agent would leave the user's plan and bill the key.
+const NEVER_PASSED: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+];
+
 fn never_passes(name: &str) -> bool {
-    let providers = crate::auth::providers::PROVIDERS;
-    is_session_var(name) || providers.iter().any(|one| one.env.contains(&name))
+    is_session_var(name) || NEVER_PASSED.contains(&name)
 }
 
 fn is_private(name: &str, passed: &str) -> bool {
@@ -500,7 +507,15 @@ mod tests {
 
     #[test]
     fn provider_keys_and_session_variables_are_never_passed_on() {
-        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_SESSION_ID", "GIT_DIR"] {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+            "CLAUDE_CODE_SESSION_ID",
+            "GIT_DIR",
+        ] {
             assert!(is_private(name, name), "{name}");
         }
         assert!(!is_private("CLAUDE_CODE_USE_BEDROCK", ""));
@@ -534,19 +549,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn no_command_ever_gets_a_provider_key() {
+    fn a_command_gets_a_provider_key_only_when_the_user_lists_it_and_no_agent_would_bill_it() {
         let providers = crate::auth::providers::PROVIDERS;
-        let keys: Vec<&str> = providers.iter().flat_map(|one| one.env).copied().collect();
+        let keys = providers.iter().flat_map(|one| one.env);
+        let keys: Vec<&str> = keys
+            .chain(&crate::auth::providers::NOT_READ)
+            .copied()
+            .collect();
         assert_eq!(seen_by_a_command(&keys, ""), [""; 0]);
-        assert_eq!(seen_by_a_command(&keys, &keys.join(",")), [""; 0]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_secret_that_is_no_provider_key_reaches_a_command_only_when_the_user_lists_it() {
-        let names = crate::auth::providers::NOT_READ;
-        assert_eq!(seen_by_a_command(&names, ""), [""; 0]);
-        assert_eq!(seen_by_a_command(&names, &names.join(",")), names);
+        let listed = keys.iter().copied();
+        let listed: Vec<_> = listed.filter(|key| !NEVER_PASSED.contains(key)).collect();
+        assert!(listed.contains(&"GROQ_API_KEY"));
+        assert_eq!(keys.len() - listed.len(), 5);
+        assert_eq!(seen_by_a_command(&keys, &keys.join(",")), listed);
     }
 
     #[test]
