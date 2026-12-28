@@ -1,19 +1,29 @@
-//! The lines at the bottom of the terminal that Varuna redraws. Everything above them is ordinary
-//! scrollback, which stays after Varuna has gone.
+//! The window a chat has for itself while it runs. The terminal keeps what was in it before, and shows
+//! that again when the chat ends.
 
 use std::io::Write;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use crossterm::event::{DisableBracketedPaste, PopKeyboardEnhancementFlags};
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, terminal};
 
-use super::text;
+use super::text::{self, Joint, Row};
 use crate::Result;
+
+/// Presses, the wheel, and movement while a button is held. Not every movement: that is a flood nobody
+/// needs, and crossterm's own command asks for it.
+#[cfg(unix)]
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+#[cfg(unix)]
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 
 /// The terminal, taken over for one chat. Dropping it gives the terminal back.
 pub struct Screen {
-    live: Live,
     size: (usize, usize),
     active: bool,
+    picture: Picture,
     /// How the terminal was before Varuna. A program that borrowed it may leave it in another state.
     #[cfg(unix)]
     before: Option<libc::termios>,
@@ -22,9 +32,9 @@ pub struct Screen {
 impl Screen {
     pub fn open() -> Result<Self> {
         let mut screen = Self {
-            live: Live::default(),
             size: (80, 24),
             active: false,
+            picture: Picture::default(),
             #[cfg(unix)]
             before: mode(),
         };
@@ -36,9 +46,9 @@ impl Screen {
     #[cfg(test)]
     pub fn off(columns: usize, rows: usize) -> Self {
         Self {
-            live: Live::default(),
             size: (columns, rows),
             active: false,
+            picture: Picture::default(),
             #[cfg(unix)]
             before: None,
         }
@@ -49,13 +59,12 @@ impl Screen {
         self.size
     }
 
-    /// Put text into the scrollback and redraw the live lines under it.
-    pub fn draw(&mut self, above: &str, lines: &[String], cursor: Option<(usize, usize)>) {
+    /// Show these rows, from the top of the window.
+    pub fn draw(&mut self, rows: &[Row], cursor: Option<(usize, usize)>) {
         // Another program has the terminal.
-        if !self.active {
-            return;
+        if self.active {
+            write(&self.picture.change(rows, cursor, self.size));
         }
-        self.live.draw(above, lines, cursor, self.size);
     }
 
     /// The user may be looking at another window.
@@ -65,22 +74,27 @@ impl Screen {
         }
     }
 
-    pub fn resized(&mut self) {
-        let old = self.size;
-        self.size = size();
-        if old.0 != self.size.0 {
-            self.live.resized(self.size.0);
+    /// Ask the terminal to put this on the clipboard, which also works from another computer. Not every
+    /// terminal does it.
+    pub fn copy(&self, text: &str) {
+        if self.active {
+            write(&format!("\x1b]52;c;{}\x07", STANDARD.encode(text)));
         }
     }
 
-    /// Hand the terminal to another program, such as a vendor's sign-in.
-    pub fn pause(&mut self) {
-        if !self.active {
-            return;
+    /// The window has another size, or something else has written to it.
+    pub fn resized(&mut self) {
+        if self.active {
+            self.size = size();
         }
-        self.active = false;
-        write(&self.live.frame("", Vec::new(), None));
-        restore();
+        self.picture = Picture::default();
+    }
+
+    /// Hand the terminal to another program, such as a vendor's sign-in, as it was before the chat.
+    pub fn pause(&mut self) {
+        if std::mem::take(&mut self.active) {
+            restore();
+        }
     }
 
     pub fn resume(&mut self) -> Result<()> {
@@ -91,17 +105,24 @@ impl Screen {
         }
         terminal::enable_raw_mode()?;
         keep_line_ends();
+        // From here on the terminal has to be given back, also if the rest of this fails.
         self.active = true;
-        self.size = size();
-        // On Windows the marks around a paste would arrive as typed keys, see `keys`.
+        let mut out = std::io::stdout();
+        execute!(out, EnterAlternateScreen)?;
+        // On Windows the marks around a paste would arrive as typed keys, see `keys`. A terminal keeps the
+        // keyboard's mode for each screen, so this comes after entering ours.
         #[cfg(unix)]
-        let _ = execute!(
-            std::io::stdout(),
+        execute!(
+            out,
             crossterm::event::EnableBracketedPaste,
             crossterm::event::PushKeyboardEnhancementFlags(
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-            )
-        );
+            ),
+            crossterm::style::Print(MOUSE_ON)
+        )?;
+        #[cfg(windows)]
+        execute!(out, crossterm::event::EnableMouseCapture)?;
+        self.resized();
         Ok(())
     }
 }
@@ -122,12 +143,19 @@ pub fn restore() {
     if !is_open() {
         return;
     }
-    // The last one is an error on Windows, and nothing after an error is done.
+    let mut out = std::io::stdout();
+    // Nothing can be done about a terminal that has gone away. This one is alone because it is always an
+    // error on Windows, and nothing after an error is done.
+    let _ = execute!(out, PopKeyboardEnhancementFlags);
+    #[cfg(unix)]
+    let _ = execute!(out, crossterm::style::Print(MOUSE_OFF));
+    #[cfg(windows)]
+    let _ = execute!(out, crossterm::event::DisableMouseCapture);
     let _ = execute!(
-        std::io::stdout(),
+        out,
         crossterm::cursor::Show,
         DisableBracketedPaste,
-        PopKeyboardEnhancementFlags
+        LeaveAlternateScreen
     );
     let _ = terminal::disable_raw_mode();
 }
@@ -139,8 +167,8 @@ pub fn size() -> (usize, usize) {
     }
 }
 
-fn write(frame: &str) {
-    // The message about the crash stands where the live lines were, and must not be erased.
+pub fn write(frame: &str) {
+    // The message about the crash is on the terminal by now, and must not be drawn over.
     if std::thread::panicking() {
         return;
     }
@@ -170,250 +198,216 @@ fn mode() -> Option<libc::termios> {
     }
 }
 
-/// Whether the terminal breaks lines anew when its width changes. Most do.
-fn rewraps(env: impl Fn(&str) -> Option<String>) -> bool {
-    let old = env("TERM").is_some_and(|term| term == "linux" || term.starts_with("vt"));
-    let screen = env("STY").is_some() && env("TMUX").is_none();
-    let xterm = env("XTERM_VERSION").is_some() && env("TMUX").is_none();
-    !(old || screen || xterm)
-}
-
-/// What is on screen now, and where the cursor sits in it.
+/// What is in the window now, to write only what changes. Nothing is blanked first, so nothing flickers.
 #[derive(Default)]
-pub struct Live {
-    lines: Vec<String>,
-    cursor: (usize, usize),
-    hidden: bool,
-    columns: usize,
+struct Picture {
+    /// `None` when nobody knows what is there.
+    rows: Option<Vec<Drawn>>,
+    cursor: Option<(usize, usize)>,
 }
 
-impl Live {
-    /// Put text into the scrollback and redraw the live lines under it, in a window of `size`.
-    pub fn draw(
+#[derive(Clone, PartialEq, Eq)]
+struct Drawn {
+    text: String,
+    /// The terminal goes on in the next row by itself.
+    runs_on: bool,
+}
+
+impl Picture {
+    /// The bytes that turn what is there into these rows.
+    fn change(
         &mut self,
-        above: &str,
-        lines: &[String],
+        rows: &[Row],
         cursor: Option<(usize, usize)>,
-        (columns, rows): (usize, usize),
-    ) {
-        // A live area taller than the window could not be moved back over.
-        let skip = lines.len().saturating_sub(rows.saturating_sub(1).max(1));
-        // One row each, or the count of rows to move back over would be wrong. The last column stays
-        // free, because clearing the rest of a full row takes its last character in some terminals.
-        let lines = lines[skip..].iter().map(|l| {
-            text::cut(
-                &l.replace(['\n', '\r', '\t'], " "),
-                columns.saturating_sub(1),
-            )
-        });
-        let cursor = cursor.map(|(row, column)| (row.saturating_sub(skip), column));
-        self.columns = columns;
-        write(&self.frame(above, lines.collect(), cursor));
-    }
-
-    /// The window has another width now.
-    pub fn resized(&mut self, columns: usize) {
-        let rewraps = rewraps(|name| std::env::var(name).ok());
-        write(&self.reflowed(columns, rewraps));
-    }
-
-    /// The bytes that turn the old live lines into `above`, followed by the new live lines. Nothing is
-    /// blanked first, so nothing flickers.
-    fn frame(&mut self, above: &str, lines: Vec<String>, cursor: Option<(usize, usize)>) -> String {
-        let last = lines.len().saturating_sub(1);
-        let at = cursor.unwrap_or((last, 0));
-        if above.is_empty() && lines == self.lines && at == self.cursor {
+        (columns, high): (usize, usize),
+    ) -> String {
+        let last = rows.len().min(high).saturating_sub(1);
+        let mut new: Vec<Drawn> = rows
+            .iter()
+            .take(high)
+            .enumerate()
+            .map(|(n, row)| Drawn {
+                text: text::cut(&row.text.replace(['\n', '\r', '\t'], " "), columns),
+                runs_on: row.joint == Joint::Edge && n < last,
+            })
+            .collect();
+        new.resize(
+            high,
+            Drawn {
+                text: String::new(),
+                runs_on: false,
+            },
+        );
+        let old = self.rows.take();
+        let mut body = String::new();
+        if old.is_none() {
+            body += "\x1b[0m\x1b[2J";
+        }
+        let mut from = 0;
+        while from < new.len() {
+            let more = new[from..].iter().take_while(|row| row.runs_on).count();
+            let until = (from + more + 1).min(new.len());
+            let same = old
+                .as_ref()
+                .is_some_and(|old| old.get(from..until) == Some(&new[from..until]));
+            if !same {
+                body += &draw(&new[from..until], from, columns);
+            }
+            from = until;
+        }
+        let moved = cursor != self.cursor || old.is_none();
+        self.rows = Some(new);
+        self.cursor = cursor;
+        if body.is_empty() && !moved {
             return String::new();
         }
-        let mut out = String::from("\x1b[?2026h\r");
-        if self.cursor.0 > 0 {
-            out += &format!("\x1b[{}A", self.cursor.0);
-        }
-        // A tab moves on without erasing, so letters of the old live lines would stay in the gap.
-        for line in above.replace('\t', "    ").lines() {
-            out += line;
-            let wide = text::width(line);
-            // After a full row xterm still stands on its last character, and would clear that.
-            if wide == 0 || self.columns == 0 || !wide.is_multiple_of(self.columns) {
-                out += "\x1b[K";
-            }
-            out += "\r\n";
-        }
-        // No wrapping here: a character the terminal finds wider than we do must not add a row.
-        out += "\x1b[?7l";
-        out += &lines.join("\x1b[K\r\n");
-        out += "\x1b[K\x1b[J\x1b[?7h";
-        if last > at.0 {
-            out += &format!("\x1b[{}A", last - at.0);
-        }
-        out += "\r";
-        if at.1 > 0 {
-            out += &format!("\x1b[{}C", at.1);
-        }
-        let hide = cursor.is_none() && !lines.is_empty();
-        if hide != self.hidden {
-            out += if hide { "\x1b[?25l" } else { "\x1b[?25h" };
-        }
-        out += "\x1b[?2026l";
-        self.hidden = hide;
-        self.cursor = at;
-        self.lines = lines;
-        out
+        let end = match cursor {
+            Some((row, column)) => format!("\x1b[{};{}H\x1b[?25h", row + 1, column + 1),
+            None => "\x1b[?25l".into(),
+        };
+        // All at once, in terminals that can, and without wrapping: a character the terminal finds wider
+        // than we do must not move everything below it.
+        format!("\x1b[?2026h\x1b[?25l\x1b[?7l{body}\x1b[?7h{end}\x1b[?2026l")
     }
+}
 
-    /// The window changed width. Clear the live lines, which most terminals have already broken anew.
-    fn reflowed(&mut self, columns: usize, rewraps: bool) -> String {
-        let columns = if rewraps { columns } else { usize::MAX };
-        let rows = |line: &String| text::width(line).div_ceil(columns).max(1);
-        let above: usize = self.lines.iter().take(self.cursor.0).map(rows).sum();
-        let up = above + self.cursor.1 / columns;
-        self.lines.clear();
-        self.cursor = (0, 0);
-        match up {
-            0 => "\r\x1b[J".into(),
-            up => format!("\r\x1b[{up}A\x1b[J"),
-        }
+/// Rows that belong together, from this one on.
+fn draw(rows: &[Drawn], at: usize, columns: usize) -> String {
+    if let [row] = rows {
+        // After a full row some terminals still stand on its last character, and would clear that.
+        let clear = if text::width(&row.text) < columns {
+            "\x1b[K"
+        } else {
+            ""
+        };
+        return format!("\x1b[{};1H{}{clear}", at + 1, row.text);
     }
+    let blank: String = (at..at + rows.len())
+        .map(|row| format!("\x1b[{};1H\x1b[K", row + 1))
+        .collect();
+    let text: String = rows.iter().map(|row| row.text.as_str()).collect();
+    format!("{blank}\x1b[{};1H\x1b[?7h{text}\x1b[?7l", at + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lines(all: &[&str]) -> Vec<String> {
-        all.iter().map(|l| (*l).to_string()).collect()
-    }
-
-    fn terminal(rows: u16, columns: u16) -> vt100::Parser {
+    fn terminal(columns: u16, rows: u16) -> vt100::Parser {
         let [rows, columns] = [rows, columns].map(|n| std::num::NonZeroU16::new(n).unwrap());
         vt100::Parser::new(rows, columns, 20)
     }
 
-    #[test]
-    fn text_goes_above_and_the_live_lines_stay_last() {
-        let mut terminal = terminal(6, 20);
-        let mut live = Live::default();
-        terminal.process(
-            live.frame("", lines(&["busy", "> hi"]), Some((1, 4)))
-                .as_bytes(),
-        );
-        terminal.process(
-            live.frame("one\ntwo", lines(&["> hi"]), Some((0, 4)))
-                .as_bytes(),
-        );
-        assert_eq!(terminal.screen().contents(), "one\ntwo\n> hi");
-        assert_eq!(terminal.screen().cursor_position(), (2, 4));
+    fn rows(all: &[&str]) -> Vec<Row> {
+        all.iter().map(|row| Row::new(*row)).collect()
     }
 
     #[test]
-    fn a_full_window_scrolls_and_loses_nothing() {
-        let mut terminal = terminal(4, 20);
-        let mut live = Live::default();
-        for n in 0..9 {
-            let frame = live.frame(&format!("line {n}"), lines(&["busy", "> "]), Some((1, 2)));
-            terminal.process(frame.as_bytes());
-        }
-        assert_eq!(terminal.screen().contents(), "line 7\nline 8\nbusy\n> ");
-        terminal.screen_mut().set_scrollback(7);
-        assert_eq!(
-            terminal.screen().contents(),
-            "line 0\nline 1\nline 2\nline 3"
-        );
+    fn only_what_changed_is_written() {
+        let mut terminal = terminal(20, 4);
+        let mut picture = Picture::default();
+        let size = (20, 4);
+        let first = picture.change(&rows(&["one", "two", "> "]), Some((2, 2)), size);
+        terminal.process(first.as_bytes());
+        assert_eq!(terminal.screen().contents(), "one\ntwo\n> ");
+        assert_eq!(terminal.screen().cursor_position(), (2, 2));
+
+        let second = picture.change(&rows(&["one", "2", "> "]), Some((2, 2)), size);
+        assert!(!second.contains("one"), "{second:?}");
+        terminal.process(second.as_bytes());
+        assert_eq!(terminal.screen().contents(), "one\n2\n> ");
+        let same = picture.change(&rows(&["one", "2", "> "]), Some((2, 2)), size);
+        assert_eq!(same, "");
     }
 
     #[test]
-    fn long_text_above_wraps_without_leftovers() {
-        let mut terminal = terminal(8, 10);
-        let mut live = Live::default();
-        terminal.process(
-            live.frame("", lines(&["xxxxxxxxx", "xxxxxxxxx", "xx"]), None)
-                .as_bytes(),
-        );
-        terminal.process(
-            live.frame("abcdefghijklm", lines(&["> "]), Some((0, 2)))
-                .as_bytes(),
-        );
-        assert_eq!(terminal.screen().contents(), "abcdefghijklm\n> ");
+    fn a_picture_that_fills_the_window_does_not_scroll_it() {
+        let mut terminal = terminal(4, 3);
+        let mut picture = Picture::default();
+        let all = rows(&["abcd", "efgh", "ijkl", "never"]);
+        let bytes = picture.change(&all, None, (4, 3));
+        terminal.process(bytes.as_bytes());
+        assert_eq!(terminal.screen().contents(), "abcd\nefgh\nijkl");
+        assert!(terminal.screen().hide_cursor());
     }
 
     #[test]
-    fn the_same_picture_is_not_drawn_twice() {
-        let mut live = Live::default();
-        live.frame("", lines(&["> "]), Some((0, 2)));
-        assert_eq!(live.frame("", lines(&["> "]), Some((0, 2))), "");
+    fn a_line_that_runs_on_is_one_line_for_the_terminal_too() {
+        let mut terminal = terminal(4, 4);
+        let mut picture = Picture::default();
+        let mut all = rows(&["old!", "abcd", "ef", "end"]);
+        terminal.process(picture.change(&all, None, (4, 4)).as_bytes());
+        all[1].joint = Joint::Edge;
+        terminal.process(picture.change(&all, None, (4, 4)).as_bytes());
+        assert_eq!(terminal.screen().contents(), "old!\nabcdef\nend");
+        assert!(terminal.screen().row_wrapped(1));
     }
 
     #[test]
-    fn after_a_narrower_window_every_old_row_is_cleared() {
-        let mut live = Live::default();
-        live.frame("", lines(&["0123456789", "> 01234567"]), Some((1, 9)));
-        // At five columns: two rows, and the cursor is on the second row of the last line.
-        assert_eq!(live.reflowed(5, true), "\r\x1b[3A\x1b[J");
+    fn line_ends_in_a_row_move_nothing() {
+        let mut terminal = terminal(20, 3);
+        let mut picture = Picture::default();
+        let bytes = picture.change(&rows(&["a\nb\tc\rd", "next"]), None, (20, 3));
+        terminal.process(bytes.as_bytes());
+        assert_eq!(terminal.screen().contents(), "a b c d\nnext");
     }
 
+    /// The message has to be where the user is afterwards, and the shell has to be usable.
+    #[cfg(unix)]
     #[test]
-    fn a_terminal_that_does_not_rewrap_keeps_its_output() {
-        let mut terminal = terminal(8, 40);
-        let mut live = Live::default();
-        let agents = [
-            "claude  reading files and more",
-            "codex   running the tests now",
-            "> ",
-        ];
-        terminal.process(
-            live.frame("one\ntwo", lines(&agents), Some((2, 2)))
-                .as_bytes(),
-        );
-        let size = [8, 20].map(|n| std::num::NonZeroU16::new(n).unwrap());
-        terminal.screen_mut().set_size(size[0], size[1]);
-        terminal.process(live.reflowed(20, false).as_bytes());
-        assert_eq!(terminal.screen().contents().trim_end(), "one\ntwo");
-
-        let env = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_string());
-        assert!(
-            rewraps(env("COLORTERM")) && !rewraps(env("XTERM_VERSION")) && !rewraps(env("STY"))
-        );
-    }
-
-    #[test]
-    fn a_full_row_is_not_cleared_behind_its_last_character() {
-        let mut live = Live {
-            columns: 4,
-            ..Live::default()
-        };
-        let frame = live.frame("abcd\nabc", Vec::new(), None);
-        assert!(
-            frame.contains("abcd\r\n") && frame.contains("abc\x1b[K\r\n"),
-            "{frame:?}"
-        );
-    }
-
-    /// Its message stands where the live lines were, so taking those away would erase it.
-    #[test]
-    fn a_crash_leaves_its_message_on_screen() {
-        const CRASH: &str = "VARUNA_TEST_CRASH";
+    fn a_crash_gives_the_terminal_back_and_leaves_its_message() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        const CRASH: &str = "VARUNA_TEST_WINDOW_CRASH";
         if std::env::var_os(CRASH).is_some() {
-            let mut screen = Screen::off(80, 24);
-            screen.active = true;
-            screen.draw("", &lines(&["busy", "> "]), None);
-            panic!("the message");
+            crate::cli::prepare_for_crashes();
+            // Only the end of this thread is the end of the chat.
+            let main = std::thread::Builder::new().name("main".into());
+            let crash = main.spawn(|| {
+                let mut screen = Screen::open().unwrap();
+                screen.draw(&rows(&["in the window"]), None);
+                panic!("the message");
+            });
+            assert!(crash.unwrap().join().is_err());
+            return;
         }
-        let test = "cli::screen::tests::a_crash_leaves_its_message_on_screen";
-        let crashed = std::process::Command::new(std::env::current_exe().unwrap())
+        let (mut near, mut far) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: two valid places for the descriptors, and null for what is not wanted.
+        let made = unsafe { libc::openpty(&mut near, &mut far, none, none.cast(), none.cast()) };
+        assert_eq!(made, 0);
+        // SAFETY: both are new and owned by nobody else.
+        let (mut near, far) =
+            unsafe { (std::fs::File::from_raw_fd(near), OwnedFd::from_raw_fd(far)) };
+        let tty = || std::process::Stdio::from(far.try_clone().unwrap());
+        let test = "cli::screen::tests::a_crash_gives_the_terminal_back_and_leaves_its_message";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env(CRASH, "1")
-            .output()
+            .stdin(tty())
+            .stdout(tty())
+            .stderr(tty())
+            .spawn()
             .unwrap();
-        let shown = String::from_utf8_lossy(&crashed.stdout);
-        assert_eq!(shown.matches("\x1b[?2026h").count(), 1, "{shown:?}");
-    }
-
-    #[test]
-    fn a_tab_leaves_nothing_of_the_old_line() {
-        let mut terminal = terminal(4, 20);
-        let mut live = Live::default();
-        terminal.process(live.frame("", lines(&["> abcdefghij"]), None).as_bytes());
-        terminal.process(live.frame("a\tb", lines(&["> "]), None).as_bytes());
-        assert!(terminal.screen().contents().starts_with("a    b\n"));
+        let written = std::thread::spawn(move || {
+            let (mut all, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(count @ 1..) = near.read(&mut chunk) {
+                all.extend(&chunk[..count]);
+            }
+            all
+        });
+        let _ = child.wait().unwrap();
+        // The reader waits until nobody has the terminal any more.
+        drop(far);
+        let written = written.join().unwrap();
+        let mut terminal = terminal(80, 24);
+        terminal.process(&written);
+        let screen = terminal.screen();
+        assert!(String::from_utf8_lossy(&written).contains("in the window"));
+        assert!(!screen.alternate_screen() && !screen.hide_cursor());
+        assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        let left = screen.contents();
+        assert!(left.contains("the message"), "{left}");
+        assert!(!left.contains("in the window"));
     }
 }

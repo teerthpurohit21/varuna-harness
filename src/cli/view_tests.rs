@@ -1,28 +1,42 @@
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::*;
 use crate::protocol::Role;
 
+/// The window that finished lines are fitted to here.
+const WIDTH: usize = 60;
+const SIZE: (usize, usize) = (WIDTH, 24);
+
 struct Turn {
     view: View,
     now: Instant,
     out: String,
+    width: usize,
+}
+
+fn printed(lines: &Lines, width: usize) -> String {
+    let lines = lines.iter().map(|line| line.printed(Paint::none(), width));
+    lines.collect()
 }
 
 impl Turn {
     fn new() -> Self {
-        let mut view = View::new(Paint::none(), (60, 24), Path::new("/work"));
+        let mut view = View::new(Paint::none(), Path::new("/work"));
         let now = Instant::now();
         view.begin(now);
         Self {
             view,
             now,
             out: String::new(),
+            width: WIDTH,
         }
     }
 
     fn send(&mut self, event: &LiveEvent) -> &mut Self {
-        self.out += &self.view.event(event, self.now);
+        let lines = self.view.event(event, self.now);
+        self.out += &printed(&lines, self.width);
         self
     }
 
@@ -44,7 +58,8 @@ impl Turn {
     }
 
     fn end(&mut self) -> &str {
-        self.out += &self.view.end();
+        let lines = self.view.end(self.now);
+        self.out += &printed(&lines, self.width);
         &self.out
     }
 }
@@ -134,8 +149,9 @@ fn what_was_shortened_can_be_shown_after_all() {
     let output: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
     let run = json!({"command": "x"});
     turn.step("bash", run, Outcome::Error, &output.join("\n"));
-    assert!(turn.view.toggle_details().starts_with("    line 1\n"));
-    assert_eq!(turn.view.toggle_details(), "");
+    let shown = printed(&turn.view.toggle_details(), WIDTH);
+    assert!(shown.starts_with("    line 1\n"), "{shown}");
+    assert!(turn.view.toggle_details().is_empty());
 }
 
 #[test]
@@ -187,7 +203,7 @@ fn an_address_is_never_broken_over_lines() {
 #[test]
 fn checks_share_a_line_and_say_what_was_not_checked() {
     let mut turn = Turn::new();
-    turn.view.resize((80, 24));
+    turn.width = 80;
     turn.send(&verified(Rung::Syntax, Status::Passed))
         .send(&verified(Rung::Lint, Status::Skipped))
         .send(&verified(Rung::Diagnostics, Status::Unavailable))
@@ -228,13 +244,9 @@ fn switching_to_a_stronger_model_is_always_shown() {
         "  ↑ stronger model: openai/big, because the checks kept\n    failing\n"
     );
     // Another provider is not a stronger model.
+    turn.out.clear();
     turn.send(&route("availability"));
-    assert!(
-        !turn
-            .view
-            .event(&route("availability"), turn.now)
-            .contains('↑')
-    );
+    assert!(!turn.out.contains('↑'), "{}", turn.out);
 }
 
 #[test]
@@ -248,16 +260,12 @@ fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
     let read = call("Read", json!({"file_path": "/work/src/a.rs"}));
     turn.send(&from("claude-opus", LiveEvent::ToolStart { call: read }));
     turn.send(&from("codex", LiveEvent::TurnEnd));
-    let live = turn.view.live(turn.now + Duration::from_secs(72));
+    let live = turn.view.live(turn.now + Duration::from_secs(72), SIZE);
     let live: Vec<String> = live.iter().map(|l| l.trim_end().into()).collect();
-    assert_eq!(live.len(), 4);
-    assert!(
-        live[1].starts_with("  ├ claude:opus  reading src/a.rs"),
-        "{}",
-        live[1]
-    );
-    assert!(live[1].ends_with("1m 12s"));
-    assert!(live[2].starts_with("  ╰ codex        done"), "{}", live[2]);
+    let row = |start: &str| live.iter().find(|line| line.starts_with(start));
+    let row = |start: &str| row(start).unwrap_or_else(|| panic!("{live:#?}"));
+    assert!(row("  ├ claude:opus  reading src/a.rs").ends_with("1m 12s"));
+    row("  ╰ codex        done");
 }
 
 #[test]
@@ -283,7 +291,8 @@ fn a_paragraph_is_live_until_its_line_ends() {
     let mut turn = Turn::new();
     turn.say("Half a **line");
     assert_eq!(turn.out, "");
-    assert_eq!(turn.view.live(turn.now)[0], "● Half a **line");
+    // The other half of the mark may still come, so it looks finished already.
+    assert_eq!(turn.view.live(turn.now, SIZE)[0], "● Half a line");
     turn.say("**\n");
     assert_eq!(turn.out, "● Half a line\n");
 }
@@ -292,11 +301,10 @@ fn a_paragraph_is_live_until_its_line_ends() {
 fn no_live_line_is_wider_than_the_window() {
     for width in [20, 40, 80] {
         let mut turn = Turn::new();
-        turn.view.resize((width, 24));
         let long = "cargo test --workspace --all-features -- --nocapture some_very_long_name";
         turn.start("bash", json!({"command": long}));
         turn.send(&from("anthropic/claude-opus-5-6", LiveEvent::TurnEnd));
-        for line in turn.view.live(turn.now) {
+        for line in turn.view.live(turn.now, (width, 24)) {
             assert!(text::width(&line) <= width, "{width}: {line:?}");
         }
     }
@@ -317,23 +325,103 @@ fn thinking_is_shown_only_when_asked_for() {
 #[test]
 fn a_reply_is_marked_where_it_begins_and_lines_up_below() {
     let mut turn = Turn::new();
-    turn.view.resize((20, 24));
+    turn.width = 20;
     turn.say("one two three four five\n\nnew thought\n");
     let shown = "● one two three four\n  five\n\n  new thought\n";
     assert_eq!(turn.end(), shown);
 }
 
-#[test]
-fn every_answer_of_a_team_stands_under_its_agents_name() {
-    let mut turn = Turn::new();
-    turn.send(&LiveEvent::Routing {
+fn team(names: &str) -> LiveEvent {
+    LiveEvent::Routing {
         role: Role::Edit,
-        backend: "claude + codex".into(),
+        backend: names.into(),
         trigger: "named_by_user".into(),
-    });
-    turn.say("## claude\nfixed\n\n## codex\ntested\n\n## Notes\nnone\n");
-    let shown = "● claude\n  fixed\n\n● codex\n  tested\n\n  Notes\n  none\n";
+    }
+}
+
+fn answer(agent: &str, text: &str) -> LiveEvent {
+    LiveEvent::Answer {
+        agent: agent.into(),
+        text: text.into(),
+    }
+}
+
+/// For output without sections, such as that of `varuna run`.
+#[test]
+fn every_answer_of_a_team_stands_once_under_its_agents_name() {
+    let mut turn = Turn::new();
+    turn.send(&team("claude:opus + codex"));
+    turn.send(&from(
+        "claude-opus",
+        LiveEvent::Text {
+            text: "draft".into(),
+        },
+    ));
+    turn.send(&answer("claude-opus", "fixed\n\n## codex\nnot codex"));
+    turn.send(&answer("codex", "tested"));
+    let shown = "● claude:opus\n  fixed\n\n  codex\n  not codex\n\n● codex\n  tested\n";
     assert_eq!(turn.end(), shown);
+    assert!(turn.view.spoke());
+}
+
+#[test]
+fn a_section_that_cannot_be_opened_does_not_say_so() {
+    let mut turn = Turn::new();
+    turn.send(&team("claude:opus + codex"));
+    let (id, state) = ("claude-opus".into(), "started on claude:opus".into());
+    turn.view.details = true;
+    turn.send(&LiveEvent::Task { id, state });
+    let text = "line\n".repeat(20);
+    turn.send(&from("claude-opus", LiveEvent::Text { text }));
+    let live = turn.view.live(turn.now, (60, 40)).join("\n");
+    assert!(live.contains("● claude:opus  14 more above\n"), "{live}");
+    assert!(turn.end().contains("claude:opus  started on"));
+}
+
+#[test]
+fn what_a_stopped_agent_wrote_is_in_the_output_too() {
+    let mut turn = Turn::new();
+    turn.send(&team("claude + codex"));
+    let text = "The first half.".into();
+    turn.send(&from("claude", LiveEvent::Text { text }));
+    let (id, state) = ("claude".into(), "Cancelled".into());
+    turn.send(&LiveEvent::Task { id, state });
+    turn.send(&answer("claude", "It was stopped."));
+    assert!(
+        turn.end()
+            .ends_with("● claude\n  The first half.\n\n  It was stopped.\n")
+    );
+}
+
+#[test]
+fn a_file_gets_the_answers_as_they_were_written() {
+    let mut turn = Turn::new();
+    turn.view.raw = true;
+    turn.send(&team("claude + codex"));
+    turn.send(&answer("claude", "- **fixed**"));
+    turn.send(&answer("codex", "| a |"));
+    assert_eq!(turn.end(), "## claude\n- **fixed**\n\n## codex\n| a |\n");
+}
+
+#[test]
+fn agents_that_write_at_the_same_time_each_show_the_end_of_it() {
+    let mut turn = Turn::new();
+    turn.send(&team("claude + codex + agy"));
+    for n in 1..=9 {
+        for name in ["claude", "codex"] {
+            let text = format!("{name} {n}\n");
+            turn.send(&from(name, LiveEvent::Text { text }));
+        }
+    }
+    let live = turn.view.live(turn.now, (WIDTH, 40)).join("\n");
+    let place = |text: &str| live.find(text).unwrap_or_else(|| panic!("{text}: {live}"));
+    assert!(
+        place("● claude  5 more above") < place("│   claude 6"),
+        "{live}"
+    );
+    assert!(place("│   claude 9") < place("● codex") && place("● codex") < place("│   codex 9"));
+    assert!(live.contains("● agy  waiting for its turn"), "{live}");
+    assert_eq!(turn.out, "", "nothing is finished yet");
 }
 
 #[test]
@@ -352,13 +440,6 @@ fn a_change_that_was_just_read_in_the_question_is_not_shown_again() {
     };
     assert!(shown(false).contains("+new"));
     assert_eq!(shown(true), "");
-}
-
-#[test]
-fn times_read_naturally() {
-    let shown = [48, 72, 3700].map(|s| clock(Duration::from_secs(s)));
-    assert_eq!(shown, ["48s", "1m 12s", "1h 01m"]);
-    assert_eq!(took(Duration::from_millis(420)), "0.4s");
 }
 
 #[test]
@@ -418,12 +499,14 @@ fn places_in_one_file_are_told_apart() {
 }
 
 #[test]
-fn a_line_cut_at_the_edge_can_be_shown_after_all() {
+fn a_very_long_line_is_cut_and_can_be_shown_after_all() {
     let mut turn = Turn::new();
-    let long = "x".repeat(100);
+    turn.width = 5000;
+    let long = "x".repeat(MAX_WIDE + 1);
     turn.step("bash", json!({"command": "x"}), Outcome::Error, &long);
     assert!(!turn.end().contains(&long));
-    assert!(turn.view.toggle_details().contains(&long));
+    let shown = printed(&turn.view.toggle_details(), turn.width);
+    assert!(shown.contains(&long));
 }
 
 #[test]
@@ -448,7 +531,7 @@ fn a_helper_that_failed_does_not_read_as_done() {
     turn.send(&from(name, LiveEvent::TurnEnd));
     let state = "Failed".into();
     turn.send(&LiveEvent::Task { id, state });
-    let live = turn.view.live(turn.now).join("\n");
+    let live = turn.view.live(turn.now, SIZE).join("\n");
     assert!(live.contains("failed"), "{live}");
 }
 
@@ -476,7 +559,7 @@ fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
     });
     turn.start("agent", json!({"tasks": [{"agent": "codex", "task": "x"}]}));
     turn.say("## codex\nIt is done.\n");
-    assert_eq!(turn.view.speaker(), "claude");
+    assert_eq!(turn.view.asker("x"), "claude");
 }
 
 #[test]

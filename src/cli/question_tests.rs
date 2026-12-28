@@ -1,0 +1,231 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+
+use super::*;
+use crate::protocol::ToolCall;
+
+fn question(name: &str, arguments: Value, reason: &str, rule: &str) -> (Asked, Waits) {
+    let (answer, waits) = oneshot::channel();
+    let question = Question {
+        call: ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments,
+        },
+        reason: reason.into(),
+        rule: rule.into(),
+        answer,
+    };
+    let asked = Asked::permission(question, "claude:sonnet", false, Paint::none());
+    (asked, waits)
+}
+
+type Waits = oneshot::Receiver<Approval>;
+
+fn publish() -> (Asked, Waits) {
+    let run = json!({"command": "cargo publish"});
+    question(
+        "bash",
+        run,
+        "bash: run `cargo publish`",
+        "bash(cargo publish)",
+    )
+}
+
+fn seen(asked: &mut Asked) -> String {
+    let drawn = asked.panel.draw(Paint::none(), 70, 40);
+    let rows: Vec<String> = drawn.rows.into_iter().map(|row| row.text).collect();
+    rows.join("\n")
+}
+
+fn printed(lines: &Lines) -> String {
+    let lines = lines.iter().map(|line| line.printed(Paint::none(), 100));
+    lines.collect()
+}
+
+fn done(after: After) -> (String, Option<(String, bool)>) {
+    match after {
+        After::Done { lines, call } => (printed(&lines), call),
+        _ => panic!("still open"),
+    }
+}
+
+fn open(after: After) -> Asked {
+    match after {
+        After::Open(asked) => *asked,
+        _ => panic!("no longer open"),
+    }
+}
+
+#[test]
+fn a_command_is_shown_alone_and_answered_once() {
+    let (mut asked, mut waits) = publish();
+    let shown = seen(&mut asked);
+    assert!(shown.contains("│ $ cargo publish "), "{shown}");
+    assert!(!shown.contains("run this command"), "{shown}");
+    let (card, call) = done(asked.answered(Reply::Picked(0), Paint::none()));
+    assert_eq!(waits.try_recv().unwrap(), Approval::Once);
+    assert_eq!(call, Some(("1".into(), true)));
+    assert_eq!(
+        card,
+        "╭ claude:sonnet wants to run this command\n│ $ cargo publish\n╰ yes, once\n"
+    );
+}
+
+#[test]
+fn a_reason_that_says_more_than_the_command_stands_above_it() {
+    let run = json!({"command": "ls ~"});
+    let (mut asked, _waits) = question(
+        "bash",
+        run,
+        "bash: run `ls ~`, outside this project",
+        "bash(ls ~)",
+    );
+    let shown = seen(&mut asked);
+    assert!(
+        shown.contains("run this command, outside this project"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn always_shows_what_it_allows_and_asks_once_more() {
+    let (asked, mut waits) = publish();
+    let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+    assert!(waits.try_recv().is_err(), "nothing is allowed yet");
+    let shown = seen(&mut sure);
+    for part in [
+        "△ Always allow?",
+        "in this project",
+        "only exactly this",
+        "cargo publish",
+        "[Confirm]",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // It says something new, so a second Enter right after the first does not confirm it.
+    assert!(!sure.settled(Duration::MAX));
+    let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
+    let rule = Approval::Session("bash(cargo publish)".into());
+    assert_eq!(waits.try_recv().unwrap(), rule);
+    assert!(card.ends_with("╰ yes, and always in this project: bash(cargo publish)\n"));
+}
+
+#[test]
+fn not_so_sure_goes_back_to_the_question() {
+    for reply in [Reply::Picked(1), Reply::Back] {
+        let (asked, mut waits) = publish();
+        let sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+        let mut again = open(sure.answered(reply, Paint::none()));
+        assert!(seen(&mut again).contains("△ Permission required"));
+        assert!(waits.try_recv().is_err());
+        done(again.answered(Reply::Picked(0), Paint::none()));
+        assert_eq!(waits.try_recv().unwrap(), Approval::Once);
+    }
+}
+
+#[test]
+fn words_are_a_reason_to_say_no_whatever_they_are() {
+    for (why, answer, told) in [
+        ("", "The user said no.", "╰ no\n"),
+        ("yes", "The user said no: yes", "╰ no: yes\n"),
+        ("use make", "The user said no: use make", "╰ no: use make\n"),
+    ] {
+        let (asked, mut waits) = publish();
+        let (card, call) = done(asked.answered(Reply::Said(why.into()), Paint::none()));
+        assert_eq!(waits.try_recv().unwrap(), Approval::Deny(answer.into()));
+        assert_eq!(call, Some(("1".into(), false)));
+        assert!(card.ends_with(told), "{card}");
+    }
+}
+
+#[test]
+fn stopping_is_a_no() {
+    let (asked, mut waits) = publish();
+    done(asked.stopped(Paint::none()));
+    assert!(matches!(waits.try_recv().unwrap(), Approval::Deny(_)));
+}
+
+#[test]
+fn every_kind_of_rule_is_spelled_out() {
+    let says = |rule: &str| {
+        let lines = meaning(rule).into_iter().map(|line| match line {
+            Meaning::Words(text) | Meaning::Exact(text) => text,
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(says("edit(src/a.rs)"), "every change to\nsrc/a.rs");
+    assert_eq!(says("fetch(docs.rs)"), "every page from\ndocs.rs");
+    assert_eq!(says("Read"), "every use of\nRead");
+    assert_eq!(
+        says("agent(claude:opus) agent(codex)"),
+        "giving work to\nclaude:opus\ncodex"
+    );
+    assert!(says("bash(cargo test*)").ends_with("in the place of *\ncargo test*"));
+    assert_eq!(
+        says("bash(echo $(date) x)"),
+        "only exactly this\necho $(date) x"
+    );
+    // A star of the command itself is no wildcard.
+    assert_eq!(says("bash(ls \\*.rs)"), "only exactly this\nls *.rs");
+    assert!(in_short(&format!("bash({})", "x".repeat(200))) == "exactly this");
+    assert!(in_short(&format!("bash({}*)", "x".repeat(200))).ends_with("x*)"));
+}
+
+#[test]
+fn a_change_is_shown_with_its_lines() {
+    let edit = json!({"path": "a.rs", "old": "x", "new": "y"});
+    let (mut asked, _waits) = question("edit", edit, "edit: edit a.rs", "edit(a.rs)");
+    let shown = seen(&mut asked);
+    let lines: Vec<&str> = shown.lines().map(|l| l.trim_matches(['│', ' '])).collect();
+    assert_eq!(lines[1..4], ["edit a.rs", "- x", "+ y"]);
+}
+
+#[test]
+fn a_file_name_cannot_hide_a_line_of_the_change() {
+    let edit = json!({"path": "a + evil()", "old": "x", "new": "evil()"});
+    let (mut asked, _waits) = question("edit", edit, "edit: edit a + evil()", "edit(a)");
+    assert!(seen(&mut asked).contains("│ + evil() "));
+}
+
+#[test]
+fn a_file_name_cannot_draw_a_question_of_its_own() {
+    let path = "a.rs\n╰ yes\n\n╭ varuna wants to read b.rs";
+    let write = json!({"path": path, "content": "x"});
+    let (reason, rule) = (format!("write: write {path}"), format!("edit({path})"));
+    let (mut asked, _waits) = question("write", write, &reason, &rule);
+    assert!(!seen(&mut asked).contains("\n╰ yes"));
+    let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+    assert!(!seen(&mut sure).contains("\n╰ yes"));
+    let (card, _) = done(sure.answered(Reply::Picked(0), Paint::none()));
+    assert_eq!(card.matches("\n╰ yes").count(), 1, "{card}");
+}
+
+#[test]
+fn a_question_of_a_model_gets_the_words_of_the_option() {
+    let options = vec!["red".to_string(), "blue".to_string()];
+    for (reply, said) in [
+        (Reply::Picked(1), Ok("blue")),
+        (Reply::Said("2".into()), Ok("blue")),
+        (Reply::Said("green".into()), Ok("green")),
+        (Reply::Back, Err("no answer")),
+    ] {
+        let (answer, mut waits) = oneshot::channel();
+        let asked = Asked::by_model("Which?", options.clone(), answer, "agy", Paint::none());
+        let (card, _) = done(asked.answered(reply, Paint::none()));
+        let told = said.unwrap_or_else(|told| told);
+        assert!(card.ends_with(&format!("╰ {told}\n")), "{card}");
+        assert_eq!(waits.try_recv().ok().as_deref(), said.ok());
+    }
+}
+
+#[test]
+fn a_question_counts_as_seen_after_a_pause_with_it_on_screen() {
+    let (mut asked, _waits) = publish();
+    assert!(!asked.settled(Duration::MAX), "it was never on screen");
+    asked.shown_since(Instant::now() - SETTLE);
+    assert!(!asked.settled(Duration::ZERO), "someone is typing");
+    assert!(asked.settled(SETTLE));
+    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(asked.panel.key(&key), Some(Reply::Picked(0)));
+}

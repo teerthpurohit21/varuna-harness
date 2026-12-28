@@ -91,10 +91,12 @@ impl Colours {
 }
 
 /// Up out of the water, and one blink.
-const INTRO: Duration = Duration::from_millis(900);
+pub const INTRO: Duration = Duration::from_millis(900);
 const RISEN: f32 = 0.6;
 const BLINK: std::ops::Range<f32> = 0.8..0.95;
 const GAP: usize = 3;
+/// The face, a blank row on each side, and a tip of two rows.
+const MIN_ROWS: usize = FACE.len() / 2 + 4;
 /// A tip in longer lines is hard to read.
 const TIP_WIDTH: usize = 72;
 
@@ -105,16 +107,8 @@ pub struct Words {
     pub tip: String,
 }
 
-/// One picture of the opening, or `None` when it has finished moving.
-pub fn moving(time: Duration, size: (usize, usize), words: &Words) -> Option<Vec<String>> {
-    let still = time >= INTRO || Colours::detect() == Colours::Few || !fits(size);
-    (!still).then(|| {
-        let passed = time.as_secs_f32() / INTRO.as_secs_f32();
-        opening(Colours::detect(), size, words, passed)
-    })
-}
-
-/// In the middle of the window: the face beside the name, and a tip below. A small window has no face.
+/// In the middle of the window: the face beside the name, and a tip below. A small one has no face.
+/// `passed` from 0 to 1 is how far it has moved.
 pub fn opening(colours: Colours, size: (usize, usize), words: &Words, passed: f32) -> Vec<String> {
     // The screen keeps the last column free.
     let columns = size.0.saturating_sub(1);
@@ -157,7 +151,7 @@ pub fn opening(colours: Colours, size: (usize, usize), words: &Words, passed: f3
 }
 
 fn fits((columns, rows): (usize, usize)) -> bool {
-    columns > FACE[0].len() + GAP + NAME[0].len() && rows >= 16
+    columns > FACE[0].len() + GAP + NAME[0].len() && rows >= MIN_ROWS
 }
 
 /// `passed` from 0 to 1: the face comes up out of the water, then blinks.
@@ -300,7 +294,7 @@ mod tests {
 
     #[test]
     fn the_opening_stands_in_the_middle_with_a_face_where_there_is_room() {
-        for (size, pictured) in [((100, 24), true), ((50, 24), false), ((100, 12), false)] {
+        for (size, pictured) in [((100, 24), true), ((50, 24), false), ((100, 10), false)] {
             let lines = opening(Colours::True, size, &words(), 1.0);
             assert!(lines.iter().all(|line| text::width(line) < size.0));
             assert_eq!(lines.concat().contains("255;205;96"), pictured, "the crown");

@@ -21,17 +21,30 @@ use crate::{Error, Result, auth, eval};
 
 mod chat;
 mod choose;
+mod clipboard;
 mod commands;
+mod edge;
 mod input;
 mod keys;
+mod line;
+mod live;
 mod logo;
 mod markdown;
 mod menu;
+mod mouse;
+mod page;
+mod panel;
+mod question;
 mod repl;
+mod reply;
 mod screen;
+mod step;
+mod table;
+mod team;
 mod text;
 pub mod ui;
 mod view;
+mod window;
 
 use ui::{Format, Ui};
 
@@ -328,8 +341,8 @@ fn says_closed_pipe(error: &str) -> bool {
         .any(|code| error.ends_with(&format!("(os error {code})")))
 }
 
-pub async fn main() -> ExitCode {
-    crate::process::guard();
+/// What happens before the message about a crash is written.
+fn prepare_for_crashes() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let unwritten = info.payload().downcast_ref::<String>();
@@ -352,6 +365,11 @@ pub async fn main() -> ExitCode {
         screen::restore();
         report(info);
     }));
+}
+
+pub async fn main() -> ExitCode {
+    crate::process::guard();
+    prepare_for_crashes();
     let cli = Cli::parse();
     if account::named_outside().is_none() {
         account::choose(config::remembered_claude().map(account::Home::At));

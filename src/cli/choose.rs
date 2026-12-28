@@ -9,6 +9,7 @@ use super::Context;
 use super::chat::Chat;
 use super::commands::{blocking, probe};
 use super::menu::{Item, Menu};
+use super::panel::{Panel, Reply};
 use super::ui::plain;
 use crate::auth::{self, Secret};
 use crate::backends::agent::account::{self, Account, Home, State};
@@ -297,9 +298,9 @@ async fn sign_in(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     }) else {
         return Err(Error::Config(format!("{id} has no sign-in command")));
     };
-    chat.say(&chat.paint.dim(&format!("\n  {program} {}", args.join(" "))));
+    let what = format!("{program} {}", args.join(" "));
     let ended = chat
-        .lend(async {
+        .lend(&what, async {
             // Outside the project, whose own settings and hooks it would load.
             agent::vendor(id, program)
                 .args(args)
@@ -407,8 +408,8 @@ async fn key(chat: &mut Chat, config: &Config) -> Result<Option<String>> {
         return browser(chat, "openrouter").await;
     };
     let title = format!("paste your {provider} key");
-    let hint = "it goes into the system keyring   enter saves   esc goes back";
-    let Some(secret) = chat.ask(&title, hint, true).await else {
+    let hint = "it goes into the system keyring";
+    let Some(Reply::Said(secret)) = chat.ask(Panel::line(&title, hint, true)).await else {
         return Ok(None);
     };
     let name = (*provider).to_owned();

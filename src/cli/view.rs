@@ -1,15 +1,18 @@
-//! What a turn looks like. Events go in; finished lines for the scrollback and the lines that are still
-//! moving come out. No terminal here, so all of it can be tested.
+//! What a turn looks like. Events go in, and lines for the conversation come out. No terminal and no
+//! window here, so all of it can be tested.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
+use super::line::{Line, Lines};
 use super::logo::{self, Colours, SMALL_WIDTH};
-use super::markdown::Markdown;
-use super::text;
+use super::reply::{MARGIN, Reply};
+use super::step::{Kind, Running, Track, changed_lines, clock, took, totals};
+use super::team::Team;
+use super::text::{self, Fit};
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::verify::{Evidence, Rung, Status};
@@ -19,15 +22,17 @@ const MAX_DIFF: usize = 16;
 const MAX_FAILURE: usize = 10;
 /// Lines that say why a read, an edit or the like did not work.
 const MAX_REASON: usize = 2;
-/// Lines of the paragraph being written that stay on screen before it is finished.
+/// Rows of what is being written that stay below the finished lines of a terminal without a window.
 const MAX_OPEN: usize = 8;
 /// Lines of one command shown while it runs, with details on. A flood would bury everything else.
 const MAX_OUTPUT: usize = 2_000;
 /// Output without line breaks is shown in pieces of this size.
 const MAX_LINE: usize = 16 << 10;
-const STARTING: &str = "starting";
-/// Everything in the chat keeps this much room on the left, for the marks.
-pub const MARGIN: usize = 2;
+/// Columns of one line of output or of a change, before the rest is left for ctrl-o. One line of a
+/// packed file can fill many windows.
+const MAX_WIDE: usize = 400;
+/// Columns of a step that is still told on one line.
+const ONE_LINE: usize = 100;
 /// The picture beside the work needs a window at least this large.
 const ROOM: (usize, usize) = (50, 18);
 const BUSY: [&str; 8] = [
@@ -45,29 +50,20 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub struct View {
     paint: Paint,
     colours: Colours,
-    width: usize,
-    rows: usize,
     root: PathBuf,
     /// Who the words come from.
     speaker: String,
-    /// The next words begin a new part of the reply, which gets the speaker's mark.
-    fresh: bool,
     turns: usize,
-    /// The user named who works, so every answer stands under its agent's name.
-    named: bool,
     /// Show thinking, whole tool output and what helpers do.
     pub details: bool,
     /// The output goes to a file or a program. It gets the reply as it was written.
     pub raw: bool,
-    markdown: Markdown,
+    reply: Reply,
     /// The line of the reply that is still being written.
     open: String,
     thought: String,
-    /// The last line in the scrollback was an empty one.
-    spaced: bool,
-    after: After,
     lead: Track,
-    team: Vec<(String, Track)>,
+    pub team: Team,
     checks: Vec<String>,
     /// Checks this project does not have, already mentioned.
     told: HashSet<&'static str>,
@@ -80,37 +76,6 @@ pub struct View {
     started: Option<Instant>,
     /// What the user presses to stop the work.
     pub stop_key: &'static str,
-}
-
-/// What was printed last, to know where a blank line belongs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum After {
-    Words,
-    Work,
-}
-
-/// What one agent is doing.
-#[derive(Default)]
-struct Track {
-    running: Vec<Running>,
-    /// Finished steps not worth a line each.
-    quiet: BTreeMap<&'static str, usize>,
-    doing: String,
-    since: Option<Instant>,
-    done: Option<Duration>,
-    failed: bool,
-}
-
-struct Running {
-    call: ToolCall,
-    since: Instant,
-    last: String,
-    /// The line of output that is still being written.
-    open: String,
-    /// Lines of output already in the scrollback.
-    shown: usize,
-    /// The user was asked about it, so what it does is in the scrollback.
-    asked: bool,
 }
 
 /// The bar on the left of what belongs to one step.
@@ -129,80 +94,21 @@ impl Rail {
     }
 }
 
-impl Track {
-    fn end(&mut self, id: &str) -> Option<Running> {
-        let at = self.running.iter().position(|r| r.call.id == id)?;
-        Some(self.running.remove(at))
-    }
-}
-
-/// What kind of step a tool call is, whoever's tool it was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Read,
-    Search,
-    Change,
-    Run,
-    Team,
-    Other,
-}
-
-impl Kind {
-    fn of(call: &ToolCall) -> Self {
-        let name = call.name.rsplit("__").next().unwrap_or(&call.name);
-        match name.to_lowercase().as_str() {
-            "read" | "view" | "view_file" | "read_file" | "notebookread" => Self::Read,
-            "grep" | "glob" | "list" | "ls" | "search" | "graph" | "find" | "websearch"
-            | "web_search" | "webfetch" | "fetch" | "toolsearch" | "grep_search" | "list_dir" => {
-                Self::Search
-            }
-            "edit"
-            | "write"
-            | "write_file"
-            | "multiedit"
-            | "apply_patch"
-            | "file_change"
-            | "write_to_file"
-            | "replace_file_content" => Self::Change,
-            "bash" | "command_execution" | "run_command" | "shell" => Self::Run,
-            "agent" => Self::Team,
-            _ => Self::Other,
-        }
-    }
-
-    fn doing(self) -> &'static str {
-        match self {
-            Self::Read => "reading",
-            Self::Search => "searching",
-            Self::Change => "editing",
-            Self::Run => "running",
-            Self::Team => "waiting for",
-            Self::Other => "using",
-        }
-    }
-}
-
 impl View {
-    pub fn new(paint: Paint, (width, rows): (usize, usize), root: &Path) -> Self {
+    pub fn new(paint: Paint, root: &Path) -> Self {
         Self {
             paint,
             colours: paint.colours(),
-            width,
-            rows,
             root: root.into(),
             speaker: String::new(),
-            fresh: true,
             turns: 0,
-            named: false,
             details: false,
             raw: false,
-            markdown: Markdown::default(),
+            reply: Reply::default(),
             open: String::new(),
             thought: String::new(),
-            spaced: true,
-            after: After::Words,
             lead: Track::default(),
-            team: Vec::new(),
+            team: Team::default(),
             checks: Vec::new(),
             told: HashSet::new(),
             hidden: String::new(),
@@ -213,26 +119,55 @@ impl View {
         }
     }
 
-    pub fn resize(&mut self, (width, rows): (usize, usize)) {
-        self.width = width;
-        self.rows = rows;
+    /// The view of one agent of a team.
+    pub fn of_member(name: &str, paint: Paint, root: &Path) -> Self {
+        Self {
+            speaker: name.into(),
+            ..Self::new(paint, root)
+        }
+    }
+
+    pub fn paint(&self) -> Paint {
+        self.paint
     }
 
     pub fn begin(&mut self, now: Instant) {
         self.started = Some(now);
         self.lead = Track::default();
-        self.team.clear();
-        self.markdown = Markdown::default();
-        self.after = After::Words;
+        self.team.begin();
+        // Until it is known who answers, whatever is asked comes from Varuna.
+        self.speaker.clear();
+        self.next_reply();
         self.spoke = false;
-        self.fresh = true;
-        self.named = false;
         self.turns += 1;
     }
 
-    /// How many agents work at the same time.
-    pub fn team_size(&self) -> usize {
-        self.team.len()
+    /// The next words begin an answer of their own.
+    pub fn next_reply(&mut self) {
+        self.reply.begin();
+    }
+
+    /// Something was shown that did not come from here.
+    pub fn shown(&mut self, line: &Line) {
+        self.reply.shown(line.ends_open());
+    }
+
+    /// The same for something about the work, such as a question and its answer.
+    pub fn stepped(&mut self) {
+        self.reply.work();
+    }
+
+    /// The conversation begins anew. What the project has not set up is known still.
+    pub fn clear(&mut self) {
+        self.reply = Reply::default();
+        self.team = Team::default();
+        self.hidden.clear();
+        self.context = None;
+    }
+
+    /// The sections of a team are the last thing in the conversation now.
+    pub fn team_shown(&mut self) {
+        self.reply.apart();
     }
 
     pub fn spoke(&self) -> bool {
@@ -240,15 +175,17 @@ impl View {
     }
 
     /// Switch between the short form and everything. Turning it on also shows what was shortened last.
-    pub fn toggle_details(&mut self) -> String {
+    pub fn toggle_details(&mut self) -> Lines {
         self.details = !self.details;
-        if !self.details {
-            return String::new();
+        let details = self.details;
+        self.team
+            .iter_mut()
+            .for_each(|member| member.view.details = details);
+        if !details {
+            return Lines::new();
         }
         let hidden = std::mem::take(&mut self.hidden);
-        let lines = hidden
-            .lines()
-            .map(|l| format!("    {}\n", self.paint.dim(l)));
+        let lines = hidden.lines().map(|line| self.aside(line));
         lines.collect()
     }
 
@@ -256,65 +193,93 @@ impl View {
     pub fn answered(&mut self, call_id: &str, allowed: bool, now: Instant) {
         // The question was on the terminal, so a file knows nothing of it.
         let seen = !self.raw;
-        let tracks = self.team.iter_mut().map(|(_, track)| track);
-        for track in tracks.chain([&mut self.lead]) {
-            // The question has said already that it was not allowed.
-            track
-                .running
-                .retain(|r| allowed || !seen || r.call.id != call_id);
-            let calls = track.running.iter_mut().filter(|r| r.call.id == call_id);
-            calls.for_each(|running| {
-                running.since = now;
-                running.asked = seen;
-            });
+        // The question has said already that it was not allowed.
+        self.lead
+            .running
+            .retain(|r| allowed || !seen || r.call.id != call_id);
+        self.lead.restart(call_id, now, seen);
+        for member in self.team.iter_mut() {
+            // The question was not on its page.
+            member.view.lead.restart(call_id, now, false);
         }
         // The question stood between what came before and what follows.
-        self.after = After::Work;
-        self.spaced = false;
-        self.fresh = true;
+        self.reply.work();
     }
 
-    /// Who is being answered for, such as `claude`.
-    pub fn speaker(&self) -> &str {
-        self.speaker.split(':').next().unwrap_or_default()
+    /// Who wants to do this, by the full name.
+    pub fn asker(&self, call_id: &str) -> &str {
+        match self.team.asks(call_id) {
+            Some(name) => name,
+            None if self.speaker.is_empty() => "varuna",
+            None => &self.speaker,
+        }
+    }
+
+    pub fn runs(&self, call_id: &str) -> bool {
+        self.lead.find(call_id).is_some()
     }
 
     /// A finished reply that did not arrive piece by piece.
-    pub fn reply(&mut self, text: &str) -> String {
-        let mut out = self.close_work();
+    pub fn reply(&mut self, text: &str) -> Lines {
+        let mut out = self.pause();
         for line in text.trim().lines() {
-            out += &self.words(line);
+            out.extend(self.words(line));
         }
+        out.extend(self.reply.close(&self.mark(), self.paint));
         out
     }
 
     /// Write out whatever is still open, before something else is shown.
-    pub fn pause(&mut self) -> String {
-        self.close_thought() + &self.close_words() + &self.close_work()
+    pub fn pause(&mut self) -> Lines {
+        [self.close_thought(), self.close_words(), self.close_work()].concat()
     }
 
     /// Returns the last lines of the turn.
-    pub fn end(&mut self) -> String {
+    pub fn end(&mut self, now: Instant) -> Lines {
         let out = self.pause();
+        self.team.end(now);
         self.started = None;
         self.lead = Track::default();
-        self.team.clear();
         out
     }
 
-    /// The lines this event adds to the scrollback.
-    pub fn event(&mut self, event: &LiveEvent, now: Instant) -> String {
+    /// Whether this is about one agent of a team, which joins it now if it had not been named before.
+    pub fn meet(&mut self, event: &LiveEvent, now: Instant) -> bool {
+        let (LiveEvent::Agent { agent, .. }
+        | LiveEvent::Answer { agent, .. }
+        | LiveEvent::Task { id: agent, .. }) = event
+        else {
+            return false;
+        };
+        self.join(agent, now);
+        true
+    }
+
+    /// The final answer of one agent of the team, and which one that is.
+    pub fn answer(&mut self, agent: &str, text: &str, now: Instant) -> (usize, Lines) {
+        let at = self.join(agent, now);
+        self.spoke = true;
+        let member = self.team.get_mut(at);
+        let lines = member.map(|member| member.answer(text, self.paint, now));
+        (at, lines.unwrap_or_default())
+    }
+
+    /// The lines this event adds to the conversation.
+    pub fn event(&mut self, event: &LiveEvent, now: Instant) -> Lines {
         let paint = self.paint;
         match event {
             LiveEvent::Text { text } => {
-                let mut out = self.close_thought();
-                out += &self.close_work();
+                let mut out = self.close_steps();
                 self.spoke = true;
                 self.lead.doing = "writing".into();
                 self.open += text;
                 while let Some(end) = self.open.find('\n') {
                     let line: String = self.open.drain(..=end).collect();
-                    out += &self.words(&line);
+                    out.extend(self.words(&line));
+                }
+                if self.open.len() > MAX_LINE {
+                    let line = std::mem::take(&mut self.open);
+                    out.extend(self.words(&line));
                 }
                 out
             }
@@ -325,90 +290,32 @@ impl View {
             LiveEvent::Thinking { text } => {
                 self.lead.doing = "thinking".into();
                 if !self.details {
-                    return String::new();
+                    return Lines::new();
                 }
                 self.thought += text;
                 let Some(end) = self.thought.rfind('\n') else {
-                    return String::new();
+                    return Lines::new();
                 };
                 let lines: String = self.thought.drain(..=end).collect();
                 self.thoughts(&lines)
             }
             LiveEvent::ToolStart { call } => {
-                let out = self.close_thought() + &self.close_words();
-                self.start(None, call, now);
+                let out = [self.close_thought(), self.close_words()].concat();
+                self.start(call, now);
                 out
             }
-            LiveEvent::ToolOutput { call_id, chunk } => {
-                let mut running = self.lead.running.iter_mut();
-                let Some(running) = running.find(|r| r.call.id == *call_id) else {
-                    return String::new();
-                };
-                running.open += chunk;
-                let end = match running.open.rfind('\n') {
-                    _ if running.open.len() > MAX_LINE => running.open.len(),
-                    end => end.map_or(0, |at| at + 1),
-                };
-                // In one piece: a flood of output is hundreds of megabytes.
-                let rest = running.open.split_off(end);
-                let lines = std::mem::replace(&mut running.open, rest);
-                let mut newest = running.open.lines().rev().chain(lines.lines().rev());
-                if let Some(line) = newest.find(|l| !l.trim().is_empty()) {
-                    running.last = plain(line);
-                }
-                if !self.details || lines.is_empty() || running.shown > MAX_OUTPUT {
-                    return String::new();
-                }
-                let first = running.shown == 0;
-                running.shown += lines.lines().count();
-                let full = running.shown > MAX_OUTPUT;
-                let call = running.call.clone();
-                let mut out = String::new();
-                if first {
-                    out += &self.open_frame(Rail::Quiet, &self.head(&call));
-                }
-                let lines = match full {
-                    true => "the rest of this output is not shown here",
-                    false => &lines,
-                };
-                out + &self.body(Rail::Quiet, lines, usize::MAX).0
-            }
+            LiveEvent::ToolOutput { call_id, chunk } => self.printed(call_id, chunk),
             LiveEvent::ToolEnd { result } => {
                 let running = self.lead.end(&result.call_id);
                 self.lead.doing.clear();
                 match running {
                     Some(running) => self.finished(&running, result, now),
-                    None => String::new(),
+                    None => Lines::new(),
                 }
             }
             LiveEvent::Routing {
                 backend, trigger, ..
-            } => match trigger.as_str() {
-                "default" => {
-                    self.speaker = plain(backend);
-                    String::new()
-                }
-                "named_by_user" => {
-                    self.named = true;
-                    backend.split(" + ").for_each(|name| self.join(name, now));
-                    String::new()
-                }
-                "verify_failure" => {
-                    let line = format!(
-                        "↑ stronger model: {}, because the checks kept failing",
-                        plain(backend)
-                    );
-                    self.remark(&paint.yellow(&line))
-                }
-                // Not a stronger model, so no arrow.
-                _ => {
-                    let line = format!(
-                        "now using {}, the other one is not answering",
-                        plain(backend)
-                    );
-                    self.remark(&paint.yellow(&line))
-                }
-            },
+            } => self.routed(&plain(backend), trigger, now),
             // Whatever was being said is finished, and belongs above the checks.
             LiveEvent::Checking { what } => {
                 self.lead.doing.clone_from(what);
@@ -422,107 +329,85 @@ impl View {
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
+            LiveEvent::Answer { agent, text } => {
+                let before = self.pause();
+                let (at, _) = self.answer(agent, text, now);
+                [before, self.named(at, text)].concat()
+            }
             // The answer or the table at the end gives the reason.
             LiveEvent::Task { id, state } => {
-                let fine = ["Merged", "NoChange"].contains(&state.as_str());
-                if let Some((_, track)) = self.team.iter_mut().find(|(name, _)| same(name, id)) {
-                    track.failed = !fine && !state.starts_with("started");
-                }
+                let at = self.team.find(id);
+                let member = at.and_then(|at| self.team.get_mut(at));
+                let name = member.map(|member| {
+                    member.became(state, now);
+                    member.name.clone()
+                });
                 if !self.details {
-                    return String::new();
+                    return Lines::new();
                 }
-                let name = plain(id);
+                let name = name.unwrap_or_else(|| plain(id));
                 let state = paint.dim(&plain(state));
                 self.work(&format!("{}  {state}", paint.agent(&name, &name)))
             }
             LiveEvent::Context { used, window } => {
                 self.context = Some((*used, *window));
-                String::new()
+                Lines::new()
             }
-            LiveEvent::Usage { .. } | LiveEvent::TurnEnd => String::new(),
+            LiveEvent::Usage { .. } | LiveEvent::TurnEnd => Lines::new(),
         }
     }
 
-    /// The lines that are still moving: the open paragraph, one line per helper, and what is going on.
-    pub fn live(&self, now: Instant) -> Vec<String> {
-        let paint = self.paint;
+    /// What is still being written, as it will look when it is finished.
+    pub fn open(&self) -> Lines {
+        if self.raw {
+            return Lines::new();
+        }
+        self.reply.unfinished(&self.open, &self.mark(), self.paint)
+    }
+
+    /// Everything that still moves, in the last rows of a terminal that keeps the finished lines itself.
+    pub fn live(&self, now: Instant, (columns, rows): (usize, usize)) -> Vec<String> {
         // The screen keeps the last column free.
-        let width = self.width.saturating_sub(1);
-        let mut lines = Vec::new();
-        if !self.open.is_empty() {
-            if !self.spaced && self.after == After::Work {
-                lines.push(String::new());
-            }
-            // A copy, because the line will be read again once it is whole.
-            let mut markdown = Markdown::default();
-            let inner = width - width.min(MARGIN);
-            // Only the end is shown, and working through a whole long line for each picture is slow.
-            let mut from = self.open.len().saturating_sub(MAX_OPEN * width * 4);
-            while !self.open.is_char_boundary(from) {
-                from += 1;
-            }
-            let open = markdown.line(&self.open[from..], paint, inner);
-            let skip = open.len().saturating_sub(MAX_OPEN);
-            let open = open.iter().enumerate().skip(skip);
-            lines.extend(open.map(|(n, line)| {
-                let mark = self.mark(self.fresh && n == 0);
-                format!("{mark}{line}")
-            }));
-        }
-        let Some(started) = self.started else {
-            return lines;
+        let width = columns.saturating_sub(1);
+        let fit = Fit {
+            room: width,
+            edge: None,
         };
-        lines.push(String::new());
-        let wide = self.team.iter().map(|(name, _)| text::width(name)).max();
-        let wide = wide.unwrap_or(0).min(width / 2);
-        for (at, (name, track)) in self.team.iter().enumerate() {
-            let branch = if at + 1 < self.team.len() {
-                "├"
-            } else {
-                "╰"
-            };
-            let doing = match track.done {
-                Some(_) if track.failed => "failed".into(),
-                Some(_) => "done".into(),
-                None => self.doing(track),
-            };
-            let time = track.done.or(track.since.map(|s| now - s));
-            let time = clock(time.unwrap_or_default());
-            let name = text::pad(name, wide);
-            let room = width.saturating_sub(text::width(&name) + time.len() + 8);
-            let doing = text::cut(&doing, room);
-            let name = if track.done.is_some() {
-                paint.dim(&name)
-            } else {
-                paint.agent(&name, &name)
-            };
-            lines.push(format!(
-                "  {} {name}  {}  {}",
-                paint.dim(branch),
-                paint.dim(&doing),
-                paint.dim(&time)
-            ));
+        let open = self.open();
+        let open: Vec<_> = open.iter().flat_map(|l| l.rows(self.paint, fit)).collect();
+        let skip = open.len().saturating_sub(MAX_OPEN);
+        let rest = self.team.working(self.paint, width, rows / 2);
+        let texts = open.into_iter().skip(skip).chain(rest).map(|row| row.text);
+        let mut lines: Vec<String> = texts.collect();
+        if self.started.is_some() {
+            lines.push(String::new());
+            lines.extend(self.team.roster(self.paint, width, now, None));
+            lines.extend(self.busy(now, (width, rows)));
         }
-        lines.extend(self.busy(now - started, width));
         lines.iter().map(|l| text::cut(l, width)).collect()
     }
 
     /// What is going on, beside the small picture where there is room for it.
-    fn busy(&self, time: Duration, width: usize) -> Vec<String> {
+    pub fn busy(&self, now: Instant, (width, rows): (usize, usize)) -> Vec<String> {
+        let Some(started) = self.started else {
+            return Vec::new();
+        };
+        let time = now - started;
         let paint = self.paint;
         let verb = paint.ripple(&format!("{}…", BUSY[self.turns % BUSY.len()]), time);
         let clock = paint.dim(&format!("{}   {} stops", clock(time), self.stop_key));
-        let parts = [self.doing(&self.lead), self.counts()];
+        let parts = [self.doing(), self.lead.counts()];
         let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         let doing = parts.join(" · ");
-        if self.colours == Colours::Few || width < ROOM.0 || self.rows < ROOM.1 {
+        if self.colours == Colours::Few || width < ROOM.0 || rows < ROOM.1 {
             let at = usize::try_from(time.as_millis() / 100).unwrap_or(0);
             let mark = paint.accent(SPINNER[at % SPINNER.len()]);
             let used = text::width(&verb) + text::width(&clock) + 8;
             let doing = text::cut(&doing, width.saturating_sub(used));
-            return vec![format!("{mark} {verb}  {}  {clock}", paint.dim(&doing))];
+            let line = format!("{mark} {verb}  {}  {clock}", paint.dim(&doing));
+            return vec![text::cut(&line, width)];
         }
-        let room = width.saturating_sub(SMALL_WIDTH + MARGIN + 3);
+        let room = width.saturating_sub(SMALL_WIDTH + MARGIN.len() + 3);
         let beside = [
             String::new(),
             format!("{verb}  {clock}"),
@@ -531,24 +416,21 @@ impl View {
         let picture = logo::small(self.colours, time);
         let lines = picture.iter().zip(beside);
         lines
-            .map(|(picture, text)| format!("{}{picture}  {text}", " ".repeat(MARGIN)))
+            .map(|(picture, text)| format!("{MARGIN}{picture}  {text}"))
             .collect()
     }
 
-    /// The left edge of a line of the reply.
-    fn mark(&self, first: bool) -> String {
-        match first {
-            true => format!("{} ", self.paint.agent(&self.speaker, "●")),
-            false => " ".repeat(MARGIN),
-        }
+    /// What stands before the first words of whoever speaks.
+    fn mark(&self) -> String {
+        format!("{} ", self.paint.agent(&self.speaker, "●"))
     }
 
-    fn doing(&self, track: &Track) -> String {
-        let Some(running) = track.running.last() else {
-            return track.doing.clone();
+    pub fn doing(&self) -> String {
+        let Some(running) = self.lead.running.last() else {
+            return self.lead.doing.clone();
         };
         let what = self.headline(&running.call);
-        let more = match track.running.len() {
+        let more = match self.lead.running.len() {
             1 => String::new(),
             n => format!(" and {} more", n - 1),
         };
@@ -560,27 +442,79 @@ impl View {
         line
     }
 
-    fn start(&mut self, helper: Option<usize>, call: &ToolCall, now: Instant) {
+    fn start(&mut self, call: &ToolCall, now: Instant) {
         if Kind::of(call) == Kind::Team
             && let Some(names) = helpers(call)
         {
-            names.split(", ").for_each(|name| self.join(name, now));
+            for name in names.split(", ") {
+                self.join(name, now);
+            }
         }
-        let track = match helper {
-            Some(at) => &mut self.team[at].1,
-            None => &mut self.lead,
-        };
-        track.running.push(Running {
-            call: call.clone(),
-            since: now,
-            last: String::new(),
-            open: String::new(),
-            shown: 0,
-            asked: false,
-        });
+        self.lead.running.push(Running::new(call, now));
     }
 
-    fn finished(&mut self, running: &Running, result: &ToolResult, now: Instant) -> String {
+    fn routed(&mut self, backend: &str, trigger: &str, now: Instant) -> Lines {
+        let line = match trigger {
+            "default" => {
+                self.speaker = backend.into();
+                return Lines::new();
+            }
+            "named_by_user" => {
+                for name in backend.split(" + ") {
+                    let at = self.join(name, now);
+                    if let Some(member) = self.team.get_mut(at) {
+                        member.named = true;
+                    }
+                }
+                return Lines::new();
+            }
+            "verify_failure" => {
+                format!("↑ stronger model: {backend}, because the checks kept failing")
+            }
+            // Not a stronger model, so no arrow.
+            _ => format!("now using {backend}, the other one is not answering"),
+        };
+        self.remark(&self.paint.yellow(&line))
+    }
+
+    /// A piece of what a command prints while it runs.
+    fn printed(&mut self, call_id: &str, chunk: &str) -> Lines {
+        let mut running = self.lead.running.iter_mut();
+        let Some(running) = running.find(|r| r.call.id == call_id) else {
+            return Lines::new();
+        };
+        running.open += chunk;
+        let end = match running.open.rfind('\n') {
+            _ if running.open.len() > MAX_LINE => running.open.len(),
+            end => end.map_or(0, |at| at + 1),
+        };
+        // In one piece: a flood of output is hundreds of megabytes.
+        let rest = running.open.split_off(end);
+        let lines = std::mem::replace(&mut running.open, rest);
+        let mut newest = running.open.lines().rev().chain(lines.lines().rev());
+        if let Some(line) = newest.find(|l| !l.trim().is_empty()) {
+            running.last = plain(line);
+        }
+        if !self.details || lines.is_empty() || running.shown > MAX_OUTPUT {
+            return Lines::new();
+        }
+        let first = running.shown == 0;
+        running.shown += lines.lines().count();
+        let full = running.shown > MAX_OUTPUT;
+        let call = running.call.clone();
+        let mut out = Lines::new();
+        if first {
+            out.extend(self.open_frame(Rail::Quiet, &self.head(&call)));
+        }
+        let lines = match full {
+            true => "the rest of this output is not shown here",
+            false => &lines,
+        };
+        out.extend(self.body(Rail::Quiet, lines, usize::MAX).0);
+        out
+    }
+
+    fn finished(&mut self, running: &Running, result: &ToolResult, now: Instant) -> Lines {
         let paint = self.paint;
         let head = self.head(&running.call);
         let time = took(now - running.since);
@@ -590,9 +524,9 @@ impl View {
                 Kind::Read => self.quietly("read"),
                 Kind::Search => self.quietly("searched"),
                 Kind::Other => self.quietly("other"),
-                Kind::Team => String::new(),
+                Kind::Team => Lines::new(),
                 // The question has shown it, and said yes.
-                Kind::Change if running.asked => String::new(),
+                Kind::Change if running.asked => Lines::new(),
                 Kind::Change => self.change(&head, result),
                 Kind::Run if self.details => self.output(running, result, &paint.dim(&time)),
                 Kind::Run => self.work(&joined(&[&head, &paint.dim(&time)])),
@@ -608,7 +542,7 @@ impl View {
     }
 
     /// What a step printed, between what it was and how it ended.
-    fn output(&mut self, running: &Running, result: &ToolResult, foot: &str) -> String {
+    fn output(&mut self, running: &Running, result: &ToolResult, foot: &str) -> Lines {
         let paint = self.paint;
         let kind = Kind::of(&running.call);
         let head = self.head(&running.call);
@@ -623,15 +557,14 @@ impl View {
                 _ => "",
             };
             let rest = self.body(rail, rest, usize::MAX).0;
-            return rest + &self.close_frame(rail, foot);
+            return [rest, vec![self.close_frame(rail, foot)]].concat();
         }
         let content = result.content.trim_end();
         if content.is_empty() {
             return self.work(&joined(&[&head, foot]));
         }
         let short = joined(&[&head, foot, &paint.dim(&plain(content))]);
-        if kind != Kind::Run && !content.contains('\n') && text::width(&short) + MARGIN < self.width
-        {
+        if kind != Kind::Run && !content.contains('\n') && text::width(&short) < ONE_LINE {
             return self.work(&short);
         }
         let out = self.open_frame(rail, &head);
@@ -640,11 +573,12 @@ impl View {
             Kind::Run => self.ending(rail, content),
             _ => self.body(rail, content, MAX_REASON),
         };
-        out + &body + &self.close_frame(rail, &joined(&[foot, &more]))
+        let foot = self.close_frame(rail, &joined(&[foot, &more]));
+        [out, body, vec![foot]].concat()
     }
 
     /// The end of what a command or a test run printed, and a word on what was left out before it.
-    fn ending(&mut self, rail: Rail, output: &str) -> (String, String) {
+    fn ending(&mut self, rail: Rail, output: &str) -> (Lines, String) {
         let lines: Vec<&str> = output.trim_end().lines().collect();
         let from = lines.len().saturating_sub(MAX_FAILURE);
         if self.details || from == 0 {
@@ -654,7 +588,7 @@ impl View {
         (end, self.shorten(output, from))
     }
 
-    fn change(&mut self, head: &str, result: &ToolResult) -> String {
+    fn change(&mut self, head: &str, result: &ToolResult) -> Lines {
         let paint = self.paint;
         let Some(diff) = &result.diff else {
             return self.work(head);
@@ -672,50 +606,49 @@ impl View {
         let mut out = self.open_frame(Rail::Quiet, head);
         for line in lines.iter().take(most) {
             let shown = self.fitted(line, diff);
-            out += &self.railed(
-                Rail::Quiet,
-                &match line.as_bytes().first() {
-                    Some(b'+') => paint.green(&shown),
-                    Some(b'-') => paint.red(&shown),
-                    Some(b'@') => paint.dim("⋮"),
-                    _ => paint.dim(&shown),
-                },
-            );
+            let shown = match line.as_bytes().first() {
+                Some(b'+') => paint.green(&shown),
+                Some(b'-') => paint.red(&shown),
+                Some(b'@') => paint.dim("⋮"),
+                _ => paint.dim(&shown),
+            };
+            out.push(self.railed(Rail::Quiet, &shown));
         }
         let more = match lines.len().saturating_sub(most) {
             0 => String::new(),
             left_out => self.shorten(&lines.join("\n"), left_out),
         };
-        out + &self.close_frame(Rail::Quiet, &joined(&[&totals, &more]))
+        out.push(self.close_frame(Rail::Quiet, &joined(&[&totals, &more])));
+        out
     }
 
     /// The first line of something with a body. The bar down its left side ends with `close_frame`.
-    fn open_frame(&mut self, rail: Rail, head: &str) -> String {
-        let out = self.close_work();
-        let line = self.indented(head);
-        // The mark of the frame stands in the margin, so its words line up with everything else.
-        let at = line.len() - line.trim_start_matches('\n').len();
-        let (gap, line) = line.split_at(at);
-        let line = line.strip_prefix(' ').unwrap_or(line);
-        format!("{out}{gap}{}{line}", rail.tint(self.paint, "╭"))
+    fn open_frame(&mut self, rail: Rail, head: &str) -> Lines {
+        let mut out = self.close_work();
+        out.extend(self.reply.work().then(Line::blank));
+        let [first, next] = ["╭", "│"].map(|sign| format!("{} ", rail.tint(self.paint, sign)));
+        out.push(Line::words(head).hanging(2).behind(&first, &next));
+        out
     }
 
-    fn close_frame(&mut self, rail: Rail, foot: &str) -> String {
-        format!("{} {foot}\n", rail.tint(self.paint, "╰"))
+    fn close_frame(&self, rail: Rail, foot: &str) -> Line {
+        let first = format!("{} ", rail.tint(self.paint, "╰"));
+        Line::words(foot).behind(&first, "    ")
     }
 
-    fn railed(&self, rail: Rail, line: &str) -> String {
-        format!("{} {line}\n", rail.tint(self.paint, "│"))
+    fn railed(&self, rail: Rail, line: &str) -> Line {
+        let bar = format!("{} ", rail.tint(self.paint, "│"));
+        Line::code(line).behind(&bar, &bar)
     }
 
     /// Lines inside a frame, and a word on what was left out after them.
-    fn body(&mut self, rail: Rail, lines: &str, most: usize) -> (String, String) {
+    fn body(&mut self, rail: Rail, lines: &str, most: usize) -> (Lines, String) {
         let most = if self.details { usize::MAX } else { most };
         let all: Vec<&str> = lines.lines().filter(|l| !l.trim().is_empty()).collect();
-        let mut out = String::new();
+        let mut out = Lines::new();
         for line in all.iter().take(most) {
             let line = self.fitted(line, lines);
-            out += &self.railed(rail, &self.paint.dim(&line));
+            out.push(self.railed(rail, &self.paint.dim(&line)));
         }
         let more = match all.len().saturating_sub(most) {
             0 => String::new(),
@@ -724,7 +657,7 @@ impl View {
         (out, more)
     }
 
-    fn check(&mut self, evidence: &Evidence) -> String {
+    fn check(&mut self, evidence: &Evidence) -> Lines {
         let paint = self.paint;
         let name = match evidence.rung {
             Rung::Syntax => "syntax",
@@ -740,13 +673,13 @@ impl View {
                     let line = format!("? {name} not checked, none set up here");
                     self.checks.push(paint.dim(&line));
                 }
-                String::new()
+                Lines::new()
             }
             Status::Passed => {
                 // So a later run with nothing to look at does not say that it is not set up.
                 self.told.insert(name);
                 self.checks.push(paint.green(&format!("✓ {name}")));
-                String::new()
+                Lines::new()
             }
             // As `Evidence::rejects` has it.
             Status::Failed | Status::TimedOut | Status::Signalled => {
@@ -756,14 +689,16 @@ impl View {
                     _ => "failed",
                 };
                 let mut out = self.close_words();
-                out += &self.close_work();
-                out += &self.open_frame(Rail::Failed, &paint.red(&format!("✗ {name} {how}")));
+                let head = paint.red(&format!("✗ {name} {how}"));
+                out.extend(self.open_frame(Rail::Failed, &head));
                 let (body, more) = match evidence.rung {
                     Rung::Test => self.ending(Rail::Failed, &evidence.output),
                     _ => self.body(Rail::Failed, &evidence.output, MAX_FAILURE),
                 };
+                out.extend(body);
                 let command = paint.dim(&plain(&evidence.command));
-                out + &body + &self.close_frame(Rail::Failed, &joined(&[&command, &more]))
+                out.push(self.close_frame(Rail::Failed, &joined(&[&command, &more])));
+                out
             }
             other => {
                 let why = match other {
@@ -775,244 +710,179 @@ impl View {
                 };
                 let line = paint.yellow(&format!("? {name} not checked, {why}"));
                 self.checks.push(line);
-                String::new()
+                Lines::new()
             }
         }
     }
 
-    fn helper(&mut self, agent: &str, event: &LiveEvent, now: Instant) -> String {
-        self.join(agent, now);
-        let Some(at) = self.team.iter().position(|(name, _)| same(name, agent)) else {
-            return String::new();
+    /// One agent of the team goes on. All of it is on its own page; here stands what changed and what
+    /// went wrong.
+    fn helper(&mut self, agent: &str, event: &LiveEvent, now: Instant) -> Lines {
+        let at = self.join(agent, now);
+        let Some(member) = self.team.get_mut(at) else {
+            return Lines::new();
         };
-        let name = self.team[at].0.clone();
-        let track = &mut self.team[at].1;
-        if track.doing == STARTING {
-            // The user may have been asked first, and that is not the agent's time.
-            track.since = Some(now);
-            track.doing.clear();
-        }
-        if !matches!(event, LiveEvent::TurnEnd | LiveEvent::Usage { .. }) {
-            track.done = None;
-        }
+        let call = match event {
+            LiveEvent::ToolEnd { result } => member.view.lead.find(&result.call_id),
+            _ => None,
+        };
+        let call = call.map(|running| running.call.clone());
+        member.hear(event, now);
         let paint = self.paint;
-        let told = |line: String| format!("{}  {line}", paint.agent(&name, &name));
-        match event {
-            LiveEvent::Text { .. } => track.doing = "writing".into(),
-            LiveEvent::Thinking { .. } => track.doing = "thinking".into(),
-            LiveEvent::TurnEnd => {
-                track.running.clear();
-                track.done = track.since.map(|since| now - since);
-            }
-            LiveEvent::ToolStart { call } => self.start(Some(at), call, now),
+        let name = paint.agent(&member.name, &member.name);
+        let line = match event {
             LiveEvent::ToolEnd { result } => {
-                let running = track.end(&result.call_id);
-                track.doing = "thinking".into();
                 let fine = result.outcome == Outcome::Success;
-                if let Some(running) = running
-                    && (self.details || fine && Kind::of(&running.call) == Kind::Change)
-                {
-                    let totals = result.diff.as_ref().map(|diff| totals(paint, diff));
-                    let reason = result.content.lines().next().filter(|_| !fine);
-                    let line = joined(&[
-                        &self.head(&running.call),
-                        &totals.unwrap_or_default(),
-                        &paint.red(&plain(reason.unwrap_or_default())),
-                    ]);
-                    return self.work(&told(line));
-                }
+                let call =
+                    call.filter(|call| self.details || fine && Kind::of(call) == Kind::Change);
+                let Some(call) = call else {
+                    return Lines::new();
+                };
+                let totals = result.diff.as_ref().map(|diff| totals(paint, diff));
+                let reason = result.content.lines().next().filter(|_| !fine);
+                joined(&[
+                    &self.head(&call),
+                    &totals.unwrap_or_default(),
+                    &paint.red(&plain(reason.unwrap_or_default())),
+                ])
             }
-            LiveEvent::Checking { what } => track.doing.clone_from(what),
             LiveEvent::Verify { evidence } if self.details && evidence.status == Status::Failed => {
-                let line = told(paint.red("checks failed"));
-                return self.work(&line) + &self.check(evidence);
+                let line = self.work(&format!("{name}  {}", paint.red("checks failed")));
+                return [line, self.check(evidence)].concat();
             }
-            LiveEvent::Notice { text } => {
-                let line = told(paint.dim(&plain(text)));
-                return self.work(&line);
-            }
-            LiveEvent::Recovery { action } => {
-                let line = told(paint.yellow(&plain(action)));
-                return self.work(&line);
-            }
-            LiveEvent::Error { message } => {
-                let line = told(paint.red(&plain(message)));
-                return self.work(&line);
-            }
-            _ => {}
-        }
-        String::new()
-    }
-
-    /// Give an agent its line. Events carry its name in the form that also names its branch.
-    fn join(&mut self, name: &str, now: Instant) {
-        if !self.team.iter().any(|(known, _)| same(known, name)) {
-            let track = Track {
-                doing: STARTING.into(),
-                since: Some(now),
-                ..Track::default()
-            };
-            self.team.push((plain(name), track));
-        }
-    }
-
-    fn quietly(&mut self, what: &'static str) -> String {
-        *self.lead.quiet.entry(what).or_default() += 1;
-        String::new()
-    }
-
-    fn counts(&self) -> String {
-        let count = |key: &str| self.lead.quiet.get(key).copied().unwrap_or(0);
-        let part = |n: usize, one: &str, many: &str| match n {
-            0 => None,
-            1 => Some(one.to_string()),
-            n => Some(many.replace('#', &n.to_string())),
+            LiveEvent::Notice { text } => paint.dim(&plain(text)),
+            LiveEvent::Recovery { action } => paint.yellow(&plain(action)),
+            LiveEvent::Error { message } => paint.red(&plain(message)),
+            _ => return Lines::new(),
         };
-        let parts = [
-            part(count("read"), "read 1 file", "read # files"),
-            part(count("searched"), "1 search", "# searches"),
-            part(count("other"), "1 other step", "# other steps"),
-        ];
-        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+        self.work(&format!("{name}  {line}"))
+    }
+
+    fn join(&mut self, name: &str, now: Instant) -> usize {
+        let at = self.team.join(name, self.paint, &self.root, now);
+        if let Some(member) = self.team.get_mut(at) {
+            member.view.details = self.details;
+        }
+        at
+    }
+
+    /// The answer of one agent under its name, for output that has no sections.
+    fn named(&mut self, at: usize, answer: &str) -> Lines {
+        let Some(member) = self.team.get(at) else {
+            return Lines::new();
+        };
+        let paint = self.paint;
+        let name = &member.name;
+        let text = format!("{}\n\n{answer}", member.unanswered());
+        let (head, lines) = match self.raw {
+            true => {
+                let lines = text.trim().lines().map(|line| Line::words(plain(line)));
+                (format!("## {name}"), lines.collect())
+            }
+            false => (
+                format!("{} {}", paint.agent(name, "●"), paint.agent(name, name)),
+                Reply::whole(&text, MARGIN, paint),
+            ),
+        };
+        let gap = self.reply.apart().then(Line::blank);
+        let head = gap.into_iter().chain([Line::words(head)]);
+        head.chain(lines).collect()
+    }
+
+    fn quietly(&mut self, what: &'static str) -> Lines {
+        *self.lead.quiet.entry(what).or_default() += 1;
+        Lines::new()
     }
 
     /// Write out the counted steps and the row of checks before anything else follows them.
-    fn close_work(&mut self) -> String {
-        let mut out = String::new();
-        let counts = self.counts();
+    pub fn close_work(&mut self) -> Lines {
+        let mut out = Lines::new();
+        let counts = self.lead.counts();
         if !counts.is_empty() {
             self.lead.quiet.clear();
-            out += &self.indented(&self.paint.dim(&counts));
+            out.extend(self.indented(&self.paint.dim(&counts)));
         }
-        let mut row = String::new();
-        for check in std::mem::take(&mut self.checks) {
-            if !row.is_empty() && text::width(&row) + text::width(&check) + 4 > self.width {
-                out += &self.indented(&std::mem::take(&mut row));
-            }
-            if !row.is_empty() {
-                row += "  ";
-            }
-            row += &check;
-        }
-        if !row.is_empty() {
-            out += &self.indented(&row);
+        let checks = std::mem::take(&mut self.checks);
+        if !checks.is_empty() {
+            out.extend(self.reply.work().then(Line::blank));
+            out.push(Line::items(checks).behind(MARGIN, MARGIN));
         }
         out
     }
 
-    fn close_thought(&mut self) -> String {
+    /// Whatever goes before the next words.
+    pub fn close_steps(&mut self) -> Lines {
+        [self.close_thought(), self.close_work()].concat()
+    }
+
+    fn close_thought(&mut self) -> Lines {
         let thought = std::mem::take(&mut self.thought);
         self.thoughts(&thought)
     }
 
-    fn close_words(&mut self) -> String {
+    pub fn close_words(&mut self) -> Lines {
         let open = std::mem::take(&mut self.open);
-        if open.trim().is_empty() {
-            return String::new();
-        }
-        self.words(&open)
+        let mut out = match open.trim().is_empty() {
+            true => Lines::new(),
+            false => self.words(&open),
+        };
+        out.extend(self.reply.close(&self.mark(), self.paint));
+        out
     }
 
     /// A line from Varuna itself, below what was said before it.
-    fn remark(&mut self, line: &str) -> String {
-        self.close_words() + &self.work(line)
+    fn remark(&mut self, line: &str) -> Lines {
+        [self.close_words(), self.work(line)].concat()
     }
 
     /// A line about the work, after anything counted before it.
-    fn work(&mut self, line: &str) -> String {
-        let mut out = self.close_work();
-        out += &self.indented(line);
-        out
+    fn work(&mut self, line: &str) -> Lines {
+        [self.close_work(), self.indented(line)].concat()
     }
 
-    fn indented(&mut self, line: &str) -> String {
-        let gap = if self.after == After::Words && !self.spaced {
-            "\n"
-        } else {
-            ""
-        };
-        self.after = After::Work;
-        self.spaced = false;
-        self.fresh = true;
-        let room = self.width.saturating_sub(2);
-        let mut out = gap.to_owned();
-        for line in line.lines() {
-            // A web address with a line break in it cannot be clicked or copied.
-            let rows = if line.split(' ').any(|word| text::width(word) > room) {
-                vec![line.to_owned()]
-            } else {
-                text::wrap(line, room, 2)
-            };
-            rows.iter().for_each(|row| out += &format!("  {row}\n"));
-        }
-        out
+    fn indented(&mut self, text: &str) -> Lines {
+        let gap = self.reply.work().then(Line::blank);
+        let lines = text.lines();
+        let lines = lines.map(|line| Line::words(line).hanging(2).behind(MARGIN, MARGIN));
+        gap.into_iter().chain(lines).collect()
     }
 
-    fn words(&mut self, line: &str) -> String {
+    fn words(&mut self, line: &str) -> Lines {
         if self.raw {
-            let gap = if self.after == After::Work { "\n" } else { "" };
-            self.after = After::Words;
-            self.spaced = false;
-            return format!("{gap}{}\n", plain(line.trim_end_matches(['\r', '\n'])));
+            let gap = self.reply.shown(false).then(Line::blank);
+            let line = Line::words(plain(line.trim_end_matches(['\r', '\n'])));
+            return gap.into_iter().chain([line]).collect();
         }
-        let line = line.trim_end();
-        if line.is_empty() && self.spaced {
-            return String::new();
-        }
-        // The answers of a team come one after the other, each under its agent's name.
-        let heading = line.strip_prefix("## ").filter(|_| self.named);
-        if let Some(name) = heading.filter(|name| self.team.iter().any(|(n, _)| same(n, name))) {
-            let gap = if self.spaced { "" } else { "\n" };
-            self.speaker = plain(name);
-            self.spaced = false;
-            self.fresh = false;
-            self.after = After::Words;
-            let name = self.paint.agent(&self.speaker, &self.speaker);
-            return format!("{gap}{}{name}\n", self.mark(true));
-        }
-        let gap = if self.after == After::Work && !self.spaced && !line.is_empty() {
-            "\n"
-        } else {
-            ""
-        };
-        self.after = After::Words;
-        self.spaced = line.is_empty();
-        if line.is_empty() {
-            return "\n".into();
-        }
-        let room = self.width.saturating_sub(MARGIN);
-        let lines = self.markdown.line(line, self.paint, room);
-        let mut out = gap.to_owned();
-        for line in lines {
-            let first = std::mem::take(&mut self.fresh);
-            out += &format!("{}{line}\n", self.mark(first));
-        }
-        out
+        self.reply.line(line, &self.mark(), self.paint)
     }
 
-    fn thoughts(&mut self, lines: &str) -> String {
-        let mut out = String::new();
-        for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+    fn thoughts(&mut self, lines: &str) -> Lines {
+        let wanted = lines.lines().filter(|l| !l.trim().is_empty());
+        let mut out = Lines::new();
+        for line in wanted {
             let line = self.fitted(line, lines);
-            out += &format!("    {}\n", self.paint.dim(&line));
+            out.push(self.aside(&line));
         }
         if !out.is_empty() {
-            self.after = After::Work;
-            self.spaced = false;
-            self.fresh = true;
+            self.reply.work();
         }
         out
     }
 
-    /// One line of `whole`, cut at the window's edge unless everything is wanted.
+    /// Something quieter than the rest, further in.
+    fn aside(&self, line: &str) -> Line {
+        const INDENT: &str = "    ";
+        Line::code(self.paint.dim(line)).behind(INDENT, INDENT)
+    }
+
+    /// One line of `whole`, cut when it is very long, unless everything is wanted.
     fn fitted(&mut self, line: &str, whole: &str) -> String {
         let line = plain(line).replace('\t', "    ");
-        let room = self.width.saturating_sub(4);
-        if self.details || text::width(&line) <= room {
+        if self.details || text::width(&line) <= MAX_WIDE {
             return line;
         }
         self.hidden = plain(whole).replace('\t', "    ");
-        text::cut(&line, room)
+        text::cut(&line, MAX_WIDE)
     }
 
     fn shorten(&mut self, whole: &str, left_out: usize) -> String {
@@ -1062,63 +932,14 @@ impl View {
             Some(copy) => copy.splitn(3, '/').nth(2).unwrap_or(copy).to_owned(),
             None => line,
         };
-        text::cut(&line, self.width.saturating_sub(24).clamp(20, 100))
+        text::cut(&line, ONE_LINE)
     }
-}
-
-/// Events name an agent by its branch: `claude:opus` works on `claude-opus`, and a long name is cut there.
-fn same(a: &str, b: &str) -> bool {
-    const BRANCH: usize = 36;
-    let plain = |c: char| {
-        if c.is_ascii_alphanumeric() {
-            c.to_ascii_lowercase()
-        } else {
-            '-'
-        }
-    };
-    let [a, b] = [a, b].map(|name| name.chars().map(plain).take(BRANCH));
-    a.eq(b)
-}
-
-/// A diff without the two lines that name the file. A removed `-- x` looks the same further down.
-fn changed_lines(diff: &str) -> impl Iterator<Item = &str> {
-    diff.lines().skip(match diff.starts_with("--- ") {
-        true => 2,
-        false => 0,
-    })
-}
-
-fn totals(paint: Paint, diff: &str) -> String {
-    let count = |sign: char| changed_lines(diff).filter(|l| l.starts_with(sign)).count();
-    format!(
-        "{} {}",
-        paint.green(&format!("+{}", count('+'))),
-        paint.red(&format!("-{}", count('-')))
-    )
 }
 
 /// The parts that are not empty, with some room between them.
 fn joined(parts: &[&str]) -> String {
     let parts = parts.iter().filter(|part| !part.is_empty());
     parts.copied().collect::<Vec<_>>().join("  ")
-}
-
-/// For something still running: `48s`, `1m 12s`.
-pub fn clock(time: Duration) -> String {
-    match time.as_secs() {
-        s @ 0..60 => format!("{s}s"),
-        s @ 60..3600 => format!("{}m {:02}s", s / 60, s % 60),
-        s => format!("{}h {:02}m", s / 3600, s / 60 % 60),
-    }
-}
-
-/// For something finished: `0.4s`, then like the clock.
-pub fn took(time: Duration) -> String {
-    if time.as_secs() < 10 {
-        format!("{:.1}s", time.as_secs_f64())
-    } else {
-        clock(time)
-    }
 }
 
 #[cfg(test)]

@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use similar::{ChangeTag, TextDiff};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
+use super::line::Lines;
+use super::live::Live;
 use super::logo::Colours;
-use super::screen::{Live, size};
+use super::question::{about, from_now_on};
+use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
 use crate::permissions::{Approval, Approver};
@@ -62,8 +66,9 @@ impl Ui {
                             Asking::Approval(question) => question.call.id.clone(),
                             Asking::Open { .. } => String::new(),
                         };
+                        let who = painter.view.asker(&call).to_owned();
                         let allowed = tokio::task::spawn_blocking(move || match question {
-                            Asking::Approval(question) => ask(question),
+                            Asking::Approval(question) => ask(question, &who),
                             Asking::Open { text, options, answer } => {
                                 ask_open(&text, &options, answer);
                                 true
@@ -73,11 +78,11 @@ impl Ui {
                         painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
                     }
                     Some(done) = flushes.recv() => {
-                        let last = painter.view.end();
+                        let last = painter.view.end(Instant::now());
                         painter.show(&last);
                         let _ = done.send(painter.view.spoke());
                     }
-                    _ = beat.tick(), if painter.moves() => painter.show(""),
+                    _ = beat.tick(), if painter.moves() => painter.show(&Lines::new()),
                     else => break,
                 }
             }
@@ -233,33 +238,49 @@ pub fn chosen(line: &str, options: &[String]) -> Option<String> {
 }
 
 /// Returns whether the call may run.
-fn ask(question: Question) -> bool {
-    let Question {
-        call,
-        reason,
-        rule,
-        answer,
-    } = question;
-    let paint = Paint::on_terminal();
-    let mut text = format!(
-        "\n{} {}\n",
-        paint.yellow("Allow?"),
-        why_asked(&call, &reason)
-    );
-    if let Some(preview) = preview(&call) {
-        text += &format!("{}\n", paint.dim(&preview));
-    }
-    text += &format!(
-        "  [y] once   [a] always this session: {}   [n] no, or type why: ",
-        one_line(&rule)
-    );
-    let reply = match read_answer(&text, &answer) {
-        Some(line) => approval(&line, &rule),
-        None => Approval::Deny("No answer.".into()),
-    };
+fn ask(question: Question, who: &str) -> bool {
+    let reply = decide(&question, who, Paint::on_terminal(), |text| {
+        read_answer(text, &question.answer)
+    });
     let allowed = !matches!(reply, Approval::Deny(_));
     // Nobody waits any more when the task was stopped meanwhile.
-    answer.send(reply).is_ok() && allowed
+    question.answer.send(reply).is_ok() && allowed
+}
+
+/// Asks with `read`, which gives back the typed line. What is allowed for good is confirmed first.
+fn decide(
+    question: &Question,
+    who: &str,
+    paint: Paint,
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> Approval {
+    let asked = format!(
+        "\n{}\n{}  [y] once   [a] always in this project   [n] no, or type why: ",
+        paint.yellow("Permission required"),
+        indented(about(question, who, paint), paint)
+    );
+    let sure = format!(
+        "\n{}  [y] confirm   [n] back: ",
+        indented(from_now_on(question, paint), paint)
+    );
+    while let Some(line) = read(&asked) {
+        let reply = approval(&line, &question.rule);
+        if !matches!(reply, Approval::Session(_)) {
+            return reply;
+        }
+        match read(&sure).as_deref().map(yes_or_no) {
+            Some(Some(true)) => return reply,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    Approval::Deny("No answer.".into())
+}
+
+fn indented(lines: Lines, paint: Paint) -> String {
+    let wide = size().0;
+    let lines = lines.into_iter().map(|line| line.behind("  ", "  "));
+    lines.map(|line| line.printed(paint, wide)).collect()
 }
 
 /// A plain yes or no. `None` is anything else, such as a wish or a reason.
@@ -363,8 +384,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
     // Not `lines`, which leaves out a "\r" before the end of one.
     let mark = |sign: &str, text: &str| -> String {
         let lines = text.split_inclusive('\n');
-        let lines = lines.map(|l| format!("  {sign} {}\n", l.strip_suffix('\n').unwrap_or(l)));
-        lines.collect()
+        lines.map(|line| marked(sign, line)).collect()
     };
     let text = match call.name.as_str() {
         "bash" => {
@@ -372,7 +392,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
             place.unwrap_or_default() + &mark("$", get("command")?)
         }
         "edit" => format!(
-            "  {}{}\n{}{}",
+            "  {}{}\n{}",
             path()?,
             // The tool also takes the word for the value.
             match &call.arguments["replace_all"] {
@@ -380,8 +400,7 @@ pub fn preview(call: &ToolCall) -> Option<String> {
                 Value::String(word) if word.trim() == "true" => ", every place where it occurs",
                 _ => "",
             },
-            mark("-", get("old")?),
-            mark("+", get("new")?)
+            changes(get("old")?, get("new")?)
         ),
         "write" => format!("  {}\n{}", path()?, mark("+", get("content")?)),
         // Varuna's own question, which names them. A model's call has tasks, and all of it is shown.
@@ -391,6 +410,24 @@ pub fn preview(call: &ToolCall) -> Option<String> {
         _ => format!("  {}", call.arguments),
     };
     Some(visible(&text).trim_end().into())
+}
+
+/// Every line of both texts, and those that stay only once.
+fn changes(old: &str, new: &str) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    let lines = diff.iter_all_changes().map(|change| {
+        let sign = match change.tag() {
+            ChangeTag::Delete => "-",
+            ChangeTag::Insert => "+",
+            ChangeTag::Equal => " ",
+        };
+        marked(sign, change.value())
+    });
+    lines.collect()
+}
+
+fn marked(sign: &str, line: &str) -> String {
+    format!("  {sign} {}\n", line.strip_suffix('\n').unwrap_or(line))
 }
 
 /// `visible`, for what stands inside a line. A line end in it could draw a question of its own.
@@ -469,6 +506,11 @@ impl Paint {
         Self(false)
     }
 
+    #[cfg(test)]
+    pub fn full() -> Self {
+        Self(true)
+    }
+
     /// What pictures can be drawn with.
     pub fn colours(self) -> Colours {
         if self.0 {
@@ -479,8 +521,11 @@ impl Paint {
     }
 
     fn wrap(self, code: &str, text: &str) -> String {
+        const OFF: &str = "\x1b[0m";
         if self.0 {
-            format!("\x1b[{code}m{text}\x1b[0m")
+            // What stands inside may have a colour of its own, which ends before this does.
+            let text = text.replace(OFF, &format!("{OFF}\x1b[{code}m"));
+            format!("\x1b[{code}m{text}{OFF}")
         } else {
             text.into()
         }
@@ -491,6 +536,9 @@ impl Paint {
     }
     pub fn bold(self, text: &str) -> String {
         self.wrap("1", text)
+    }
+    pub fn italic(self, text: &str) -> String {
+        self.wrap("3", text)
     }
     /// Coral.
     pub fn red(self, text: &str) -> String {
@@ -592,7 +640,7 @@ impl Painter {
             true => size(),
             false => (usize::MAX, usize::MAX),
         };
-        let mut view = View::new(Paint::detect(), size, root);
+        let mut view = View::new(Paint::detect(), root);
         view.details = true;
         view.raw = !terminal;
         view.stop_key = "ctrl-c";
@@ -612,30 +660,36 @@ impl Painter {
     }
 
     /// Print finished lines, and what is going on under them.
-    fn show(&mut self, lines: &str) {
+    fn show(&mut self, lines: &Lines) {
+        let paint = self.view.paint();
         let Some(live) = &mut self.live else {
-            print!("{lines}");
+            let printed = lines.iter().map(|line| line.printed(paint, self.size.0));
+            print!("{}", printed.collect::<String>());
+            // `print` ends the program when the output is closed. A full disk says so there as well.
             let _ = std::io::stdout().flush();
             return;
         };
         let size = size();
         if size != self.size {
             live.resized(size.0);
-            self.view.resize(size);
             self.size = size;
         }
-        let now = self.view.live(Instant::now());
+        let lines = lines.iter().map(|line| line.printed(paint, size.0));
+        let now = self.view.live(Instant::now(), size);
         // The cursor stays visible, so nothing has to bring it back however the program ends.
-        live.draw(lines, &now, Some((now.len().saturating_sub(1), 0)), size);
+        let cursor = (now.len().saturating_sub(1), 0);
+        live.draw(&lines.collect::<String>(), &now, Some(cursor), size);
     }
 
     /// Finish what is open and leave the terminal to a question.
     fn pause(&mut self) {
         let lines = self.view.pause();
-        match &mut self.live {
-            Some(live) => live.draw(&lines, &[], None, self.size),
-            None => self.show(&lines),
-        }
+        let Some(live) = &mut self.live else {
+            return self.show(&lines);
+        };
+        let paint = self.view.paint();
+        let lines = lines.iter().map(|line| line.printed(paint, self.size.0));
+        live.draw(&lines.collect::<String>(), &[], None, self.size);
     }
 
     fn event(&mut self, event: &LiveEvent) {
@@ -652,7 +706,7 @@ impl Painter {
         let mut lines = self.view.event(event, Instant::now());
         // The row of checks would wait for the last one, and nothing here says that they run.
         if matches!(event, LiveEvent::Verify { .. }) {
-            lines += &self.view.pause();
+            lines.extend(self.view.pause());
         }
         self.show(&lines);
     }
@@ -736,6 +790,46 @@ mod tests {
         preview(&call).unwrap()
     }
 
+    /// What was asked, and what the typed lines lead to.
+    fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
+        let question = Question {
+            call: ToolCall {
+                id: "1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo hi"}),
+            },
+            reason: "bash: run this command".into(),
+            rule: "bash(echo hi)".into(),
+            answer: oneshot::channel().0,
+        };
+        let (mut lines, mut asked) = (lines.iter(), Vec::new());
+        let reply = decide(&question, "claude", Paint::none(), |text| {
+            asked.push(text.to_owned());
+            lines.next().map(|line| (*line).to_owned())
+        });
+        (asked, reply)
+    }
+
+    #[test]
+    fn a_question_outside_the_chat_says_who_asks_for_what() {
+        let (asked, reply) = typed(&["y"]);
+        assert!(asked[0].contains("claude wants to run this command\n  $ echo hi\n"));
+        assert_eq!((asked.len(), reply), (1, Approval::Once));
+    }
+
+    #[test]
+    fn always_is_confirmed_outside_the_chat_too() {
+        let (asked, reply) = typed(&["a", "y"]);
+        assert!(
+            asked[1].contains("in this project without asking") && asked[1].contains("echo hi")
+        );
+        assert_eq!(reply, Approval::Session("bash(echo hi)".into()));
+        let (asked, reply) = typed(&["a", "", "no"]);
+        assert_eq!(asked[0], asked[2], "it goes back to the first question");
+        assert_eq!(reply, Approval::Deny("The user said no.".into()));
+        assert_eq!(typed(&["a"]).1, Approval::Deny("No answer.".into()));
+    }
+
     #[test]
     fn a_question_shows_everything_that_changes_what_is_allowed() {
         let run = ask("bash", json!({"command": "rm -r x", "cwd": "../other"}));
@@ -769,5 +863,19 @@ mod tests {
         );
         assert_eq!(approval("Always", "r"), Approval::Session("r".into()));
         assert_eq!(yes_or_no("not now"), None);
+    }
+
+    /// A long block with one new word in it is read at a glance, and still nothing is left out.
+    #[test]
+    fn a_change_shows_the_lines_that_stay_only_once() {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "a.rs", "old": "one\ntwo\nthree\n", "new": "one\n2\nthree\nfour\n"}),
+        };
+        assert_eq!(
+            preview(&call).unwrap(),
+            "  a.rs\n    one\n  - two\n  + 2\n    three\n  + four"
+        );
     }
 }
