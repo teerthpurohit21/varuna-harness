@@ -1,32 +1,36 @@
-# plan.md: Varuna on Windows (approved 2026-12-28)
+# plan.md: fix what the review found (approved 2026-12-28)
 
-**State file.** Teerth approved this on 2026-12-28. It replaces the plan for the
-Rust MVP, which shipped as 0.2.0 and stays in git history.
+**State file.** Teerth approved this on 2026-12-28 with "fix all", after a review of the
+whole repository at `91f6ed8`. It replaces the plan for Windows, which is on `main` and
+stays in git history.
 
 ## Outcome
 
-`npm install -g varuna-harness` works on Windows 10 and 11 (Intel/AMD) as it does on
-Linux and Mac, and is released as 0.3.0. Git for Windows is required there.
+Varuna does not lose the user's work, keeps its permission promises, and says "passed"
+only when something was checked. This goes into 0.3.0.
 
 ## Steps
 
 | # | What | Where |
 |---|---|---|
-| 1 | Stop an agent with everything it started, through a job object | `backends/agent/process/` |
-| 2 | The team tools reach the lead agent through a named pipe | `engine/team.rs`, `mcp/server.rs` |
-| 3 | Find `claude.cmd`, `npx.cmd` and the like, and start what they start | `backends/agent/process/` |
-| 4 | Commands, hooks and configured checks run in Git Bash | `tools/bash.rs`, `extend/`, `verify/`, `swarm/` |
-| 5 | Paths, permission rules and typed secrets behave the same | what the tests show |
-| 6 | All tests run on GitHub's Windows machine for every change | `.github/workflows/ci.yml` |
-| 7 | A `win32-x64` program in the npm package | `npm/`, `release.yml` |
+| 1 | One way to start a program, and one rule for the secrets it may see | `src/process.rs` |
+| 2 | Read-only commands, deny rules, "always" answers, redirects, false "skipped" | `permissions/`, `tools/`, `verify/` |
+| 3 | Undo after a crash, final checks, plan approval, endless fallback, spending limit | `engine/`, `session/` |
+| 4 | Quoted tool calls, login sent to a proxy, silent change to a paid key | `backends/model/`, `auth/` |
+| 5 | Deny rules reach wrapped agents, trust adds rules, hooks, MCP time limits | `backends/agent/`, `extend/`, `mcp/`, `config.rs` |
+| 6 | A swarm never touches the user's checkout and never drops files unseen | `swarm/`, `vcs/`, `eval.rs` |
+| 7 | Questions the user can see, exit codes, one display, safe terminal output | `cli/` |
+| 8 | Packages with known faults, rule files that still teach Python | `Cargo.toml`, `.claude/rules/` |
+
+Each fix starts with a test that fails for the reported reason.
 
 ## Done means
 
-- The whole test suite passes on Linux, Mac and Windows. A test that is left out on
-  Windows says why.
-- The packed npm package installs and starts on GitHub's Windows machine.
-- Publishing 0.3.0 is a separate step, and the owner's to start.
+- The whole test suite, `cargo clippy` and `cargo fmt` pass on Linux.
+- The scripts that showed the faults no longer show them.
+- Someone who built none of it has reviewed the result.
+- Pushing, Windows and Mac runs, and publishing are separate steps, and the owner's to start.
 
 ## Not now
 
-Windows on ARM, PowerShell or `cmd` instead of Git Bash, and `winget`.
+Removing the 160 catalogue agents and old plans from the repository: the owner decides.
