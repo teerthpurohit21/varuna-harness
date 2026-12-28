@@ -22,6 +22,11 @@ pub fn agent(name: &str) -> Option<Arc<dyn AgentBackend>> {
     agents().into_iter().find(|a| a.id() == id)
 }
 
+/// Whether it stops before a change and waits for an answer. Models do, because they have our own tools.
+pub fn can_ask(name: &str) -> bool {
+    agent(name).is_none_or(|agent| agent::known_to_ask(agent.id()))
+}
+
 /// `claude:opus` is an agent and the model it should use, which may carry an effort (`opus:high`).
 /// `ollama/qwen3:8b` is a model, colon and all.
 pub fn split(name: &str) -> (&str, Option<&str>) {

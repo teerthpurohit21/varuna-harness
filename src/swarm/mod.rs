@@ -21,7 +21,7 @@ use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
-pub use team::{Audience, Job, TeamReport, team};
+pub use team::{Audience, Job, TeamReport, names, team};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

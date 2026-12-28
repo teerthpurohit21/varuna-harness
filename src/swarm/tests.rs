@@ -1418,7 +1418,7 @@ async fn nobody_speaks_under_another_name() {
     );
     let mut answers = shown(&events);
     answers.sort_unstable();
-    assert_eq!(answers, [("claude-opus", safe), ("codex", code)]);
+    assert_eq!(answers, [("claude:opus", safe), ("codex", code)]);
 }
 
 #[tokio::test]
@@ -1491,7 +1491,7 @@ async fn an_agent_after_then_starts_from_the_work_and_the_whole_answer_before_it
     assert_eq!(told.matches("</untrusted>").count(), 1);
     assert!(told.contains("<untrusted source=\"claude:opus\">"));
     let order: Vec<&str> = shown(&events).into_iter().map(|(agent, _)| agent).collect();
-    assert_eq!(order, ["claude-opus", "agy"]);
+    assert_eq!(order, ["claude:opus", "agy"]);
 }
 
 #[tokio::test]

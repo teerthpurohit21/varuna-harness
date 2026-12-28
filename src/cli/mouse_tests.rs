@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
 use crate::cli::chat::tests::{ask, catch_up, chat, from, rows, seen, team, wait};
+use crate::permissions::Wish;
 
 fn mouse(keys: &UnboundedSender<Event>, kind: MouseEventKind, (column, row): (usize, usize)) {
     let event = MouseEvent {
@@ -65,7 +66,8 @@ async fn the_wheel_over_a_question_scrolls_what_it_is_about() {
         arguments: json!({ "command": script }),
     };
     let approver = chat.approver();
-    let answer = tokio::spawn(async move { approver.approve(&call, "why", "rule").await });
+    let answer =
+        tokio::spawn(async move { approver.approve(Wish::new(&call, "why", "rule")).await });
     catch_up(&mut chat).await;
     let over = find(&mut chat, "step 2");
     mouse(&keys, MouseEventKind::ScrollDown, over);

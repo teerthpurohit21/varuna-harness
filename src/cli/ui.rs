@@ -14,11 +14,11 @@ use tokio::time::MissedTickBehavior;
 use super::line::Lines;
 use super::live::Live;
 use super::logo::Colours;
-use super::question::{about, from_now_on};
+use super::question::{about, from_now_on, how_long};
 use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
-use crate::permissions::{Approval, Approver};
+use crate::permissions::{Approval, Approver, Wish};
 use crate::protocol::{LiveEvent, LiveSink, ToolCall};
 use crate::{Error, Result};
 
@@ -30,9 +30,7 @@ pub enum Format {
 }
 
 pub struct Question {
-    pub call: ToolCall,
-    pub reason: String,
-    pub rule: String,
+    pub wish: Wish,
     pub answer: oneshot::Sender<Approval>,
 }
 
@@ -62,20 +60,23 @@ impl Ui {
                     Some(event) = events.recv() => painter.event(&event),
                     Some(question) = asked.recv() => {
                         painter.pause();
-                        let call = match &question {
-                            Asking::Approval(question) => question.call.id.clone(),
-                            Asking::Open { .. } => String::new(),
+                        let (who, call) = match &question {
+                            Asking::Approval(Question { wish, .. }) => {
+                                (wish.who.clone(), wish.call.id.clone())
+                            }
+                            Asking::Open { who, .. } => (who.clone(), String::new()),
                         };
-                        let who = painter.view.asker(&call).to_owned();
+                        let name = painter.view.asker(who.as_deref()).to_owned();
                         let allowed = tokio::task::spawn_blocking(move || match question {
-                            Asking::Approval(question) => ask(question, &who),
-                            Asking::Open { text, options, answer } => {
-                                ask_open(&text, &options, answer);
+                            Asking::Approval(question) => ask(question, &name),
+                            Asking::Open { text, options, answer, .. } => {
+                                ask_open(&name, &text, &options, answer);
                                 true
                             }
                         })
                         .await;
-                        painter.view.answered(&call, allowed.unwrap_or(false), Instant::now());
+                        let allowed = allowed.unwrap_or(false);
+                        painter.view.answered(who.as_deref(), &call, allowed, Instant::now());
                     }
                     Some(done) = flushes.recv() => {
                         let last = painter.view.end(Instant::now());
@@ -118,6 +119,7 @@ pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
 pub enum Asking {
     Approval(Question),
     Open {
+        who: Option<String>,
         text: String,
         options: Vec<String>,
         answer: oneshot::Sender<String>,
@@ -130,14 +132,9 @@ impl Approver for Prompter {
         true
     }
 
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
-        let question = Question {
-            call: call.clone(),
-            reason: reason.into(),
-            rule: rule.into(),
-            answer,
-        };
+        let question = Question { wish, answer };
         if self.0.send(Asking::Approval(question)).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
@@ -146,10 +143,11 @@ impl Approver for Prompter {
             .unwrap_or_else(|_| Approval::Deny("Nobody answered.".into()))
     }
 
-    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
+    async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
         let (answer, wait) = oneshot::channel();
         self.0
             .send(Asking::Open {
+                who: who.map(String::from),
                 text: text.into(),
                 options: options.to_vec(),
                 answer,
@@ -207,10 +205,10 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
     Some(line)
 }
 
-fn ask_open(text: &str, options: &[String], answer: oneshot::Sender<String>) {
+fn ask_open(who: &str, text: &str, options: &[String], answer: oneshot::Sender<String>) {
     let mut question = format!(
         "\n{} {}\n",
-        Paint::on_terminal().yellow("Question:"),
+        Paint::on_terminal().yellow(&format!("Question from {}:", plain(who))),
         plain(text)
     );
     for (number, option) in options.iter().enumerate() {
@@ -255,16 +253,17 @@ fn decide(
     mut read: impl FnMut(&str) -> Option<String>,
 ) -> Approval {
     let asked = format!(
-        "\n{}\n{}  [y] once   [a] always in this project   [n] no, or type why: ",
+        "\n{}\n{}  [y] once   [a] always {}   [n] no, or type why: ",
         paint.yellow("Permission required"),
-        indented(about(question, who, paint), paint)
+        indented(about(question, who, paint), paint),
+        how_long(question)
     );
     let sure = format!(
         "\n{}  [y] confirm   [n] back: ",
         indented(from_now_on(question, paint), paint)
     );
     while let Some(line) = read(&asked) {
-        let reply = approval(&line, &question.rule);
+        let reply = approval(&line, &question.wish.rule);
         if !matches!(reply, Approval::Session(_)) {
             return reply;
         }
@@ -435,15 +434,18 @@ pub fn one_line(text: &str) -> String {
     visible(text).replace('\n', "\\u{a}")
 }
 
-/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled.
+/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled,
+/// and so is what only looks like a blank or that a terminal may draw over.
 pub fn visible(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         // Not everything of no width: the vowel signs of many scripts have none either.
-        let blank = matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        let hidden = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-        if blank || unseen(c) {
+        let blank = c != ' ' && c.is_whitespace() && !matches!(c, '\n' | '\t');
+        let colour_of_a_hand = matches!(c, '\u{1f3fb}'..='\u{1f3ff}');
+        if hidden || blank || colour_of_a_hand || unseen(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -455,7 +457,9 @@ pub fn visible(text: &str) -> String {
 fn unseen(c: char) -> bool {
     !matches!(c, '\n' | '\t')
         && (c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'))
 }
 
 /// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
@@ -724,7 +728,8 @@ fn redraws() -> bool {
 /// Who a call hands tasks to, such as "claude:opus, codex".
 pub(crate) fn helpers(call: &ToolCall) -> Option<String> {
     let tasks = call.arguments["tasks"].as_array()?;
-    let names: Vec<&str> = tasks.iter().filter_map(|t| t["agent"].as_str()).collect();
+    let agents = tasks.iter().filter_map(|t| t["agent"].as_str());
+    let names = crate::swarm::names(agents.map(str::trim));
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -776,7 +781,7 @@ mod tests {
             arguments: json!({}),
         };
         assert!(matches!(
-            Prompter(sender).approve(&call, "", "").await,
+            Prompter(sender).approve(Wish::new(&call, "", "")).await,
             Approval::Deny(_)
         ));
     }
@@ -792,14 +797,13 @@ mod tests {
 
     /// What was asked, and what the typed lines lead to.
     fn typed(lines: &[&str]) -> (Vec<String>, Approval) {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi"}),
+        };
         let question = Question {
-            call: ToolCall {
-                id: "1".into(),
-                name: "bash".into(),
-                arguments: json!({"command": "echo hi"}),
-            },
-            reason: "bash: run this command".into(),
-            rule: "bash(echo hi)".into(),
+            wish: Wish::new(&call, "bash: run this command", "bash(echo hi)"),
             answer: oneshot::channel().0,
         };
         let (mut lines, mut asked) = (lines.iter(), Vec::new());
@@ -841,6 +845,18 @@ mod tests {
         let agent = ask("agent", json!({"agents": ["claude"], "tasks": tasks}));
         assert!(agent.contains("delete the tests"), "{agent}");
         assert_eq!(visible("a\u{200b}b\u{3164}नि"), "a\\u{200b}b\\u{3164}नि");
+        // Old switches of direction and shape, and the marks around a note between the lines.
+        for hidden in ['\u{206a}', '\u{206f}', '\u{fff9}', '\u{fffb}', '\u{1d173}'] {
+            assert_eq!(
+                visible(&hidden.to_string()),
+                hidden.escape_unicode().to_string()
+            );
+            assert_eq!(plain(&hidden.to_string()), "");
+        }
+        // Blanks of another width, which a shell does not take for one, and the colour of a hand.
+        assert_eq!(visible("rm\u{2003}a"), "rm\\u{2003}a");
+        assert_eq!(visible("rm\u{3000}a"), "rm\\u{3000}a");
+        assert_eq!(visible("👍🏽"), "👍\\u{1f3fd}");
     }
 
     #[test]

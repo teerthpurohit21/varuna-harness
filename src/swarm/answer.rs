@@ -1,6 +1,10 @@
 //! What the agents of a team said, made ready for the chat: each under its own name only, with its
 //! files where the user has them, and with a plain reason when it did not finish.
 
+use std::collections::BTreeMap;
+
+use unicode_width::UnicodeWidthChar;
+
 use super::{TaskReport, TaskState};
 use crate::backends::{self, split};
 use crate::protocol::DelegateStatus;
@@ -12,20 +16,29 @@ pub(super) struct Voices {
     copies: String,
     /// How many bytes of `copies` name the top of the user's own checkout.
     top: usize,
-    /// Every member, as the user named it.
-    team: Vec<String>,
+    /// What each member is called, by its task.
+    names: BTreeMap<String, String>,
 }
 
 impl Voices {
     /// `depth` is how many folders the workspace is below the top of the checkout.
-    pub fn new(workspace: &Workspace, swarm: &str, depth: usize, team: Vec<String>) -> Self {
+    pub fn new(
+        workspace: &Workspace,
+        swarm: &str,
+        depth: usize,
+        names: BTreeMap<String, String>,
+    ) -> Self {
         let top = workspace.root().ancestors().nth(depth);
         let top = top.map_or_else(String::new, slashed);
         Self {
             copies: slashed(&workspace.state_dir().join(COPIES).join(swarm)),
             top: top.trim_end_matches('/').len(),
-            team,
+            names,
         }
+    }
+
+    pub fn name<'a>(&'a self, task: &'a str) -> &'a str {
+        self.names.get(task).map_or(task, String::as_str)
     }
 
     /// The final answer of one agent.
@@ -57,12 +70,18 @@ impl Voices {
     /// What an agent said, for one that starts after it in the copy named `to`.
     pub fn handed_on(&self, report: &TaskReport, to: &str) -> String {
         let said = report.result.as_ref().map_or("", |r| &r.summary);
-        let said = under_one_name(said, &report.agent, &self.team);
+        let said = self.under_one_name(said, report);
         if report.worktree.is_some() {
             return said;
         }
         let copies = format!("{}/", self.copies);
         moved(&said, &format!("{copies}{}", report.id), copies.len(), to)
+    }
+
+    fn under_one_name(&self, text: &str, report: &TaskReport) -> String {
+        let own = [self.name(&report.id), &report.agent];
+        let team: Vec<&str> = self.names.values().map(String::as_str).collect();
+        under_one_name(text, own, &team)
     }
 
     fn said(&self, report: &TaskReport) -> String {
@@ -71,7 +90,7 @@ impl Voices {
     }
 
     fn clean(&self, report: &TaskReport, text: &str) -> String {
-        let text = under_one_name(text, &report.agent, &self.team);
+        let text = self.under_one_name(text, report);
         if report.worktree.is_some() {
             // The files it names are still there.
             return text;
@@ -116,20 +135,25 @@ fn reason(report: &TaskReport) -> String {
 
 /// An answer in which nobody else seems to speak. In the chat a heading with an agent's name says who
 /// does, so here the agent's own at the start is dropped and any other becomes bold text.
-fn under_one_name(text: &str, agent: &str, team: &[String]) -> String {
+fn under_one_name(text: &str, own: [&str; 2], team: &[&str]) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut code: Option<&str> = None;
-    for line in text.trim_end().lines() {
+    let mut lines = text.trim_end().lines().peekable();
+    while let Some(line) = lines.next() {
         let edge = fence(line);
         if let Some(mark) = code {
             let ends = edge.is_some_and(|run| run.starts_with(mark) && line.trim() == run);
             code = code.filter(|_| !ends);
         } else if edge.is_some() {
             code = edge;
-        } else if let Some(name) = heading(line).filter(|name| is_agent(name, team)) {
-            let own = same(name, agent) || same(name, split(agent).0);
-            if !(own && out.iter().all(|line| line.trim().is_empty())) {
-                out.push(format!("**{name}**"));
+        } else if let Some(title) = heading(line, lines.peek().copied())
+            && is_agent(&title, team)
+        {
+            // The line under it, where that is what makes it a heading.
+            lines.next_if(|_| level(line).is_none());
+            let mine = own.iter().any(|name| is_called(&title, name));
+            if !(mine && out.iter().all(|line| line.trim().is_empty())) {
+                out.push(format!("**{title}**"));
             }
             continue;
         }
@@ -151,24 +175,51 @@ fn fence(line: &str) -> Option<&str> {
     (run.len() >= 3).then_some(run)
 }
 
-fn heading(line: &str) -> Option<&str> {
+/// What a line says as a heading: with `#` before it, or with a line of `=` or `-` under it.
+fn heading(line: &str, under: Option<&str>) -> Option<String> {
+    let title = match level(line) {
+        Some(level) => &line.trim_start()[level..],
+        None if under.is_some_and(underlines) => line,
+        None => return None,
+    };
+    // Nobody sees these, so they do not make it another name.
+    let seen = |c: &char| c.is_whitespace() || c.width().is_some_and(|width| width > 0);
+    let title: String = title.chars().filter(seen).collect();
+    let decorated = |c: char| c.is_whitespace() || "#*_`:@".contains(c);
+    Some(title.trim_matches(decorated).to_owned())
+}
+
+/// How many `#` a heading begins with.
+fn level(line: &str) -> Option<usize> {
     let line = line.trim_start();
     let title = line.trim_start_matches('#');
     let level = line.len() - title.len();
-    let decorated = |c: char| c.is_whitespace() || "#*_`:@".contains(c);
-    ((1..=6).contains(&level) && title.starts_with(char::is_whitespace))
-        .then(|| title.trim_matches(decorated))
+    ((1..=6).contains(&level) && title.starts_with(char::is_whitespace)).then_some(level)
 }
 
-/// Also one with its model or its part behind the name: `Claude (reviewer)`.
-fn is_agent(title: &str, team: &[String]) -> bool {
-    let name = title.split_once(" (").map_or(title, |(name, _)| name);
-    let member = |agent: &String| same(name, agent) || same(name, split(agent).0);
-    team.iter().any(member) || backends::agent(&name.to_ascii_lowercase()).is_some()
+fn underlines(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && ['=', '-']
+            .iter()
+            .any(|mark| line.trim_matches(*mark).is_empty())
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+/// Also one with its model or its part behind the name: `Claude (reviewer)`, `codex - review`.
+fn is_agent(title: &str, team: &[&str]) -> bool {
+    let (name, rest) = title.split_once(char::is_whitespace).unwrap_or((title, ""));
+    let bare = name.trim_end_matches([':', ',', ';', '-', '–', '—', '|', '/']);
+    // `Codex setup` is about it, and `Codex - setup` is by it.
+    let by_it = bare.len() < name.len() || !rest.trim_start().starts_with(char::is_alphanumeric);
+    let member = |agent: &&str| is_called(bare, agent);
+    by_it && (team.iter().any(member) || backends::agent(&bare.to_ascii_lowercase()).is_some())
+}
+
+/// By its whole name, or without its model.
+fn is_called(name: &str, agent: &str) -> bool {
+    [agent, split(agent).0]
+        .iter()
+        .any(|agent| name.eq_ignore_ascii_case(agent))
 }
 
 /// `text` with every path that starts with `from` starting with the first `keep` bytes of it and `to`.
@@ -224,11 +275,8 @@ mod tests {
     use super::*;
 
     fn cleaned(text: &str) -> String {
-        under_one_name(
-            text,
-            "claude:opus",
-            &["claude:opus".into(), "local/one".into()],
-        )
+        let own = ["claude:opus-2", "claude:opus"];
+        under_one_name(text, own, &["claude:opus", "claude:opus-2", "local/one"])
     }
 
     #[test]
@@ -244,6 +292,15 @@ mod tests {
             ("## agy (tester)\nNo.", "**agy (tester)**\nNo."),
             ("## local/one\nNo.", "**local/one**\nNo."),
             ("## Claude's plan\nOne step.", "## Claude's plan\nOne step."),
+            ("## Codex setup\nOne step.", "## Codex setup\nOne step."),
+            ("## codex - review\nNo.", "**codex - review**\nNo."),
+            ("## codex: review\nNo.", "**codex: review**\nNo."),
+            ("## codex — review\nNo.", "**codex — review**\nNo."),
+            ("# claude:opus-2\nYes.", "Yes."),
+            ("codex\n=====\nNo.", "**codex**\nNo."),
+            ("claude\n---\nYes.\n\nagy\n-\nNo.", "Yes.\n\n**agy**\nNo."),
+            ("a plan\n===\nOne step.", "a plan\n===\nOne step."),
+            ("## \u{200b}co\u{2060}dex\nNo.", "**codex**\nNo."),
             ("##claude is a tag", "##claude is a tag"),
         ] {
             assert_eq!(cleaned(said), shown, "{said}");

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Approval, Approver, Decision, Policy, Saved};
+use super::{Approval, Approver, Decision, Policy, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -30,8 +30,6 @@ pub struct Consent {
     pub policy: Policy,
     /// Where the one who asks works.
     pub workspace: Workspace,
-    /// The user's own files, when that is a copy of them.
-    pub original: Option<Workspace>,
     /// Named in the question when several work at once.
     pub who: Option<String>,
     pub approver: Arc<dyn Approver>,
@@ -53,11 +51,10 @@ impl std::fmt::Debug for Consent {
 
 impl Consent {
     /// For somebody who works beside others, on a copy of these files.
-    pub fn for_helper(&self, who: String, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
+    pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
         Ok(Self {
-            who: Some(who),
-            workspace: Workspace::at(copy)?,
-            original: Some(self.workspace.clone()),
+            who: live.agent().map(String::from),
+            workspace: self.workspace.copied_to(copy)?,
             live: live.clone(),
             ..self.clone()
         })
@@ -75,11 +72,17 @@ impl Consent {
         };
         let call = request.call;
         let reason = self.named(call, &reason) + request.more;
-        let place = self.place_of(request.subjects);
         let rule = self
             .policy
-            .suggest_rule(&call.name, request.subjects, place);
-        match self.approver.approve(call, &reason, &rule).await {
+            .suggest_rule(&call.name, request.subjects, &self.workspace);
+        let wish = Wish {
+            who: self.who.clone(),
+            call: call.clone(),
+            reason: reason.clone(),
+            lasts: self.lasts(&rule, call, request.subjects),
+            rule,
+        };
+        match self.approver.approve(wish).await {
             Approval::Once => self.record(call, "approved_once", &reason),
             Approval::Session(rule) => {
                 self.record(call, "approved_session", &rule);
@@ -96,20 +99,21 @@ impl Consent {
     /// A question of a model that has nothing to do with permission. `None` when nobody can answer.
     pub async fn question(&self, text: &str, options: &[String]) -> Option<String> {
         let _turn = self.turn.lock().await;
-        let text = match &self.who {
-            Some(who) => format!("{who} asks: {text}"),
-            None => text.to_owned(),
-        };
-        self.approver.question(&text, options).await
+        let who = self.who.as_deref();
+        self.approver.question(who, text, options).await
+    }
+
+    /// Whether an "always" to this is also for later chats.
+    pub fn lasts(&self, rule: &str, call: &ToolCall, subjects: &[Subject]) -> bool {
+        let saved = self.saved.as_ref().filter(|_| self.approver.lasts());
+        let later = self.policy.in_a_later_chat(rule);
+        saved.is_some_and(Saved::counts) && self.asked_again(&later, call, subjects).is_none()
     }
 
     /// `None` when a rule allows it, and an error when one refuses it.
     fn reason_to_ask(&self, request: &Request) -> Result<Option<String>, String> {
         let Request { call, subjects, .. } = request;
-        match self
-            .policy
-            .decide(&call.name, subjects, self.place_of(subjects))
-        {
+        match self.policy.decide(&call.name, subjects, &self.workspace) {
             Decision::Allow => Ok(None),
             Decision::Ask(reason) => Ok(Some(reason)),
             Decision::Deny(why) => {
@@ -117,19 +121,6 @@ impl Consent {
                 Err(why)
             }
         }
-    }
-
-    /// Whose rules hold. A copy is made from the user's files, and the agent in it is often told about
-    /// those by their whole path. It may read them like its own.
-    fn place_of(&self, subjects: &[Subject]) -> &Workspace {
-        let in_original = |original: &&Workspace| {
-            subjects.iter().all(|subject| {
-                matches!(subject, Subject::Read(path)
-                    if original.resolve(path).is_ok() && self.workspace.resolve(path).is_err())
-            })
-        };
-        let original = self.original.as_ref().filter(in_original);
-        original.unwrap_or(&self.workspace)
     }
 
     /// `bash: run x` becomes `claude wants to run x`.
@@ -177,7 +168,7 @@ impl Consent {
         call: &ToolCall,
         subjects: &[Subject],
     ) -> Option<String> {
-        match policy.decide(&call.name, subjects, self.place_of(subjects)) {
+        match policy.decide(&call.name, subjects, &self.workspace) {
             Decision::Allow => None,
             Decision::Ask(why) | Decision::Deny(why) => Some(why),
         }

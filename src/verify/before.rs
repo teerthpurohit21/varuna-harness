@@ -28,6 +28,10 @@ pub struct Before {
     /// What the running checks on finished work say, which is what the next turn starts from.
     said: Option<HashMap<Check, Reading>>,
     last: Option<Last>,
+    /// Failures that the last checks on finished work called old or unclear.
+    left: Vec<Left>,
+    /// Those of them that whoever made the change has taken on. They are its own now.
+    taken: HashMap<Check, Findings>,
     /// Folders with earlier files that Python imports from, although a test runs in the copy.
     imports: Vec<PathBuf>,
 }
@@ -43,6 +47,16 @@ struct Start {
 struct Last {
     checkpoint: String,
     said: HashMap<Check, Reading>,
+}
+
+struct Left {
+    /// Without targets: a later run may look at other files as well.
+    check: Check,
+    findings: Findings,
+    /// As it came from the check.
+    said: Evidence,
+    /// With what is known of the files before.
+    told: Evidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,10 +84,42 @@ enum Reading {
 enum Blame {
     /// The change's, all of it.
     Change,
-    /// These of the problems are the change's.
-    Partly(Vec<usize>),
+    /// The problems at these places are the change's. The others are old, unless there is a reason
+    /// why nobody knows.
+    Partly(Vec<usize>, Option<String>),
     Before,
     Unknown(String),
+}
+
+impl Blame {
+    /// The same with those in `taken` blamed on the change as well.
+    fn with(self, taken: &Findings, now: &Findings, gone: impl Fn(&str) -> bool) -> Self {
+        let (mut own, doubt) = match &self {
+            Self::Change => return self,
+            Self::Partly(some, doubt) => (some.clone(), doubt.clone()),
+            Self::Before => (Vec::new(), None),
+            Self::Unknown(why) => (Vec::new(), Some(why.clone())),
+        };
+        own.extend(now.also_in(taken, gone));
+        own.sort_unstable();
+        own.dedup();
+        match own.len() {
+            // It names nothing one by one, or did not then, so it was taken on as a whole.
+            _ if taken.count() == 0 => Self::Change,
+            all if all == now.count() => Self::Change,
+            0 => self,
+            _ => Self::Partly(own, doubt),
+        }
+    }
+}
+
+impl Check {
+    fn whole(&self) -> Self {
+        Self {
+            targets: Vec::new(),
+            ..self.clone()
+        }
+    }
 }
 
 impl Before {
@@ -86,6 +132,8 @@ impl Before {
             passed: HashSet::new(),
             said: None,
             last: None,
+            left: Vec::new(),
+            taken: HashMap::new(),
             imports: Vec::new(),
         }
     }
@@ -131,6 +179,29 @@ impl Before {
     /// The next checks are the ones on finished work.
     pub fn finishing(&mut self) {
         self.said = Some(HashMap::new());
+        self.left.clear();
+    }
+
+    /// The old and unclear failures of the last checks belong to the change from here on. Returns
+    /// them as failures.
+    pub fn take(&mut self) -> Vec<Evidence> {
+        let left = std::mem::take(&mut self.left);
+        let taken = left.into_iter().map(|left| {
+            self.taken.insert(left.check, left.findings);
+            left.said
+        });
+        taken.collect()
+    }
+
+    /// The failures of the last checks on finished work that are not known to be the change's.
+    pub fn unclaimed(&self) -> Vec<Evidence> {
+        self.left.iter().map(|left| left.told.clone()).collect()
+    }
+
+    /// A new turn, which has taken on nothing yet.
+    pub fn release(&mut self) {
+        self.left.clear();
+        self.taken.clear();
     }
 
     /// The turn is over, with the files as in this checkpoint. `None` when they moved during the checks.
@@ -166,20 +237,39 @@ impl Before {
             return job.evidence(Status::Inconclusive, "cancelled");
         }
         let now = ran.findings(job, &[self.workspace.root(), &place.top]);
-        let blame = self.blame(job, &ran.evidence, &now, &before).await;
+        let mut blame = self.blame(job, &ran.evidence, &now, &before).await;
+        let gone = |file: &str| !job.dir.join(file).exists();
+        let missing = match (&blame, &before) {
+            (Blame::Before, Reading::Failed { findings, .. }) => now.missing(findings, gone),
+            _ => Vec::new(),
+        };
         // A failure that a turn leaves behind stays its own in the next one, which is there to repair it.
         let next = match blame {
-            Blame::Change | Blame::Partly(_) => before,
+            Blame::Change | Blame::Partly(..) => before,
             Blame::Before | Blame::Unknown(_) => Reading::Failed {
                 findings: now.clone(),
                 exit_code: ran.evidence.exit_code,
                 doubt: None,
             },
         };
+        let whole = check.whole();
         self.say(check, next);
+        let taken = self.taken.get(&whole);
+        if let Some(taken) = taken {
+            blame = blame.with(taken, &now, gone);
+        }
         let mut evidence = ran.evidence;
         evidence.duration_ms += started.elapsed().as_millis() as u64;
-        told(evidence, &now, blame)
+        let told = told(&evidence, &now, &blame, &missing, taken.is_some());
+        if matches!(blame, Blame::Before | Blame::Unknown(_)) {
+            self.left.push(Left {
+                check: whole,
+                findings: now,
+                said: evidence,
+                told: told.clone(),
+            });
+        }
+        told
     }
 
     fn say(&mut self, check: Check, reading: Reading) {
@@ -189,11 +279,19 @@ impl Before {
     }
 
     fn check(&self, job: &Job) -> Check {
+        let targets = match job.rung {
+            // Its files are not on a command line.
+            Rung::Syntax => {
+                let files = job.scope.iter().map(|file| self.inside(file));
+                files.map(|file| slashed(&file)).collect()
+            }
+            _ => job.targets.clone(),
+        };
         Check {
             rung: job.rung,
             dir: self.inside(&job.dir),
             argv: job.argv.clone(),
-            targets: job.targets.clone(),
+            targets,
         }
     }
 
@@ -217,7 +315,8 @@ impl Before {
                 let made = self.made_since(job, now).await;
                 return match made.is_empty() {
                     true => Blame::Unknown(why.clone()),
-                    false => Blame::Partly(made),
+                    false if made.len() == now.count() => Blame::Change,
+                    false => Blame::Partly(made, Some(why.clone())),
                 };
             }
             Reading::Failed {
@@ -233,9 +332,12 @@ impl Before {
         let gone = |file: &str| !job.dir.join(file).exists();
         match now.since(then, gone) {
             Difference::New(some) if some.len() == now.count() => Blame::Change,
-            Difference::New(some) => Blame::Partly(some),
+            Difference::New(some) => Blame::Partly(some, None),
             Difference::Unclear(why) => Blame::Unknown(why.into()),
-            Difference::Nothing if *exit_code != evidence.exit_code => {
+            // Some runners end with the number of failed tests.
+            Difference::Nothing
+                if *exit_code != evidence.exit_code && then.count() == now.count() =>
+            {
                 Blame::Unknown("it failed then too, but ended in another way".into())
             }
             Difference::Nothing => match doubt {
@@ -265,11 +367,7 @@ impl Before {
         limit: Duration,
         cancel: &CancellationToken,
     ) -> Reading {
-        let whole = Check {
-            targets: Vec::new(),
-            ..check.clone()
-        };
-        for check in [&whole, check] {
+        for check in [&check.whole(), check] {
             if self.passed.contains(check) {
                 return Reading::Passed;
             }
@@ -401,14 +499,37 @@ fn read(ran: &Ran, job: &Job, folders: &[PathBuf], doubt: Option<String>) -> Rea
     }
 }
 
-fn told(evidence: Evidence, now: &Findings, blame: Blame) -> Evidence {
+fn told(
+    evidence: &Evidence,
+    now: &Findings,
+    blame: &Blame,
+    missing: &[String],
+    is_taken: bool,
+) -> Evidence {
+    let gone = match missing {
+        [] => String::new(),
+        some => format!("No longer there: {}", listed(some, ", ")),
+    };
+    let said = &evidence.output;
     let (status, output) = match blame {
-        Blame::Change => return evidence,
-        Blame::Partly(some) => {
-            let rest = now.count() - some.len();
-            let new = now.about(&some);
-            let text = format!("New since this change:\n{new}({rest} more, not new)\n");
-            (evidence.status, trim(&text, evidence.status))
+        Blame::Change if gone.is_empty() => (evidence.status, said.clone()),
+        Blame::Change => (evidence.status, format!("{said}\n{gone}")),
+        Blame::Partly(some, doubt) => {
+            let title = match is_taken {
+                true => "Still to repair",
+                false => "New since this change",
+            };
+            let own = trim(&now.about(some), evidence.status);
+            let names = now.others(some);
+            let (count, others) = (names.len(), listed(&names, "\n- "));
+            let rest = match doubt {
+                None => format!("Not new, {count}:"),
+                Some(why) => {
+                    format!("{count} more, and nobody knows whether they are new ({why}):")
+                }
+            };
+            let text = format!("{title}:\n{own}{rest}\n- {others}\n{gone}");
+            (evidence.status, text)
         }
         Blame::Before => {
             let what = match now.count() {
@@ -416,19 +537,28 @@ fn told(evidence: Evidence, now: &Findings, blame: Blame) -> Evidence {
                 1 => "1 problem, which was there before this change.".to_owned(),
                 count => format!("{count} problems, all there before this change."),
             };
-            let output = format!("{what}\n{}", evidence.output);
+            let first = format!("{what} {gone}");
+            let output = format!("{}\n{said}", first.trim_end());
             (Status::FailedBefore, output)
         }
         Blame::Unknown(why) => {
             let what =
                 format!("It fails, and nobody knows whether it did before this change: {why}.");
-            let output = format!("{what}\n{}", evidence.output);
-            (Status::Inconclusive, output)
+            (Status::Inconclusive, format!("{what}\n{said}"))
         }
     };
     Evidence {
         status,
         output,
-        ..evidence
+        ..evidence.clone()
     }
+}
+
+fn listed(names: &[String], separator: &str) -> String {
+    const SHOWN: usize = 20;
+    let mut text = names[..names.len().min(SHOWN)].join(separator);
+    if names.len() > SHOWN {
+        text += &format!("{separator}{} more", names.len() - SHOWN);
+    }
+    text
 }

@@ -18,6 +18,21 @@ pub(super) struct Finding {
     message: String,
 }
 
+impl Finding {
+    fn name(&self) -> String {
+        const LONG: usize = 200;
+        let file = self.file.iter().flat_map(|file| [file, ": "]);
+        let text: String = file.chain([self.message.as_str()]).collect();
+        // A formatter's complaint is a piece of the file.
+        text.lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(LONG)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Seen {
     finding: Finding,
@@ -162,8 +177,13 @@ impl Findings {
         self.counted().filter(about).map(|(at, _)| at).collect()
     }
 
+    /// The places of those that `before` has not, and how often each one there is missing here.
     /// `gone` says that a file is no longer there, so that its problems may be in a renamed one.
-    pub fn since(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Difference {
+    fn compare<'a>(
+        &self,
+        before: &'a Self,
+        gone: impl Fn(&str) -> bool,
+    ) -> (Vec<usize>, HashMap<&'a Finding, usize>) {
         let mut old: HashMap<&Finding, usize> = HashMap::new();
         for seen in &before.seen {
             *old.entry(&seen.finding).or_default() += 1;
@@ -185,6 +205,12 @@ impl Findings {
             });
             moved.map(|(_, left)| *left -= 1).is_none()
         });
+        (new, old)
+    }
+
+    /// `gone` as in `compare`.
+    pub fn since(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Difference {
+        let (new, _) = self.compare(before, gone);
         if !new.is_empty() && !before.cut {
             return Difference::New(new);
         }
@@ -198,6 +224,35 @@ impl Findings {
         } else {
             Difference::Unclear("it failed then too, but in other words")
         }
+    }
+
+    /// The places of those that `asked` has too.
+    pub fn also_in(&self, asked: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
+        let (others, _) = self.compare(asked, gone);
+        let places = self.counted().map(|(at, _)| at);
+        places.filter(|at| !others.contains(at)).collect()
+    }
+
+    /// The names of those in `before` that are no longer here. None when some of the output was lost.
+    pub fn missing(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.cut {
+            return Vec::new();
+        }
+        let (_, mut left) = self.compare(before, gone);
+        let mut names = Vec::new();
+        for (_, seen) in before.counted() {
+            if let Some(count) = left.get_mut(&seen.finding).filter(|count| **count > 0) {
+                *count -= 1;
+                names.push(seen.finding.name());
+            }
+        }
+        names
+    }
+
+    /// The names of all but these.
+    pub fn others(&self, some: &[usize]) -> Vec<String> {
+        let others = self.counted().filter(|(at, _)| !some.contains(at));
+        others.map(|(_, seen)| seen.finding.name()).collect()
     }
 
     /// The output about these complaints, without that about the others.

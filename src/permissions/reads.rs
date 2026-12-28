@@ -5,13 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 use regex::Regex;
 
 use super::shell::{self, Link, Segment, program, unwrap};
-use super::{git_files, is_secret};
+use super::{git_files, is_secret, literal_brackets};
 use crate::workspace::{Workspace, real_path};
 
 /// A search through more files than this is not looked at first.
@@ -423,6 +424,47 @@ pub(super) fn find(
                 }
                 None => {}
             }
+        }
+    }
+    Ok(())
+}
+
+/// Shows `see` each file below a folder whose name fits one of the patterns, until `see` returns false.
+/// They are read generously, because another program searches there and may take them in its own way.
+pub(super) fn below(
+    folder: &Path,
+    only: &[String],
+    ws: &Workspace,
+    see: &mut dyn FnMut(PathBuf) -> bool,
+) -> Result<(), &'static str> {
+    let wanted = only.iter().filter(|pattern| !pattern.starts_with('!'));
+    let wanted: Result<Vec<_>, _> = wanted
+        .flat_map(|pattern| [pattern.clone(), literal_brackets(pattern)])
+        .map(|pattern| GlobBuilder::new(pattern.trim_start_matches('/')).build())
+        .map(|glob| glob.map(|glob| glob.compile_matcher()))
+        .collect();
+    // One that cannot be read here may stand for anything.
+    let wanted = wanted.unwrap_or_default();
+    let mut walk = WalkBuilder::new(folder);
+    walk.standard_filters(false)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    for (seen, entry) in walk.build().flatten().enumerate() {
+        if seen == MAX_FOUND {
+            return Err(TOO_MANY);
+        }
+        let path = entry.path();
+        let name = Path::new(entry.file_name());
+        let names = [
+            path.strip_prefix(folder).unwrap_or(path),
+            &ws.relative(path),
+            name,
+        ];
+        let fits = |glob: &GlobMatcher| names.iter().any(|name| glob.is_match(name));
+        if !entry.file_type().is_some_and(|kind| kind.is_dir())
+            && (wanted.is_empty() || wanted.iter().any(fits))
+            && !see(path.to_path_buf())
+        {
+            break;
         }
     }
     Ok(())

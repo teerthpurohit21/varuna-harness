@@ -8,7 +8,7 @@ use crate::cli::logo::Words;
 use crate::cli::panel::Choice;
 use crate::cli::text::{Row, width};
 use crate::cli::window::MAX_COMMANDS;
-use crate::permissions::Approval;
+use crate::permissions::{Approval, Wish};
 use crate::protocol::ToolCall;
 
 /// A chat whose keys come from the test and whose screen nobody sees.
@@ -56,7 +56,7 @@ pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
             arguments: json!({"command": "cargo publish"}),
         };
         approver
-            .approve(&call, "not on the list", "bash(cargo publish)")
+            .approve(Wish::new(&call, "not on the list", "bash(cargo publish)"))
             .await
     })
 }
@@ -288,7 +288,7 @@ async fn a_window_too_low_to_show_the_command_takes_no_answer() {
     chat.screen = Screen::off(60, 3);
     let answer = ask(&chat);
     catch_up(&mut chat).await;
-    assert!(seen(&mut chat).contains("make the window higher"));
+    assert!(seen(&mut chat).contains("make the window larger"));
     chat.last_key = Instant::now() - Duration::from_secs(5);
     press(&keys, Enter);
     catch_up(&mut chat).await;
@@ -314,7 +314,8 @@ async fn asks(chat: &mut Chat, name: &str, arguments: serde_json::Value, reason:
         arguments,
     };
     let (approver, reason) = (chat.approver(), reason.to_owned());
-    let answer = tokio::spawn(async move { approver.approve(&call, &reason, "rule").await });
+    let answer =
+        tokio::spawn(async move { approver.approve(Wish::new(&call, &reason, "rule")).await });
     let question = tokio::time::timeout(Duration::from_secs(5), chat.asked.recv()).await;
     chat.asked(question.unwrap().unwrap());
     answer
@@ -334,7 +335,7 @@ async fn a_long_script_can_be_read_to_its_end_before_it_is_allowed() {
         "{first}"
     );
     assert!(
-        first.contains("[Allow once]") && first.contains("of 40"),
+        first.contains("[Reject]") && first.contains("of 40"),
         "{first}"
     );
     for _ in 0..5 {

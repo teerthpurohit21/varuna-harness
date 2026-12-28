@@ -61,7 +61,9 @@ pub(super) fn starts_programs(path: &Path, ws: &Workspace) -> bool {
             real.starts_with(&config) || (real != ws.root() && config.starts_with(&real))
         })
     };
-    is_executable_config(&ws.relative(&real)) || EXECUTABLE_CONFIG.iter().any(behind)
+    is_executable_config(&ws.relative(&real))
+        || EXECUTABLE_CONFIG.iter().any(behind)
+        || ws.original().is_some_and(|ws| starts_programs(path, &ws))
 }
 
 /// Whether a path is one of those files, is in one of those folders, or holds them all. Case does not

@@ -8,9 +8,7 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt, repair,
-};
+use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
 use crate::verify::{Evidence, Status, verdict};
@@ -72,7 +70,7 @@ impl Engine {
         let mut continues = 0;
         let mut repeats = Repeats::default();
 
-        for _ in 0..self.config.max_steps {
+        for step in 1..=self.config.max_steps {
             let Some((reply, stop)) = self.call_model(&mut tier, role, cancel).await? else {
                 // A helper reports it as the reason why it stopped.
                 if !self.helper {
@@ -121,6 +119,10 @@ impl Engine {
                 let answers = self.run_calls(&calls, input, cancel).await?;
                 let step_wrote = dedupe(answers.iter().flat_map(|a| a.wrote.clone()));
                 let mut results: Vec<ToolResult> = answers.into_iter().map(|a| a.result).collect();
+                if !step_wrote.is_empty() && self.old.is_open() {
+                    let (diff, evidence) = self.take_old().await;
+                    attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+                }
                 if !step_wrote.is_empty() && !cancel.is_cancelled() {
                     let evidence = self.check_edit(&step_wrote, cancel).await;
                     self.attach(&mut results, &evidence)?;
@@ -161,6 +163,13 @@ impl Engine {
             } else {
                 Stop::Done
             };
+            if self.old.is_open() {
+                if !self.went_on().await {
+                    return self.finish(done, text, Status::Skipped).await;
+                }
+                let (diff, evidence) = self.take_old().await;
+                attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+            }
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
             changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
@@ -179,20 +188,23 @@ impl Engine {
             let evidence = self.check_all(&changed, cancel).await?;
             let checks = verdict(&evidence);
             if checks != Status::Failed {
+                let has_room = step < self.config.max_steps && !self.purse.is_empty();
+                let is_ours = !wrote.is_empty() || self.ran_commands;
+                if done == Stop::Done
+                    && has_room
+                    && is_ours
+                    && self.ask_about_old(&text, checks).await?.is_some()
+                {
+                    continue;
+                }
                 return self.finish(done, text, checks).await;
             }
-            attempts.push(Attempt {
-                diff: self.turn_diff().await,
-                failure: describe(&evidence),
-            });
-            let diff = self
-                .session
-                .put_blob(attempts.last().map_or("", |a| a.diff.as_str()).as_bytes())?;
-            self.session.append("attempt_failed", json!({"goal": input, "backend": tier.spec, "diff_blob": diff, "evidence": evidence}))?;
+            let diff = self.turn_diff().await;
+            attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
             if attempts.len() < self.config.escalate_after.max(1) as usize
                 || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize)
             {
-                self.push_user(&repair(&evidence), "verify")?;
+                self.push_user(&self.repair(&evidence), "verify")?;
                 continue;
             }
             let stronger = if escalated || !escalates(&evidence) {
@@ -213,6 +225,25 @@ impl Engine {
         }
         self.finish(Stop::StepLimit, String::new(), Status::Inconclusive)
             .await
+    }
+
+    /// Write down a try that did not pass its checks.
+    fn reject(
+        &mut self,
+        goal: &str,
+        backend: &str,
+        diff: String,
+        evidence: &[Evidence],
+    ) -> Result<Attempt> {
+        let blob = self.session.put_blob(diff.as_bytes())?;
+        self.session.append(
+            "attempt_failed",
+            json!({"goal": goal, "backend": backend, "diff_blob": blob, "evidence": evidence}),
+        )?;
+        Ok(Attempt {
+            diff,
+            failure: describe(evidence),
+        })
     }
 
     /// Put the evidence on the last result, where the model reads it next.

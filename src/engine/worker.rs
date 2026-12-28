@@ -56,9 +56,7 @@ impl ModelWorker {
         engine.purse = self.purse.clone();
         engine.policy.share(&self.consent.policy);
         let copy = engine.workspace.root();
-        engine.consent = self
-            .consent
-            .for_helper(self.spec.clone(), copy, &engine.live)?;
+        engine.consent = self.consent.for_helper(copy, &engine.live)?;
         let id = engine.session.id().to_owned();
         if let Some(started) = &task.started {
             let _ = started.send(id.clone());

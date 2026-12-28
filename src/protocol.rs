@@ -399,6 +399,11 @@ impl LiveSink {
         Self(self.0.clone(), Some(agent.into()))
     }
 
+    /// Whose events these are. `None` for the one that leads.
+    pub fn agent(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
     pub fn send(&self, event: LiveEvent) {
         let Some(sender) = &self.0 else { return };
         let event = match &self.1 {

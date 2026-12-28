@@ -45,7 +45,7 @@ pub enum Audience {
 #[derive(Debug)]
 pub struct TeamReport {
     pub swarm: SwarmReport,
-    /// Each agent as the user named it and its final answer.
+    /// The name of each agent and its final answer.
     pub answers: Vec<(String, String)>,
     /// Changed in the user's files, relative to the top of the checkout.
     pub landed: Vec<PathBuf>,
@@ -86,8 +86,10 @@ pub async fn team(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<TeamReport> {
-    let names = jobs.iter().map(|job| job.agent.clone()).collect();
+    let names = names(jobs.iter().map(|job| job.agent.as_str()));
     let plan = Plan { tasks: tasks(jobs) };
+    let ids = plan.tasks.iter().map(|task| task.id.clone());
+    let names = ids.zip(names).collect();
     validate(&plan)?;
     let repo = workspace.root();
     check_repo(repo).await?;
@@ -123,7 +125,7 @@ pub async fn team(
     let stop = cancel.clone();
     let swarm = drive(journal, crew, workspace, config, purpose, live, stop).await?;
 
-    let answered = |task: &TaskReport| (task.agent.clone(), voices.answer(task));
+    let answered = |task: &TaskReport| (voices.name(&task.id).to_owned(), voices.answer(task));
     let mut report = TeamReport {
         answers: swarm.tasks.iter().map(answered).collect(),
         swarm,
@@ -156,7 +158,22 @@ pub async fn team(
     Ok(report)
 }
 
-/// Named after the agents, because the names label the live output.
+/// What each is called, on the screen, in its questions and over its answer: as it was named, with a
+/// number when another one has that name already.
+pub fn names<'a>(agents: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut used = BTreeSet::new();
+    agents.map(|agent| numbered(agent, &mut used)).collect()
+}
+
+fn numbered(name: &str, used: &mut BTreeSet<String>) -> String {
+    let more = (2..).map(|number| format!("{name}-{number}"));
+    let mut names = std::iter::once(name.to_owned()).chain(more);
+    names
+        .find(|name| used.insert(name.clone()))
+        .expect("the numbers do not end")
+}
+
+/// Their ids are the names in a form that can also be a branch and a folder.
 fn tasks(jobs: Vec<Job>) -> Vec<Task> {
     let mut used = BTreeSet::new();
     let mut before: Vec<String> = Vec::new();
@@ -169,12 +186,7 @@ fn tasks(jobs: Vec<Job>) -> Vec<Task> {
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .take(36)
                 .collect();
-            let mut id = name.clone();
-            let mut number = 1;
-            while !used.insert(id.clone()) {
-                number += 1;
-                id = format!("{name}-{number}");
-            }
+            let id = numbered(&name, &mut used);
             let needs = before.iter().take(job.after).cloned().collect();
             before.push(id.clone());
             Task {

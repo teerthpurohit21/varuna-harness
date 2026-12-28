@@ -542,17 +542,18 @@ impl Chat {
         let paint = self.paint;
         let asked = match asking {
             Asking::Approval(question) => {
-                let who = self.view.asker(&question.call.id).to_owned();
+                let who = self.view.asker(question.wish.who.as_deref()).to_owned();
                 let careful = !self.input.text().is_empty();
                 Asked::permission(question, &who, careful, paint)
             }
             Asking::Open {
+                who,
                 text,
                 options,
                 answer,
             } => {
-                let who = self.view.asker("").to_owned();
-                Asked::by_model(&text, options, answer, &who, paint)
+                let who = self.view.asker(who.as_deref());
+                Asked::by_model(&text, options, answer, who, paint)
             }
         };
         self.screen.bell();
@@ -679,8 +680,9 @@ impl Chat {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let stop = control && matches!(key.code, KeyCode::Char('c' | 'd'));
         if stop {
+            let who = asked.agent();
             let after = asked.stopped(self.paint);
-            return self.after(after).or(Some(Did::Quit));
+            return self.after(after, who).or(Some(Did::Quit));
         }
         if !asked.settled(quiet) {
             // A hasty "y" with no message begun is not the start of one.
@@ -699,21 +701,24 @@ impl Chat {
 
     /// Go on after a key or a click in a question.
     pub(super) fn replied(&mut self, asked: Box<Asked>, reply: Option<Reply>) -> Option<Did> {
+        let who = asked.agent();
         let after = match reply {
             Some(reply) => asked.answered(reply, self.paint),
             None => After::Open(asked),
         };
-        self.after(after)
+        self.after(after, who)
     }
 
-    fn after(&mut self, after: After) -> Option<Did> {
+    /// `who` asked, as in `Wish`.
+    fn after(&mut self, after: After, who: Option<String>) -> Option<Did> {
         match after {
             After::Open(asked) => self.seat = Seat::Asked(asked),
             After::Told(answer) => return Some(Did::Told(answer)),
             After::Done { lines, call } => {
                 self.card(lines);
                 if let Some((id, allowed)) = call {
-                    self.view.answered(&id, allowed, Instant::now());
+                    self.view
+                        .answered(who.as_deref(), &id, allowed, Instant::now());
                 }
             }
         }

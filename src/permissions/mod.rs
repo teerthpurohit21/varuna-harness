@@ -46,13 +46,46 @@ pub enum Approval {
     Deny(String),
 }
 
+/// A call that needs a yes.
+#[derive(Debug, Clone)]
+pub struct Wish {
+    /// Named when several work at once. `None` for the one that leads the turn.
+    pub who: Option<String>,
+    pub call: ToolCall,
+    /// `run x`, or a whole sentence.
+    pub reason: String,
+    /// What "always" would allow.
+    pub rule: String,
+    /// Whether that is for later chats too.
+    pub lasts: bool,
+}
+
+#[cfg(test)]
+impl Wish {
+    /// Of the one that leads the turn, for good.
+    pub fn new(call: &ToolCall, reason: &str, rule: &str) -> Self {
+        Self {
+            who: None,
+            call: call.clone(),
+            reason: reason.into(),
+            rule: rule.into(),
+            lasts: true,
+        }
+    }
+}
+
 /// Asks a human, inline, and resumes the same call.
 #[async_trait]
 pub trait Approver: Send + Sync {
-    async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval;
+    async fn approve(&self, wish: Wish) -> Approval;
 
-    /// A question from the model. `None` when nobody can answer.
-    async fn question(&self, _text: &str, _options: &[String]) -> Option<String> {
+    /// A question from a model, and who that is, as in `Wish`. `None` when nobody can answer.
+    async fn question(
+        &self,
+        _who: Option<&str>,
+        _text: &str,
+        _options: &[String],
+    ) -> Option<String> {
         None
     }
 
@@ -70,12 +103,12 @@ pub struct ForGood<A>(pub A);
 #[cfg(test)]
 #[async_trait]
 impl<A: Approver> Approver for ForGood<A> {
-    async fn approve(&self, call: &ToolCall, reason: &str, suggested_rule: &str) -> Approval {
-        self.0.approve(call, reason, suggested_rule).await
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.0.approve(wish).await
     }
 
-    async fn question(&self, text: &str, options: &[String]) -> Option<String> {
-        self.0.question(text, options).await
+    async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
+        self.0.question(who, text, options).await
     }
 
     fn lasts(&self) -> bool {
@@ -88,7 +121,7 @@ pub struct DenyAll;
 
 #[async_trait]
 impl Approver for DenyAll {
-    async fn approve(&self, _call: &ToolCall, reason: &str, rule: &str) -> Approval {
+    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
         Approval::Deny(format!(
             "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
         ))
@@ -167,7 +200,14 @@ impl Policy {
         }
         let what = describe(tool, subject, ws);
         let found = match subject {
-            Subject::Exec(command) => self.found(command, base, ws),
+            Subject::Exec(command) => {
+                let is_read = |name: &str| name == "read";
+                self.found(is_read, ws, |see| reads::find(command, base, see))
+            }
+            Subject::Search { folder, only } => {
+                let is_read = |name: &str| name == "read" || wildcard(name, tool);
+                self.found(is_read, ws, |see| reads::below(folder, only, ws, see))
+            }
             _ => Found::default(),
         };
         let hit = |rules: &[String]| {
@@ -184,8 +224,16 @@ impl Policy {
                 "{what} would also read {file}, which the rule `{rule}` denies. Leave that out, or search a smaller folder"
             ));
         }
+        // Its answer is what is in the files, and nobody can leave one of them out.
+        if let (Subject::Search { .. }, Some(file)) = (subject, &found.secret) {
+            return Decision::Deny(format!(
+                "{what} would also read {file}, and that holds secrets. Leave that out, or search a smaller folder"
+            ));
+        }
         let changes = match subject {
-            Subject::Read(_) | Subject::Network(_) | Subject::Internal => false,
+            Subject::Read(_) | Subject::Search { .. } | Subject::Network(_) | Subject::Internal => {
+                false
+            }
             Subject::Write(_) | Subject::External(_) => true,
             Subject::Exec(command) => !reads::is_read_only(command, base, ws),
         };
@@ -218,6 +266,9 @@ impl Policy {
             && trust::starts_programs(path, ws)
         {
             return Decision::Ask(config("this file"));
+        }
+        if let (Subject::Search { .. }, Some(why)) = (subject, found.unsure) {
+            return Decision::Ask(format!("{what}, {why}"));
         }
         let given = self.allowed().clone();
         let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
@@ -258,15 +309,19 @@ impl Policy {
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
-            Subject::Read(path) if !allowed && ws.resolve(path).is_err() => {
+            Subject::Read(path) | Subject::Search { folder: path, .. }
+                if !allowed && !ws.has(path) =>
+            {
                 return Decision::Ask(format!("{what}, which is outside the project"));
             }
-            Subject::Read(_) | Subject::Internal => true,
+            Subject::Read(_) | Subject::Search { .. } | Subject::Internal => true,
             Subject::Write(_) => self.mode == Mode::AcceptEdits,
             Subject::Exec(_) => !changes,
             Subject::Network(_) | Subject::External(_) => false,
         };
-        match found.outside {
+        // A link in a folder is not followed, so a search stays in it.
+        let is_search = matches!(subject, Subject::Search { .. });
+        match found.outside.filter(|_| !is_search) {
             _ if allowed => Decision::Allow,
             Some(file) if by_default => Decision::Ask(format!(
                 "{what}, which also reads {file}, and that is outside the project"
@@ -276,12 +331,18 @@ impl Policy {
         }
     }
 
-    /// What a command reads without naming it, up to the first file that a rule denies.
-    fn found(&self, command: &str, base: &Path, ws: &Workspace) -> Found {
-        let rules = |list: &[String]| read_rules(list, |name| name == "read");
+    /// What is wrong with the files that `find` shows it, up to the first one that a rule denies. For
+    /// what is read without being named. `is_read` picks the rules by their tool.
+    fn found(
+        &self,
+        is_read: impl Fn(&str) -> bool,
+        ws: &Workspace,
+        find: impl FnOnce(&mut dyn FnMut(PathBuf) -> bool) -> Result<(), &'static str>,
+    ) -> Found {
+        let rules = |list: &[String]| read_rules(list, &is_read);
         let (deny, ask) = (rules(&self.rules.deny), rules(&self.rules.ask));
         let mut found = Found::default();
-        let complete = reads::find(command, base, &mut |path| {
+        let complete = find(&mut |path| {
             let shown = || ws.relative(&path).display().to_string();
             let hit = |rules: &[(String, PathRule)]| {
                 let rule = rules.iter().find(|(_, covers)| covers(&path, ws));
@@ -370,7 +431,9 @@ impl Policy {
         };
         match subject {
             Some(Subject::Exec(command)) => format!("{tool}({})", exec_pattern(command)),
-            Some(Subject::Read(path)) => path_rule("read", path),
+            Some(Subject::Read(path) | Subject::Search { folder: path, .. }) => {
+                path_rule("read", path)
+            }
             Some(Subject::Write(path)) => path_rule("edit", path),
             Some(Subject::Network(url)) => {
                 format!("{tool}({})", host_of(url).unwrap_or_else(|| url.clone()))
@@ -421,6 +484,14 @@ pub fn check_agent(name: &str, deny: &[String]) -> crate::Result<()> {
 fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
     match subject {
         Subject::Read(path) => format!("{tool}: read {}", ws.relative(path).display()),
+        Subject::Search { folder, .. } => {
+            let shown = ws.relative(folder);
+            let shown = match shown.as_os_str().is_empty() {
+                true => "this project".into(),
+                false => shown.display().to_string(),
+            };
+            format!("{tool}: search {shown}")
+        }
         Subject::Write(path) => {
             let verb = if tool == "edit" { "edit" } else { "write" };
             format!("{tool}: {verb} {}", ws.relative(path).display())
@@ -482,7 +553,9 @@ fn word_paths(word: &str) -> impl Iterator<Item = &str> {
 
 fn builtin_deny(subject: &Subject, base: &Path, ws: &Workspace) -> Option<String> {
     match subject {
-        Subject::Read(path) | Subject::Write(path) if is_secret(&ws.relative(path)) => {
+        Subject::Read(path) | Subject::Write(path) | Subject::Search { folder: path, .. }
+            if is_secret(&ws.relative(path)) =>
+        {
             Some(format!("{} holds secrets", ws.relative(path).display()))
         }
         Subject::Write(path) if is_protected(&ws.relative(path)) => Some(format!(
@@ -793,12 +866,17 @@ fn path_rule(pattern: &str, restrict: bool) -> PathRule {
     let absolute = Path::new(pattern.as_ref()).is_absolute();
     let hit = glob(&pattern, restrict, FOLD_CASE);
     Box::new(move |path, ws| {
-        let shown = if absolute {
-            path.into()
-        } else {
-            ws.relative(path)
-        };
-        hit(&shown.to_string_lossy())
+        if absolute {
+            return hit(&path.to_string_lossy());
+        }
+        let shown = ws.relative(path);
+        // A copy that an agent works in is in there, and holds the same files.
+        let copied = restrict && shown.starts_with(STATE_DIR);
+        let mut names = std::iter::successors(Some(shown.components()), |name| {
+            let mut rest = name.clone();
+            rest.next().filter(|_| copied).map(|_| rest)
+        });
+        names.any(|name| hit(&name.as_path().to_string_lossy()))
     })
 }
 
@@ -847,10 +925,7 @@ fn covers_word(pattern: &str, path: &Path, ws: &Workspace) -> bool {
             part => plain.push(part),
         }
     }
-    covers(pattern, &plain, ws)
-        || ws
-            .resolve(path)
-            .is_ok_and(|real| covers(pattern, &real, ws))
+    covers(pattern, &plain, ws) || covers(pattern, &ws.place(path), ws)
 }
 
 /// Whether the pattern names something below `path`, which goes when `path` does.
@@ -862,10 +937,9 @@ fn reaches_below(pattern: &str, path: &Path, ws: &Workspace) -> bool {
         .components()
         .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '{']))
         .collect();
-    ws.resolve(path).is_ok_and(|path| {
-        let path = fold(&ws.relative(&path).to_string_lossy(), FOLD_CASE);
-        !path.is_empty() && place != Path::new(&path) && place.starts_with(path)
-    })
+    let path = ws.place(path);
+    let path = fold(&ws.relative(&path).to_string_lossy(), FOLD_CASE);
+    !path.is_empty() && place != Path::new(&path) && place.starts_with(path)
 }
 
 /// Whether a shell command writes what an `edit` rule covers. No pattern covers every file.
@@ -911,7 +985,7 @@ fn written_config(command: &str, base: &Path, ws: &Workspace) -> Option<String> 
 fn names(name: &str, tool: &str, subject: &Subject) -> bool {
     wildcard(name, tool)
         || match subject {
-            Subject::Read(_) => name == "read",
+            Subject::Read(_) | Subject::Search { .. } => name == "read",
             Subject::Write(_) => name == "edit" || name == "write",
             Subject::External(external) => wildcard(name, external),
             _ => false,
@@ -976,7 +1050,9 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
     }
     let Some(pattern) = pattern else { return true };
     match subject {
-        Subject::Read(path) | Subject::Write(path) => covers(pattern, path, ws),
+        Subject::Read(path) | Subject::Write(path) | Subject::Search { folder: path, .. } => {
+            covers(pattern, path, ws)
+        }
         _ => grants(rule, tool, subject, ws),
     }
 }
@@ -990,6 +1066,8 @@ fn grants(rule: &str, tool: &str, subject: &Subject, ws: &Workspace) -> bool {
     let Some(pattern) = pattern else { return true };
     match subject {
         Subject::Read(path) | Subject::Write(path) => path_matches(pattern, path, ws, false),
+        // What was allowed is this folder with all that is in it.
+        Subject::Search { folder, .. } => path_matches(pattern, folder, ws, false),
         Subject::Network(url) if pattern.contains('/') => {
             wildcard(pattern, url) || plain_url(url).is_some_and(|u| wildcard(pattern, u.as_str()))
         }

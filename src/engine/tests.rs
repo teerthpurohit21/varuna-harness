@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 use super::*;
 use crate::BackendErrorKind;
-use crate::permissions::{DenyAll, Holds};
+use crate::permissions::{DenyAll, Holds, Wish};
 
 pub(super) type Script = Vec<Result<BackendEvent>>;
 
@@ -60,7 +60,7 @@ pub(super) fn call(name: &str, arguments: Value) -> Script {
     calls(&[(name, arguments)])
 }
 
-fn calls(list: &[(&str, Value)]) -> Script {
+pub(super) fn calls(list: &[(&str, Value)]) -> Script {
     let mut script: Script = list
         .iter()
         // Every reply reuses id "0", as weak local models do.
@@ -76,7 +76,7 @@ fn calls(list: &[(&str, Value)]) -> Script {
     script
 }
 
-fn fails(kind: BackendErrorKind) -> Script {
+pub(super) fn fails(kind: BackendErrorKind) -> Script {
     vec![Err(Error::Backend {
         provider: "fake".into(),
         kind,
@@ -85,10 +85,10 @@ fn fails(kind: BackendErrorKind) -> Script {
     })]
 }
 
-struct Bench {
-    dir: tempfile::TempDir,
-    engine: Engine,
-    seen: Arc<StdMutex<Vec<Request>>>,
+pub(super) struct Bench {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) engine: Engine,
+    pub(super) seen: Arc<StdMutex<Vec<Request>>>,
 }
 
 pub(super) fn test_config() -> Config {
@@ -99,7 +99,7 @@ pub(super) fn test_config() -> Config {
     }
 }
 
-async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench {
+pub(super) async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>) -> Bench {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
@@ -390,7 +390,7 @@ async fn failing_tests_escalate_with_evidence_and_no_transcript() {
         say("fixed"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("! grep -q bad b.txt".into());
+    config.verify.test = Some("grep -q good b.txt".into());
     config.roles.insert(Role::Escalate, "fake/strong".into());
     let mut b = bench(config, main, strong).await;
     let outcome = b
@@ -425,10 +425,11 @@ async fn a_check_that_crashes_goes_back_to_the_same_model() {
     let main = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("test ! -e b.txt || kill -9 $$".into());
+    config.verify.test = Some("kill -9 $$".into());
     config.roles.insert(Role::Escalate, "fake/strong".into());
     let mut b = bench(config, main, vec![]).await;
     let cancel = CancellationToken::new();
@@ -439,7 +440,7 @@ async fn a_check_that_crashes_goes_back_to_the_same_model() {
     assert_eq!((count("attempt_failed"), count("escalated")), (2, 0));
 }
 
-fn edit2(old: &str, new: &str) -> Script {
+pub(super) fn edit2(old: &str, new: &str) -> Script {
     call("edit", json!({"path": "b.txt", "old": old, "new": new}))
 }
 
@@ -448,11 +449,12 @@ async fn gives_up_honestly_without_a_stronger_model() {
     let main = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
         say("done!"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("test ! -e b.txt".into());
+    config.verify.test = Some("false".into());
     let mut b = bench(config, main, vec![]).await;
     let outcome = b
         .engine
@@ -617,7 +619,7 @@ struct ApproveThenCancel(CancellationToken);
 
 #[async_trait]
 impl Approver for ApproveThenCancel {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         self.0.cancel();
         crate::permissions::Approval::Once
     }
@@ -786,6 +788,7 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
     let script = vec![
         call("write", json!({"path": "b.txt", "content": "bad"})),
         say("done"),
+        edit2("bad", "worse"),
         say("still done"),
     ];
     let mut config = test_config();
@@ -798,38 +801,10 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
         .turn("make b good", &CancellationToken::new())
         .await
         .unwrap();
-    // It ran and failed, but nothing shows that it did not fail before.
     assert_eq!(
         (outcome.stop, outcome.checks),
-        (Stop::Done, Status::Inconclusive)
+        (Stop::VerifyFailed, Status::Failed)
     );
-    let events = b.engine.session.events();
-    let said = events.iter().any(|event| {
-        let text = event.payload.to_string();
-        text.contains("nobody knows") && text.contains("no snapshot")
-    });
-    assert!(said, "{events:?}");
-}
-
-#[tokio::test]
-async fn what_failed_before_the_turn_is_shown_and_blamed_on_nobody() {
-    let script = vec![write("b.txt", "fine"), say("done")];
-    let mut config = test_config();
-    config.verify.test = Some("echo old trouble; exit 1".into());
-    config.roles.insert(Role::Escalate, "fake/strong".into());
-    let mut b = bench(config, script, vec![]).await;
-    let cancel = CancellationToken::new();
-    let outcome = b.engine.turn("make b", &cancel).await.unwrap();
-    assert_eq!(
-        (outcome.stop, outcome.checks),
-        (Stop::Done, Status::FailedBefore)
-    );
-    for kind in ["attempt_failed", "escalated"] {
-        assert_eq!(count(&b.engine, kind), 0, "{kind}");
-    }
-    assert_eq!(b.seen.lock().unwrap().len(), 2, "nothing was sent back");
-    let points = checkpoint::list(&b.engine.workspace).await.unwrap();
-    assert!(points.iter().all(|p| p.health != "passed"));
 }
 
 #[tokio::test]
@@ -865,7 +840,7 @@ fn text(s: &str) -> BackendEvent {
     BackendEvent::Text(s.into())
 }
 
-fn count(engine: &Engine, kind: &str) -> usize {
+pub(super) fn count(engine: &Engine, kind: &str) -> usize {
     engine
         .session
         .events()
@@ -1278,10 +1253,10 @@ async fn a_question_reaches_the_user_and_the_answer_reaches_the_model() {
     struct Answers(Option<&'static str>);
     #[async_trait]
     impl Approver for Answers {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             unreachable!("a question needs no permission")
         }
-        async fn question(&self, _: &str, options: &[String]) -> Option<String> {
+        async fn question(&self, _: Option<&str>, _: &str, options: &[String]) -> Option<String> {
             assert_eq!(options, ["red", "blue"]);
             self.0.map(String::from)
         }
@@ -1325,7 +1300,7 @@ async fn a_regression_fixed_after_two_failures_is_remembered_in_the_next_session
         say("done"),
     ];
     let mut config = test_config();
-    config.verify.test = Some("if grep bad b.txt; then echo b.txt is not good; exit 1; fi".into());
+    config.verify.test = Some("grep -q good b.txt || { echo b.txt is not good; exit 1; }".into());
     let mut b = bench(config.clone(), main, vec![]).await;
     assert_eq!(
         b.engine
@@ -1413,7 +1388,7 @@ async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
     assert!(points.iter().all(|p| p.health != "passed"));
 }
 
-fn write(path: &str, content: &str) -> Script {
+pub(super) fn write(path: &str, content: &str) -> Script {
     call("write", json!({"path": path, "content": content}))
 }
 
@@ -1422,10 +1397,10 @@ struct DiesAsking(CancellationToken);
 
 #[async_trait]
 impl Approver for DiesAsking {
-    async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+    async fn approve(&self, _: Wish) -> crate::permissions::Approval {
         unreachable!("only a question is asked here")
     }
-    async fn question(&self, _: &str, _: &[String]) -> Option<String> {
+    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
         self.0.cancel();
         std::future::pending().await
     }
@@ -1739,13 +1714,14 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
 }
 
 #[tokio::test]
-async fn the_grep_tool_keeps_to_the_read_rules() {
+async fn our_searches_keep_to_the_read_rules() {
     let mut config = test_config();
     config.permissions.deny = vec!["read(private/**)".into()];
     config.permissions.ask = vec!["read(drafts/**)".into()];
     let script = vec![
         call("grep", json!({"pattern": "text"})),
         call("grep", json!({"pattern": "text", "path": "private"})),
+        call("glob", json!({"pattern": "**/x"})),
         say("done"),
     ];
     let mut b = bench(config, script, vec![]).await;
@@ -1770,6 +1746,9 @@ async fn the_grep_tool_keeps_to_the_read_rules() {
     assert!(!results[0].contains("/x:1:a text\n"), "{results:?}");
     assert!(results[0].contains("2 behind a read rule"), "{results:?}");
     assert!(results[1].contains("denied by the rule"), "{results:?}");
+    assert!(results[2].contains("open/x"), "{results:?}");
+    assert!(!results[2].contains("private/x"), "{results:?}");
+    assert!(results[2].contains("2 behind a read rule"), "{results:?}");
 }
 
 #[tokio::test]
@@ -1780,7 +1759,7 @@ async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
     struct Swap(std::path::PathBuf);
     #[async_trait]
     impl crate::permissions::Approver for Swap {
-        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+        async fn approve(&self, _: Wish) -> crate::permissions::Approval {
             std::fs::remove_dir(self.0.join("docs")).unwrap();
             crate::workspace::symlink(".git/hooks", self.0.join("docs")).unwrap();
             crate::permissions::Approval::Once
@@ -1814,7 +1793,7 @@ async fn always_counts_in_the_next_chat_until_it_is_removed_or_the_trust_ends() 
     struct Always;
     #[async_trait]
     impl Approver for Always {
-        async fn approve(&self, _: &ToolCall, _: &str, rule: &str) -> crate::permissions::Approval {
+        async fn approve(&self, Wish { rule, .. }: Wish) -> crate::permissions::Approval {
             crate::permissions::Approval::Session(rule.into())
         }
     }

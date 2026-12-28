@@ -115,8 +115,9 @@ async fn a_new_problem_in_a_file_with_old_ones_is_the_changes() {
     assert_eq!(lint.status, Status::Failed);
     let output = &lint.output;
     assert!(output.contains("a.py:4: error:# bad new"), "{output}");
-    assert!(!output.contains("bad old"), "{output}");
-    assert!(output.contains("(1 more, not new)"), "{output}");
+    let (new, old) = output.split_once("Not new, 1:").expect("both are named");
+    assert!(!new.contains("bad old"), "{output}");
+    assert!(old.contains("a.py: error:# bad old"), "{output}");
 }
 
 #[tokio::test]
@@ -163,7 +164,9 @@ async fn a_check_that_could_not_run_before_is_unknown_except_for_new_files() {
     project.put("a.py", "# bad\n");
     let lint = project.lint().await;
     assert_eq!(lint.status, Status::Failed);
-    assert!(lint.output.contains("a.py:1") && !lint.output.contains("old.py"));
+    let (new, others) = lint.output.split_once("1 more, and nobody knows").unwrap();
+    assert!(new.contains("a.py:1") && !new.contains("old.py"), "{new}");
+    assert!(others.contains("old.py"), "{others}");
 }
 
 #[tokio::test]
@@ -217,6 +220,77 @@ async fn an_old_syntax_error_does_not_stop_the_other_checks() {
     let before = Some(&mut project.before);
     let evidence = project.ladder.after_edit(&changed, before, &cancel).await;
     assert_eq!(evidence[0].status, Status::Failed, "{evidence:?}");
+}
+
+#[tokio::test]
+async fn an_old_syntax_error_in_the_next_file_is_old_too() {
+    let mut project = Project::linted();
+    project.put("a.py", "def a(:\n");
+    project.put("b.py", "def b(:\n");
+    project.start().await;
+    for name in ["a.py", "b.py"] {
+        let cancel = CancellationToken::new();
+        let before = Some(&mut project.before);
+        let changed = [PathBuf::from(name)];
+        let syntax = project.ladder.syntax_after(&changed, before, &cancel).await;
+        assert_eq!(syntax.status, Status::FailedBefore, "{name}: {syntax:?}");
+    }
+}
+
+#[tokio::test]
+async fn failures_that_are_taken_on_are_the_changes_until_it_is_over() {
+    let mut project = Project::linted();
+    project.put("a.py", "# bad one\n# bad two\n");
+    project.start().await;
+    project.put("a.py", "# bad one\n# bad two\nx = 1\n");
+    project.before.finishing();
+    assert_eq!(project.lint().await.status, Status::FailedBefore);
+    let taken = project.before.take();
+    let [lint] = &taken[..] else {
+        panic!("{taken:?}")
+    };
+    assert_eq!((lint.rung, lint.status), (Rung::Lint, Status::Failed));
+
+    // One is repaired. What nobody asked about stays old.
+    project.put("a.py", "# fine\n# bad two\nx = 1\n");
+    let lint = project.lint().await;
+    assert_eq!(lint.status, Status::Failed);
+    let output = &lint.output;
+    assert!(output.contains("a.py:2: error:# bad two"), "{output}");
+    assert!(
+        output.contains("No longer there: a.py: error:# bad one"),
+        "{output}"
+    );
+
+    project.before.release();
+    assert_eq!(project.lint().await.status, Status::FailedBefore);
+}
+
+#[tokio::test]
+async fn an_old_failure_that_nobody_was_asked_about_is_not_taken_on() {
+    let mut project = Project::linted();
+    project.put("a.py", "def a(:\n");
+    project.put("b.py", "def b(:\n");
+    project.start().await;
+    let cancel = CancellationToken::new();
+    let parse = async |project: &mut Project, names: &[&str]| {
+        let changed: Vec<_> = names.iter().map(PathBuf::from).collect();
+        let before = Some(&mut project.before);
+        project.ladder.syntax_after(&changed, before, &cancel).await
+    };
+    project.before.finishing();
+    parse(&mut project, &["a.py"]).await;
+    assert_eq!(project.before.take().len(), 1);
+
+    let both = parse(&mut project, &["a.py", "b.py"]).await;
+    assert_eq!(both.status, Status::Failed);
+    let (own, old) = both.output.split_once("Not new, ").expect("both are named");
+    assert!(own.contains("a.py:1") && !own.contains("b.py"), "{own}");
+    assert!(old.contains("b.py"), "{old}");
+
+    project.put("a.py", "def a(): pass\n");
+    let rest = parse(&mut project, &["a.py", "b.py"]).await;
+    assert_eq!(rest.status, Status::FailedBefore, "{rest:?}");
 }
 
 /// Counts the runs in a file outside the project.
@@ -276,7 +350,8 @@ async fn what_a_turn_broke_stays_its_own_until_it_is_repaired() {
     project.put("b.py", "fine\n");
     let lint = project.lint().await;
     assert_eq!(lint.status, Status::Failed);
-    assert!(lint.output.contains("bad new") && !lint.output.contains("bad old"));
+    let (new, _) = lint.output.split_once("Not new").unwrap();
+    assert!(new.contains("bad new") && !new.contains("bad old"), "{new}");
 }
 
 #[tokio::test]
@@ -365,7 +440,8 @@ async fn a_project_that_is_a_folder_of_a_repository_finds_what_is_around_it() {
     std::fs::write(root.join("b.py"), "# bad\n").unwrap();
     let lint = project.lint().await;
     assert_eq!(lint.status, Status::Failed);
-    assert!(lint.output.contains("b.py:1") && !lint.output.contains("a.py"));
+    let (new, _) = lint.output.split_once("Not new").unwrap();
+    assert!(new.contains("b.py:1") && !new.contains("a.py"), "{new}");
 }
 
 #[tokio::test]
@@ -388,8 +464,9 @@ async fn a_build_of_the_earlier_files_is_not_taken_for_the_present_one() {
     project.put("src/lib.rs", &lib(3, "#[test]\nfn new() { panic!() }\n"));
     let test = project.test().await;
     assert_eq!(test.status, Status::Failed, "{}", test.output);
-    assert!(test.output.contains("new"), "{}", test.output);
-    assert!(!test.output.contains("is_two"), "{}", test.output);
+    let (new, old) = test.output.split_once("Not new").unwrap();
+    assert!(new.contains("new") && !new.contains("is_two"), "{new}");
+    assert!(old.contains("is_two"), "{old}");
 
     project.put("src/lib.rs", &lib(2, ""));
     assert_eq!(project.test().await.status, Status::Passed);

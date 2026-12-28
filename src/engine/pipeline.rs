@@ -167,20 +167,18 @@ impl Engine {
                 format!("A project hook refused this: {reason}"),
             );
         }
-        let consent = self.consent();
-        let request = Request {
-            call,
-            subjects: &subjects,
-            more: "",
-        };
-        let answer = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return refuse(Outcome::Cancelled, "Cancelled while waiting for approval.".into()),
-            answer = consent.decide(&request) => answer,
-        };
+        let answer = self.may_run(call, &subjects, cancel).await;
         self.record_decided()?;
-        if let Err(why) = answer {
-            return refuse(Outcome::Denied, why);
+        match answer {
+            Ok(()) => {}
+            Err(Error::Cancelled) => {
+                return refuse(
+                    Outcome::Cancelled,
+                    "Cancelled while waiting for approval.".into(),
+                );
+            }
+            Err(Error::Permission(why)) => return refuse(Outcome::Denied, why),
+            Err(error) => return refuse(Outcome::Denied, error.to_string()),
         }
         self.ran_commands |= subjects
             .iter()
@@ -199,6 +197,28 @@ impl Engine {
             tool,
             subjects,
         }))
+    }
+
+    async fn may_run(
+        &self,
+        call: &ToolCall,
+        subjects: &[Subject],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if call.name == team::NAME {
+            return self.gate().call(call, cancel).await;
+        }
+        let request = Request {
+            call,
+            subjects,
+            more: "",
+        };
+        let consent = self.consent();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            answer = consent.decide(&request) => answer.map_err(Error::Permission),
+        }
     }
 
     async fn execute(&self, ready: Ready, cancel: &CancellationToken) -> Answer {

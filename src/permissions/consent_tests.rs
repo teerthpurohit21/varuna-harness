@@ -46,7 +46,7 @@ impl User {
 
 #[async_trait]
 impl Approver for User {
-    async fn approve(&self, _: &ToolCall, reason: &str, _: &str) -> Approval {
+    async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
         self.asked.lock().unwrap().push(reason.into());
         assert_eq!(self.open.fetch_add(1, SeqCst), 0, "two questions at once");
         self.was_asked.notify_one();
@@ -62,8 +62,8 @@ struct Asks(Arc<User>);
 
 #[async_trait]
 impl Approver for Asks {
-    async fn approve(&self, call: &ToolCall, reason: &str, rule: &str) -> Approval {
-        self.0.approve(call, reason, rule).await
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.0.approve(wish).await
     }
 }
 
@@ -84,7 +84,6 @@ impl Desk {
             policy: Policy::new(Mode::Ask, rules, false),
             saved: Some(Saved::in_folder(files[1].path(), &workspace, true)),
             workspace,
-            original: None,
             who: None,
             approver,
             turn: Arc::default(),
@@ -197,8 +196,9 @@ async fn a_question_waits_for_the_one_before_it_and_that_answer_can_settle_it() 
     let user = User::new(&[always("bash(make*)"), Approval::Once]);
     let desk = Desk::new(Arc::new(Asks(user.clone())), PermissionConfig::default());
     let named = |who: &str| {
-        let (here, live) = (desk.consent.workspace.root(), &desk.consent.live);
-        desk.consent.for_helper(who.into(), here, live).unwrap()
+        let live = desk.consent.live.for_agent(who);
+        let here = desk.consent.workspace.root();
+        desk.consent.for_helper(here, &live).unwrap()
     };
     let (claude, model) = (named("claude"), named("local/one"));
     let first = run(&claude, "make");
@@ -238,28 +238,165 @@ async fn nobody_to_answer_means_no() {
     assert!(desk.kept().is_empty());
 }
 
+fn rules(allow: &[&str], ask: &[&str], deny: &[&str]) -> PermissionConfig {
+    let [allow, ask, deny] =
+        [allow, ask, deny].map(|rules| rules.iter().map(|rule| rule.to_string()).collect());
+    PermissionConfig { allow, ask, deny }
+}
+
+/// An agent that works on a copy of the user's files, where another one has a copy too.
+struct Helper {
+    desk: Desk,
+    user: Arc<User>,
+    consent: Consent,
+    users: std::path::PathBuf,
+}
+
+impl Helper {
+    fn new(rules: PermissionConfig, answers: &[Approval]) -> Self {
+        let user = User::ready(answers);
+        let desk = Desk::new(Arc::new(Asks(user.clone())), rules);
+        let users = desk.consent.workspace.root().to_path_buf();
+        let copies = [".varuna/swarm/s/claude", ".varuna/swarm/s/codex"];
+        for place in [""].into_iter().chain(copies) {
+            for file in ["a.txt", "private/x.txt", "gen/y.txt", "src/a.rs"] {
+                let file = users.join(place).join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "text").unwrap();
+            }
+        }
+        let live = desk.consent.live.for_agent("claude");
+        let helper = desk.consent.for_helper(&users.join(copies[0]), &live);
+        Self {
+            consent: helper.unwrap(),
+            desk,
+            user,
+            users,
+        }
+    }
+
+    async fn read(&self, file: &str) -> Result<(), String> {
+        wants(&self.consent, "read", Subject::Read(self.users.join(file))).await
+    }
+
+    /// `~` in it is the user's own folder.
+    async fn run(&self, command: &str) -> Result<(), String> {
+        let command = command.replace('~', &self.users.display().to_string());
+        run(&self.consent, &command).await
+    }
+
+    async fn search(&self, folder: &str, only: &[&str]) -> Result<(), String> {
+        let search = Subject::Search {
+            folder: self.users.join(folder),
+            only: only.iter().map(|name| name.to_string()).collect(),
+        };
+        wants(&self.consent, "grep", search).await
+    }
+}
+
 #[tokio::test]
 async fn an_agent_with_a_copy_reads_the_users_files_by_the_same_rules_and_changes_none() {
-    let rules = PermissionConfig {
-        deny: vec!["read(private/**)".into()],
-        ..PermissionConfig::default()
+    let deny = rules(&[], &[], &["read(private/**)"]);
+    let helper = Helper::new(deny, &[Approval::Deny("no".into())]);
+    assert_eq!(helper.read("a.html").await, Ok(()));
+    assert!(helper.read("private/a").await.is_err());
+    assert!(helper.read(".env").await.is_err());
+    assert!(helper.user.asked().is_empty());
+    assert!(helper.read("../elsewhere").await.is_err());
+    assert_eq!(helper.user.asked().len(), 1, "that one is outside of both");
+    let there = helper.users.join("a.html");
+    assert!(helper.consent.workspace.resolve(there).is_err());
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_commands_of_an_agent_that_name_the_users_files() {
+    let allow = ["bash(cat *)", "bash(cp *)", "bash(rm *)", "bash(grep *)"];
+    let deny = ["read(private/**)", "edit(gen/**)"];
+    let helper = Helper::new(rules(&allow, &[], &deny), &[]);
+    for command in [
+        "cat ~/private/x.txt",
+        "cat ../../../../private/x.txt",
+        "cat private/x.txt",
+        "cd ~ && cat private/x.txt",
+        "grep -r text ~",
+        "cat ~/private/*",
+        "cp a.txt ~/gen/y.txt",
+        "cp a.txt ../../../../gen/y.txt",
+        "cp a.txt gen/y.txt",
+        "rm -r ~/gen",
+    ] {
+        assert!(helper.run(command).await.is_err(), "{command}");
+    }
+    assert!(helper.user.asked().is_empty());
+    assert_eq!(helper.run("cat a.txt").await, Ok(()));
+    assert_eq!(helper.run("cat ~/a.txt").await, Ok(()));
+}
+
+#[tokio::test]
+async fn an_ask_rule_holds_for_the_users_files_too() {
+    let ask = rules(&["bash(cat *)"], &["read(private/**)"], &[]);
+    let helper = Helper::new(ask, &[Approval::Once, Approval::Once]);
+    helper.run("cat ~/private/x.txt").await.unwrap();
+    helper.read("private/x.txt").await.unwrap();
+    assert_eq!(helper.user.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn config_of_the_user_that_starts_programs_is_asked_about_in_a_copy_too() {
+    let helper = Helper::new(rules(&["bash(cp *)"], &[], &[]), &[Approval::Once]);
+    helper.run("cp a.txt ~/.mcp.json").await.unwrap();
+    assert_eq!(helper.user.asked().len(), 1);
+    assert!(helper.run("cp a.txt ~/.git/config").await.is_err());
+}
+
+#[tokio::test]
+async fn the_copy_of_another_agent_is_not_the_agents_own() {
+    let helper = Helper::new(PermissionConfig::default(), &[Approval::Deny("no".into())]);
+    let theirs = ".varuna/swarm/s/codex/a.txt";
+    assert!(helper.read(theirs).await.is_err());
+    assert_eq!(helper.user.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_a_file_in_the_copy_of_another_agent() {
+    let deny = rules(&["bash(cat *)", "read"], &[], &["read(private/**)"]);
+    let helper = Helper::new(deny, &[]);
+    let theirs = ".varuna/swarm/s/codex/private/x.txt";
+    assert!(helper.read(theirs).await.is_err());
+    assert!(helper.run("cat ../codex/private/x.txt").await.is_err());
+    let own = &helper.desk.consent;
+    assert!(run(own, &format!("cat {theirs}")).await.is_err());
+    assert_eq!(run(own, "cat a.txt").await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_search_is_refused_when_a_denied_or_secret_file_is_in_there() {
+    let deny = rules(&[], &[], &["read(private/**)"]);
+    let helper = Helper::new(deny, &[]);
+    for (folder, only) in [
+        ("", &[][..]),
+        ("", &["private/**"]),
+        ("", &["*.txt"]),
+        ("", &["*.{rs,txt}"]),
+        ("", &["!*.rs"]),
+        ("private", &[]),
+        (".varuna/swarm/s/claude", &[]),
+    ] {
+        let refused = helper.search(folder, only).await.unwrap_err();
+        assert!(refused.contains("private"), "{refused}");
+    }
+    assert_eq!(helper.search("", &["*.rs"]).await, Ok(()));
+    assert_eq!(helper.search("src", &[]).await, Ok(()));
+
+    // The same in the user's own folder, where nobody has a copy.
+    let search = |folder: &str| Subject::Search {
+        folder: helper.users.join(folder),
+        only: Vec::new(),
     };
-    let user = User::ready(&[Approval::Deny("no".into())]);
-    let desk = Desk::new(Arc::new(Asks(user.clone())), rules);
-    let users = desk.consent.workspace.clone();
-    let copy = users.root().join(".varuna/copy");
-    std::fs::create_dir_all(&copy).unwrap();
-    let helper = desk
-        .consent
-        .for_helper("claude".into(), &copy, &desk.consent.live)
-        .unwrap();
-    let read = |path: &str| wants(&helper, "Read", Subject::Read(users.root().join(path)));
-    assert_eq!(read("a.html").await, Ok(()));
-    assert!(read("private/a").await.is_err());
-    assert!(read(".env").await.is_err());
-    assert!(user.asked().is_empty());
-    assert!(read("../elsewhere").await.is_err());
-    assert_eq!(user.asked().len(), 1, "that one is outside of both");
-    let there = users.root().join("a.html").display().to_string();
-    assert!(helper.workspace.resolve(there).is_err());
+    let own = &helper.desk.consent;
+    assert!(wants(own, "grep", search("")).await.is_err());
+    assert_eq!(wants(own, "grep", search("src")).await, Ok(()));
+    std::fs::write(helper.users.join("src/.env"), "KEY=1").unwrap();
+    let refused = wants(own, "grep", search("src")).await.unwrap_err();
+    assert!(refused.contains("holds secrets"), "{refused}");
 }
