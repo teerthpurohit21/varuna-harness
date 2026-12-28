@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::secrets::SECRETS;
 use crate::process::{self, End};
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
 use crate::workspace::{FileLock, Workspace};
@@ -21,8 +22,6 @@ const MAX_GIT_OUTPUT: usize = 20_000_000;
 const SKIPPED: &str = "Varuna-Skipped: ";
 const HEALTH: &str = "Varuna-Health: ";
 const GITLINK: &str = "160000";
-/// Never snapshot credentials or Varuna's own state.
-const EXCLUDE: &str = ".varuna/\n.env\n.env.*\n!.env.example\n!.env.sample\n!.env.template\n*.pem\n*.p12\n*.pfx\nid_rsa\nid_ed25519\n.netrc\ncredentials.json\n.credentials.json\n";
 /// Store bytes exactly: no line-ending conversion or filters.
 const ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding\n";
 
@@ -34,7 +33,8 @@ pub struct Checkpoint {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Verification state when taken: "passed", "failed" or "unknown". Only "passed" is healthy.
     pub health: String,
-    /// Files too large to save, relative to the root. A restore leaves them as they are.
+    /// What could not be saved, relative to the root: too large, unreadable, or a repository without
+    /// a commit. A restore leaves it as it is.
     #[serde(default)]
     pub skipped: Vec<String>,
 }
@@ -172,13 +172,15 @@ async fn init(workspace: &Workspace) -> Result<()> {
         git(workspace, &["init", "-q"]).await?;
     }
     std::fs::create_dir_all(dir.join("info"))?;
-    std::fs::write(dir.join("info/exclude"), EXCLUDE)?;
+    // Never snapshot credentials or Varuna's own state.
+    let exclude = format!(".varuna/\n{SECRETS}");
+    std::fs::write(dir.join("info/exclude"), exclude)?;
     std::fs::write(dir.join("info/attributes"), ATTRIBUTES)?;
     Ok(())
 }
 
-/// New or changed files over the limit that the user's own git does not track.
-async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
+/// New, changed and deleted files that the index does not have as they are now.
+async fn pending(workspace: &Workspace) -> Result<Vec<String>> {
     let args = [
         "ls-files",
         "-z",
@@ -194,17 +196,24 @@ async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
             git(workspace, &args).await?
         }
     };
-    let root = workspace.root();
-    let mut large: Vec<String> = out
+    let mut paths: Vec<String> = out
         .split(|b| *b == 0)
+        .filter(|path| !path.is_empty())
         .filter_map(|path| String::from_utf8(path.to_vec()).ok())
-        .filter(|path| {
-            let meta = root.join(path).symlink_metadata();
-            meta.is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED)
-        })
         .collect();
-    large.sort();
-    large.dedup();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Those of them over the limit that the user's own git does not track.
+async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
+    let root = workspace.root();
+    let mut large = pending(workspace).await?;
+    large.retain(|path| {
+        let meta = root.join(path).symlink_metadata();
+        meta.is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED)
+    });
     let mut tracked = HashSet::new();
     for some in large.chunks(200) {
         let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
@@ -223,6 +232,7 @@ async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
         "--literal-pathspecs",
         "rm",
         "--cached",
+        "-r",
         "-q",
         "--ignore-unmatch",
         "--pathspec-from-file=-",
@@ -233,18 +243,27 @@ async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
         .map(drop)
 }
 
-/// The tree of the workspace as it is now, and the files that are too large to be in it.
+/// The tree of the workspace as it is now, and what could not be saved in it.
 async fn snapshot(workspace: &Workspace) -> Result<(String, Vec<String>)> {
-    let skipped = too_large(workspace).await?;
-    if skipped.is_empty() {
-        git(workspace, &["add", "-A"]).await?;
-    } else {
+    let mut skipped = too_large(workspace).await?;
+    let mut specs = vec![".".to_string()];
+    if !skipped.is_empty() {
         // An old, smaller version in the index would pass for the current one.
         untrack(workspace, &skipped).await?;
-        let mut specs = vec![".".to_string()];
         specs.extend(skipped.iter().map(|p| format!(":(exclude,literal){p}")));
-        let args = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
-        feed(workspace, &args, Some(&nul_list(&specs))).await?;
+    }
+    let args = [
+        "add",
+        "-A",
+        "--ignore-errors",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    let added = run(workspace, &args, Some(&nul_list(&specs))).await?;
+    if added.code != Some(0) {
+        // It cannot read some of it, or that is a repository without a commit. The rest is added.
+        skipped = pending(workspace).await?;
+        untrack(workspace, &skipped).await?;
     }
     Ok((line(workspace, &["write-tree"]).await?, skipped))
 }
@@ -297,7 +316,7 @@ async fn one(workspace: &Workspace, id: &str) -> Result<Checkpoint> {
 }
 
 /// Cheap when nothing changed: returns the latest checkpoint instead of a new one.
-/// Files too large to save are named in the label and listed in `skipped`.
+/// What could not be saved is named in the label and listed in `skipped`.
 pub async fn create(workspace: &Workspace, label: &str, health: &str) -> Result<Checkpoint> {
     if workspace.is_wide() {
         return Err(Error::tool(format!(
@@ -321,7 +340,7 @@ pub async fn create(workspace: &Workspace, label: &str, health: &str) -> Result<
     if !skipped.is_empty() {
         let more = if skipped.len() > 3 { ", ..." } else { "" };
         let names = skipped[..skipped.len().min(3)].join(", ");
-        message.push_str(&format!(" (too large to save: {names}{more})"));
+        message.push_str(&format!(" (not saved: {names}{more})"));
     }
     let list = serde_json::to_string(&skipped)?;
     message.push_str(&format!("\n\n{SKIPPED}{list}\n{HEALTH}{health}"));
@@ -379,19 +398,21 @@ struct Change {
 }
 
 async fn changes(workspace: &Workspace, from: &str, to: &str) -> Result<Vec<Change>> {
-    let out = git(
-        workspace,
-        &["diff", "--raw", "-z", "--no-renames", from, to],
-    )
-    .await?;
+    let args = ["diff", "--raw", "-z", "--no-renames", from, to];
+    Ok(parse_raw(&git(workspace, &args).await?)?.0)
+}
+
+/// Changed files, and nested repositories that changed.
+fn parse_raw(out: &[u8]) -> Result<(Vec<Change>, Vec<String>)> {
     let mut fields = out.split(|b| *b == 0);
-    let mut changes = Vec::new();
+    let (mut changes, mut nested) = (Vec::new(), Vec::new());
     while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
         let meta = String::from_utf8_lossy(meta);
         let mut parts = meta.trim_start_matches(':').split(' ');
         let (old, new) = (parts.next(), parts.next());
         let deleted = meta.ends_with('D');
         if (deleted && old == Some(GITLINK)) || new == Some(GITLINK) {
+            nested.push(String::from_utf8_lossy(path).into_owned());
             continue;
         }
         // shortcut: a non-UTF-8 file name fails the restore instead of being mangled.
@@ -399,7 +420,7 @@ async fn changes(workspace: &Workspace, from: &str, to: &str) -> Result<Vec<Chan
             .map_err(|_| Error::tool("A file name is not UTF-8; restore it with git by hand."))?;
         changes.push(Change { path, deleted });
     }
-    Ok(changes)
+    Ok((changes, nested))
 }
 
 fn nul_list<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
@@ -430,7 +451,7 @@ async fn check_out(workspace: &Workspace, id: &str, paths: &[&String]) -> Result
 
 /// Restore files to that state (including deleting files made since), then read back and verify.
 /// Takes a checkpoint of the current state first, so undo can be undone. Returns changed paths.
-/// Files too large to save are never touched; `uncovered` names them.
+/// What could not be saved is never touched; `uncovered` names it.
 pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     put_back(workspace, id, None).await
 }
@@ -453,10 +474,10 @@ async fn put_back(
     verify_id(workspace, id).await?;
     let current = create(workspace, "before undo", "unknown").await?;
     let _guard = lock(workspace).await?;
-    let mut large = one(workspace, id).await?.skipped;
-    large.extend(current.skipped);
+    let mut unsaved = one(workspace, id).await?.skipped;
+    unsaved.extend(current.skipped);
     // Also what lies below: git would delete the file to make room for a directory.
-    let untouched = |path: &str| large.iter().any(|l| Path::new(path).starts_with(l));
+    let untouched = |path: &str| unsaved.iter().any(|l| Path::new(path).starts_with(l));
     let mut changes = changes(workspace, &current.id, id).await?;
     changes.retain(|c| meant(&c.path) && !untouched(&c.path));
     let (ignores, rest): (Vec<&String>, Vec<&String>) = changes
@@ -540,13 +561,18 @@ async fn put_back(
     Ok(changed)
 }
 
-/// Files a `restore` of `id` left as they are, because they were or are too large to save.
-/// Ask right after the restore, and tell the user.
+/// What a `restore` of `id` left as it is: files that were or are not saved, and repositories inside
+/// this folder that changed or have uncommitted changes. Ask right after the restore, and tell the user.
 pub async fn uncovered(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     verify_id(workspace, id).await?;
     // The newest one is what `restore` took before it changed anything.
     let mut paths = one(workspace, id).await?.skipped;
     paths.extend(one(workspace, "HEAD").await?.skipped);
+    let moved = ["diff", "--raw", "-z", "--no-renames", id, "HEAD"];
+    let dirty = ["diff-files", "--raw", "-z", "--ignore-submodules=none"];
+    for args in [&moved[..], &dirty[..]] {
+        paths.extend(parse_raw(&git(workspace, args).await?)?.1);
+    }
     paths.sort();
     paths.dedup();
     Ok(paths.into_iter().map(PathBuf::from).collect())
@@ -773,6 +799,121 @@ mod tests {
         assert_eq!(size("new.bin"), Some(MAX_UNTRACKED + 1));
         let left = [gone, "grows", "new.bin", "shrinks"].map(PathBuf::from);
         assert_eq!(uncovered(&ws, &first.id).await.unwrap(), left);
+    }
+
+    fn user_git(at: &Path, args: &[&str]) {
+        let git = std::process::Command::new("git")
+            .current_dir(at)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(git.success());
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_inside_does_not_stop_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "a", "1");
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        put(&root, "a", "2");
+        put(&root, "sub/x", "x");
+        user_git(&root.join("sub"), &["init", "-q"]);
+        let after = create(&ws, "after", "unknown").await.unwrap();
+        assert_eq!(after.skipped, ["sub/"]);
+        assert_eq!(
+            changed(&ws, &first.id, &after.id).await.unwrap(),
+            [root.join("a")]
+        );
+        assert_eq!(restore(&ws, &first.id).await.unwrap(), [Path::new("a")]);
+        assert_eq!(get(&root, "a").unwrap(), "1");
+        assert_eq!(get(&root, "sub/x").unwrap(), "x");
+        let left = uncovered(&ws, &first.id).await.unwrap();
+        assert_eq!(left, [Path::new("sub/")]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_is_named_and_everything_else_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "a", "1");
+        put(&root, "locked", "old");
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        put(&root, "a", "2");
+        put(&root, "locked", "a new text");
+        let mode = |mode| {
+            fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        // Nothing is unreadable for root.
+        if fs::read(root.join("locked")).is_ok() {
+            return;
+        }
+        let after = create(&ws, "after", "unknown").await.unwrap();
+        assert_eq!(after.skipped, ["locked"]);
+        restore(&ws, &first.id).await.unwrap();
+        assert_eq!(get(&root, "a").unwrap(), "1");
+        let left = uncovered(&ws, &first.id).await.unwrap();
+        assert_eq!(left, [Path::new("locked")]);
+        mode(0o644);
+        assert_eq!(get(&root, "locked").unwrap(), "a new text");
+    }
+
+    #[tokio::test]
+    async fn changes_inside_another_repository_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "a", "1");
+        for sub in ["edited", "committed", "quiet"] {
+            put(&root, &format!("{sub}/x"), "old");
+            let sub = root.join(sub);
+            user_git(&sub, &["init", "-q"]);
+            user_git(&sub, &["add", "-A"]);
+            user_git(&sub, &["commit", "-qm", "c"]);
+        }
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        put(&root, "a", "2");
+        put(&root, "edited/x", "broken");
+        put(&root, "committed/x", "broken");
+        user_git(&root.join("committed"), &["commit", "-qam", "c"]);
+        restore(&ws, &first.id).await.unwrap();
+        assert_eq!(get(&root, "a").unwrap(), "1");
+        let left = uncovered(&ws, &first.id).await.unwrap();
+        assert_eq!(left, [Path::new("committed"), Path::new("edited")]);
+    }
+
+    #[tokio::test]
+    async fn a_large_file_in_place_of_a_folder_does_not_stop_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "data/x", "1");
+        create(&ws, "start", "unknown").await.unwrap();
+        fs::remove_dir_all(root.join("data")).unwrap();
+        let file = fs::File::create(root.join("data")).unwrap();
+        file.set_len(MAX_UNTRACKED + 1).unwrap();
+        let after = create(&ws, "after", "unknown").await.unwrap();
+        assert_eq!(after.skipped, ["data"]);
+    }
+
+    #[tokio::test]
+    async fn snapshots_hold_no_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        for secret in [".envrc", ".git-credentials", "a/.pypirc", "b/server.key"] {
+            put(ws.root(), secret, "K");
+        }
+        put(ws.root(), ".env.example", "K");
+        create(&ws, "start", "unknown").await.unwrap();
+        let saved = line(&ws, &["ls-files"]).await.unwrap();
+        assert_eq!(saved, ".env.example");
     }
 
     #[tokio::test]

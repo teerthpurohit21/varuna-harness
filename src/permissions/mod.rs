@@ -10,10 +10,12 @@ use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
+pub(crate) use secrets::is_secret;
 use shell::{Segment, program, unwrap};
 
 pub mod checkpoint;
 mod reads;
+mod secrets;
 mod shell;
 pub mod trust;
 
@@ -309,60 +311,6 @@ pub fn refused(
             _ => None,
         };
     changed.iter().filter_map(reason).collect()
-}
-
-/// Files that hold credentials. Example files are not secrets.
-pub(crate) fn is_secret(path: &Path) -> bool {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    let Some(name) = parts.last().map(String::as_str) else {
-        return false;
-    };
-    let parent = parts
-        .len()
-        .checked_sub(2)
-        .map(|i| parts[i].as_str())
-        .unwrap_or_default();
-    if let Some(suffix) = name.strip_prefix(".env") {
-        let example = ["example", "sample", "template", "dist"]
-            .iter()
-            .any(|e| suffix.ends_with(e));
-        return !example
-            && (suffix.is_empty() || suffix == "rc" || suffix.starts_with(['.', '*', '?']));
-    }
-    if parts.iter().any(|p| p == ".ssh") {
-        return !(name.ends_with(".pub") || name == "known_hosts" || name == "config");
-    }
-    [".pem", ".p12", ".pfx"].iter().any(|e| name.ends_with(e))
-        || [
-            "id_rsa",
-            "id_dsa",
-            "id_ecdsa",
-            "id_ed25519",
-            ".netrc",
-            ".git-credentials",
-            ".pgpass",
-            ".pypirc",
-            "credentials.json",
-            ".credentials.json",
-            "client_secret.json",
-            "application_default_credentials.json",
-        ]
-        .contains(&name)
-        || matches!(
-            (parent, name),
-            (".aws", "credentials")
-                | (".codex", "auth.json")
-                | (".kube", "config")
-                | (".docker", "config.json")
-        )
-        || parts.iter().any(|p| p == "keyrings")
-        || (name == "environ" && parts.first().is_some_and(|p| p == "proc"))
 }
 
 /// Git and Varuna state, which only their own tools may change.

@@ -1001,3 +1001,48 @@ fn a_fetch_rule_covers_every_spelling_of_the_host() {
     let fine = [Subject::Network("https://notevil.com/".into())];
     assert_eq!(p.decide("fetch", &fine, &f.ws), Decision::Allow);
 }
+
+#[test]
+fn one_list_names_the_files_that_hold_secrets() {
+    for secret in [
+        ".env",
+        "a/.env.local",
+        ".ENV",
+        ".env-prod",
+        ".env_prod",
+        ".env*",
+        ".envrc",
+        "server.key",
+        "certs/CA.pem",
+        "id_ed25519",
+        ".npmrc",
+        ".pypirc",
+        "/home/me/.git-credentials",
+        "~/.ssh/work",
+        "/home/me/.ssh",
+        "~/.aws/credentials",
+        "~/.config/gh/hosts.yml",
+        "x/keyrings/login",
+        "/proc/self/environ",
+    ] {
+        assert!(is_secret(Path::new(secret)), "{secret}");
+    }
+    for plain in [
+        ".env.example",
+        ".env.local.sample",
+        ".envoy.yaml",
+        ".environment",
+        "env",
+        "~/.ssh/id_rsa.pub",
+        "~/.ssh/config",
+        ".ssh/known_hosts",
+        "src/key.rs",
+        "config",
+        "aws/credentials",
+        "environ",
+        "/",
+        "..",
+    ] {
+        assert!(!is_secret(Path::new(plain)), "{plain}");
+    }
+}
