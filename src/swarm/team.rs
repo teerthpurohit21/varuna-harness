@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::exec::{assign, check_repo, crew, drive, ignore_state_dir};
 use super::journal::{Journal, forget};
+use super::leftover::unrecorded;
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
@@ -39,7 +40,7 @@ pub struct TeamReport {
 }
 
 impl TeamReport {
-    /// Every agent did its part and all of it is in the user's files.
+    /// Every agent did its part and all that git records of it is in the user's files.
     pub fn complete(&self) -> bool {
         let done = |state| matches!(state, TaskState::Merged | TaskState::NoChange);
         self.kept.is_none() && self.swarm.tasks.iter().all(|t| done(t.state))
@@ -66,7 +67,20 @@ impl TeamReport {
             let said = task.result.as_ref().map_or("", |r| r.summary.trim());
             out.push_str(&format!("## {}\n", task.agent));
             match task.state {
-                TaskState::Merged | TaskState::NoChange => out.push_str(said),
+                TaskState::Merged | TaskState::NoChange => {
+                    out.push_str(said);
+                    if let Some(copy) = task
+                        .worktree
+                        .as_ref()
+                        .filter(|_| !task.unrecorded.is_empty())
+                    {
+                        out.push_str(&format!(
+                            "\n\nNOT in your files, because git does not record it: {}. It is in {}",
+                            task.unrecorded.join(", "),
+                            copy.display()
+                        ));
+                    }
+                }
                 _ => {
                     out.push_str(&format!(
                         "NOT DONE ({:?}): {}",
@@ -179,8 +193,10 @@ async fn drop_empty(repo: &Path, base: &str, task: &mut TaskReport) {
     let range = format!("{base}..{branch}");
     let commits = git::run(repo, &["rev-list", "--count", &range]).await;
     let changed = git::changed_files(worktree).await;
+    let made = unrecorded(worktree, &format!("{base}...HEAD")).await;
     if commits.is_ok_and(|n| n == "0")
         && changed.is_ok_and(|files| files.is_empty())
+        && made.is_ok_and(|files| files.is_empty())
         && git::worktree_remove(repo, worktree, true).await.is_ok()
         && git::run(repo, &["branch", "-D", "--", branch])
             .await

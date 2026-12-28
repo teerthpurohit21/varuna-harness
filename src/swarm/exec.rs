@@ -1,6 +1,6 @@
 //! The swarm scheduler. Agents run concurrently; merges happen one at a time.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::journal::{Journal, Record, State};
+use super::leftover::unrecorded;
 use super::{AgentRun, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::backends::split;
 use crate::config::{Config, VerifyConfig};
@@ -21,7 +22,7 @@ use crate::redaction::redact_text;
 use crate::vcs::forge::untrusted;
 use crate::vcs::git::{self, MergeOutcome};
 use crate::verify::{self, Evidence, Ladder, Status};
-use crate::workspace::{STATE_DIR, Workspace};
+use crate::workspace::{STATE_DIR, Workspace, slashed};
 use crate::{Error, Result};
 
 const AGENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -99,6 +100,8 @@ struct Work {
     workdir: PathBuf,
     /// Attempts in this process: a resumed task gets a fresh allowance.
     tries: u32,
+    /// Left by the checks of an earlier attempt, so it is not the agent's work.
+    from_checks: BTreeSet<String>,
 }
 
 enum Attempt {
@@ -373,6 +376,9 @@ impl Swarm {
         let changed = !git::run(&work.worktree, &["diff", "--name-only", &range])
             .await?
             .is_empty();
+        // Before the checks, which leave things of their own.
+        let made = unrecorded(&work.worktree, &range).await?;
+        work.record.report.unrecorded = made.difference(&work.from_checks).cloned().collect();
         // With no change and no explicit command there is nothing to prove.
         if changed || work.record.task.verify.is_some() {
             let checks = &self.checks;
@@ -390,6 +396,8 @@ impl Swarm {
             let verdict = rejected(&evidence).then(|| failures(&evidence));
             self.record(work, evidence);
             if let Some(why) = verdict {
+                let now = unrecorded(&work.worktree, &range).await?;
+                work.from_checks.extend(now.difference(&made).cloned());
                 return Ok(failed(TaskState::VerifyFailed, why, true));
             }
         }
@@ -660,8 +668,19 @@ impl Swarm {
                 .await
                 .is_ok_and(|files| files.is_empty());
         let finished = work.record.finished();
-        if (untouched || finished)
-            && let Err(error) = self.discard(&mut work.record.report).await
+        let report = &mut work.record.report;
+        if finished && !report.unrecorded.is_empty() {
+            report.note.push_str(&format!(
+                ". Only in {}, because git does not record it: {}",
+                slashed(
+                    work.worktree
+                        .strip_prefix(&self.repo)
+                        .unwrap_or(&work.worktree)
+                ),
+                report.unrecorded.join(", ")
+            ));
+        } else if (untouched || finished)
+            && let Err(error) = self.discard(report).await
         {
             self.live.notice(format!(
                 "Could not clean up task {}: {error}",
@@ -784,6 +803,7 @@ pub(super) fn assign(plan: Plan, agents: &[Arc<dyn AgentBackend>]) -> Result<Vec
                 reviews: Vec::new(),
                 evidence: Vec::new(),
                 outside: Vec::new(),
+                unrecorded: Vec::new(),
                 note: String::new(),
             },
             task,
@@ -888,7 +908,7 @@ pub(super) async fn drive(
     let mut queue: VecDeque<Work> = VecDeque::new();
     for (index, (mut record, agent)) in state.tasks.into_iter().zip(crew.authors).enumerate() {
         let Some(agent) = agent else {
-            if record.report.worktree.is_some() {
+            if record.report.worktree.is_some() && record.report.unrecorded.is_empty() {
                 // Interrupted between the merge and the clean-up.
                 let _ = swarm.discard(&mut record.report).await;
             }
@@ -904,6 +924,7 @@ pub(super) async fn drive(
             worktree,
             agent,
             tries: 0,
+            from_checks: BTreeSet::new(),
             record,
         };
         work.record.report.state = TaskState::Pending;
@@ -993,6 +1014,8 @@ pub(super) async fn drive(
                     let summary = clip(result.map_or("", |r| first_line(&r.summary)), 300);
                     work.record.report.note = if work.record.task.read_only {
                         summary
+                    } else if !work.record.report.unrecorded.is_empty() {
+                        format!("nothing to merge: {summary}")
                     } else {
                         format!("nothing was done, the agent changed no file: {summary}")
                     };

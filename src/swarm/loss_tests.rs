@@ -187,3 +187,78 @@ fn put(dir: &Path, file: &str, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn work_that_git_does_not_record_is_named_and_kept() {
+    let dir = repo().await;
+    let root = dir.path();
+    git::tests::commit(root, ".gitignore", IGNORED).await;
+    let made = |task: &Delegation, n: usize| {
+        put(&task.workdir, "settings.local", "S");
+        put(&task.workdir, "data/seed.json", "D");
+        let nested = "mkdir app; cd app; git init -q; echo code > main.txt; git add -A; \
+                      git -c user.name=a -c user.email=a@b commit -qm x";
+        sh(&task.workdir, nested);
+        if task.objective.contains('=') {
+            writes(task, n);
+        }
+        DelegateStatus::Completed
+    };
+    let kept = |task: &TaskReport| {
+        let copy = task.worktree.clone().expect("the copy is kept");
+        assert_eq!(read(&copy, "settings.local"), "S");
+        assert_eq!(read(&copy, "data/seed.json"), "D");
+        assert_eq!(read(&copy, "app/main.txt"), "code\n");
+    };
+    for objective in ["a.txt=A", "only things git ignores"] {
+        let agent = Arc::new(Fake::new(made));
+        let tasks = vec![task("a", objective)];
+        let report = swarm(root, &agent, tasks, CancellationToken::new()).await;
+        assert_eq!(states(&report), [TaskState::Merged]);
+        kept(&report.tasks[0]);
+        for name in ["settings.local", "data/", "app", ".varuna/worktrees/"] {
+            assert!(report.tasks[0].note.contains(name), "{name}");
+        }
+
+        let agent = Arc::new(Fake::new(made));
+        let jobs = vec![job("claude", objective)];
+        let (report, _) = team_with(root, Config::default(), agent, jobs).await;
+        kept(&report.swarm.tasks[0]);
+        let copy = report.swarm.tasks[0].worktree.as_ref().unwrap();
+        for name in ["settings.local", "data/", "app", &slashed(copy)] {
+            assert!(slashed(Path::new(&report.text())).contains(name), "{name}");
+        }
+        sh(root, "rm -rf app a.txt");
+    }
+}
+
+#[tokio::test]
+async fn build_output_and_what_the_checks_leave_do_not_keep_a_copy() {
+    let dir = repo().await;
+    let root = dir.path();
+    git::tests::commit(root, ".gitignore", IGNORED).await;
+    let agent = Arc::new(Fake::new(|task, n| {
+        for file in [
+            "target/debug/app",
+            "web/node_modules/x/index.js",
+            "py/__pycache__/m.pyc",
+            ".varuna/graph.json",
+        ] {
+            put(&task.workdir, file, "x");
+        }
+        writes(task, n)
+    }));
+    // Its first run fails, so the second attempt starts next to what the check left.
+    let checked = Task {
+        verify: Some(
+            "test -e report.xml; r=$?; touch report.xml; case $PWD in */a) exit $r;; esac".into(),
+        ),
+        ..task("a", "a.txt=A")
+    };
+    let report = swarm(root, &agent, vec![checked], CancellationToken::new()).await;
+    assert_eq!(states(&report), [TaskState::Merged], "{report:?}");
+    assert_eq!(report.tasks[0].attempts.len(), 2);
+    assert_eq!(report.tasks[0].worktree, None, "{}", report.tasks[0].note);
+    assert_eq!((worktrees(root).await, branches(root).await), (1, 1));
+}

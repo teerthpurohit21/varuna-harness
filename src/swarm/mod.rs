@@ -2,6 +2,7 @@
 
 mod exec;
 mod journal;
+mod leftover;
 mod planner;
 mod team;
 #[cfg(test)]
@@ -105,6 +106,9 @@ pub struct TaskReport {
     pub evidence: Vec<Evidence>,
     /// Changed in the user's own checkout while this task ran, by it or by anyone else.
     pub outside: Vec<String>,
+    /// Made by the agent, but git does not record it. The worktree of a merged task is kept for these.
+    #[serde(default)]
+    pub unrecorded: Vec<String>,
     pub note: String,
 }
 

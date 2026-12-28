@@ -1066,6 +1066,7 @@ mod tests {
             reviews: vec![run(3)],
             evidence: Vec::new(),
             outside: outside.iter().map(|s| s.to_string()).collect(),
+            unrecorded: Vec::new(),
             note: String::new(),
         }
     }
