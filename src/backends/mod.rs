@@ -50,26 +50,44 @@ fn an_agent_name_may_carry_a_model() {
     );
 }
 
-/// What a whole-task run cost. A vendor agent uses its subscription; a model has a price.
-pub fn agent_cost(name: &str, usage: Usage, took: Duration) -> CostRecord {
-    let model = effort::split(name).0.split_once('/');
-    let cost_usd = model.and_then(|(provider, id)| price_usd(provider, id, &usage));
-    let billing = match (model, &cost_usd) {
-        (None, _) => "subscription",
-        (Some(("ollama", _)), _) => "local",
+/// What one request to a model cost. Nothing else is priced: the rate depends on the size of the request,
+/// so the sum of several has none.
+pub fn request_cost(
+    spec: &str,
+    backend: &dyn ModelBackend,
+    usage: Usage,
+    took: Duration,
+) -> CostRecord {
+    let on_plan = backend.on_plan();
+    let cost_usd = (!on_plan)
+        .then(|| model::price_usd(backend.provider(), backend.model(), &usage))
+        .flatten();
+    let billing = match (backend.capabilities().local, &cost_usd) {
+        _ if on_plan => "subscription",
+        (true, _) => "local",
         (_, Some(_)) => "metered",
         _ => "unknown",
+    };
+    CostRecord {
+        cost_usd,
+        billing: billing.into(),
+        ..agent_cost(spec, usage, took)
+    }
+}
+
+/// What a whole task of a wrapped agent used. Its plan pays. The requests of a model that did a task are
+/// priced one by one as it makes them.
+pub fn agent_cost(name: &str, usage: Usage, took: Duration) -> CostRecord {
+    let billing = if name.contains('/') {
+        "unknown"
+    } else {
+        "subscription"
     };
     CostRecord {
         backend: name.into(),
         usage,
         latency_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-        cost_usd,
+        cost_usd: None,
         billing: billing.into(),
     }
-}
-
-/// Exact decimal USD for a metered call, or `None` when the price is not known.
-pub fn price_usd(provider: &str, model_id: &str, usage: &Usage) -> Option<String> {
-    model::price_usd(provider, model_id, usage)
 }

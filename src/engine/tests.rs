@@ -1079,48 +1079,57 @@ async fn dropped_reads_must_be_read_again_before_an_edit() {
     assert!(!b.engine.state.lock().unwrap().seen.contains_key(&path));
 }
 
+/// Answers every request in the same way. It has a price at `anthropic`, unless a plan covers it.
+pub(super) struct Same {
+    pub provider: &'static str,
+    pub on_plan: bool,
+    pub reply: fn() -> EventStream,
+}
+
+#[async_trait]
+impl ModelBackend for Same {
+    fn provider(&self) -> &str {
+        self.provider
+    }
+    fn model(&self) -> &str {
+        "claude-opus-5-6"
+    }
+    fn family(&self) -> &str {
+        "claude"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            context_window: 1_000_000,
+            max_output: 1_000,
+            parallel_calls: true,
+            prompt_cache: false,
+            vision: false,
+            local: false,
+        }
+    }
+    fn on_plan(&self) -> bool {
+        self.on_plan
+    }
+    async fn stream(&self, _: Request) -> Result<EventStream> {
+        Ok((self.reply)())
+    }
+}
+
+/// Reads a file, for 0.40 dollars.
+pub(super) fn paid(on_plan: bool) -> Arc<Same> {
+    Arc::new(Same {
+        provider: "anthropic",
+        on_plan,
+        reply: || {
+            let mut script = call("read", json!({"path": "a.txt"}));
+            script.insert(0, used(100_000));
+            futures::stream::iter(script).boxed()
+        },
+    })
+}
+
 #[tokio::test]
 async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
-    /// Every reply reads a file and costs 0.40 dollars, unless a plan covers it.
-    struct Paid {
-        on_plan: bool,
-    }
-    #[async_trait]
-    impl ModelBackend for Paid {
-        fn provider(&self) -> &str {
-            "anthropic"
-        }
-        fn model(&self) -> &str {
-            "claude-opus-5-6"
-        }
-        fn family(&self) -> &str {
-            "claude"
-        }
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                context_window: 1_000_000,
-                max_output: 1_000,
-                parallel_calls: true,
-                prompt_cache: false,
-                vision: false,
-                local: false,
-            }
-        }
-        fn on_plan(&self) -> bool {
-            self.on_plan
-        }
-        async fn stream(&self, _: Request) -> Result<EventStream> {
-            let mut script = call("read", json!({"path": "a.txt"}));
-            script.insert(
-                0,
-                Ok(BackendEvent::Usage(Usage {
-                    input_tokens: 100_000,
-                    ..Usage::default()
-                })),
-            );
-            Ok(futures::stream::iter(script).boxed())
-        }
-    }
     let mut b = bench(
         Config {
             max_turn_usd: 0.5,
@@ -1131,8 +1140,7 @@ async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
         vec![],
     )
     .await;
-    let metered = Arc::new(Paid { on_plan: false });
-    b.engine.router.insert("fake/main", metered);
+    b.engine.router.insert("fake/main", paid(false));
     // The second turn has its own limit: what the first one cost does not count against it.
     for turns in 1..=2 {
         let outcome = b
@@ -1145,8 +1153,7 @@ async fn a_turn_stops_at_its_spending_limit_and_a_plan_has_none() {
             (Stop::Budget, 2 * turns)
         );
     }
-    let covered = Arc::new(Paid { on_plan: true });
-    b.engine.router.insert("fake/main", covered);
+    b.engine.router.insert("fake/main", paid(true));
     let never = CancellationToken::new();
     let outcome = b.engine.turn("read", &never).await.unwrap();
     assert_eq!(outcome.stop, Stop::StepLimit);
@@ -1411,6 +1418,80 @@ async fn providers_that_all_fail_are_each_tried_once() {
     let events = b.engine.session.events().iter();
     let switches = events.filter(|e| e.payload["trigger"] == "availability");
     assert_eq!(switches.count(), 1);
+}
+
+fn used(input_tokens: u64) -> Result<BackendEvent> {
+    Ok(BackendEvent::Usage(Usage {
+        input_tokens,
+        ..Usage::default()
+    }))
+}
+
+fn billed(engine: &Engine) -> Vec<u64> {
+    let events = engine.session.events().iter();
+    events
+        .filter(|e| e.kind == "cost_recorded")
+        .filter_map(|e| e.payload["usage"]["input_tokens"].as_u64())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_is_paid_for_too() {
+    let empty = vec![used(10), Ok(BackendEvent::Stop(StopReason::EndTurn))];
+    let broken = vec![used(20), Ok(BackendEvent::Text("The answ".into()))];
+    let mut last = say("fine");
+    last.insert(0, used(30));
+    let mut b = bench(test_config(), vec![empty, broken, last], vec![]).await;
+    let never = CancellationToken::new();
+    b.engine.turn("look", &never).await.unwrap();
+    assert_eq!(billed(&b.engine), [10, 20, 30]);
+
+    let hangs = Same {
+        provider: "anthropic",
+        on_plan: false,
+        reply: || {
+            let begun = futures::stream::iter([used(40)]);
+            begun.chain(futures::stream::pending()).boxed()
+        },
+    };
+    b.engine.router.insert("fake/main", Arc::new(hangs));
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        later.cancel();
+    });
+    let outcome = b.engine.turn("look again", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(billed(&b.engine), [10, 20, 30, 40]);
+}
+
+#[tokio::test]
+async fn an_unknown_price_is_said_once_when_there_is_a_limit() {
+    let mut b = bench(test_config(), vec![], vec![]).await;
+    let unknown = Same {
+        provider: "lan",
+        on_plan: false,
+        reply: || {
+            let mut script = say("hello");
+            script.insert(0, used(10));
+            futures::stream::iter(script).boxed()
+        },
+    };
+    b.engine.router.insert("fake/main", Arc::new(unknown));
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.live = LiveSink::new(sender);
+    let never = CancellationToken::new();
+    for _ in 0..2 {
+        b.engine.turn("hi", &never).await.unwrap();
+    }
+    let mut said = 0;
+    while let Ok(event) = events.try_recv() {
+        said += usize::from(
+            matches!(&event, LiveEvent::Notice { text } if text.contains("max_turn_usd")),
+        );
+    }
+    assert_eq!(said, 1);
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wiremock::{Mock, MockServer, Request as HttpRequest, ResponseTemplate, matchers::method};
 
-use super::tests::{assert_ledger_closed, call, say, start, test_config};
+use super::tests::{assert_ledger_closed, call, paid, say, start, test_config};
 use super::*;
 use crate::config::ProviderConfig;
 use crate::permissions::Approval;
@@ -63,14 +63,19 @@ fn read(dir: &Path, file: &str) -> String {
     std::fs::read_to_string(dir.join(file)).unwrap_or_default()
 }
 
+/// Who used the 14 tokens of a whole task, however many requests it took.
 fn billed(engine: &Engine) -> Vec<String> {
-    let costs = engine.session.events().iter();
-    let mut names: Vec<String> = costs
-        .filter(|e| e.kind == "cost_recorded" && e.payload["usage"]["input_tokens"] == 14)
-        .filter_map(|e| text(&e.payload, "backend"))
-        .collect();
-    names.sort();
-    names
+    let mut used = std::collections::BTreeMap::new();
+    for event in engine.session.events() {
+        if event.kind == "cost_recorded"
+            && let Some(backend) = text(&event.payload, "backend")
+        {
+            let tokens = event.payload["usage"]["input_tokens"].as_u64();
+            *used.entry(backend).or_insert(0) += tokens.unwrap_or(0);
+        }
+    }
+    used.retain(|_, tokens| *tokens == 14);
+    used.into_keys().collect()
 }
 
 #[tokio::test]
@@ -97,6 +102,9 @@ async fn models_named_in_a_message_each_do_their_part() {
     // Two steps each. A worker that read the names in its task as its own order would start more.
     assert_eq!(server.received_requests().await.unwrap().len(), 4);
     assert_eq!(billed(&engine), ["local/one", "local/two"]);
+    // A price depends on the size of one request, so every request is a cost of its own.
+    let events = engine.session.events().iter();
+    assert_eq!(events.filter(|e| e.kind == "cost_recorded").count(), 4);
     assert_ledger_closed(&engine);
     // The next one to answer knows what happened.
     assert!(engine.chat_since(None).unwrap().contains("two is finished"));
@@ -504,4 +512,90 @@ async fn what_another_agent_wrote_cannot_end_the_chat_it_is_quoted_in() {
     let told = engine.chat_since(Some("codex")).unwrap();
     assert!(told.ends_with("</untrusted>"), "{told}");
     assert_eq!(told.matches("</untrusted>").count(), 1, "{told}");
+}
+
+#[tokio::test]
+async fn a_reading_helper_is_asked_for_an_answer_and_not_for_a_plan() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut config = config(&server);
+    config.permissions.allow = vec!["agent".into()];
+    let tasks = json!([{"agent": "local/one", "task": "Is this safe?", "read_only": true}]);
+    let script = vec![call("agent", json!({"tasks": tasks})), say("ok")];
+    let mut engine = chat(dir.path(), config, script).await;
+    let never = CancellationToken::new();
+    engine.turn("ask one", &never).await.unwrap();
+    let request = server.received_requests().await.unwrap().remove(0);
+    let body: Value = request.body_json().unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("numbered plan"), "{system}");
+    assert!(system.contains("only read"), "{system}");
+}
+
+/// The first request works and is paid for; the second one is turned down.
+async fn turned_down() -> MockServer {
+    let server = MockServer::start().await;
+    let answer = |request: &HttpRequest| {
+        let body: Value = request.body_json().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        if messages.iter().any(|m| m["role"] == "tool") {
+            return ResponseTemplate::new(401).set_body_string("{}");
+        }
+        let function = json!({"name": "ls", "arguments": "{}"});
+        let calls = json!([{"index": 0, "id": "1", "type": "function", "function": function}]);
+        let events = [
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": calls}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 900, "completion_tokens": 2}}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    };
+    Mock::given(method("POST"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_worker_that_ends_in_an_error_is_still_paid_for() {
+    let (dir, server) = (repo().await, turned_down().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let never = CancellationToken::new();
+    engine.turn("@local/one look", &never).await.unwrap();
+    let costs = engine.session.events().iter();
+    let tokens = costs
+        .filter(|e| e.kind == "cost_recorded")
+        .filter_map(|e| e.payload["usage"]["input_tokens"].as_u64());
+    assert_eq!(tokens.sum::<u64>(), 900);
+}
+
+#[tokio::test]
+async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
+    let dir = repo().await;
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.purse.refill(0.5);
+    let purse = engine.purse.clone();
+    let worker = worker::ModelWorker::new("fake/main", &engine.config, &engine.workspace, purse);
+    let mut inner = chat(dir.path(), test_config(), vec![]).await;
+    inner.router.insert("fake/main", paid(false));
+    let task = Delegation {
+        objective: "look".into(),
+        inputs: vec![],
+        scope: vec![],
+        deny: vec![],
+        workdir: dir.path().into(),
+        access: DelegateAccess::ReadOnly,
+        timeout: Duration::from_secs(60),
+        model: None,
+        resume: None,
+        started: None,
+        tools: None,
+    };
+    let done = worker.work(inner, task, &CancellationToken::new()).await;
+    let error = done.unwrap_err().to_string();
+    assert!(error.contains("max_turn_usd"), "{error}");
+    assert!(engine.purse.is_empty());
+    engine.record_owed().unwrap();
+    assert_eq!(engine.session.total_cost_usd(), "0.8");
 }

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::consent::Consent;
 use super::delegate::skill_texts;
+use super::purse::Purse;
 use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::{self, split};
@@ -45,6 +46,7 @@ async fn run(
     jobs: Vec<Job>,
     workspace: &Workspace,
     config: &Config,
+    purse: &Purse,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<TeamReport> {
@@ -52,7 +54,8 @@ async fn run(
     for job in &jobs {
         let new = agents.iter().all(|a| a.id() != job.agent);
         if new && backends::agent(&job.agent).is_none() {
-            agents.push(Arc::new(ModelWorker::new(&job.agent, config, workspace)));
+            let worker = ModelWorker::new(&job.agent, config, workspace, purse.clone());
+            agents.push(Arc::new(worker));
         }
     }
     swarm::team(jobs, workspace, config, agents, live, cancel).await
@@ -216,12 +219,17 @@ struct Lead {
 /// Lets a model or a leading agent hand out tasks, all at the same time.
 pub(super) struct TeamTool {
     config: Config,
+    purse: Purse,
     lead: Option<Lead>,
 }
 
 impl TeamTool {
-    pub fn new(config: Config) -> Self {
-        Self { config, lead: None }
+    pub fn new(config: Config, purse: Purse) -> Self {
+        Self {
+            config,
+            purse,
+            lead: None,
+        }
     }
 
     fn jobs(&self, args: &Value) -> Result<Vec<Job>> {
@@ -301,6 +309,7 @@ impl TeamTool {
             jobs,
             &ctx.workspace,
             &self.config,
+            &self.purse,
             ctx.live.clone(),
             ctx.cancel.clone(),
         )
@@ -448,6 +457,7 @@ impl Engine {
         }
         registry.register(Arc::new(TeamTool {
             config: self.config.clone(),
+            purse: self.purse.clone(),
             lead: Some(Lead {
                 gate: self.gate(),
                 ceiling: access,
@@ -511,11 +521,15 @@ impl Engine {
     }
 
     pub(super) fn bill_runs(&mut self, data: &Value) -> Result<()> {
+        // What models used is known request by request, also when their run failed.
+        self.record_owed()?;
         for run in data["runs"].as_array().into_iter().flatten() {
-            // An agent that did not say what it used is still recorded.
-            let usage = serde_json::from_value(run["usage"].clone()).unwrap_or_default();
             let agent = run["agent"].as_str().unwrap_or(NAME);
-            self.bill_agent(agent, usage, Duration::ZERO)?;
+            if !agent.contains('/') {
+                // An agent that did not say what it used is still recorded.
+                let usage = serde_json::from_value(run["usage"].clone()).unwrap_or_default();
+                self.bill_agent(agent, usage, Duration::ZERO)?;
+            }
         }
         Ok(())
     }
@@ -562,6 +576,7 @@ impl Engine {
             jobs,
             &self.workspace,
             &self.config,
+            &self.purse,
             self.live.clone(),
             cancel.clone(),
         )

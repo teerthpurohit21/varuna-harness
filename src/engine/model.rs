@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
-use crate::session::CostRecord;
 use crate::verify::{Evidence, Status, verdict};
 use crate::{BackendErrorKind, Error, Result, backends};
 
@@ -26,12 +25,13 @@ const FULL_PERCENT: usize = 80;
 const REPLY_ROOM: u32 = 32_768;
 const MAX_CONTINUES: u32 = 3;
 
+/// What has arrived of a reply. It is filled in as it comes, so one that breaks off is not lost.
+#[derive(Default)]
 struct Reply {
     text: String,
     calls: Vec<ToolCall>,
     native: Option<Native>,
     usage: Usage,
-    stop: StopReason,
 }
 
 /// The model in use for this turn.
@@ -68,32 +68,25 @@ impl Engine {
         let mut continues = 0;
         let mut repeats = Repeats::default();
 
-        let spent = |engine: &Self| {
-            engine
-                .session
-                .total_cost_usd()
-                .parse::<f64>()
-                .unwrap_or_default()
-        };
-        let budget = spent(self) + self.config.max_turn_usd;
-
         for _ in 0..self.config.max_steps {
-            if self.config.max_turn_usd > 0.0 && spent(self) > budget {
-                self.live.notice(format!(
-                    "This turn passed ${}. Raise max_turn_usd to allow more.",
-                    self.config.max_turn_usd
-                ));
+            let Some((reply, stop)) = self.call_model(&mut tier, role, cancel).await? else {
+                // A helper reports it as the reason why it stopped.
+                if !self.helper {
+                    self.live.notice(format!(
+                        "This turn passed ${}. Raise max_turn_usd to allow more.",
+                        self.config.max_turn_usd
+                    ));
+                }
                 return self
                     .finish(Stop::Budget, String::new(), Status::Inconclusive)
                     .await;
-            }
+            };
             let Reply {
                 text,
                 mut calls,
                 mut native,
-                stop,
                 ..
-            } = self.call_model(&mut tier, role, cancel).await?;
+            } = reply;
             if stop == StopReason::Refused {
                 // Not added to the conversation: a refused reply tends to be refused again on replay.
                 self.session
@@ -233,42 +226,44 @@ impl Engine {
         self.record_checks(Some(&id), &note, evidence)
     }
 
-    /// The recovery ladder. Nothing here ever picks a stronger model.
+    /// The recovery ladder. Nothing here ever picks a stronger model. `None` when the turn may not cost more.
     async fn call_model(
         &mut self,
         tier: &mut Tier,
         role: Role,
         cancel: &CancellationToken,
-    ) -> Result<Reply> {
-        self.free_context(tier, false, cancel).await?;
+    ) -> Result<Option<(Reply, StopReason)>> {
         let mut retries = 0;
         let mut compactions = 0;
         let mut tried = Vec::new();
         loop {
-            let started = Instant::now();
+            if self.purse.is_empty() {
+                return Ok(None);
+            }
+            self.free_context(tier, false, cancel).await?;
             let request = self.request(&tier.backend, role);
-            let mut shown = String::new();
-            let error =
-                match stream_reply(&tier.backend, request, &self.live, cancel, &mut shown).await {
-                    Ok(mut reply) => {
-                        self.unique_ids(&mut reply.calls);
-                        self.bill(tier, reply.usage, started.elapsed())?;
-                        let Usage {
-                            input_tokens,
-                            cache_read_tokens,
-                            cache_write_tokens,
-                            ..
-                        } = reply.usage;
-                        let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
-                        self.measured = (size > 0).then_some((self.messages.len(), size));
-                        self.live.send(LiveEvent::Context {
-                            used: self.context_size() as u64,
-                            window: tier.backend.capabilities().context_window.into(),
-                        });
-                        return Ok(reply);
-                    }
-                    Err(error) => error,
-                };
+            let mut reply = Reply::default();
+            let live = self.live.clone();
+            let error = match self.ask(tier, request, &live, cancel, &mut reply).await {
+                Ok(stop) => {
+                    self.unique_ids(&mut reply.calls);
+                    let Usage {
+                        input_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        ..
+                    } = reply.usage;
+                    let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
+                    self.measured = (size > 0).then_some((self.messages.len(), size));
+                    self.live.send(LiveEvent::Context {
+                        used: self.context_size() as u64,
+                        window: tier.backend.capabilities().context_window.into(),
+                    });
+                    return Ok(Some((reply, stop)));
+                }
+                Err(error) => error,
+            };
+            let shown = reply.text;
             if !shown.trim().is_empty() {
                 if matches!(error, Error::Cancelled) {
                     // The user read this much, so the next turn may refer to it.
@@ -328,6 +323,9 @@ impl Engine {
 
     fn request(&self, backend: &Arc<dyn ModelBackend>, role: Role) -> Request {
         let note = match (role, self.policy.plan_pending) {
+            (Role::Plan, _) if self.helper => {
+                "You can only read here. Do the task and give your answer; do not try to change anything."
+            }
             (Role::Plan, _) => {
                 "You are in plan mode: read only. Explore, then reply with a short numbered plan: what changes, in which files, how it will be checked, and any decision the user must make."
             }
@@ -369,27 +367,29 @@ impl Engine {
         }
     }
 
-    fn bill(&mut self, tier: &Tier, usage: Usage, elapsed: Duration) -> Result<()> {
-        let backend = &tier.backend;
-        let on_plan = backend.on_plan();
-        let cost_usd = (!on_plan)
-            .then(|| backends::price_usd(backend.provider(), backend.model(), &usage))
-            .flatten();
-        let billing = match (backend.capabilities().local, &cost_usd) {
-            _ if on_plan => "subscription",
-            (true, _) => "local",
-            (_, Some(_)) => "metered",
-            _ => "unknown",
-        };
-        self.session.record_cost(&CostRecord {
-            backend: tier.spec.clone(),
-            usage,
-            latency_ms: elapsed.as_millis() as u64,
-            cost_usd: cost_usd.clone(),
-            billing: billing.into(),
-        })?;
-        self.live.send(LiveEvent::Usage { usage, cost_usd });
-        Ok(())
+    /// One request, paid for whatever became of it: one that broke off or was cancelled costs too.
+    async fn ask(
+        &mut self,
+        tier: &Tier,
+        request: Request,
+        live: &LiveSink,
+        cancel: &CancellationToken,
+        reply: &mut Reply,
+    ) -> Result<StopReason> {
+        let started = Instant::now();
+        let stop = stream_reply(&tier.backend, request, live, cancel, reply).await;
+        if stop.is_ok() || reply.usage != Usage::default() {
+            let (usage, took) = (reply.usage, started.elapsed());
+            let cost = backends::request_cost(&tier.spec, tier.backend.as_ref(), usage, took);
+            self.purse.pay(&cost, &self.live);
+            if self.helper {
+                self.purse.owe(cost.clone());
+            }
+            self.session.record_cost(&cost)?;
+            let cost_usd = cost.cost_usd;
+            self.live.send(LiveEvent::Usage { usage, cost_usd });
+        }
+        stop
     }
 
     /// Evict old tool output first; only then pay for a rebuild.
@@ -497,17 +497,10 @@ impl Engine {
             // Room for models that reason before they write.
             max_tokens: tier.backend.capabilities().max_output.min(8_000),
         };
-        let started = Instant::now();
-        let reply = stream_reply(
-            &tier.backend,
-            request,
-            &LiveSink::null(),
-            cancel,
-            &mut String::new(),
-        )
-        .await?;
-        self.bill(&tier, reply.usage, started.elapsed())?;
-        if reply.stop != StopReason::EndTurn || reply.text.trim().is_empty() {
+        let mut reply = Reply::default();
+        let quiet = LiveSink::null();
+        let stop = self.ask(&tier, request, &quiet, cancel, &mut reply).await?;
+        if stop != StopReason::EndTurn || reply.text.trim().is_empty() {
             return Err(Error::backend(
                 tier.backend.provider(),
                 BackendErrorKind::Malformed,
@@ -560,16 +553,9 @@ async fn stream_reply(
     request: Request,
     live: &LiveSink,
     cancel: &CancellationToken,
-    shown: &mut String,
-) -> Result<Reply> {
+    reply: &mut Reply,
+) -> Result<StopReason> {
     let provider = backend.provider().to_string();
-    let mut reply = Reply {
-        text: String::new(),
-        calls: Vec::new(),
-        native: None,
-        usage: Usage::default(),
-        stop: StopReason::EndTurn,
-    };
     let mut stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
@@ -591,7 +577,7 @@ async fn stream_reply(
             }
             Some(event) => match event? {
                 BackendEvent::Text(text) => {
-                    shown.push_str(&text);
+                    reply.text.push_str(&text);
                     live.send(LiveEvent::Text { text });
                 }
                 BackendEvent::Thinking(text) => live.send(LiveEvent::Thinking { text }),
@@ -599,7 +585,7 @@ async fn stream_reply(
                 BackendEvent::Native(native) => reply.native = Some(native),
                 BackendEvent::Usage(usage) => reply.usage = usage,
                 BackendEvent::Stop(stop) => {
-                    if shown.trim().is_empty()
+                    if reply.text.trim().is_empty()
                         && reply.calls.is_empty()
                         && matches!(stop, StopReason::EndTurn | StopReason::ToolUse)
                     {
@@ -609,11 +595,7 @@ async fn stream_reply(
                             "the reply was empty",
                         ));
                     }
-                    return Ok(Reply {
-                        text: std::mem::take(shown),
-                        stop,
-                        ..reply
-                    });
+                    return Ok(stop);
                 }
             },
         }

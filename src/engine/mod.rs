@@ -31,6 +31,7 @@ mod mention;
 mod model;
 mod pipeline;
 pub mod prompt;
+mod purse;
 pub mod review;
 pub mod router;
 mod team;
@@ -131,6 +132,9 @@ pub struct Engine {
     measured: Option<(usize, usize)>,
     /// The model last written to the log, so a resumed session keeps using it.
     logged_model: String,
+    purse: purse::Purse,
+    /// This engine does a task for another one, whose turn pays for it.
+    helper: bool,
 }
 
 fn lesson_store(workspace: &Workspace) -> PathBuf {
@@ -198,8 +202,10 @@ impl Engine {
                 registry.register(tool);
             }
         }
+        let purse = purse::Purse::default();
         if trusted {
-            registry.register(Arc::new(team::TeamTool::new(config.clone())));
+            let tool = team::TeamTool::new(config.clone(), purse.clone());
+            registry.register(Arc::new(tool));
         }
 
         let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
@@ -231,6 +237,8 @@ impl Engine {
             failed_tests: Vec::new(),
             measured: None,
             logged_model: String::new(),
+            purse,
+            helper: false,
             workspace,
             config,
             session,
@@ -280,14 +288,17 @@ impl Engine {
         };
         let known = |name: &str| team::knows(name, &self.config) && !file(name);
         let jobs = mention::jobs(input, &known);
+        self.purse.refill(self.config.max_turn_usd);
         self.turn_with(input, jobs, cancel).await
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.purse.refill(self.config.max_turn_usd);
         self.turn_with(text, Ok(Vec::new()), cancel).await
     }
 
+    /// Does not fill the purse: a helper gets here with that of the turn it belongs to.
     async fn turn_with(
         &mut self,
         input: &str,
@@ -329,7 +340,8 @@ impl Engine {
             }),
             other => other,
         };
-        self.note_changes().await?;
+        let outcome = self.note_changes().await.and(outcome);
+        let outcome = self.record_owed().and(outcome);
         match &outcome {
             Ok(done) => {
                 self.session.append(
@@ -368,6 +380,15 @@ impl Engine {
             self.measured = None;
         }
         Ok(())
+    }
+
+    /// Write down what helpers used since the last time. They share the purse, and leave this to its owner.
+    fn record_owed(&mut self) -> Result<()> {
+        if self.helper {
+            return Ok(());
+        }
+        let mut owed = self.purse.take_owed().into_iter();
+        owed.try_for_each(|cost| self.session.record_cost(&cost))
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
