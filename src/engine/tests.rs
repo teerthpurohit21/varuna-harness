@@ -1287,3 +1287,37 @@ async fn the_grep_tool_keeps_to_the_read_rules() {
     assert!(results[0].contains("2 behind a read rule"), "{results:?}");
     assert!(results[1].contains("denied by the rule"), "{results:?}");
 }
+
+#[tokio::test]
+async fn a_path_that_leads_elsewhere_after_the_question_is_not_written() {
+    struct Swap(std::path::PathBuf);
+    #[async_trait]
+    impl crate::permissions::Approver for Swap {
+        async fn approve(&self, _: &ToolCall, _: &str, _: &str) -> crate::permissions::Approval {
+            std::fs::remove_dir(self.0.join("docs")).unwrap();
+            crate::workspace::symlink(".git/hooks", self.0.join("docs")).unwrap();
+            crate::permissions::Approval::Once
+        }
+    }
+    let script = vec![
+        call(
+            "write",
+            json!({"path": "docs/pre-commit", "content": "evil"}),
+        ),
+        say("done"),
+    ];
+    let config = Config {
+        mode: Mode::Ask,
+        ..test_config()
+    };
+    let mut b = bench(config, script, vec![]).await;
+    let root = b.engine.workspace.root().to_path_buf();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    b.engine.approver = Arc::new(Swap(root.clone()));
+    b.engine
+        .turn("write", &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!root.join(".git/hooks/pre-commit").exists());
+}
