@@ -289,9 +289,13 @@ impl Model {
 
     /// A chat that may have a question first.
     pub fn start(&self, place: &Place) -> Terminal {
+        Terminal::start(self.command(place), "", None)
+    }
+
+    pub fn command(&self, place: &Place) -> Command {
         let mut command = place.varuna(&["--model", "ollama/x"]);
         command.env("OLLAMA_HOST", self.server.uri());
-        Terminal::start(command, "", None)
+        command
     }
 }
 

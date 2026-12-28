@@ -11,6 +11,7 @@ use super::menu::Menu;
 use super::page::{Page, Pane};
 use super::reply::MARGIN;
 use super::text::{self, Fit, Row};
+use super::todo::Todos;
 use super::ui::Paint;
 use crate::config::Mode;
 
@@ -62,6 +63,8 @@ pub struct Areas {
     /// The list of agents, and the first one in it.
     pub roster: Range<usize>,
     pub first_agent: usize,
+    /// The list of tasks.
+    pub todos: Range<usize>,
     pub panel: PanelArea,
 }
 
@@ -92,7 +95,9 @@ impl Chat {
         let going_top = seat_top - going.len();
         let jump = going_top.saturating_sub(1);
         self.areas.page = 0..jump;
-        self.areas.roster = going_top + self.areas.roster.start..going_top + self.areas.roster.end;
+        for rows in [&mut self.areas.roster, &mut self.areas.todos] {
+            *rows = going_top + rows.start..going_top + rows.end;
+        }
         let panel = &mut self.areas.panel;
         let down = |rows: &mut Range<usize>| *rows = seat_top + rows.start..seat_top + rows.end;
         down(&mut panel.rows);
@@ -229,6 +234,7 @@ impl Chat {
     /// important comes last, right above the box.
     fn going(&mut self, wide: usize, high: usize, room: usize) -> Vec<Row> {
         let mut lines: Vec<String> = Vec::new();
+        let mut agents: Vec<String> = Vec::new();
         // Nothing goes on while the user is being asked.
         let asked = matches!(self.seat, Seat::Asked(_));
         let quiet = self.opening.as_ref().is_some_and(Opening::moves);
@@ -245,6 +251,10 @@ impl Chat {
             busy.truncate(left);
             left -= busy.len();
         }
+        // However many agents there are, one row says how far the work is.
+        let has_tasks = !asked && self.todos().progress().is_some();
+        let kept = left.min(usize::from(has_tasks));
+        left -= kept;
         if !asked && (self.busy || self.pointed.is_some()) {
             let team = &self.view.team;
             let all = team.roster(self.paint, wide, now, self.pointed);
@@ -252,15 +262,45 @@ impl Chat {
             let at = self.pointed.map_or(0, |at| at.saturating_sub(team.first()));
             let from = (at + 1).saturating_sub(left);
             let shown: Vec<String> = all.into_iter().skip(from).take(left).collect();
-            self.areas.roster = 0..shown.len();
+            left -= shown.len();
             self.areas.first_agent = team.first() + from;
-            lines.extend(shown);
+            agents = shown;
+        }
+        left += kept;
+        if has_tasks {
+            let todos = self.todos();
+            let most = todos.most(self.busy, high).min(left);
+            lines = todos.rows(self.paint, wide, most, "ctrl-t");
+            self.areas.todos = 0..lines.len();
+            left -= lines.len();
+        }
+        self.areas.roster = lines.len()..lines.len() + agents.len();
+        lines.extend(agents);
+        if busy.len() > 1 && !lines.is_empty() && left > 0 {
+            // The picture would grow out of the row above it.
+            lines.push(String::new());
         }
         lines.extend(busy);
         if queue.len() <= room {
             lines.extend(queue);
         }
         lines.into_iter().map(Row::new).collect()
+    }
+
+    /// The list of whoever is in view: one agent of a team, or the one who leads.
+    fn todos(&self) -> &Todos {
+        let member = self.opened.and_then(|at| self.view.team.get(at));
+        member.map_or(&self.view.todos, |member| &member.view.todos)
+    }
+
+    /// Open the list of tasks, or fold it. `false` when there is none.
+    pub(super) fn fold_todos(&mut self) -> bool {
+        // What is on the screen decides, because it can open by itself.
+        let rows = self.areas.todos.len();
+        let member = self.opened.and_then(|at| self.view.team.get_mut(at));
+        let todos = member.map_or(&mut self.view.todos, |member| &mut member.view.todos);
+        todos.fold(rows > 1);
+        rows > 0
     }
 
     fn waiting_rows(&self, wide: usize) -> Vec<String> {

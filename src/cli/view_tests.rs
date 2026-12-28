@@ -610,3 +610,90 @@ fn a_notice_stands_below_what_was_said_before_it() {
     });
     assert_eq!(turn.end(), "● one\n  two\n\n  careful\n");
 }
+
+/// The arguments of `todo`: done, now, or waiting.
+fn todos(states: &[&str]) -> Value {
+    let items = states.iter().enumerate();
+    let items = items.map(|(n, status)| json!({"text": format!("task {n}"), "status": status}));
+    json!({"todos": items.collect::<Vec<_>>()})
+}
+
+#[test]
+fn a_list_of_tasks_is_live_while_something_remains_and_no_step_of_its_own() {
+    let mut turn = Turn::new();
+    turn.step(
+        "todo",
+        todos(&["done", "in_progress"]),
+        Outcome::Success,
+        "",
+    );
+    let live = turn.view.live(turn.now, SIZE).join("\n");
+    assert!(
+        live.contains("1 of 2 done") && live.contains("[•] task 1"),
+        "{live}"
+    );
+    assert!(
+        !live.contains("ctrl-t"),
+        "that key works only in the chat: {live}"
+    );
+    assert_eq!(turn.end(), "");
+}
+
+#[test]
+fn a_finished_list_goes_into_the_conversation_once() {
+    let mut turn = Turn::new();
+    let done = json!({"todos": [{"text": "Fix it", "status": "done", "evidence": "12 passed"}]});
+    turn.step("todo", done.clone(), Outcome::Success, "");
+    turn.step("todo", done, Outcome::Success, "");
+    assert_eq!(
+        turn.end(),
+        "  Tasks  1 of 1 done\n  [✓] Fix it  (12 passed)\n"
+    );
+}
+
+#[test]
+fn a_list_that_was_refused_changes_nothing() {
+    let mut turn = Turn::new();
+    turn.step("todo", todos(&["in_progress"]), Outcome::Success, "");
+    turn.step(
+        "todo",
+        todos(&["done"]),
+        Outcome::Error,
+        "Cannot mark it done without evidence.",
+    );
+    let live = turn.view.live(turn.now, SIZE).join("\n");
+    assert!(live.contains("0 of 1 done"), "{live}");
+}
+
+#[test]
+fn details_show_the_list_at_every_change() {
+    let mut turn = Turn::new();
+    turn.view.details = true;
+    turn.step(
+        "todo",
+        todos(&["in_progress", "pending"]),
+        Outcome::Success,
+        "",
+    );
+    assert!(
+        turn.out.contains("[•] task 0\n  [ ] task 1"),
+        "{}",
+        turn.out
+    );
+}
+
+#[test]
+fn the_row_of_a_helper_says_how_far_it_is() {
+    let mut turn = Turn::new();
+    let start = LiveEvent::ToolStart {
+        call: call("TodoWrite", todos(&["completed", "in_progress"])),
+    };
+    let end = LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", None),
+    };
+    turn.send(&team("codex"))
+        .send(&from("codex", start))
+        .send(&from("codex", end));
+    let live = turn.view.live(turn.now, SIZE).join("\n");
+    assert!(live.contains("1 of 2 done · thinking"), "{live}");
+}

@@ -661,3 +661,84 @@ async fn ctrl_d_during_the_opening_leaves() {
     let ended = tokio::time::timeout(Duration::from_secs(5), opening).await;
     assert!(ended.is_ok() && chat.leaving);
 }
+
+/// The chat works, and its model has a list of five tasks.
+pub fn with_tasks(chat: &mut Chat) {
+    let status = ["done", "done", "in_progress", "pending", "pending"];
+    let items = status.iter().enumerate();
+    let items = items.map(|(n, status)| json!({"text": format!("task {n}"), "status": status}));
+    let call = ToolCall {
+        id: "1".into(),
+        name: "todo".into(),
+        arguments: json!({"todos": items.collect::<Vec<_>>()}),
+    };
+    let result =
+        serde_json::from_value(json!({"call_id": "1", "outcome": "success", "content": ""}));
+    chat.busy = true;
+    chat.view.begin(Instant::now());
+    for event in [
+        LiveEvent::ToolStart { call },
+        LiveEvent::ToolEnd {
+            result: result.unwrap(),
+        },
+    ] {
+        chat.view.event(&event, Instant::now());
+    }
+}
+
+#[tokio::test]
+async fn a_key_folds_the_list_of_tasks() {
+    let (mut chat, keys) = chat();
+    with_tasks(&mut chat);
+    assert!(seen(&mut chat).contains("[ ] task 4"));
+    hold(&keys, Char('t'), KeyModifiers::CONTROL);
+    catch_up(&mut chat).await;
+    let folded = seen(&mut chat);
+    assert!(folded.contains("2 of 5 done") && folded.contains("[•] task 2"));
+    assert!(!folded.contains("task 4"), "{folded}");
+}
+
+#[tokio::test]
+async fn a_small_window_keeps_one_row_for_the_list_of_tasks() {
+    let (mut chat, _keys) = chat();
+    chat.screen = Screen::off(60, 14);
+    with_tasks(&mut chat);
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("2 of 5 done") && !shown.contains("task 4"),
+        "{shown}"
+    );
+    chat.busy = false;
+    chat.screen = Screen::off(100, 30);
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("2 of 5 done") && !shown.contains("task 4"),
+        "after the turn: {shown}"
+    );
+}
+
+#[tokio::test]
+async fn without_a_list_the_key_says_so() {
+    let (mut chat, keys) = chat();
+    hold(&keys, Char('t'), KeyModifiers::CONTROL);
+    catch_up(&mut chat).await;
+    assert!(seen(&mut chat).contains("there is no list of tasks"));
+}
+
+#[tokio::test]
+async fn what_brought_the_window_to_the_front_answers_nothing() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    keys.send(Event::FocusLost).unwrap();
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    keys.send(Event::FocusGained).unwrap();
+    press(&keys, KeyCode::Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished(), "the user had not seen it yet");
+    wait(&mut chat);
+    press(&keys, KeyCode::Enter);
+    catch_up(&mut chat).await;
+    assert!(matches!(answer.await.unwrap(), Approval::Once));
+}

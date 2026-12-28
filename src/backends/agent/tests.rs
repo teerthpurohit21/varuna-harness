@@ -840,3 +840,35 @@ async fn an_agent_that_was_killed_says_so() {
     assert_eq!(result.status, DelegateStatus::Failed);
     assert!(result.summary.contains("signal: 9"), "{}", result.summary);
 }
+
+#[test]
+fn the_list_of_codex_arrives_as_our_own() {
+    let line = |kind: &str, done: bool| {
+        let items =
+            json!([{"text": "read it", "completed": true}, {"text": "fix it", "completed": done}]);
+        json!({"type": kind, "item": {"id": "item_1", "type": "todo_list", "items": items}})
+            .to_string()
+    };
+    let lines = [line("item.started", false), line("item.updated", true)];
+    let (_, events) = replay("codex", &lines.join("\n"));
+    assert_eq!(tools(&events).0, ["todo", "todo"]);
+    let LiveEvent::ToolStart { call } = &events[0] else {
+        panic!("{events:?}")
+    };
+    let todos =
+        json!([{"text": "read it", "status": "done"}, {"text": "fix it", "status": "pending"}]);
+    assert_eq!(call.arguments["todos"], todos);
+}
+
+#[test]
+fn a_new_task_of_claude_comes_with_its_number() {
+    let content =
+        json!([{"type": "tool_result", "tool_use_id": "t", "content": "Task #7 created"}]);
+    let report = json!({"task": {"id": "7", "subject": "Fix it"}});
+    let line = json!({"type": "user", "message": {"content": content}, "tool_use_result": report});
+    let (_, events) = replay("claude", &line.to_string());
+    let LiveEvent::ToolEnd { result } = &events[0] else {
+        panic!("{events:?}")
+    };
+    assert_eq!(result.data["task"]["id"], "7");
+}

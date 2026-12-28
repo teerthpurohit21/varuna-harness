@@ -92,7 +92,7 @@ pub(super) async fn model(
     };
     let Some(choice) = groups.iter().flatten().nth(at) else {
         // The last row.
-        return match login::login(chat, &cx.config, None).await? {
+        return match login::login(chat, &cx.config, None, "esc goes back").await? {
             Some(ready) => Box::pin(after_login(chat, cx, current, ready)).await,
             None => Ok(None),
         };

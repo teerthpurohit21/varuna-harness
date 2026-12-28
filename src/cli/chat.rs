@@ -89,6 +89,10 @@ pub struct Chat {
     pub cost: String,
     pub(super) hint: Option<(String, Instant)>,
     last_key: Instant,
+    /// The name of the project's folder.
+    folder: String,
+    /// How the last work ended, for a user who is elsewhere. `None` when they stopped it themselves.
+    ended: Option<&'static str>,
     pub(super) busy: bool,
     /// The terminal closed, or the user wants out in the middle of a turn.
     pub leaving: bool,
@@ -166,6 +170,8 @@ impl Chat {
             cost: String::new(),
             hint: None,
             last_key: Instant::now(),
+            folder: root.file_name().unwrap_or_default().display().to_string(),
+            ended: None,
             busy: false,
             leaving: false,
             parting: None,
@@ -341,6 +347,7 @@ impl Chat {
         if begun.elapsed() > LONG {
             self.screen.bell();
         }
+        self.ended = (!cancel.is_cancelled()).then_some("It is done.");
         self.clear_seat();
         self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
         result
@@ -400,6 +407,7 @@ impl Chat {
     /// Ask the user something. `None` when they went back.
     pub async fn ask(&mut self, panel: Panel) -> Option<Reply> {
         self.popup = None;
+        self.tell("There is a question for you.");
         self.seat = Seat::Asked(Box::new(Asked::by_chat(panel)));
         while !self.leaving {
             if let Did::Told(answer) = self.next().await {
@@ -408,6 +416,29 @@ impl Chat {
         }
         self.seat = Seat::Typing;
         None
+    }
+
+    /// The last work ended before it was done.
+    pub fn cut_short(&mut self) {
+        self.ended = self.ended.and(Some("It stopped before it was done."));
+    }
+
+    /// Nothing goes on without the user now. Say so if they are elsewhere.
+    pub fn tell_the_end(&mut self) {
+        if let Some(how) = self
+            .ended
+            .take()
+            .filter(|_| self.queue.is_empty() || self.held)
+        {
+            self.tell(how);
+        }
+    }
+
+    /// A message for a user who is elsewhere. It can be read on a locked screen, so it says nothing of
+    /// what is in the chat.
+    pub fn tell(&self, text: &str) {
+        self.screen
+            .tell(&format!("Varuna in {}", self.folder), text);
     }
 
     /// Give the terminal to another program and take it back afterwards. `what` it is stands above it.
@@ -548,6 +579,7 @@ impl Chat {
         let asked = match asking {
             Asking::Approval(question) => {
                 let who = self.view.asker(&question.call.id);
+                self.tell(&format!("{who} needs your permission."));
                 let careful = !self.input.text().is_empty();
                 Asked::permission(question, &who, careful, paint)
             }
@@ -557,6 +589,7 @@ impl Chat {
                 answer,
             } => {
                 let who = self.view.asker("");
+                self.tell(&format!("{who} has a question for you."));
                 Asked::by_model(&text, options, answer, &who, paint)
             }
         };
@@ -588,6 +621,17 @@ impl Chat {
                 None
             }
             Event::Mouse(event) => self.mouse(&event),
+            Event::FocusLost => {
+                self.screen.is_in_front(false);
+                None
+            }
+            Event::FocusGained => {
+                self.screen.is_in_front(true);
+                if let Seat::Asked(asked) = &mut self.seat {
+                    asked.seen_anew();
+                }
+                None
+            }
             Event::Resize(..) => {
                 self.drag = None;
                 self.screen.resized();
@@ -612,6 +656,12 @@ impl Chat {
             } else {
                 "showing the short form from now on"
             });
+            return None;
+        }
+        if control && key.code == KeyCode::Char('t') {
+            if !self.fold_todos() {
+                self.hint("there is no list of tasks to open");
+            }
             return None;
         }
         #[cfg(unix)]

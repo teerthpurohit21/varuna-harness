@@ -3,6 +3,7 @@
 //! The order of the providers and what a search finds follow opencode's
 //! `packages/tui/src/component/dialog-integration.tsx`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::chat::Chat;
@@ -128,6 +129,7 @@ struct Here {
     /// Providers with a key or a sign-in.
     saved: Vec<String>,
     chatgpt: bool,
+    providers: Vec<Known>,
 }
 
 struct Row {
@@ -135,6 +137,8 @@ struct Row {
     item: Item,
     /// Words that name it in `/login <word>`.
     names: Vec<String>,
+    /// What its models are called.
+    models: Vec<String>,
 }
 
 impl Row {
@@ -144,12 +148,24 @@ impl Row {
             way,
             item: Item::new(label, note).found_by(&names),
             names: names.split_whitespace().map(String::from).collect(),
+            models: Vec::new(),
         }
     }
+}
 
-    fn is_called(&self, way: &str) -> bool {
-        let mut words = way.split_whitespace().map(str::to_lowercase);
-        words.all(|word| self.names.contains(&word))
+/// What `/login <words>` means. A way's own name goes before the name of its models.
+fn named(rows: &[Row], words: &str) -> Vec<Way> {
+    let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+    let those = |names: fn(&Row) -> &[String]| -> Vec<Way> {
+        let rows = rows.iter();
+        let named = rows.filter(|row| words.iter().all(|word| names(row).contains(word)));
+        named.map(|row| row.way).collect()
+    };
+    let own = those(|row| &row.names);
+    if own.is_empty() {
+        those(|row| &row.models)
+    } else {
+        own
     }
 }
 
@@ -210,7 +226,7 @@ fn rows(here: &Here) -> Vec<Row> {
 
 /// One for all keys, and one for each provider that only a search shows.
 fn key_rows(here: &Here) -> Vec<(Standing, Row)> {
-    let all = by_popularity();
+    let all = &here.providers;
     let names = all.iter().filter(|known| {
         // Those with a key say more than those without.
         here.saved.is_empty() || here.saved.iter().any(|saved| saved == known.id)
@@ -222,18 +238,15 @@ fn key_rows(here: &Here) -> Vec<(Standing, Row)> {
     let saved = if here.saved.is_empty() { "" } else { "saved: " };
     let note = format!("{saved}{shown}{}", more.unwrap_or_default());
     let every = Row::new(Way::Keys, "API key", note, &["api", "key", "keys"]);
-    let single = all.into_iter().map(|known| {
+    let single = all.iter().map(|known| {
         let note = match here.saved.iter().any(|saved| saved == known.id) {
             true => "API key, saved",
             false => "API key",
         };
-        let mut row = Row::new(
-            Way::Key(known.id),
-            known.name,
-            note,
-            &[known.id, known.name],
-        );
-        row.item = row.item.only_found();
+        let names = [known.id, known.name];
+        let mut row = Row::new(Way::Key(known.id), known.name, note, &names);
+        row.item = row.item.found_by(known.terms()).only_found();
+        row.models.clone_from(&known.models);
         row
     });
     let rows = std::iter::once(every).chain(single);
@@ -243,16 +256,43 @@ fn key_rows(here: &Here) -> Vec<(Standing, Row)> {
 struct Known {
     id: &'static str,
     name: &'static str,
+    /// What its models are called, such as `kimi`.
+    models: Vec<String>,
+}
+
+impl Known {
+    /// Words that find it, besides its name.
+    fn terms(&self) -> String {
+        let sign_in = in_browser(self.id).map_or("", |(label, _)| label);
+        format!("{} {} {sign_in}", self.id, self.models.join(" "))
+    }
+}
+
+/// The word that at least half of these models begin with. A provider with models of many makers has none.
+fn first_words(models: &[String]) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for model in models {
+        let name = model.rsplit('/').next().unwrap_or(model);
+        let word = name.split(|c: char| !c.is_alphabetic()).next();
+        let word = word.filter(|word| !word.is_empty());
+        *counts
+            .entry(word.unwrap_or(name).to_lowercase())
+            .or_default() += 1;
+    }
+    counts.retain(|_, count| *count * 2 >= models.len());
+    counts.into_keys().collect()
 }
 
 /// The providers that take a key: the popular ones first, the others by name.
-fn by_popularity() -> Vec<Known> {
-    let mut all: Vec<Known> = backends::model::providers()
-        .map(|id| Known {
+async fn by_popularity(config: &Config) -> Vec<Known> {
+    let mut all = Vec::new();
+    for id in backends::model::providers() {
+        all.push(Known {
             id,
             name: providers::find(id).map_or(id, |known| known.name),
-        })
-        .collect();
+            models: first_words(&backends::model::offered(id, config).await),
+        });
+    }
     all.sort_by_key(|known| {
         let place = FIRST.iter().position(|id| *id == known.id);
         (place.unwrap_or(FIRST.len()), known.name.to_lowercase())
@@ -260,37 +300,36 @@ fn by_popularity() -> Vec<Known> {
     all
 }
 
-/// Every way in. Returns who can be used now, or `None` when the user went back.
+/// Every way in. Returns who can be used now, or `None` when the user went back. `esc` says where that
+/// leads, such as "esc goes back".
 pub(super) async fn login(
     chat: &mut Chat,
     config: &Config,
     way: Option<&str>,
+    esc: &str,
 ) -> Result<Option<Ready>> {
     let mut search = way.map(str::to_owned);
     loop {
         let mut rows = rows(&chat.wait(look_around(config)).await?);
         // A name for one way leads straight there, a name for several to a list of them.
-        let named: Vec<Way> = match &search {
-            Some(word) => {
-                let named = rows.iter().filter(|row| row.is_called(word));
-                named.map(|row| row.way).collect()
-            }
+        let found: Vec<Way> = match &search {
+            Some(words) => named(&rows, words),
             None => Vec::new(),
         };
-        if let (Some(word), []) = (&search, &named[..]) {
+        if let (Some(word), []) = (&search, &found[..]) {
             let names = "claude, codex, antigravity, chatgpt, ollama, api, or a provider";
             return Err(Error::Config(format!(
                 "there is no way in called '{}'. Try /login, or one of: {names}",
                 plain(word)
             )));
         }
-        if let [only] = named[..] {
+        if let [only] = found[..] {
             return begin(chat, config, only).await;
         }
         let items = rows.iter_mut().map(|row| std::mem::take(&mut row.item));
         let menu = Menu::new(items.collect(), 0).searching(search.as_deref().unwrap_or_default());
-        let title = "sign in   type to search   esc goes back";
-        let Some(at) = chat.pick(title, menu).await else {
+        let title = format!("sign in   type to search   {esc}");
+        let Some(at) = chat.pick(&title, menu).await else {
             return Ok(None);
         };
         let done = begin(chat, config, rows[at].way).await?;
@@ -335,6 +374,7 @@ async fn look_around(config: &Config) -> Result<Here> {
         ollama,
         saved,
         chatgpt,
+        providers: by_popularity(config).await,
     })
 }
 
@@ -639,21 +679,11 @@ async fn first_model(chat: &mut Chat, config: &Config) -> Result<bool> {
 
 /// Whose key, among all the providers there are.
 async fn keys(chat: &mut Chat, config: &Config) -> Result<Option<Ready>> {
+    let all = by_popularity(config).await;
     loop {
         let saved = blocking(auth::list).await?;
-        let all = by_popularity();
-        let items = all.iter().map(|known| {
-            let has_key = saved.iter().any(|saved| saved.provider == known.id);
-            let heading = if FIRST.contains(&known.id) {
-                POPULAR
-            } else {
-                OTHERS
-            };
-            Item::new(known.name, if has_key { "saved" } else { "" })
-                .found_by(known.id)
-                .under(heading)
-        });
-        let menu = Menu::new(items.collect(), 0);
+        let saved: Vec<String> = saved.into_iter().map(|saved| saved.provider).collect();
+        let menu = key_menu(&all, &saved);
         let title = "whose key?   type to search   esc goes back";
         let Some(at) = chat.pick(title, menu).await else {
             return Ok(None);
@@ -663,6 +693,21 @@ async fn keys(chat: &mut Chat, config: &Config) -> Result<Option<Ready>> {
             return Ok(done);
         }
     }
+}
+
+fn key_menu(all: &[Known], saved: &[String]) -> Menu {
+    let items = all.iter().map(|known| {
+        let heading = if FIRST.contains(&known.id) {
+            POPULAR
+        } else {
+            OTHERS
+        };
+        let has_key = saved.iter().any(|saved| saved == known.id);
+        Item::new(known.name, if has_key { "saved" } else { "" })
+            .found_by(known.terms())
+            .under(heading)
+    });
+    Menu::new(items.collect(), 0)
 }
 
 async fn provider(chat: &mut Chat, config: &Config, id: &str) -> Result<Option<Ready>> {

@@ -174,6 +174,10 @@ impl Chat {
             self.open_agent(self.areas.first_agent + row - self.areas.roster.start);
             return None;
         }
+        if self.areas.todos.contains(&row) {
+            self.fold_todos();
+            return None;
+        }
         if self.areas.page.contains(&row) && self.opened.is_none() {
             let place = self.place(false, (column, row));
             let agent = place.and_then(|(place, _)| self.page.agent_at(place));

@@ -6,8 +6,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
 use crate::cli::chat::tests::{
-    ask, catch_up, chat, from, press, route, rows, seen, team, text, wait, write,
+    ask, catch_up, chat, from, press, route, rows, seen, team, text, wait, with_tasks, write,
 };
+use crate::cli::logo::Colours;
 use crate::cli::screen::Screen;
 use crate::protocol::LiveEvent;
 
@@ -561,4 +562,30 @@ async fn ctrl_end_leads_back_in_the_middle_of_a_message() {
     catch_up(&mut chat).await;
     assert!(seen(&mut chat).contains("some line 60"));
     assert_eq!(chat.input.text(), "draft");
+}
+
+#[tokio::test]
+async fn an_empty_row_keeps_the_picture_off_the_tasks() {
+    let (mut chat, _keys) = chat();
+    chat.view.colours = Colours::True;
+    with_tasks(&mut chat);
+    let rows = rows(&mut chat);
+    let last = rows.iter().rposition(|row| row.text.contains("[ ] task 4"));
+    let last = last.expect("the list is shown");
+    assert_eq!(rows[last + 1].text.trim(), "");
+    assert_ne!(rows[last + 2].text.trim(), "", "the picture comes next");
+}
+
+#[tokio::test]
+async fn many_agents_leave_a_row_for_the_tasks() {
+    let (mut chat, _keys) = chat();
+    chat.screen = Screen::off(80, 12);
+    with_tasks(&mut chat);
+    let names: Vec<String> = (1..=9).map(|n| format!("agent{n}")).collect();
+    tell(&mut chat, vec![team(&names.join(" + "))]).await;
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("2 of 5 done") && shown.contains("agent1"),
+        "{shown}"
+    );
 }

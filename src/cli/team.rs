@@ -289,11 +289,14 @@ impl Member {
             None if self.started => return "starting".into(),
             None => return "waiting".into(),
         }
-        let doing = self.view.doing();
-        if doing.is_empty() {
-            return "thinking".into();
+        let doing = match self.view.doing() {
+            doing if doing.is_empty() => "thinking".into(),
+            doing => doing,
+        };
+        match self.view.todos.progress() {
+            Some(progress) => format!("{progress} · {doing}"),
+            None => doing,
         }
-        doing
     }
 
     pub fn time(&self, now: Instant) -> Duration {

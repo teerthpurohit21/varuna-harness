@@ -232,3 +232,78 @@ fn a_change_in_a_project_with_checks_asks_once_whether_they_may_run() {
     terminal.press("\u{4}");
     assert!(terminal.end().0.success());
 }
+
+#[test]
+fn whoever_leaves_before_there_is_a_way_to_begin_is_told_how_to_go_on() {
+    let place = Place::new();
+    let mut terminal = nothing(&place);
+    let shown = terminal.press_until("", "Not installed yet");
+    assert!(shown.contains("esc leaves"), "{shown}");
+    terminal.press("\u{1b}");
+    let (status, seen) = terminal.end();
+    assert!(status.success());
+    let after = seen.rsplit("\u{1b}[?1049l").next().unwrap();
+    assert!(after.contains("Start varuna again"), "{after:?}");
+}
+
+#[test]
+fn a_free_way_says_who_reads_along_and_is_used_from_then_on() {
+    let place = Place::new();
+    let mut command = place.varuna(&["login", "free"]);
+    command
+        .env("OLLAMA_HOST", "127.0.0.1:9")
+        .env("OPENROUTER_API_KEY", "not-a-real-key");
+    let mut terminal = Terminal::start(command, "", None);
+    terminal.press_until("", "› OpenRouter, free models");
+    let shown = terminal.press_until("\r", "Use it");
+    assert!(shown.contains("train on"), "{shown}");
+    settle();
+    terminal.press("\r");
+    let (status, seen) = terminal.end();
+    assert!(status.success());
+    let after = seen.rsplit("\u{1b}[?1049l").next().unwrap();
+    assert!(
+        after.contains("now uses openrouter/openrouter/free"),
+        "{after:?}"
+    );
+    let model = read(&place.0.path().join("home/model"));
+    assert_eq!(model.trim(), "openrouter/openrouter/free");
+}
+
+#[test]
+fn a_no_to_trust_leaves_the_model_as_it_was() {
+    let place = Place::new();
+    place.program("bin/codex", "#!/bin/sh\n");
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.chat(&place);
+    terminal.press("/model codex\r");
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    terminal.press("hi\r");
+    terminal.press_until("", "Good morning.");
+    assert!(!place.is_trusted());
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn a_no_to_the_checks_of_a_project_still_finds_a_mistake_in_its_code() {
+    let place = Place::new();
+    place.has_git();
+    place.write("package.json", r#"{"scripts": {"test": "x"}}"#);
+    place.write("a.js", "let a = ;\n");
+    place.program("bin/npm", "#!/bin/sh\n: > \"$HOME/checked\"\n");
+    let model = Model::saying(vec![]);
+    let mut terminal = model.chat(&place);
+    terminal.press("/verify\r");
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("\r");
+    let shown = terminal.press_until("", "checks failed");
+    assert!(shown.contains("a.js"), "{shown}");
+    assert!(!place.is_trusted() && !place.0.path().join("home/checked").exists());
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}

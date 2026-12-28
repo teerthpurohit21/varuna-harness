@@ -9,7 +9,12 @@ fn nothing() -> Here {
         ollama: Standing::Missing,
         saved: Vec::new(),
         chatgpt: false,
+        providers: all_providers(),
     }
+}
+
+fn all_providers() -> Vec<Known> {
+    futures::executor::block_on(by_popularity(&Config::default()))
 }
 
 fn shown(here: &Here) -> Vec<String> {
@@ -19,9 +24,7 @@ fn shown(here: &Here) -> Vec<String> {
 }
 
 fn called(here: &Here, way: &str) -> Vec<Way> {
-    let rows = rows(here).into_iter();
-    let named = rows.filter(|row| row.is_called(way));
-    named.map(|row| row.way).collect()
+    named(&rows(here), way)
 }
 
 #[test]
@@ -87,8 +90,53 @@ fn every_provider_is_found_by_typing_its_name() {
 }
 
 #[test]
+fn a_provider_is_found_by_the_names_of_its_models() {
+    let all = all_providers();
+    for (typed, id) in [
+        ("claude", "anthropic"),
+        ("chatgpt", "openai"),
+        ("gpt", "openai"),
+        ("gemini", "gemini"),
+        ("google", "gemini"),
+        ("kimi", "moonshotai"),
+        ("GLM", "zai"),
+        ("qwen", "alibaba"),
+        ("grok", "xai"),
+    ] {
+        let menu = key_menu(&all, &[]).searching(typed);
+        let found = menu.current().map(|at| all[at].id);
+        assert_eq!(found, Some(id), "{typed}");
+        let items = rows(&nothing()).into_iter().map(|row| row.item).collect();
+        let first = Menu::new(items, 0).searching(typed);
+        let name = providers::find(id).unwrap().name;
+        let first = first.rows(Paint::none(), 20);
+        assert!(
+            first.iter().any(|row| row.contains(name)),
+            "{typed}: {first:?}"
+        );
+    }
+}
+
+#[test]
+fn the_name_of_a_model_leads_to_its_maker_unless_something_has_that_name_itself() {
+    let here = nothing();
+    assert_eq!(called(&here, "kimi"), [Way::Key("moonshotai")]);
+    assert_eq!(called(&here, "claude"), [Way::Agent("claude")]);
+}
+
+#[test]
+fn a_way_that_costs_nothing_is_in_view_in_a_small_window() {
+    let menu = Menu::new(
+        rows(&nothing()).into_iter().map(|row| row.item).collect(),
+        0,
+    );
+    let rows = menu.rows(Paint::none(), 5);
+    assert!(rows.iter().any(|row| row.contains("free")), "{rows:?}");
+}
+
+#[test]
 fn popular_providers_come_first_and_the_others_by_name() {
-    let all = by_popularity();
+    let all = all_providers();
     assert_eq!(all.len(), backends::model::providers().count());
     let first: Vec<&str> = all.iter().take(FIRST.len()).map(|known| known.id).collect();
     assert_eq!(first, FIRST);

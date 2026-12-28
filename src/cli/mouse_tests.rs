@@ -3,7 +3,7 @@ use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
-use crate::cli::chat::tests::{ask, catch_up, chat, from, rows, seen, team, wait};
+use crate::cli::chat::tests::{ask, catch_up, chat, from, rows, seen, team, wait, with_tasks};
 
 fn mouse(keys: &UnboundedSender<Event>, kind: MouseEventKind, (column, row): (usize, usize)) {
     let event = MouseEvent {
@@ -186,4 +186,27 @@ async fn what_a_question_is_about_can_be_copied_too() {
     catch_up(&mut chat).await;
     assert_eq!(select(&mut chat, "cargo", "publish"), "cargo publish");
     answer.abort();
+}
+
+#[tokio::test]
+async fn a_click_on_the_list_of_tasks_folds_and_opens_it() {
+    let (mut chat, keys) = chat();
+    with_tasks(&mut chat);
+    for shown in [true, false, true] {
+        assert_eq!(seen(&mut chat).contains("[ ] task 4"), shown);
+        let row = find(&mut chat, "2 of 5 done");
+        click(&mut chat, &keys, row).await;
+    }
+}
+
+#[tokio::test]
+async fn the_click_that_brings_the_window_to_the_front_presses_no_button() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    let button = find(&mut chat, "Allow once");
+    wait(&mut chat);
+    keys.send(Event::FocusGained).unwrap();
+    click(&mut chat, &keys, button).await;
+    assert!(!answer.is_finished());
 }

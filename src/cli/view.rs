@@ -13,6 +13,7 @@ use super::reply::{MARGIN, Reply};
 use super::step::{Kind, Running, Track, changed_lines, clock, took, totals};
 use super::team::Team;
 use super::text::{self, Fit};
+use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::verify::{Evidence, Rung, Status};
@@ -49,7 +50,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub struct View {
     paint: Paint,
-    colours: Colours,
+    pub(super) colours: Colours,
     root: PathBuf,
     /// Who the words come from.
     speaker: String,
@@ -64,6 +65,7 @@ pub struct View {
     thought: String,
     lead: Track,
     pub team: Team,
+    pub todos: Todos,
     checks: Vec<String>,
     /// Checks this project does not have, already mentioned.
     told: HashSet<&'static str>,
@@ -109,6 +111,7 @@ impl View {
             thought: String::new(),
             lead: Track::default(),
             team: Team::default(),
+            todos: Todos::default(),
             checks: Vec::new(),
             told: HashSet::new(),
             hidden: String::new(),
@@ -135,6 +138,7 @@ impl View {
         self.started = Some(now);
         self.lead = Track::default();
         self.team.begin();
+        self.todos.begin();
         // Until it is known who answers, whatever is asked comes from Varuna.
         self.speaker.clear();
         self.next_reply();
@@ -161,6 +165,7 @@ impl View {
     pub fn clear(&mut self) {
         self.reply = Reply::default();
         self.team = Team::default();
+        self.todos = Todos::default();
         self.hidden.clear();
         self.context = None;
     }
@@ -383,6 +388,8 @@ impl View {
         let mut lines: Vec<String> = texts.collect();
         if self.started.is_some() {
             lines.push(String::new());
+            let most = self.todos.most(true, rows);
+            lines.extend(self.todos.rows(self.paint, width, most, ""));
             lines.extend(self.team.roster(self.paint, width, now, None));
             lines.extend(self.busy(now, (width, rows)));
         }
@@ -527,6 +534,7 @@ impl View {
                 Kind::Search => self.quietly("searched"),
                 Kind::Other => self.quietly("other"),
                 Kind::Team => Lines::new(),
+                Kind::Todo => self.planned(&running.call, result),
                 // The question has shown it, and said yes.
                 Kind::Change if running.asked => Lines::new(),
                 Kind::Change => self.change(&head, result),
@@ -541,6 +549,18 @@ impl View {
             _ => format!("failed {time}"),
         };
         self.output(running, result, &paint.red(&how))
+    }
+
+    /// The list of tasks stands below the conversation, and goes into it once everything is done.
+    fn planned(&mut self, call: &ToolCall, result: &ToolResult) -> Lines {
+        let changed = self.todos.hear(call, result);
+        if !changed || !(self.details || self.todos.is_over()) {
+            return Lines::new();
+        }
+        let before = self.close_work();
+        let gap = self.reply.work().then(Line::blank);
+        let list = self.todos.listed(self.paint);
+        before.into_iter().chain(gap).chain(list).collect()
     }
 
     /// What a step printed, between what it was and how it ended.

@@ -87,7 +87,7 @@ pub(super) async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Eng
             // Nothing can run yet: no key, no agent, no local model.
             Err(Error::Credential(_)) if cx.config.model.is_none() => {
                 chat.say("\nVaruna needs a model or an agent to work with. Pick a way to begin:");
-                match login::login(chat, &cx.config, None).await {
+                match login::login(chat, &cx.config, None, "esc leaves").await {
                     Ok(Some(ready)) => {
                         let agent = backends::agent(&ready.source).map(|agent| agent.id().into());
                         agents.extend(agent.clone().map(|id: String| (id, true)));
@@ -97,7 +97,11 @@ pub(super) async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Eng
                             .iter()
                             .try_for_each(|name| config::remember_model(name))?;
                     }
-                    Ok(None) => return Ok(None),
+                    Ok(None) => {
+                        let line = "Varuna has no model or agent to work with yet. Start varuna again to pick one.";
+                        chat.parting = Some(line.into());
+                        return Ok(None);
+                    }
                     Err(error) => chat.say(&chat.paint.red(&plain(&error.to_string()))),
                 }
             }
@@ -182,7 +186,7 @@ async fn sign_in(
     };
     let line = format!("\n{} is not {how}. Pick a way to begin:", called(&now));
     chat.say(&chat.paint.yellow(&line));
-    match login::login(chat, &cx.config, None).await {
+    match login::login(chat, &cx.config, None, "esc goes on without").await {
         Ok(Some(ready)) if ready.source != id => {
             if let Some(name) = choose::after_login(chat, cx, &now, ready).await? {
                 engine.router.set_main(Target::parse(&name)?);

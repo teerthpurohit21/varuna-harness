@@ -14,6 +14,7 @@ use super::line::Line;
 use super::menu::{Item, Menu};
 use super::panel::{Choice, Panel, Reply};
 use super::start::{open, opening_words};
+use super::todo::Todos;
 use super::ui::{Format, Paint, plain};
 use super::window::Opening;
 use super::{Context, choose, login};
@@ -56,6 +57,7 @@ const KEYS: &[(&str, &str)] = &[
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
+    ("ctrl-t", "opens and folds the list of tasks"),
     ("alt-enter", "new line"),
     (
         "pgup pgdn",
@@ -147,7 +149,7 @@ pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
 }
 
 async fn sign_in(chat: &mut Chat, cx: &Context, way: Option<&str>) -> Result<()> {
-    let Some(ready) = login::login(chat, &cx.config, way).await? else {
+    let Some(ready) = login::login(chat, &cx.config, way, "esc leaves").await? else {
         return Ok(());
     };
     let now = cx.config.model.clone().unwrap_or_default();
@@ -236,6 +238,9 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         if let Some(need) = session.need.take() {
             (session, again) = session.ask_for(&mut chat, need).await?;
         }
+        if again.is_none() {
+            chat.tell_the_end();
+        }
         let said = |event: &Event| event.kind == "user_message";
         let begun = session.engine.session.events().iter().any(said);
         chat.parting = begun.then(|| session.way_back(chat.paint));
@@ -259,9 +264,11 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
-/// Show an earlier conversation, all that was said in it.
+/// Show an earlier conversation, all that was said in it and the tasks that remained.
 fn recall(chat: &mut Chat, cx: &Context, engine: &Engine) -> Result<()> {
-    for said in conversation(&cx.store().read(engine.session.id())?) {
+    let events = cx.store().read(engine.session.id())?;
+    chat.view.todos = Todos::of(&events);
+    for said in conversation(&events) {
         match said {
             Said::User(text) => chat.echo(&text),
             Said::Agent(text) => chat.answer(&text),
@@ -345,7 +352,9 @@ impl Session {
             }
             "login" => {
                 let way = (!rest.is_empty()).then_some(rest);
-                if let Some(ready) = login::login(chat, &self.cx.config, way).await? {
+                if let Some(ready) =
+                    login::login(chat, &self.cx.config, way, "esc goes back").await?
+                {
                     let now = self.engine.router.main().label().to_owned();
                     let picked = choose::after_login(chat, &self.cx, &now, ready).await?;
                     if let Some(name) = picked {
@@ -463,11 +472,13 @@ impl Session {
             Ok(outcome) => outcome,
             Err(error) => {
                 chat.give_back(line);
+                chat.cut_short();
                 // The engine has already shown it as an event.
                 if let (true, Target::Agent(name)) =
                     (login::is_refused(&error), self.engine.router.main())
                 {
                     let id = backends::split(name).0.to_owned();
+                    chat.tell("You have to sign in again.");
                     if login::again(chat, &id).await?.is_some() {
                         chat.release();
                         return Ok(false);
@@ -484,6 +495,7 @@ impl Session {
         };
         if outcome.stop != Stop::Done {
             chat.hold();
+            chat.cut_short();
         }
         // Why an agent failed is on screen already.
         if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
@@ -856,6 +868,7 @@ impl Session {
             other => other.to_string(),
         };
         chat.say(&chat.paint.red(&format!("  {}", plain(&text))));
+        chat.cut_short();
         if matches!(error, Error::Trust(_)) {
             self.need = Some(Need::changed());
         }

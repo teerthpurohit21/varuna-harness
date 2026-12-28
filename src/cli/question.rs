@@ -125,6 +125,12 @@ impl Asked {
         self.since.get_or_insert_with(Instant::now);
     }
 
+    /// The user comes back to it from another window. The click or key that brought them is no answer.
+    pub fn seen_anew(&mut self) {
+        self.since = Some(Instant::now());
+        self.ready = false;
+    }
+
     /// Whether the user has seen it: a pause this long came after it was on screen.
     pub fn settled(&mut self, quiet: Duration) -> bool {
         let seen = self.since.is_some_and(|since| since.elapsed() >= SETTLE);

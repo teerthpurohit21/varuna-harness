@@ -83,6 +83,8 @@ pub enum Kind {
     Change,
     Run,
     Team,
+    /// It keeps the list of tasks, which is shown by itself.
+    Todo,
     Other,
 }
 
@@ -105,6 +107,12 @@ impl Kind {
             | "replace_file_content" => Self::Change,
             "bash" | "command_execution" | "run_command" | "shell" => Self::Run,
             "agent" => Self::Team,
+            // The same name on a server may be a list of something else.
+            "todo" | "todowrite" | "taskcreate" | "taskupdate" | "tasklist" | "taskget"
+                if name == call.name =>
+            {
+                Self::Todo
+            }
             _ => Self::Other,
         }
     }
@@ -116,6 +124,7 @@ impl Kind {
             Self::Change => "editing",
             Self::Run => "running",
             Self::Team => "waiting for",
+            Self::Todo => "planning",
             Self::Other => "using",
         }
     }
