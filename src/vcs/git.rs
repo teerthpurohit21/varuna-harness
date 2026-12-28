@@ -379,6 +379,23 @@ pub async fn commit_paths(dir: &Path, paths: &[PathBuf], message: &str) -> Resul
         .iter()
         .map(|p| path_operand(p))
         .collect::<Result<Vec<_>>>()?;
+    let unmerged = [
+        &["--literal-pathspecs", "ls-files", "-u", "-z", "--"][..],
+        &paths,
+    ];
+    let unmerged = checked(dir, &unmerged.concat(), &[], None).await?;
+    let unmerged = unmerged
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'));
+    let mut unmerged: Vec<&str> = unmerged.map(|(_, name)| name).collect();
+    unmerged.dedup();
+    if !unmerged.is_empty() {
+        // `add` would tell git that they are solved.
+        return Err(Error::Other(format!(
+            "still in conflict from a merge: {}. Solve that and finish the merge with git, or go back with `git merge --abort`",
+            unmerged.join(", ")
+        )));
+    }
     let present: Vec<&str> = paths
         .iter()
         .copied()
@@ -783,6 +800,23 @@ pub(crate) mod tests {
             assert!(!out.contains('\x1b'), "{args:?}: {out}");
         }
         assert!(!diff(dir).await.unwrap().contains('\x1b'));
+    }
+
+    #[tokio::test]
+    async fn a_commit_during_a_merge_does_not_mark_the_conflict_as_solved() {
+        let dir = repo().await;
+        let dir = dir.path();
+        run(dir, &["switch", "-q", "-c", "side"]).await.unwrap();
+        commit(dir, "base.txt", "side\n").await;
+        run(dir, &["switch", "-q", "main"]).await.unwrap();
+        commit(dir, "base.txt", "main\n").await;
+        assert!(run(dir, &["merge", "side"]).await.is_err());
+        for path in ["base.txt", "."] {
+            let refused = commit_paths(dir, &[path.into()], "m").await.unwrap_err();
+            assert!(refused.to_string().contains("base.txt"), "{refused}");
+            let open = run(dir, &["ls-files", "-u"]).await.unwrap();
+            assert_eq!(open.lines().count(), 3, "still a conflict: {open}");
+        }
     }
 
     #[tokio::test]
