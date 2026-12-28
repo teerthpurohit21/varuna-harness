@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{bool_arg, bounded, int_arg, opt_str, spec, str_arg};
-use crate::permissions::{is_secret, literal_brackets};
+use crate::permissions::{is_secret, kept_from, literal_brackets};
 use crate::protocol::ToolSpec;
 use crate::workspace::{STATE_DIR, Workspace};
 use crate::{Error, Result};
@@ -71,12 +71,7 @@ fn is_file_or_link(entry: &ignore::DirEntry) -> bool {
 }
 
 /// So that "nothing found" is not read as "nothing there".
-fn skipped(symlinks: usize, large: usize, binary: usize) -> Option<String> {
-    let counts = [
-        (symlinks, "symlinks"),
-        (large, "over 5 MB"),
-        (binary, "binary or not UTF-8"),
-    ];
+fn skipped(counts: &[(usize, &str)]) -> Option<String> {
     let parts: Vec<String> = counts
         .iter()
         .filter(|(count, _)| *count > 0)
@@ -212,7 +207,7 @@ impl Tool for Glob {
                 }
             }
             let mut out = listing(lines, total, "No files match.");
-            out.content.extend(skipped(symlinks, 0, 0));
+            out.content.extend(skipped(&[(symlinks, "symlinks")]));
             Ok(out)
         })
         .await
@@ -227,7 +222,10 @@ fn check(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-pub(super) struct Grep;
+pub(super) struct Grep {
+    /// The user's deny and ask rules. Nobody else sees which files a search finds.
+    pub rules: Vec<String>,
+}
 
 #[async_trait]
 impl Tool for Grep {
@@ -275,6 +273,7 @@ impl Tool for Grep {
             Some(g) => Some(matcher(&format!("**/{g}"))?),
             None => None,
         };
+        let kept = kept_from("grep", &self.rules, &start, &ctx.workspace);
         let workspace = ctx.workspace.clone();
         let cancel = ctx.cancel.clone();
         blocking(&ctx.workspace, move || {
@@ -284,7 +283,7 @@ impl Tool for Grep {
                 let entries = walk(&start, None).filter(is_file_or_link);
                 Box::new(entries.map(|e| (e.path().to_path_buf(), is_symlink(&e))))
             };
-            let (mut symlinks, mut large, mut binary) = (0, 0, 0);
+            let (mut symlinks, mut large, mut binary, mut ruled) = (0, 0, 0, 0);
             let mut lines = Vec::new();
             let (mut matches, mut size, mut full) = (0, 0, false);
             'files: for (path, symlink) in files {
@@ -297,6 +296,10 @@ impl Tool for Grep {
                 }
                 if symlink {
                     symlinks += 1;
+                    continue;
+                }
+                if kept(&path) {
+                    ruled += 1;
                     continue;
                 }
                 let Ok(meta) = path.metadata() else {
@@ -347,7 +350,12 @@ impl Tool for Grep {
             let count = lines.len();
             let mut out = listing(lines, count, "No matches.");
             out.data = json!({"matches": matches, "truncated": full});
-            out.content.extend(skipped(symlinks, large, binary));
+            out.content.extend(skipped(&[
+                (symlinks, "symlinks"),
+                (large, "over 5 MB"),
+                (binary, "binary or not UTF-8"),
+                (ruled, "behind a read rule"),
+            ]));
             Ok(out)
         })
         .await
@@ -358,6 +366,9 @@ impl Tool for Grep {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    #[allow(non_upper_case_globals)]
+    const Grep: super::Grep = super::Grep { rules: Vec::new() };
 
     #[tokio::test]
     async fn gitignore_aware_ordered_bounded_and_secret_free() {

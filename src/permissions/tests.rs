@@ -333,8 +333,8 @@ fn a_restriction_matches_brackets_literally_too_but_an_allow_does_not() {
 #[test]
 fn case_is_ignored_where_the_file_system_ignores_it() {
     for (pattern, path) in [("Secret/**", "secret/KEY"), ("app/[ID]/*", "App/[id]/x")] {
-        assert!(glob_matches(pattern, path, true, true), "{pattern}");
-        assert!(!glob_matches(pattern, path, true, false), "{pattern}");
+        assert!(glob(pattern, true, true)(path), "{pattern}");
+        assert!(!glob(pattern, true, false)(path), "{pattern}");
     }
 }
 
@@ -636,4 +636,183 @@ fn a_joined_line_and_a_file_behind_a_number_are_seen() {
     ] {
         assert_eq!(exec(&ask, &f.ws, command), Decision::Allow, "{command:?}");
     }
+}
+
+#[test]
+fn ordinary_read_commands_need_no_question() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    for command in [
+        "ls -la",
+        "head -n 20 f",
+        "tail -n +5 f",
+        "wc -l src/a.rs",
+        "stat -c %s f",
+        "file src/a.rs",
+        "tree -L 2 -I target",
+        "sed -n 1,20p f",
+        "sed -n '5p;9,12p' src/a.rs",
+        "sort -u",
+        "sort -k2 -n",
+        "sort -t, -k2,2nr f",
+        "ls | sort -rn | uniq -c | head",
+        "uniq -f 1 a",
+        "diff -u src/a.rs src/b.rs",
+        "diff --brief a b",
+        "grep -n foo src/a.rs",
+        "grep -rn foo src",
+        "grep -rn --include='*.rs' foo .",
+        "grep -rnE --exclude='.env*' 'a|b' .",
+        "grep -A 3 -e foo src/a.rs",
+        "rg foo",
+        "rg -n --glob '*.rs' foo",
+        "rg -tpy -C 3 foo src",
+        "rg --files",
+        "find . -name '*.rs' -type f",
+        "find src -maxdepth 2 -mtime -7 -not -name 'x*'",
+        "git status -sb",
+        "git status --porcelain=v2",
+        "git log --oneline -5",
+        "git log -p -n 3 --since=yesterday -- src",
+        "git --no-pager log --graph --all --format='%h %s'",
+        "git diff --stat HEAD~1",
+        "git diff --cached -U5 main..HEAD",
+        "git show HEAD:src/a.rs",
+        "git show --name-only HEAD",
+        "git blame -L1,20 src/a.rs",
+        "git rev-parse --abbrev-ref HEAD",
+        "git ls-files --others --exclude-standard",
+        "git branch -a",
+        "git branch --show-current",
+        "git branch --contains HEAD",
+        "git log --oneline \\\n  -5",
+    ] {
+        assert_eq!(exec(&p, &f.ws, command), Decision::Allow, "{command}");
+    }
+}
+
+#[test]
+fn a_read_command_with_another_flag_is_a_question() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.root().join("d")).unwrap();
+    std::fs::write(f.ws.root().join("d/.env"), "K=1").unwrap();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let plan = policy(Mode::Plan, &[], &[], &[]);
+    for command in [
+        "sort --outpu=a.txt x",
+        "sort --compress-prog=sh -S1K run.md",
+        "sort -no a.txt x",
+        "sort -T /tmp x",
+        "file --comp -m src/a.rs",
+        "tree --output=x",
+        "tree -aR",
+        "uniq -f 1 a b",
+        "diff -N d src",
+        "diff --recursiv -N d src",
+        "diff . src",
+        "git diff --no-index src d",
+        "git diff d /etc",
+        "git diff src d",
+        "git diff --outpu=src/a.rs",
+        "git log --grep -- --output=x",
+        "git show --ext-dif",
+        "git log --exec=x",
+        "git branch new",
+        "git branch -v new",
+        "git branch -D main",
+        "git branch --list -d x",
+        "find . -name x -okdir y",
+        "find . -files0-from x",
+        "sed -n 'w out' f",
+        "sed -i 1d f",
+        "sed 1e f",
+        "sed 5p f -i",
+        "rg --pre-glob '*.md' --pre sh x",
+        "rg -zu x src",
+    ] {
+        let decision = exec(&p, &f.ws, command);
+        assert!(asks(&decision), "{command}: {decision:?}");
+        assert!(denied(&exec(&plan, &f.ws, command)), "{command}");
+    }
+}
+
+#[test]
+fn a_search_through_folders_keeps_to_secret_files_and_read_rules() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("d/.env"), "K=1").unwrap();
+    std::fs::create_dir_all(root.join("certs")).unwrap();
+    std::fs::write(root.join("certs/server.pem"), "K").unwrap();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/x"), "the private text").unwrap();
+
+    let ask = policy(Mode::Ask, &[], &[], &[]);
+    let open = policy(Mode::Ask, &["bash"], &[], &[]);
+    for command in [
+        "grep -rn K .",
+        "grep --recursiv K d",
+        "grep --dir=recurse K d",
+        "grep -d recurse K d",
+        "grep -drecurse K d",
+        "grep -R K src",
+        "grep -r K",
+        "sudo grep -r K d",
+        "cd d && grep -r K",
+        "bash -c 'grep -r K d'",
+        "rg K",
+        "rg K certs",
+        "rg --hidden K d",
+        "rg -uu K d",
+        "rg -g '.env*' K",
+        "rg -t sh K d",
+        "ls; rg K",
+    ] {
+        for p in [&ask, &open] {
+            let decision = exec(p, &f.ws, command);
+            assert!(asks(&decision), "{command}: {decision:?}");
+        }
+    }
+    let why = exec(&ask, &f.ws, "grep -rn K d");
+    assert!(
+        matches!(&why, Decision::Ask(why) if why.contains("d/.env") && why.contains("secret")),
+        "{why:?}"
+    );
+    for command in [
+        "rg K src",
+        "rg K d",
+        "rg K -g '*.rs'",
+        "rg --files --hidden",
+        "cat private/x | rg K",
+        "grep K private/x",
+        "grep -rn K private",
+        "cd private && grep -rn K .",
+        "grep -rn K . --exclude-dir=d --exclude='*.pem' --exclude=.env",
+    ] {
+        assert_eq!(exec(&open, &f.ws, command), Decision::Allow, "{command}");
+    }
+    let mut p = open.clone();
+    p.allow_for_session("bash(grep -rn K .)".into());
+    assert_eq!(exec(&p, &f.ws, "grep -rn K ."), Decision::Allow);
+
+    std::fs::remove_file(root.join("certs/server.pem")).unwrap();
+    let rule = ["read(private/**)"];
+    for command in [
+        "rg text",
+        "grep -r text . --exclude=.env",
+        "rg -l text ./private",
+    ] {
+        for p in [
+            policy(Mode::Ask, &[], &rule, &[]),
+            policy(Mode::Ask, &["bash"], &rule, &[]),
+        ] {
+            let decision = exec(&p, &f.ws, command);
+            assert!(denied(&decision), "{command}: {decision:?}");
+        }
+        let p = policy(Mode::Ask, &["bash"], &[], &rule);
+        assert!(asks(&exec(&p, &f.ws, command)), "{command}");
+    }
+    let p = policy(Mode::Ask, &[], &rule, &[]);
+    assert_eq!(exec(&p, &f.ws, "rg text src"), Decision::Allow);
+    assert_eq!(exec(&p, &f.ws, "rg text -g '!private'"), Decision::Allow);
 }

@@ -3,16 +3,17 @@
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 
 use crate::config::{Mode, PermissionConfig};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
-use shell::{Segment, is_assignment, program, unwrap};
+use shell::{Segment, program, unwrap};
 
 pub mod checkpoint;
+mod reads;
 mod shell;
 pub mod trust;
 
@@ -110,6 +111,10 @@ impl Policy {
             ));
         }
         let what = describe(tool, subject, ws);
+        let found = match subject {
+            Subject::Exec(command) => self.found(command, base, ws),
+            _ => Found::default(),
+        };
         let hit = |rules: &[String]| {
             rules
                 .iter()
@@ -119,10 +124,15 @@ impl Policy {
         if let Some(rule) = hit(&self.rules.deny) {
             return Decision::Deny(format!("{what} is denied by the rule `{rule}`"));
         }
+        if let Some((rule, file)) = found.denied {
+            return Decision::Deny(format!(
+                "{what} would also read {file}, which the rule `{rule}` denies. Leave that out, or search a smaller folder"
+            ));
+        }
         let changes = match subject {
             Subject::Read(_) | Subject::Network(_) | Subject::Internal => false,
             Subject::Write(_) | Subject::External(_) => true,
-            Subject::Exec(command) => !is_read_only(command, base, ws),
+            Subject::Exec(command) => !reads::is_read_only(command, base, ws),
         };
         if changes {
             // The plan itself has to be writable before it can be approved.
@@ -142,6 +152,11 @@ impl Policy {
         if let Some(rule) = hit(&self.rules.ask) {
             return Decision::Ask(format!("{what}, which matches the ask rule `{rule}`"));
         }
+        if let Some((rule, file)) = found.asked {
+            return Decision::Ask(format!(
+                "{what}, which also reads {file}, and that matches the ask rule `{rule}`"
+            ));
+        }
         // Project config can grant permissions, so editing it is never silent.
         if let Subject::Write(path) = subject {
             let name = path.file_name().and_then(|n| n.to_str());
@@ -154,15 +169,26 @@ impl Policy {
         }
         let allow: Vec<&String> = self.rules.allow.iter().chain(&self.session_allow).collect();
         if let Subject::Exec(command) = subject
-            && let Some(rule) = unchecked(&self.rules.deny, tool, command, base)
             && !exec_patterns(&allow, tool)
                 .iter()
                 .flatten()
                 .any(|p| names_exactly(p, command))
         {
-            return Decision::Ask(format!(
-                "{what}, which cannot be checked against the deny rule `{rule}`"
-            ));
+            if let Some(rule) = unchecked(&self.rules.deny, tool, command, base) {
+                return Decision::Ask(format!(
+                    "{what}, which cannot be checked against the deny rule `{rule}`"
+                ));
+            }
+            if let Some(file) = found.secret {
+                return Decision::Ask(format!(
+                    "{what}, which also reads {file}, and that holds secrets. The `grep` tool leaves such files out"
+                ));
+            }
+            if found.unsure {
+                return Decision::Ask(format!(
+                    "{what}, which reads more files than can be checked for secrets first"
+                ));
+            }
         }
         let allowed = match subject {
             Subject::Exec(command) => exec_allowed(&allow, tool, command, base, ws),
@@ -179,6 +205,32 @@ impl Policy {
         } else {
             Decision::Ask(what)
         }
+    }
+
+    /// What a command reads without naming it, up to the first file that a rule denies.
+    fn found(&self, command: &str, base: &Path, ws: &Workspace) -> Found {
+        let rules = |list: &[String]| read_rules(list, |name| name == "read");
+        let (deny, ask) = (rules(&self.rules.deny), rules(&self.rules.ask));
+        let mut found = Found::default();
+        let complete = reads::find(command, base, &mut |path| {
+            let shown = || ws.relative(&path).display().to_string();
+            let hit = |rules: &[(String, PathRule)]| {
+                let rule = rules.iter().find(|(_, covers)| covers(&path, ws));
+                rule.map(|(rule, _)| (rule.clone(), shown()))
+            };
+            if found.denied.is_none() {
+                found.denied = hit(&deny);
+            }
+            if found.asked.is_none() {
+                found.asked = hit(&ask);
+            }
+            if found.secret.is_none() && is_secret(&ws.relative(&path)) {
+                found.secret = Some(shown());
+            }
+            found.denied.is_none()
+        });
+        found.unsure = !complete;
+        found
     }
 
     pub fn allow_for_session(&mut self, rule: String) {
@@ -212,6 +264,17 @@ impl Policy {
             _ => tool.to_string(),
         }
     }
+}
+
+/// The first files of each kind that a command finds by itself.
+#[derive(Default)]
+struct Found {
+    /// The rule and the file.
+    denied: Option<(String, String)>,
+    asked: Option<(String, String)>,
+    secret: Option<String>,
+    /// Not all of it could be looked at.
+    unsure: bool,
 }
 
 fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
@@ -312,14 +375,20 @@ fn is_protected(path: &Path) -> bool {
     })
 }
 
-/// A shell word as a path: `--file=x`, `@x` and `rev:x` name `x`.
+/// A shell word as a path: `--file=x`, `-fx`, `@x` and `rev:x` name `x`.
 fn word_paths(word: &str) -> impl Iterator<Item = &str> {
+    let glued = word.strip_prefix('-').and_then(|flag| {
+        let mut rest = flag.chars();
+        rest.next().filter(|letter| *letter != '-')?;
+        Some(rest.as_str())
+    });
     // `C:/x` stays whole. It is also taken apart, in case it was `rev:/x`.
     let whole = word
         .split('=')
         .filter(|p| cfg!(windows) && p.as_bytes().get(1) == Some(&b':'));
     word.split(['=', ':'])
         .chain(whole)
+        .chain(glued)
         .map(|p| p.trim_start_matches('@'))
         .filter(|p| !p.is_empty())
 }
@@ -464,23 +533,17 @@ fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> 
             // A symlink with an innocent name.
             || real_path(shell::place(base, path)).is_ok_and(|p| is_secret(&p))
     };
-    let mut words: Vec<&String> = unwrap(&segment.words).iter().skip(1).collect();
-    match program {
+    let args = unwrap(&segment.words).get(1..).unwrap_or_default();
+    let words = match program {
         // These print their arguments; they open nothing.
-        "echo" | "printf" => words.clear(),
-        // The first operand is a search pattern.
-        "grep" | "rg" => {
-            if let Some(i) = words.iter().position(|w| !w.starts_with('-')) {
-                words.remove(i);
-            }
-        }
-        _ => {}
-    }
+        "echo" | "printf" => Vec::new(),
+        "grep" | "egrep" | "fgrep" | "rg" => reads::searched(program, args),
+        _ => args.iter().map(String::as_str).collect(),
+    };
     words
         .into_iter()
-        .filter(|w| !["--exclude", "--glob"].iter().any(|f| w.starts_with(f)))
-        .chain(&segment.writes)
-        .flat_map(|w| word_paths(w))
+        .chain(segment.writes.iter().map(String::as_str))
+        .flat_map(word_paths)
         .find(|p| secret(p))
         .map(String::from)
 }
@@ -517,105 +580,6 @@ fn git_deny(args: &[String]) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// True only for commands that certainly change nothing and stay inside the workspace.
-fn is_read_only(command: &str, base: &Path, ws: &Workspace) -> bool {
-    let parsed = shell::parse(command);
-    !parsed.opaque
-        && !parsed.segments.is_empty()
-        && parsed
-            .segments
-            .iter()
-            .all(|s| segment_read_only(s, base, ws))
-}
-
-fn segment_read_only(segment: &Segment, base: &Path, ws: &Workspace) -> bool {
-    if segment.glob || segment.writes.iter().any(|w| w != "/dev/null") {
-        return false;
-    }
-    let Some((program, mut args)) = segment.words.split_first() else {
-        return false;
-    };
-    if is_assignment(program) {
-        return false;
-    }
-    let long = |flags: &[&str]| args.iter().any(|a| flags.iter().any(|f| a.starts_with(f)));
-    let short = |letters: &[char]| {
-        args.iter()
-            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letters))
-    };
-    let safe = match program.as_str() {
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "which" | "stat" | "du"
-        | "cut" | "true" => true,
-        "file" => !short(&['C']) && !long(&["--compile"]),
-        "tree" => !short(&['o', 'R']),
-        "sort" => !short(&['o']) && !long(&["--output", "--compress-program", "--files0-from"]),
-        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
-        // Recursive grep and hidden-file rg would read `.env` files without naming them.
-        "grep" => {
-            !short(&['r', 'R'])
-                && !long(&["--recursive", "--dereference-recursive", "--directories"])
-        }
-        // `-g` overrides the hidden-file skip, so it can reach `.env`.
-        "rg" => {
-            !short(&['u', '.', 'z', 'g'])
-                && !long(&[
-                    "--pre",
-                    "--hostname-bin",
-                    "--search-zip",
-                    "--hidden",
-                    "--no-ignore",
-                    "--unrestricted",
-                    "--glob",
-                    "--iglob",
-                ])
-        }
-        "diff" => !short(&['r']) && !long(&["--recursive"]),
-        "find" => !args.iter().any(|a| {
-            ["-exec", "-execdir", "-delete", "-ok", "-okdir"].contains(&a.as_str())
-                || a.starts_with("-fprint")
-                || a == "-fls"
-        }),
-        "git" => {
-            if args.first().is_some_and(|a| a == "--no-pager") {
-                args = &args[1..];
-            }
-            let subcommands = [
-                "status",
-                "diff",
-                "log",
-                "show",
-                "blame",
-                "rev-parse",
-                "ls-files",
-            ];
-            args.first()
-                .is_some_and(|a| subcommands.contains(&a.as_str()))
-                && !args.iter().any(|a| {
-                    ["--output", "--ext-diff", "--textconv", "--exec"]
-                        .iter()
-                        .any(|f| a.starts_with(f))
-                })
-        }
-        _ => false,
-    };
-    safe && (program == "echo" || args.iter().all(|a| stays_inside(a, base, ws)))
-}
-
-fn stays_inside(arg: &str, base: &Path, ws: &Workspace) -> bool {
-    let value = match arg.strip_prefix('-') {
-        None => arg,
-        Some(_) => match arg.split_once('=') {
-            Some((_, value)) => value,
-            // A path glued to a short flag cannot be told apart, so refuse it.
-            None => return !arg.contains(['/', '~']) && !arg.contains(".."),
-        },
-    };
-    !value.starts_with('~')
-        && ws
-            .resolve(shell::place(base, value))
-            .is_ok_and(|p| !is_secret(&ws.relative(&p)))
 }
 
 fn split_rule(rule: &str) -> (&str, Option<&str>) {
@@ -666,26 +630,70 @@ fn fold(text: &str, fold: bool) -> String {
 
 /// A restriction also matches as plain text, and when the pattern is broken. An allow rule does
 /// neither: a pattern read two ways would grant more than one of them says.
-fn glob_matches(pattern: &str, shown: &str, restrict: bool, fold_case: bool) -> bool {
-    let (pattern, shown) = (fold(pattern, fold_case), fold(shown, fold_case));
-    let hit = |pattern: &str| {
-        GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_or(restrict, |glob| glob.compile_matcher().is_match(&shown))
+fn glob(pattern: &str, restrict: bool, fold_case: bool) -> impl Fn(&str) -> bool + use<> {
+    let pattern = fold(pattern, fold_case);
+    let build = |pattern: &str| {
+        let glob = GlobBuilder::new(pattern).literal_separator(true).build();
+        glob.map(|glob| glob.compile_matcher())
     };
-    hit(&pattern) || (restrict && (pattern == shown || hit(&literal_brackets(&pattern))))
+    let mut globs = vec![build(&pattern)];
+    if restrict {
+        globs.push(build(&literal_brackets(&pattern)));
+    }
+    move |shown| {
+        let shown = fold(shown, fold_case);
+        let hit = |glob: &Result<GlobMatcher, _>| match glob {
+            Ok(glob) => glob.is_match(&shown),
+            Err(_) => restrict,
+        };
+        globs.iter().any(hit) || (restrict && pattern == shown)
+    }
+}
+
+/// The path pattern of a rule, ready to be held against many files.
+type PathRule = Box<dyn Fn(&Path, &Workspace) -> bool + Send>;
+
+fn path_rule(pattern: &str, restrict: bool) -> PathRule {
+    let pattern = shell::native(pattern.strip_prefix("./").unwrap_or(pattern));
+    let absolute = Path::new(pattern.as_ref()).is_absolute();
+    let hit = glob(&pattern, restrict, FOLD_CASE);
+    Box::new(move |path, ws| {
+        let shown = if absolute {
+            path.into()
+        } else {
+            ws.relative(path)
+        };
+        hit(&shown.to_string_lossy())
+    })
 }
 
 fn path_matches(pattern: &str, path: &Path, ws: &Workspace, restrict: bool) -> bool {
-    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    let pattern = shell::native(pattern);
-    let shown = if Path::new(pattern.as_ref()).is_absolute() {
-        path.into()
-    } else {
-        ws.relative(path)
+    path_rule(pattern, restrict)(path, ws)
+}
+
+/// The rules of a list whose tool part passes `names` and that say which files.
+fn read_rules(rules: &[String], names: impl Fn(&str) -> bool) -> Vec<(String, PathRule)> {
+    let files = |rule: &String| {
+        let (name, pattern) = split_rule(rule);
+        let pattern = pattern.filter(|_| names(name))?;
+        Some((rule.clone(), path_rule(pattern, true)))
     };
-    glob_matches(&pattern, &shown.to_string_lossy(), restrict, FOLD_CASE)
+    rules.iter().filter_map(files).collect()
+}
+
+/// Whether a file below `start` is kept from a tool that reads all it finds there. A rule about
+/// `start` itself has had its say before the tool ran.
+pub(crate) fn kept_from(
+    tool: &str,
+    rules: &[String],
+    start: &Path,
+    ws: &Workspace,
+) -> impl Fn(&Path) -> bool + use<> {
+    let decided = |rule: &String| split_rule(rule).1.is_some_and(|p| covers(p, start, ws));
+    let open: Vec<String> = rules.iter().filter(|r| !decided(r)).cloned().collect();
+    let rules = read_rules(&open, |name| name == "read" || wildcard(name, tool));
+    let ws = ws.clone();
+    move |path| rules.iter().any(|(_, covers)| covers(path, &ws))
 }
 
 /// Whether a deny or ask pattern covers this path or, for a directory, what is inside it.
@@ -862,7 +870,8 @@ fn exec_allowed(rules: &[&String], tool: &str, command: &str, base: &Path, ws: &
         && !parsed.segments.is_empty()
         && parsed.segments.iter().all(|s| {
             let text = s.words.join(" ");
-            patterns.iter().flatten().any(|p| wildcard(p, &text)) || segment_read_only(s, base, ws)
+            patterns.iter().flatten().any(|p| wildcard(p, &text))
+                || reads::segment_read_only(s, base, ws)
         })
 }
 

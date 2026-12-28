@@ -1253,3 +1253,37 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
     assert_eq!(format!("{messages:?}"), format!("{:?}", [user("one")]));
     assert!(!take_back(&mut messages, "other"));
 }
+
+#[tokio::test]
+async fn the_grep_tool_keeps_to_the_read_rules() {
+    let mut config = test_config();
+    config.permissions.deny = vec!["read(private/**)".into()];
+    config.permissions.ask = vec!["read(drafts/**)".into()];
+    let script = vec![
+        call("grep", json!({"pattern": "text"})),
+        call("grep", json!({"pattern": "text", "path": "private"})),
+        say("done"),
+    ];
+    let mut b = bench(config, script, vec![]).await;
+    for file in ["private/x", "drafts/x", "open/x"] {
+        let file = b.dir.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "a text").unwrap();
+    }
+    b.engine
+        .turn("look", &CancellationToken::new())
+        .await
+        .unwrap();
+    let results: Vec<String> = b
+        .engine
+        .session
+        .events()
+        .iter()
+        .filter(|e| e.kind == "tool_result_recorded")
+        .map(|e| e.payload["content"].to_string())
+        .collect();
+    assert!(results[0].contains("open/x:1:a text"), "{results:?}");
+    assert!(!results[0].contains("/x:1:a text\n"), "{results:?}");
+    assert!(results[0].contains("2 behind a read rule"), "{results:?}");
+    assert!(results[1].contains("denied by the rule"), "{results:?}");
+}
