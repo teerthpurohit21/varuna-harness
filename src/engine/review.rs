@@ -440,6 +440,7 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         ),
         inputs,
         scope: Vec::new(),
+        deny: Vec::new(),
         workdir: root.to_path_buf(),
         access: DelegateAccess::ReadOnly,
         timeout: REVIEW_TIMEOUT,

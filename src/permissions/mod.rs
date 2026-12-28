@@ -228,6 +228,22 @@ fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
     }
 }
 
+/// The files that were changed although no agent may write them, each with the reason. For work that
+/// a wrapped agent did without asking.
+pub fn refused(
+    rules: &PermissionConfig,
+    changed: &[PathBuf],
+    workspace: &Workspace,
+) -> Vec<(PathBuf, String)> {
+    let policy = Policy::new(Mode::AcceptEdits, rules.clone(), false);
+    let reason =
+        |path: &PathBuf| match policy.decide("edit", &[Subject::Write(path.clone())], workspace) {
+            Decision::Deny(why) => Some((path.clone(), why)),
+            _ => None,
+        };
+    changed.iter().filter_map(reason).collect()
+}
+
 /// Files that hold credentials. Example files are not secrets.
 pub(crate) fn is_secret(path: &Path) -> bool {
     let parts: Vec<String> = path

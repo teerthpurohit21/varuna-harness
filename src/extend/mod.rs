@@ -8,25 +8,13 @@ pub mod skills;
 use std::io::Read;
 use std::path::Path;
 
-pub(crate) use crate::backends::agent::process::Group as KillGroup;
-use crate::backends::agent::process::{self, detach};
+pub(crate) use crate::process::Group as KillGroup;
+use crate::process::{self, detach};
 
-/// A third-party child (hook, MCP server): own session, and no inherited secrets.
+/// A third-party child that stays, such as an MCP server: own session, and no inherited secrets.
 /// A server that needs a token names it in its `env`, which is applied after this.
 pub(crate) fn child_command(program: &str) -> tokio::process::Command {
-    third_party(process::program(program))
-}
-
-fn third_party(mut command: tokio::process::Command) -> tokio::process::Command {
-    for (key, _) in std::env::vars_os() {
-        let upper = key.to_string_lossy().to_uppercase();
-        if ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
-            .iter()
-            .any(|m| upper.contains(m))
-        {
-            command.env_remove(&key);
-        }
-    }
+    let mut command = process::program(program);
     detach(&mut command);
     command.kill_on_drop(true);
     command
@@ -76,7 +64,7 @@ pub(crate) fn process_gone(pid: &str) -> bool {
 #[cfg(all(windows, test))]
 pub(crate) fn process_gone(pid: &str) -> bool {
     let pid: u32 = pid.trim().parse().expect("a process id");
-    let mut kill = crate::backends::agent::process::shell("sh", &format!("kill -0 {pid}")).unwrap();
+    let mut kill = crate::process::shell("sh", &format!("kill -0 {pid}")).unwrap();
     !kill.as_std_mut().output().unwrap().status.success()
 }
 

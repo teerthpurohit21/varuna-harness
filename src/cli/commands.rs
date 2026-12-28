@@ -960,7 +960,7 @@ async fn doctor(cx: &Context) -> Result<()> {
         "{} git repository",
         mark(git::is_repo(cx.workspace.root()).await)
     );
-    let gh = backends::agent::process::find(std::path::Path::new("gh")).is_some();
+    let gh = crate::process::find(std::path::Path::new("gh")).is_some();
     println!("{} gh (for pull requests)", mark(gh));
     Ok(())
 }

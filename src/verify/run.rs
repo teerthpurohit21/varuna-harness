@@ -1,14 +1,12 @@
 //! One child process: own session, bounded output, honest status.
 
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
 use super::{Evidence, Rung, Status};
-use crate::backends::agent::process::{self, Group, detach};
+use crate::process::{self, End, Ends, Limits, Pipe};
 
 /// Kept from each end of each stream.
 const CAPTURE: usize = 32 * 1024;
@@ -53,41 +51,6 @@ impl Job {
     }
 }
 
-#[derive(Default)]
-struct Capture {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    dropped: bool,
-}
-
-impl Capture {
-    async fn fill(&mut self, pipe: Option<impl AsyncRead + Unpin>) {
-        let Some(mut pipe) = pipe else { return };
-        let mut buf = [0; 8192];
-        while let Ok(n @ 1..) = pipe.read(&mut buf).await {
-            let take = n.min(CAPTURE - self.head.len());
-            self.head.extend_from_slice(&buf[..take]);
-            self.tail.extend_from_slice(&buf[take..n]);
-            if self.tail.len() > 2 * CAPTURE {
-                self.tail.drain(..self.tail.len() - CAPTURE);
-                self.dropped = true;
-            }
-        }
-    }
-
-    fn text(&self) -> String {
-        let gap = if self.dropped {
-            "\n[... output dropped ...]\n"
-        } else {
-            ""
-        };
-        let mut bytes = self.head.clone();
-        bytes.extend_from_slice(gap.as_bytes());
-        bytes.extend_from_slice(&self.tail);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
 pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) -> Evidence {
     let Some((program, args)) = job.argv.split_first() else {
         return job.evidence(Status::Skipped, "no command");
@@ -107,27 +70,25 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
         Ok(command) => command,
         Err(e) => return job.evidence(Status::Unavailable, e.to_string()),
     };
-    command.current_dir(&job.dir).kill_on_drop(true);
     command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    detach(&mut command);
-    // Project code runs here and its output is recorded: keep credentials out of reach.
-    for (name, _) in std::env::vars_os() {
-        let upper = name.to_string_lossy().to_uppercase();
-        if ["API_KEY", "TOKEN", "SECRET", "PASSWORD"]
-            .iter()
-            .any(|m| upper.contains(m))
-        {
-            command.env_remove(&name);
-        }
-    }
-    // No colour codes: a model and a report read this output.
-    command.env("TERM", "dumb").env("NO_COLOR", "1");
+        .current_dir(&job.dir)
+        // No colour codes: a model and a report read this output.
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1");
     let start = Instant::now();
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let (mut out, mut err) = (Ends::new(CAPTURE), Ends::new(CAPTURE));
+    let ended = process::stream(
+        command,
+        None,
+        Limits::total(limit),
+        cancel,
+        |pipe, chunk| match pipe {
+            Pipe::Out => out.push(chunk),
+            Pipe::Err => err.push(chunk),
+        },
+    );
+    let (end, status) = match ended.await {
+        Ok(ended) => ended,
         Err(e) => {
             let status = if e.kind() == std::io::ErrorKind::NotFound {
                 Status::Unavailable
@@ -137,42 +98,15 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
             return job.evidence(status, format!("could not start {program}: {e}. Install it or set a verify command in varuna.toml."));
         }
     };
-    let group = Group::of(&child);
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (mut out, mut err) = (Capture::default(), Capture::default());
-    let (ended, status) = {
-        let drain = async { tokio::join!(out.fill(stdout), err.fill(stderr)) };
-        tokio::pin!(drain);
-        let mut drained = false;
-        let deadline = tokio::time::sleep(limit);
-        tokio::pin!(deadline);
-        let (ended, status) = loop {
-            tokio::select! {
-                status = child.wait() => break (None, status.ok()),
-                _ = &mut drain, if !drained => drained = true,
-                _ = &mut deadline => break (Some(Status::TimedOut), None),
-                _ = cancel.cancelled() => break (Some(Status::Inconclusive), None),
-            }
-        };
-        // Stragglers would hold the pipes open and outlive us.
-        drop(group);
-        if ended.is_some() {
-            let _ = child.wait().await;
-        }
-        if !drained {
-            // Bounded: a grandchild that left the group may never close the pipe.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut drain).await;
-        }
-        (ended, status)
-    };
     let text = format!("{}{}", err.text(), out.text());
-    let exit_code = status.and_then(|s| s.code());
-    let signal = status.and_then(process::signal);
-    let status = ended.unwrap_or_else(|| classify(job, exit_code, signal, &text));
-    let note = match ended {
-        Some(Status::TimedOut) => format!("timed out after {}s\n", limit.as_secs()),
-        Some(_) => "cancelled\n".to_string(),
-        None => String::new(),
+    let (exit_code, signal) = (status.code(), process::signal(status));
+    let (status, note) = match end {
+        End::Exited => (classify(job, exit_code, signal, &text), String::new()),
+        End::Cancelled => (Status::Inconclusive, "cancelled\n".to_owned()),
+        End::TimedOut | End::Stalled => (
+            Status::TimedOut,
+            format!("timed out after {}s\n", limit.as_secs()),
+        ),
     };
     Evidence {
         exit_code,

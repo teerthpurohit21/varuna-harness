@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::process::{self, End};
 use crate::permissions::is_secret;
+use crate::process::{self, End};
 use crate::workspace::slashed;
 use crate::{Error, Result};
 
@@ -21,6 +21,9 @@ pub(crate) const UNATTENDED: [&str; 4] = [
     "-c",
     "commit.gpgsign=false",
 ];
+
+/// Commands that talk to a server, where a token may be the only sign-in.
+const REMOTE: [&str; 2] = ["push", "fetch"];
 
 /// For every call. A repository's own config can name programs, and even `git status` runs some.
 /// Clean and smudge filters stay, because LFS files are wrong without them.
@@ -87,24 +90,19 @@ async fn exec(
 ) -> Result<Output> {
     let mut command = Command::new("git");
     command.args(hardened(args)).current_dir(dir);
-    process::scrub_env(&mut command);
+    if args.first().is_some_and(|name| REMOTE.contains(name)) {
+        process::pass(&mut command, super::GITHUB_TOKENS);
+    }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true");
     command.envs(envs.iter().copied());
-    let mut stdout = Vec::new();
-    let finished = process::run(
+    let done = process::capture(
         command,
         input,
         TIMEOUT,
-        None,
+        MAX_OUTPUT,
         &CancellationToken::new(),
-        |line| {
-            if stdout.len() <= MAX_OUTPUT {
-                stdout.extend_from_slice(line);
-                stdout.push(b'\n');
-            }
-        },
     )
     .await
     .map_err(|e| {
@@ -113,19 +111,19 @@ async fn exec(
             dir.display()
         ))
     })?;
-    if finished.end != End::Exited {
+    if done.end != End::Exited {
         return Err(Error::Other(format!("git {} timed out", args.join(" "))));
     }
-    if stdout.len() > MAX_OUTPUT {
+    if done.cut {
         return Err(Error::Other(format!(
             "git {} output is too large; narrow the request",
             args.join(" ")
         )));
     }
     Ok(Output {
-        ok: finished.status.success(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: finished.stderr,
+        ok: done.status.success(),
+        stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+        stderr: done.stderr,
     })
 }
 

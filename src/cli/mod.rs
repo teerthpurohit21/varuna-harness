@@ -312,7 +312,7 @@ pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
 }
 
 pub async fn main() -> ExitCode {
-    crate::backends::agent::process::guard();
+    crate::process::guard();
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // `varuna skills | head` closes the pipe early, which is not a crash.
@@ -321,7 +321,7 @@ pub async fn main() -> ExitCode {
             .downcast_ref::<String>()
             .is_some_and(|m| m.starts_with("failed printing to stdout"))
         {
-            crate::backends::agent::process::kill_all();
+            crate::process::kill_all();
             std::process::exit(0);
         }
         // A tool or an agent runs on another thread. The engine turns its crash into an error result
@@ -374,7 +374,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
 
 /// Leave now, without waiting for anything.
 fn quit() -> ! {
-    crate::backends::agent::process::kill_all();
+    crate::process::kill_all();
     std::process::exit(130)
 }
 

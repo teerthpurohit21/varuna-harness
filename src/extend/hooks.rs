@@ -2,23 +2,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
+use crate::process::{self, End};
 use crate::protocol::{ToolCall, ToolResult};
 use crate::workspace::Workspace;
 
-use super::{KillGroup, clip, read_small, third_party};
-use crate::backends::agent::process;
+use super::{clip, read_small};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_PIPE: usize = 64 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookVerdict {
@@ -239,68 +238,39 @@ impl Hooks {
         // Only the program name: the rest of a command line may carry a token.
         let program = entry.command.split_whitespace().next().unwrap_or("?");
 
-        let spawned = process::shell("/bin/sh", &entry.command).and_then(|command| {
-            third_party(command)
+        let done = async {
+            let mut command = process::shell("/bin/sh", &entry.command)?;
+            command
                 .current_dir(&self.root)
-                .env("CLAUDE_PROJECT_DIR", &self.root)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-        });
-        let mut child = match spawned {
-            Ok(child) => child,
+                .env("CLAUDE_PROJECT_DIR", &self.root);
+            let input = Some(input.to_string().into_bytes());
+            process::capture(
+                command,
+                input,
+                entry.timeout,
+                MAX_OUTPUT,
+                &CancellationToken::new(),
+            )
+            .await
+        };
+        let done = match done.await {
+            Ok(done) => done,
             Err(e) => {
                 self.warn(format!("Hook {program} could not start: {e}"));
                 return Reply::default();
             }
         };
-        let group = KillGroup::of(&child);
-        let stdin = child.stdin.take();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let finished = tokio::time::timeout(entry.timeout, async {
-            let feed = async {
-                if let Some(mut stdin) = stdin {
-                    // A hook that never reads its input is fine.
-                    let _ = stdin.write_all(input.to_string().as_bytes()).await;
-                }
-            };
-            let status = async {
-                let status = child.wait().await;
-                // Anything the hook left running would hold the pipes open.
-                drop(group);
-                status
-            };
-            tokio::join!(
-                feed,
-                status,
-                drain(stdout, &mut out),
-                drain(stderr, &mut err)
-            )
-            .1
-        })
-        .await;
-
-        let status = match finished {
-            Ok(Ok(status)) => status,
-            Ok(Err(e)) => {
-                self.warn(format!("Hook {program} failed: {e}"));
-                return Reply::default();
-            }
-            Err(_) => {
-                let _ = child.wait().await;
-                self.warn(format!(
-                    "Hook {program} timed out after {}s and was killed.",
-                    entry.timeout.as_secs()
-                ));
-                return Reply::default();
-            }
-        };
-        let err = clip(String::from_utf8_lossy(&err).trim(), 4000);
-        match status.code() {
-            Some(0) => self.parse(entry, program, String::from_utf8_lossy(&out).trim()),
+        if done.end != End::Exited {
+            self.warn(format!(
+                "Hook {program} timed out after {}s and was killed.",
+                entry.timeout.as_secs()
+            ));
+            return Reply::default();
+        }
+        let out = String::from_utf8_lossy(&done.stdout);
+        let err = clip(done.stderr.trim(), 4000);
+        match done.status.code() {
+            Some(0) => self.parse(entry, program, out.trim()),
             Some(2) => Reply {
                 deny: Some(if err.is_empty() {
                     format!("Blocked by hook {program}")
@@ -362,15 +332,6 @@ impl Hooks {
                 .or_else(|| json["additionalContext"].as_str())
                 .map(|c| clip(c, 16_000)),
         }
-    }
-}
-
-/// Keep the first `MAX_PIPE` bytes and discard the rest, so the child never blocks.
-async fn drain(pipe: Option<impl AsyncRead + Unpin>, into: &mut Vec<u8>) {
-    let Some(mut pipe) = pipe else { return };
-    let mut chunk = [0; 4096];
-    while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
-        into.extend_from_slice(&chunk[..n.min(MAX_PIPE - into.len())]);
     }
 }
 

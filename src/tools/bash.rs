@@ -1,72 +1,26 @@
 //! Shell commands in their own session. What they leave running is killed when the call ends.
 
-use std::collections::VecDeque;
-use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{int_arg, opt_str, spec, str_arg};
-use crate::backends::agent::process::{self, Group, detach};
+use crate::process::{self, End, Ends, Limits, Pipe};
 use crate::protocol::{LiveEvent, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 const KEEP: usize = super::SAVED_BYTES / 2 - 500;
-/// How long to wait for the pipes to close once the group is dead.
-const DRAIN: Duration = Duration::from_millis(500);
-
-/// The first and last `KEEP` bytes.
-#[derive(Default)]
-struct Capture {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    dropped: usize,
-}
-
-impl Capture {
-    fn push(&mut self, chunk: &[u8]) {
-        let room = (KEEP - self.head.len()).min(chunk.len());
-        self.head.extend_from_slice(&chunk[..room]);
-        self.tail.extend(&chunk[room..]);
-        let excess = self.tail.len().saturating_sub(KEEP);
-        self.tail.drain(..excess);
-        self.dropped += excess;
-    }
-
-    fn text(mut self) -> String {
-        if self.dropped > 0 {
-            let note = format!("\n[... {} bytes omitted ...]\n", self.dropped);
-            self.head.extend_from_slice(note.as_bytes());
-        }
-        self.head.extend(self.tail);
-        String::from_utf8_lossy(&self.head).into_owned()
-    }
-}
-
-async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Vec<u8>>) {
-    let mut buffer = [0u8; 8192];
-    let mut held = Vec::new();
-    while let Ok(n @ 1..) = from.read(&mut buffer).await {
-        held.extend_from_slice(&buffer[..n]);
-        // A character that is only half here waits for its other half.
-        let whole = match std::str::from_utf8(&held) {
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            _ => held.len(),
-        };
-        let rest = held.split_off(whole);
-        let chunk = std::mem::replace(&mut held, rest);
-        if !chunk.is_empty() && to.send(chunk).await.is_err() {
-            return;
-        }
-    }
-    if !held.is_empty() {
-        let _ = to.send(held).await;
-    }
+/// Takes what is complete out of `held`. A character that is only half here waits for its other half.
+fn whole_characters(held: &mut Vec<u8>) -> Vec<u8> {
+    let whole = match std::str::from_utf8(held) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => held.len(),
+    };
+    let rest = held.split_off(whole);
+    std::mem::replace(held, rest)
 }
 
 pub(super) struct Bash;
@@ -112,68 +66,39 @@ impl Tool for Bash {
             process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
         process
             .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .env("GIT_PAGER", "cat")
-            .env("TERM", "dumb")
-            .kill_on_drop(true);
-        for (_, key) in crate::auth::ENV_KEYS {
-            process.env_remove(key);
-        }
-        detach(&mut process);
-        let mut child = process
-            .spawn()
-            .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
-        let group = Group::of(&child);
-
-        let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(64);
-        let mut pumps = tokio::task::JoinSet::new();
-        if let Some(out) = child.stdout.take() {
-            pumps.spawn(pump(out, sender.clone()));
-        }
-        if let Some(err) = child.stderr.take() {
-            pumps.spawn(pump(err, sender.clone()));
-        }
-        drop(sender);
-
-        let mut capture = Capture::default();
-        let mut take = |chunk: Vec<u8>| {
-            ctx.live.send(LiveEvent::ToolOutput {
-                call_id: ctx.call_id.clone(),
-                chunk: String::from_utf8_lossy(&chunk).into_owned(),
-            });
-            capture.push(&chunk);
-        };
-        let deadline = tokio::time::sleep(Duration::from_secs(timeout));
-        tokio::pin!(deadline);
-        let (mut timed_out, mut cancelled) = (false, false);
-        let status = loop {
-            tokio::select! {
-                status = child.wait() => break status?,
-                Some(chunk) = chunks.recv() => take(chunk),
-                () = &mut deadline, if !timed_out => {
-                    timed_out = true;
-                    group.kill();
-                }
-                () = ctx.cancel.cancelled(), if !cancelled => {
-                    cancelled = true;
-                    group.kill();
-                }
+            .env("TERM", "dumb");
+        let mut capture = Ends::new(KEEP);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut show = |chunk: Vec<u8>| {
+            if !chunk.is_empty() {
+                ctx.live.send(LiveEvent::ToolOutput {
+                    call_id: ctx.call_id.clone(),
+                    chunk: String::from_utf8_lossy(&chunk).into_owned(),
+                });
+                capture.push(&chunk);
             }
         };
-        // Background children may still hold the pipes: kill them, then drain what is left.
-        group.kill();
-        let _ = tokio::time::timeout(DRAIN, async {
-            while let Some(chunk) = chunks.recv().await {
-                take(chunk);
-            }
+        let limits = Limits::total(Duration::from_secs(timeout));
+        let ended = process::stream(process, None, limits, &ctx.cancel, |pipe, chunk| {
+            let held = if pipe == Pipe::Out {
+                &mut out
+            } else {
+                &mut err
+            };
+            held.extend_from_slice(chunk);
+            show(whole_characters(held));
         })
         .await;
-        if cancelled {
+        let (end, status) = ended
+            .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
+        show(out);
+        show(err);
+        if end == End::Cancelled {
             return Err(Error::Cancelled);
         }
 
+        let timed_out = end != End::Exited;
         let signal = process::signal(status);
         let exit_code = status.code();
         let mut content =
@@ -198,6 +123,8 @@ impl Tool for Bash {
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::extend::{SLEEP_IN_OWN_SESSION, process_gone};
@@ -343,20 +270,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_character_split_between_two_reads_stays_whole() {
-        let (mut write, read) = tokio::io::duplex(64);
-        let (to, mut chunks) = mpsc::channel(4);
-        let pump = tokio::spawn(pump(read, to));
+    #[test]
+    fn a_character_split_between_two_reads_stays_whole() {
         let text = "é".as_bytes();
-        for part in [&text[..1], &text[1..], b"\xff"] {
-            tokio::io::AsyncWriteExt::write_all(&mut write, part)
-                .await
-                .unwrap();
-            tokio::task::yield_now().await;
-        }
-        drop(write);
-        pump.await.unwrap();
-        assert!(chunks.recv().await.unwrap().starts_with(text));
+        let mut held = text[..1].to_vec();
+        assert!(whole_characters(&mut held).is_empty());
+        held.extend_from_slice(&text[1..]);
+        assert_eq!(whole_characters(&mut held), text);
+        // What is no text at all is not held back.
+        held.push(0xff);
+        assert_eq!(whole_characters(&mut held), b"\xff");
     }
 }

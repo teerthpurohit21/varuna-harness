@@ -13,6 +13,7 @@ pub mod extend;
 pub mod graph;
 pub mod mcp;
 pub mod permissions;
+pub(crate) mod process;
 pub mod protocol;
 pub mod redaction;
 pub mod session;

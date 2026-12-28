@@ -10,6 +10,7 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         objective: "do it".into(),
         inputs: vec!["fact".into()],
         scope: vec!["src".into()],
+        deny: Vec::new(),
         workdir: dir.into(),
         access,
         timeout: Duration::from_secs(20),
@@ -323,21 +324,14 @@ fn flags_never_bypass_permissions() {
 }
 
 #[test]
-fn session_variables_are_scrubbed_but_sign_in_is_kept() {
-    let mut command = Command::new("true");
-    process::scrub_env(&mut command);
-    let removed: Vec<_> = command
-        .as_std()
-        .get_envs()
-        .filter(|(_, v)| v.is_none())
-        .map(|(k, _)| k)
-        .collect();
-    assert!(removed.iter().any(|k| *k == "ANTHROPIC_API_KEY"));
-    assert!(
-        removed
-            .iter()
-            .all(|k| *k != "CLAUDE_CONFIG_DIR" && *k != "CODEX_HOME")
-    );
+fn an_agent_gets_its_own_sign_in_and_no_other_secret() {
+    let nothing = |_: &str| false;
+    assert!(signs_in("CLAUDE_CODE_OAUTH_TOKEN", &nothing));
+    assert!(!signs_in("GITHUB_TOKEN", &nothing));
+    assert!(!signs_in("AWS_SECRET_ACCESS_KEY", &nothing));
+    let bedrock = |name: &str| name == "CLAUDE_CODE_USE_BEDROCK";
+    assert!(signs_in("AWS_SECRET_ACCESS_KEY", &bedrock));
+    assert!(!signs_in("GITHUB_TOKEN", &bedrock));
 }
 
 /// A shell script standing in for the claude binary.
@@ -494,46 +488,6 @@ async fn children_run_in_a_new_session_without_the_terminal() {
     assert_eq!(
         pid, session,
         "a prompt could still read the user's terminal"
-    );
-}
-
-#[test]
-fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
-    let mut command = Command::new("true");
-    process::detach(&mut command);
-    for (name, value) in [
-        ("GIT_EDITOR", "true"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("PAGER", "cat"),
-    ] {
-        let set = command
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| *k == name)
-            .and_then(|(_, v)| v);
-        let expected = std::env::var_os(name).is_none().then_some(value.as_ref());
-        assert_eq!(set, expected, "{name}");
-    }
-}
-
-// Windows has jobs for this and for the next one.
-#[cfg(unix)]
-#[test]
-fn descendants_are_found_from_ps_output() {
-    let macos = "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
-    let table = process::parse_ps(macos);
-    assert_eq!(table.len(), 5, "the header is not a process");
-    assert_eq!(process::below(501, &table), [777, 778]);
-    assert!(process::below(900, &table).is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn programs_at_work_in_a_folder_are_found_from_lsof_output() {
-    let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";
-    assert_eq!(
-        process::working_in(Path::new("/work/a b"), macos),
-        [501, 503]
     );
 }
 

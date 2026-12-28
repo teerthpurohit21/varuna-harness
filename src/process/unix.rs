@@ -160,7 +160,7 @@ pub(crate) fn at_work_in(dir: &Path) -> Option<i32> {
 }
 
 /// The processes whose working directory is in `dir`, from the output of `lsof -d cwd -Fpn`.
-pub(in crate::backends::agent) fn working_in(dir: &Path, lsof: &str) -> Vec<i32> {
+pub(super) fn working_in(dir: &Path, lsof: &str) -> Vec<i32> {
     let mut pid: Option<i32> = None;
     let mut found = Vec::new();
     for line in lsof.lines() {
@@ -200,7 +200,7 @@ fn processes() -> Vec<(i32, i32)> {
         .collect()
 }
 
-pub(in crate::backends::agent) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
+pub(super) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
     text.lines()
         .filter_map(|line| {
             let mut ids = line.split_whitespace().map(str::parse);
@@ -210,7 +210,7 @@ pub(in crate::backends::agent) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
 }
 
 /// Every process below `root`, including those that started their own group.
-pub(in crate::backends::agent) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
+pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
     let mut found = vec![root];
     let mut next = 0;
     while next < found.len() {

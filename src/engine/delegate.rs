@@ -83,6 +83,7 @@ impl Engine {
                 objective: objective.clone(),
                 inputs: std::mem::take(&mut inputs),
                 scope: Vec::new(),
+                deny: self.policy.rules.deny.clone(),
                 workdir: self.workspace.root().to_path_buf(),
                 access,
                 timeout: TASK_TIMEOUT,

@@ -44,6 +44,7 @@ pub(super) async fn plan(
         objective: format!("{INSTRUCTIONS}{goal}"),
         inputs: Vec::new(),
         scope: Vec::new(),
+        deny: Vec::new(),
         workdir: workspace.root().to_path_buf(),
         access: DelegateAccess::ReadOnly,
         timeout: TIMEOUT,

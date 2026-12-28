@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::process::{self, End, clip};
+use crate::process::{self, End, clip};
 use crate::verify::{Evidence, Rung, Status};
 use crate::{Error, Result};
 
@@ -111,32 +111,20 @@ async fn run_gh(dir: PathBuf, args: Vec<String>) -> Result<GhOutput> {
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1");
-    process::scrub_env(&mut command);
-    let mut stdout = Vec::new();
-    let finished = process::run(
-        command,
-        None,
-        Duration::from_secs(60),
-        None,
-        &CancellationToken::new(),
-        |line| {
-            if stdout.len() < MAX_OUTPUT {
-                stdout.extend_from_slice(line);
-                stdout.push(b'\n');
-            }
-        },
-    )
-    .await
-    .map_err(|e| Error::Other(format!("could not run gh: {e}. Install the GitHub CLI.")))?;
-    if finished.end != End::Exited {
+    process::pass(&mut command, super::GITHUB_TOKENS);
+    let limit = Duration::from_secs(60);
+    let done = process::capture(command, None, limit, MAX_OUTPUT, &CancellationToken::new())
+        .await
+        .map_err(|e| Error::Other(format!("could not run gh: {e}. Install the GitHub CLI.")))?;
+    if done.end != End::Exited {
         return Err(Error::Other(
             "gh timed out; check the network and retry".into(),
         ));
     }
     Ok(GhOutput {
-        code: finished.status.code(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: finished.stderr,
+        code: done.status.code(),
+        stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+        stderr: done.stderr,
     })
 }
 

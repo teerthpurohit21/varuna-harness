@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::Rung;
 use super::run::Job;
-use crate::backends::agent::process::find;
+use crate::process::find;
 use crate::workspace::slashed;
 
 /// Where a Python environment keeps its programs.

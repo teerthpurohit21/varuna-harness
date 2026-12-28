@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::process::clip;
+use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
 
 const MAX_SUMMARY: usize = 32 << 10;

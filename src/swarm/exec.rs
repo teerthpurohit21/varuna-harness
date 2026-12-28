@@ -11,16 +11,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::journal::{Journal, Record, State};
 use super::{AgentRun, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
-use crate::backends::agent::process::{self, End, clip};
 use crate::backends::split;
 use crate::config::{Config, VerifyConfig};
+use crate::process::clip;
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveEvent, LiveSink,
 };
 use crate::redaction::redact_text;
 use crate::vcs::forge::untrusted;
 use crate::vcs::git::{self, MergeOutcome};
-use crate::verify::{Evidence, Ladder, Rung, Status};
+use crate::verify::{self, Evidence, Ladder, Status};
 use crate::workspace::{STATE_DIR, Workspace};
 use crate::{Error, Result};
 
@@ -56,59 +56,10 @@ struct Checks {
 impl Checks {
     async fn run(&self, task: &Task, dir: &Path, cancel: &CancellationToken) -> Vec<Evidence> {
         match &task.verify {
-            Some(command) => vec![shell(command, dir, self.timeout, cancel).await],
+            Some(command) => vec![verify::command(command, dir, self.timeout, cancel).await],
             None => (self.project)(dir.to_path_buf(), cancel.clone()).await,
         }
     }
-}
-
-async fn shell(script: &str, dir: &Path, limit: Duration, cancel: &CancellationToken) -> Evidence {
-    let started = Instant::now();
-    let mut output = String::new();
-    let mut keep = |line: &[u8]| {
-        output.push_str(&String::from_utf8_lossy(line));
-        output.push('\n');
-        if output.len() > 16 << 10 {
-            let mut cut = output.len() - (8 << 10);
-            while !output.is_char_boundary(cut) {
-                cut += 1;
-            }
-            output.drain(..cut);
-        }
-    };
-    let finished = match process::shell("sh", &format!("{{ {script}\n}} 2>&1")) {
-        Ok(mut command) => {
-            command.current_dir(dir);
-            process::scrub_env(&mut command);
-            process::run(command, None, limit, None, cancel, &mut keep).await
-        }
-        Err(e) => Err(e),
-    };
-    let mut evidence = Evidence {
-        rung: Rung::Test,
-        status: Status::Unavailable,
-        command: script.to_owned(),
-        exit_code: None,
-        signal: None,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        scope: Vec::new(),
-        output,
-    };
-    match finished {
-        Err(e) => evidence.output = format!("could not start the shell: {e}"),
-        Ok(done) => {
-            evidence.exit_code = done.status.code();
-            evidence.signal = process::signal(done.status);
-            evidence.status = match done.end {
-                End::Cancelled => Status::Inconclusive,
-                End::TimedOut | End::Stalled => Status::TimedOut,
-                End::Exited if done.status.success() => Status::Passed,
-                End::Exited if evidence.signal.is_some() => Status::Signalled,
-                End::Exited => Status::Failed,
-            };
-        }
-    }
-    evidence
 }
 
 fn rejected(evidence: &[Evidence]) -> bool {
@@ -359,6 +310,7 @@ impl Swarm {
             objective: work.record.task.objective.clone(),
             inputs,
             scope: work.record.task.scope.clone(),
+            deny: Vec::new(),
             workdir: work.workdir.clone(),
             access: if read_only {
                 DelegateAccess::ReadOnly
@@ -487,6 +439,7 @@ impl Swarm {
                     untrusted(work.agent.id(), &claims)
                 ),
             ],
+            deny: Vec::new(),
             scope: Vec::new(),
             workdir: work.workdir.clone(),
             access: DelegateAccess::ReadOnly,
@@ -1090,6 +1043,7 @@ pub(super) async fn drive(
 #[cfg(test)]
 mod failure_text {
     use super::*;
+    use crate::verify::Rung;
 
     #[test]
     fn says_how_each_check_ended_in_plain_words() {

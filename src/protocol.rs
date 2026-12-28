@@ -190,6 +190,9 @@ pub struct Delegation {
     /// Paths the agent should stay inside. Empty means the whole workdir.
     #[serde(default)]
     pub scope: Vec<String>,
+    /// The user's deny rules, such as `edit(migrations/**)`. They hold for an agent too.
+    #[serde(default)]
+    pub deny: Vec<String>,
     pub workdir: PathBuf,
     pub access: DelegateAccess,
     pub timeout: Duration,

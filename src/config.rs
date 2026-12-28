@@ -295,7 +295,8 @@ fn load_from(
         let Some(rest) = name.strip_prefix("VARUNA_") else {
             continue;
         };
-        if rest == "HOME" {
+        // Read by `workspace` and by `process`.
+        if matches!(rest, "HOME" | "PASS_ENV") {
             continue;
         }
         let field = rest.to_ascii_lowercase();

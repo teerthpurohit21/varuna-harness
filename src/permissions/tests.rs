@@ -574,3 +574,17 @@ fn a_rule_covers_every_way_windows_and_git_bash_name_a_file() {
         assert!(!denied(&exec(&p, &f.ws, &good)), "{rule}");
     }
 }
+
+#[test]
+fn changes_that_a_deny_rule_forbids_are_found_afterwards() {
+    let Fixture { _dir, ws } = fixture();
+    let rules = PermissionConfig {
+        deny: vec!["edit(migrations/**)".into(), "bash(make*)".into()],
+        ..PermissionConfig::default()
+    };
+    let changed = ["src/a.rs", "migrations/1.sql", ".env"].map(|p| ws.root().join(p));
+    let refused = refused(&rules, &changed, &ws);
+    let files: Vec<_> = refused.iter().map(|(path, _)| path).collect();
+    assert_eq!(files, [&changed[1], &changed[2]]);
+    assert!(refused[0].1.contains("edit(migrations/**)"), "{refused:?}");
+}

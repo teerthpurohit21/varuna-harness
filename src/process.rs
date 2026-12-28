@@ -1,0 +1,504 @@
+//! One way to run a child: own session, none of our secrets, bounded output, nothing left behind.
+
+#[cfg(unix)]
+#[path = "process/unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "process/windows.rs"]
+mod os;
+
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) use os::{Group, at_work_in, find, guard, kill_all, program, shell, signal};
+
+/// Longest stdout line kept; longer ones are dropped whole.
+const MAX_LINE: usize = 8 << 20;
+const MAX_STDERR: usize = 8 << 10;
+/// How long the pipes may stay open once the child has ended. Something it started may hold them.
+const DRAIN: Duration = Duration::from_millis(500);
+/// Names, separated by commas, that children may see although they look like secrets.
+const PASS_ENV: &str = "VARUNA_PASS_ENV";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    Exited,
+    Cancelled,
+    TimedOut,
+    /// No output for the whole idle limit.
+    Stalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    Out,
+    Err,
+}
+
+pub(crate) struct Limits<'a> {
+    pub total: Duration,
+    /// The longest silence on stdout.
+    pub idle: Option<Duration>,
+    /// A child may be silent because it waits for us. This says so.
+    pub busy: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Limits<'_> {
+    pub(crate) fn total(total: Duration) -> Self {
+        Self {
+            total,
+            idle: None,
+            busy: &|| false,
+        }
+    }
+}
+
+pub(crate) struct Finished {
+    pub end: End,
+    pub status: ExitStatus,
+    /// The end of it.
+    pub stderr: String,
+}
+
+pub(crate) struct Captured {
+    pub end: End,
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    /// There was more on stdout than the caller has room for.
+    pub cut: bool,
+    /// The end of it.
+    pub stderr: String,
+}
+
+/// Let a child see these variables of ours, although their names look like secrets.
+pub(crate) fn pass(command: &mut Command, names: impl IntoIterator<Item = impl AsRef<OsStr>>) {
+    for name in names {
+        if let Some(value) = std::env::var_os(&name) {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Take away what a child has no business with: keys, tokens, and the variables that tie it to the
+/// current agent session. What the caller set itself stays.
+pub(crate) fn scrub(command: &mut Command) {
+    let passed = std::env::var(PASS_ENV).unwrap_or_default();
+    for (name, _) in std::env::vars_os() {
+        if !is_set(command, &name) && is_private(&name.to_string_lossy(), &passed) {
+            command.env_remove(&name);
+        }
+    }
+}
+
+fn is_set(command: &Command, name: &OsStr) -> bool {
+    let mut set = command.as_std().get_envs();
+    set.any(|(have, value)| have == name && value.is_some())
+}
+
+/// The provider keys are never passed on: an agent would leave the user's plan and bill the key.
+fn is_private(name: &str, passed: &str) -> bool {
+    if is_session_var(name) || crate::auth::ENV_KEYS.iter().any(|(_, key)| *key == name) {
+        return true;
+    }
+    let upper = name.to_uppercase();
+    let secret = ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"]
+        .iter()
+        .any(|word| upper.contains(word));
+    secret && !passed.split(',').any(|allowed| allowed.trim() == name)
+}
+
+fn is_session_var(name: &str) -> bool {
+    // The OAuth token and the cloud-provider switches are the user's sign-in, not session state.
+    let sign_in = name == "CLAUDE_CODE_OAUTH_TOKEN" || name.starts_with("CLAUDE_CODE_USE_");
+    !sign_in
+        && (name.starts_with("CLAUDE_CODE_")
+            || matches!(
+                name,
+                "CLAUDECODE" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "AI_AGENT"
+            )
+            || matches!(name, "GIT_DIR" | "GIT_WORK_TREE" | "GIT_INDEX_FILE"))
+}
+
+/// Put the child in its own session: no terminal, so a password prompt fails at once instead of
+/// freezing, and its own process group, so `Group` reaches what it starts. Editors and pagers
+/// return at once too, unless the user chose one. It does not see our secrets.
+pub(crate) fn detach(command: &mut Command) {
+    scrub(command);
+    for (name, value) in [
+        ("GIT_EDITOR", "true"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("PAGER", "cat"),
+        // Without a terminal ssh would open a window instead.
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ] {
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
+    // It names the user's terminal, where a password prompt would draw over the chat.
+    command.env_remove("GPG_TTY");
+    os::own_session(command);
+}
+
+/// Run to completion, cancellation or a limit, and hand over the output as it comes. The child is
+/// reaped and its group killed on return. Every other way to run a child here is built on this one.
+pub(crate) async fn stream(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    limits: Limits<'_>,
+    cancel: &CancellationToken,
+    mut on_output: impl FnMut(Pipe, &[u8]) + Send,
+) -> std::io::Result<(End, ExitStatus)> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    detach(&mut command);
+    let mut child = command.spawn()?;
+    let group = Group::of(&child);
+
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // A child that never reads must not block the output loop.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+    }
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let (mut out_chunk, mut err_chunk) = (vec![0; 16 << 10], vec![0; 4 << 10]);
+    let mut deadline = Instant::now() + limits.total;
+    let quiet_until = |now: Instant| now + limits.idle.unwrap_or(limits.total);
+    let mut stalled_at = quiet_until(Instant::now());
+    let mut exited = false;
+    let end = loop {
+        if exited && out.is_none() && err.is_none() {
+            break End::Exited;
+        }
+        tokio::select! {
+            () = cancel.cancelled() => break End::Cancelled,
+            () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
+            () = sleep_until(stalled_at), if limits.idle.is_some() && !exited && out.is_some() => {
+                if !(limits.busy)() {
+                    break End::Stalled;
+                }
+                stalled_at = quiet_until(Instant::now());
+            }
+            read = next(&mut out, &mut out_chunk) => {
+                stalled_at = quiet_until(Instant::now());
+                on_output(Pipe::Out, &out_chunk[..read?]);
+            }
+            read = next(&mut err, &mut err_chunk) => {
+                on_output(Pipe::Err, &err_chunk[..read?]);
+            }
+            _ = child.wait(), if !exited => {
+                exited = true;
+                deadline = Instant::now() + DRAIN;
+            }
+        }
+    };
+    if end == End::Exited {
+        group.finish();
+    } else {
+        group.stop(&mut child).await;
+        // Its last words are still in the pipes.
+        let last_words = async {
+            while out.is_some() || err.is_some() {
+                tokio::select! {
+                    Ok(n) = next(&mut out, &mut out_chunk) => on_output(Pipe::Out, &out_chunk[..n]),
+                    Ok(n) = next(&mut err, &mut err_chunk) => on_output(Pipe::Err, &err_chunk[..n]),
+                    else => break,
+                }
+            }
+        };
+        let _ = timeout(DRAIN, last_words).await;
+    }
+    Ok((end, child.wait().await?))
+}
+
+/// The next piece of a pipe. At its end the pipe is gone, and a pipe that is gone says nothing.
+async fn next(
+    pipe: &mut Option<impl AsyncRead + Unpin>,
+    chunk: &mut [u8],
+) -> std::io::Result<usize> {
+    let Some(open) = pipe else {
+        return std::future::pending().await;
+    };
+    let n = open.read(chunk).await?;
+    if n == 0 {
+        *pipe = None;
+    }
+    Ok(n)
+}
+
+/// `stream`, with stdout as whole lines.
+pub(crate) async fn lines(
+    command: Command,
+    input: Option<Vec<u8>>,
+    limits: Limits<'_>,
+    cancel: &CancellationToken,
+    mut on_line: impl FnMut(&[u8]) + Send,
+) -> std::io::Result<Finished> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let mut stderr = Vec::new();
+    let (end, status) = stream(command, input, limits, cancel, |pipe, chunk| {
+        if pipe == Pipe::Err {
+            return keep_end(&mut stderr, chunk);
+        }
+        for &byte in chunk {
+            if byte == b'\n' {
+                if !std::mem::take(&mut oversized) {
+                    on_line(&line);
+                }
+                line.clear();
+            } else if line.len() < MAX_LINE {
+                line.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
+    })
+    .await?;
+    if !line.is_empty() && !oversized {
+        on_line(&line);
+    }
+    Ok(Finished {
+        end,
+        status,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// `stream`, with the first `max` bytes of stdout in one piece.
+pub(crate) async fn capture(
+    command: Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+    max: usize,
+    cancel: &CancellationToken,
+) -> std::io::Result<Captured> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut cut = false;
+    let (end, status) = stream(
+        command,
+        input,
+        Limits::total(limit),
+        cancel,
+        |pipe, chunk| {
+            if pipe == Pipe::Err {
+                return keep_end(&mut stderr, chunk);
+            }
+            let room = (max - stdout.len()).min(chunk.len());
+            stdout.extend_from_slice(&chunk[..room]);
+            cut |= room < chunk.len();
+        },
+    )
+    .await?;
+    Ok(Captured {
+        end,
+        status,
+        stdout,
+        cut,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+fn keep_end(tail: &mut Vec<u8>, chunk: &[u8]) {
+    tail.extend_from_slice(chunk);
+    let excess = tail.len().saturating_sub(MAX_STDERR);
+    tail.drain(..excess);
+}
+
+/// The first and last `keep` bytes of a long output.
+pub(crate) struct Ends {
+    keep: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl Ends {
+    pub(crate) fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        let room = (self.keep - self.head.len()).min(chunk.len());
+        self.head.extend_from_slice(&chunk[..room]);
+        self.tail.extend(&chunk[room..]);
+        let excess = self.tail.len().saturating_sub(self.keep);
+        self.tail.drain(..excess);
+        self.dropped += excess;
+    }
+
+    pub(crate) fn text(mut self) -> String {
+        if self.dropped > 0 {
+            let note = format!("\n[... {} bytes omitted ...]\n", self.dropped);
+            self.head.extend_from_slice(note.as_bytes());
+        }
+        self.head.extend(self.tail);
+        String::from_utf8_lossy(&self.head).into_owned()
+    }
+}
+
+/// Cut on a character boundary, keeping the start.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated]", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    async fn sh(script: &str, max: usize) -> Captured {
+        let command = shell("sh", script).unwrap();
+        capture(command, None, LIMIT, max, &CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn a_child_sees_no_secret_unless_the_user_names_it() {
+        for name in [
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "PGPASSWORD",
+            "npm_config__authToken",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(is_private(name, ""), "{name}");
+            assert!(!is_private(name, &format!("OTHER, {name}")), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!is_private(name, ""), "{name}");
+        }
+    }
+
+    #[test]
+    fn provider_keys_and_session_variables_are_never_passed_on() {
+        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_SESSION_ID", "GIT_DIR"] {
+            assert!(is_private(name, name), "{name}");
+        }
+        assert!(!is_private("CLAUDE_CODE_USE_BEDROCK", ""));
+    }
+
+    #[test]
+    fn what_the_caller_sets_itself_stays() {
+        let mut command = Command::new("true");
+        // PATH stands in for a secret: tests must not change their own environment.
+        pass(&mut command, ["PATH", "VARUNA_NOT_THERE"]);
+        assert!(is_set(&command, OsStr::new("PATH")));
+        assert!(!is_set(&command, OsStr::new("VARUNA_NOT_THERE")));
+        command.env_remove("PATH");
+        assert!(!is_set(&command, OsStr::new("PATH")));
+    }
+
+    #[test]
+    fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
+        let mut command = Command::new("true");
+        detach(&mut command);
+        for (name, value) in [
+            ("GIT_EDITOR", "true"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("PAGER", "cat"),
+        ] {
+            let set = command
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v);
+            let expected = std::env::var_os(name).is_none().then_some(value.as_ref());
+            assert_eq!(set, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_survives_a_helper_that_holds_the_pipes() {
+        let helper = crate::extend::SLEEP_IN_OWN_SESSION;
+        let script = format!("{helper} & sleep 0.5; echo no >&2; exit 2");
+        let started = Instant::now();
+        let done = sh(&script, 1000).await;
+        assert_eq!((done.end, done.status.code()), (End::Exited, Some(2)));
+        assert_eq!(done.stderr.trim(), "no");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn output_without_line_breaks_is_kept_or_reported_as_cut() {
+        let script = "head -c 9000000 /dev/zero | tr '\\0' x";
+        let whole = sh(script, 16 << 20).await;
+        assert_eq!((whole.stdout.len(), whole.cut), (9_000_000, false));
+        let part = sh(script, 1000).await;
+        assert_eq!((part.stdout.len(), part.cut), (1000, true));
+    }
+
+    #[tokio::test]
+    async fn what_was_said_before_the_limit_is_kept() {
+        let command = shell("sh", "echo first; sleep 30").unwrap();
+        let limit = Duration::from_millis(700);
+        let done = capture(command, None, limit, 1000, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.end, End::TimedOut);
+        assert_eq!(done.stdout.trim_ascii(), b"first");
+    }
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        let mut ends = Ends::new(3);
+        ends.push(b"abcd");
+        ends.push(b"efghi");
+        assert_eq!(ends.text(), "abc\n[... 3 bytes omitted ...]\nghi");
+    }
+
+    // Windows has jobs for this and for the next one.
+    #[cfg(unix)]
+    #[test]
+    fn descendants_are_found_from_ps_output() {
+        let macos =
+            "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
+        let table = os::parse_ps(macos);
+        assert_eq!(table.len(), 5, "the header is not a process");
+        assert_eq!(os::below(501, &table), [777, 778]);
+        assert!(os::below(900, &table).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_at_work_in_a_folder_are_found_from_lsof_output() {
+        let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";
+        let found = os::working_in(std::path::Path::new("/work/a b"), macos);
+        assert_eq!(found, [501, 503]);
+    }
+}

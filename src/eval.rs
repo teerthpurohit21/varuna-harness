@@ -16,11 +16,11 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::process::clip;
 use crate::config::{self, Config, Mode, VerifyConfig};
 use crate::engine::router::{Router, Target};
 use crate::engine::{Engine, Options, Stop, TurnOutcome};
 use crate::permissions::DenyAll;
+use crate::process::clip;
 use crate::protocol::{LiveSink, Role, Usage};
 use crate::session::{CostRecord, Event, SessionStore};
 use crate::vcs::git;

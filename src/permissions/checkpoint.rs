@@ -4,12 +4,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
+use crate::process::{self, End};
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
 use crate::workspace::{FileLock, Workspace};
 use crate::{Error, Result};
@@ -17,7 +17,7 @@ use crate::{Error, Result};
 /// Larger files are saved only when the user's own git tracks them: downloads and builds filled disks.
 const MAX_UNTRACKED: u64 = 2 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_GIT_OUTPUT: u64 = 20_000_000;
+const MAX_GIT_OUTPUT: usize = 20_000_000;
 const SKIPPED: &str = "Varuna-Skipped: ";
 const HEALTH: &str = "Varuna-Health: ";
 const GITLINK: &str = "160000";
@@ -83,68 +83,41 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
             "-c",
             "gc.autoDetach=false",
         ])
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Ctrl-C must not reach it halfway through a write.
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let mut child = command.spawn().map_err(|e| {
+        .args(args);
+    // It gets its own session, so Ctrl-C cannot reach it halfway through a write, and it has ended
+    // before our lock is released, so it cannot write under the next one.
+    let done = process::capture(
+        command,
+        input.map(<[u8]>::to_vec),
+        GIT_TIMEOUT,
+        MAX_GIT_OUTPUT,
+        &CancellationToken::new(),
+    )
+    .await
+    .map_err(|e| {
         Error::tool(format!(
             "Cannot run git ({e}). Install git to use checkpoints."
         ))
     })?;
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let work = async {
-        let feed = async {
-            if let (Some(mut pipe), Some(input)) = (stdin, input) {
-                // git reports its own failure if it stops reading early.
-                let _ = pipe.write_all(input).await;
-            }
-        };
-        let read = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>, cap: u64| async move {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                (&mut pipe).take(cap).read_to_end(&mut bytes).await?;
-                // Drain the rest so git can exit.
-                tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
-            }
-            Ok::<_, std::io::Error>(bytes)
-        };
-        let (_, out, err) = tokio::join!(
-            feed,
-            read(stdout.map(|p| Box::new(p) as _), MAX_GIT_OUTPUT),
-            read(stderr.map(|p| Box::new(p) as _), 4_000),
-        );
-        let status = child.wait().await?;
-        Ok::<_, Error>((status, out?, err?))
-    };
-    let finished = tokio::time::timeout(GIT_TIMEOUT, work).await;
-    let Ok(finished) = finished else {
-        // Reaped before our lock is released, so it cannot write under the next one.
-        let _ = child.kill().await;
+    let name = args.first().unwrap_or(&"");
+    if done.end != End::Exited {
         return Err(Error::tool("git timed out while checkpointing."));
-    };
-    let (status, stdout, stderr) = finished?;
-    // check-ignore and rev-parse use 1 for "no".
-    if !matches!(status.code(), Some(0 | 1)) {
+    }
+    if done.cut {
         return Err(Error::tool(format!(
-            "Checkpoint git {} failed: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&stderr).trim()
+            "Checkpoint git {name} said more than Varuna can hold."
+        )));
+    }
+    // check-ignore and rev-parse use 1 for "no".
+    if !matches!(done.status.code(), Some(0 | 1)) {
+        return Err(Error::tool(format!(
+            "Checkpoint git {name} failed: {}",
+            done.stderr.trim()
         )));
     }
     Ok(Output {
-        code: status.code(),
-        stdout,
+        code: done.status.code(),
+        stdout: done.stdout,
     })
 }
 
@@ -459,6 +432,24 @@ async fn check_out(workspace: &Workspace, id: &str, paths: &[&String]) -> Result
 /// Takes a checkpoint of the current state first, so undo can be undone. Returns changed paths.
 /// Files too large to save are never touched; `uncovered` names them.
 pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
+    put_back(workspace, id, None).await
+}
+
+/// `restore` for these absolute paths alone. Everything else stays as it is.
+pub async fn restore_only(
+    workspace: &Workspace,
+    id: &str,
+    paths: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    put_back(workspace, id, Some(paths)).await
+}
+
+async fn put_back(
+    workspace: &Workspace,
+    id: &str,
+    only: Option<&[PathBuf]>,
+) -> Result<Vec<PathBuf>> {
+    let meant = |path: &str| only.is_none_or(|only| only.contains(&workspace.root().join(path)));
     verify_id(workspace, id).await?;
     let current = create(workspace, "before undo", "unknown").await?;
     let _guard = lock(workspace).await?;
@@ -467,7 +458,7 @@ pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     // Also what lies below: git would delete the file to make room for a directory.
     let untouched = |path: &str| large.iter().any(|l| Path::new(path).starts_with(l));
     let mut changes = changes(workspace, &current.id, id).await?;
-    changes.retain(|c| !untouched(&c.path));
+    changes.retain(|c| meant(&c.path) && !untouched(&c.path));
     let (ignores, rest): (Vec<&String>, Vec<&String>) = changes
         .iter()
         .filter(|c| !c.deleted)
@@ -533,7 +524,12 @@ pub async fn restore(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     }
     let (now, skipped) = snapshot(workspace).await?;
     let mut wrong = self::changes(workspace, id, &now).await?;
-    wrong.retain(|c| !kept.contains(&c.path) && !untouched(&c.path) && !skipped.contains(&c.path));
+    wrong.retain(|c| {
+        meant(&c.path)
+            && !kept.contains(&c.path)
+            && !untouched(&c.path)
+            && !skipped.contains(&c.path)
+    });
     if let Some(first) = wrong.first() {
         return Err(Error::tool(format!(
             "Undo did not fully restore the checkpoint ({} paths differ, first {}).",
@@ -601,6 +597,25 @@ mod tests {
 
     fn get(root: &Path, path: &str) -> Option<String> {
         fs::read_to_string(root.join(path)).ok()
+    }
+
+    #[tokio::test]
+    async fn a_partial_restore_leaves_everything_else_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        put(&root, "a", "one");
+        put(&root, "b", "one");
+        let before = create(&ws, "start", "unknown").await.unwrap();
+        put(&root, "a", "two");
+        put(&root, "b", "two");
+        put(&root, "sub/new", "n");
+        let only = [root.join("a"), root.join("sub/new")];
+        let back = restore_only(&ws, &before.id, &only).await.unwrap();
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert_eq!(get(&root, "a").as_deref(), Some("one"));
+        assert_eq!(get(&root, "b").as_deref(), Some("two"));
+        assert_eq!(get(&root, "sub/new"), None);
     }
 
     #[tokio::test]

@@ -371,7 +371,7 @@ fn show(address: &str) {
         command.raw_arg(format!("\"{}\"", address.replace('"', "%22")));
         command
     };
-    agent::process::scrub_env(&mut command);
+    crate::process::scrub(&mut command);
     let child = command
         .stdin(quiet())
         .stdout(quiet())

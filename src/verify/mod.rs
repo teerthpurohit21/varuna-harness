@@ -1,6 +1,6 @@
 //! The verification ladder. Missing tooling is reported, never passed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,23 @@ mod run;
 use run::Job;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A test that the user or a plan wrote as one line for the shell.
+pub(crate) async fn command(
+    script: &str,
+    dir: &Path,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Evidence {
+    let job = Job {
+        rung: Rung::Test,
+        argv: ["sh", "-c", script].map(String::from).into(),
+        dir: dir.into(),
+        scope: Vec::new(),
+        output_fails: false,
+    };
+    run::run(&job, limit, cancel).await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

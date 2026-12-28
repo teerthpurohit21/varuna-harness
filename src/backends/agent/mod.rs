@@ -2,33 +2,31 @@
 
 pub mod account;
 mod parse;
-pub(crate) mod process;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::effort;
+use crate::process::{self, End, Limits, clip};
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
 use crate::{Error, Result};
 use parse::Parsed;
-use process::{End, clip};
 
 const MAX_TRACE: usize = 20 << 20;
 /// `agy models` goes to the network and takes about six seconds.
 const ASK_LIMIT: Duration = Duration::from_secs(20);
+const MAX_ANSWER: usize = 4 << 20;
 /// Longer than any single build or test an agent normally waits for.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Ordinary build and test commands claude may run while editing; everything else is refused.
@@ -252,10 +250,26 @@ pub async fn greet_claude() -> Option<String> {
     ask_with(vendor("claude"), &args, hello, ASK_LIMIT).await
 }
 
+/// Whether an agent signs in with this variable. Others that look like secrets stay with us.
+fn signs_in(name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
+    let cloud = |switch: &str, prefixes: &[&str]| {
+        is_set(switch) && prefixes.iter().any(|prefix| name.starts_with(prefix))
+    };
+    matches!(
+        name,
+        "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_AUTH_TOKEN" | "CODEX_API_KEY"
+    ) || cloud("CLAUDE_CODE_USE_BEDROCK", &["AWS_"])
+        || cloud("CLAUDE_CODE_USE_VERTEX", &["GOOGLE_"])
+        || cloud("CLAUDE_CODE_USE_FOUNDRY", &["ANTHROPIC_FOUNDRY_", "AZURE_"])
+}
+
 /// A vendor's program, without the user's API keys and with the account they picked.
 pub fn vendor(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = process::program(program);
-    process::scrub_env(&mut command);
+    let ours = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    let is_set = |name: &str| std::env::var_os(name).is_some();
+    process::pass(&mut command, ours.filter(|name| signs_in(name, &is_set)));
+    process::scrub(&mut command);
     account::apply(&mut command);
     command
 }
@@ -266,23 +280,13 @@ async fn ask_with(
     input: &str,
     limit: Duration,
 ) -> Option<String> {
-    let output = async {
-        let mut child = command
-            .args(args)
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // One that does not read may have closed it already. Its answer counts all the same.
-            let _ = stdin.write_all(input.as_bytes()).await;
-        }
-        child.wait_with_output().await
-    };
-    let output = tokio::time::timeout(limit, output).await.ok()?.ok()?;
-    (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    command.args(args).current_dir(std::env::temp_dir());
+    let never = CancellationToken::new();
+    let said = process::capture(command, Some(input.into()), limit, MAX_ANSWER, &never)
+        .await
+        .ok()?;
+    (said.end == End::Exited && said.status.success())
+        .then(|| String::from_utf8_lossy(&said.stdout).into_owned())
 }
 
 /// The vendor's own sign-in command, such as `claude auth login`.
@@ -430,12 +434,14 @@ impl AgentBackend for CliAgent {
         let mut traced = 0;
         let mut parsed = Parsed::default();
         let waiting = task.tools.as_ref().map(|t| Arc::clone(&t.running));
-        let finished = process::run_unless_busy(
+        let finished = process::lines(
             command,
             input,
-            task.timeout,
-            Some(self.idle),
-            &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
+            Limits {
+                total: task.timeout,
+                idle: Some(self.idle),
+                busy: &|| waiting.as_ref().is_some_and(|n| n.load(Relaxed) > 0),
+            },
             &cancel,
             |line| {
                 if let Some(file) = trace.as_mut().filter(|_| traced < MAX_TRACE) {

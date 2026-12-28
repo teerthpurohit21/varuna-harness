@@ -24,7 +24,7 @@ struct Fake {
     script: Script,
     calls: Mutex<Vec<Delegation>>,
     /// Every run waits here, proving they overlap.
-    barrier: Option<Barrier>,
+    barrier: Option<Arc<Barrier>>,
     /// Signalled once a run has started; it then waits to be cancelled.
     hang: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
@@ -180,7 +180,7 @@ async fn parallel_tasks_merge_without_touching_the_checkout() {
     std::fs::write(dir.join("dirty.txt"), "mine").unwrap();
     let head = git::run(dir, &["rev-parse", "HEAD"]).await.unwrap();
     let agent = Arc::new(Fake {
-        barrier: Some(Barrier::new(2)),
+        barrier: Some(Arc::new(Barrier::new(2))),
         ..Fake::new(writes)
     });
     let tasks = vec![task("a", "a.txt=A"), task("b", "b.txt=B")];
@@ -242,7 +242,7 @@ async fn a_conflict_keeps_the_branch_and_blocks_dependants() {
     let dir = repo().await;
     let dir = dir.path();
     let agent = Arc::new(Fake {
-        barrier: Some(Barrier::new(2)),
+        barrier: Some(Arc::new(Barrier::new(2))),
         ..Fake::new(writes)
     });
     let report = swarm(
@@ -1115,15 +1115,12 @@ fn read(dir: &Path, file: &str) -> String {
 
 /// Two agents that can only finish when both are running.
 fn pair() -> (Arc<Fake>, Arc<Fake>) {
-    let meet = Arc::new(std::sync::Barrier::new(2));
+    let both = Arc::new(Barrier::new(2));
     let agent = |id| {
-        let meet = Arc::clone(&meet);
         Arc::new(Fake {
             id,
-            ..Fake::new(move |task, attempt| {
-                meet.wait();
-                writes(task, attempt)
-            })
+            barrier: Some(Arc::clone(&both)),
+            ..Fake::new(writes)
         })
     };
     (agent("claude"), agent("codex"))
