@@ -19,6 +19,13 @@ files are path-scoped and load only when matching files are touched. Boy
 Scout Rule on code you touch: leave it a little cleaner than you found it,
 even on an unrelated task.
 
+**No shortcuts (owner, 2026-12-29).** opencode is the baseline: when it handles
+a case fully, so do we, even when that is the long route. Choose the design by
+how well it works for the user, not by how little there is to build. No partial
+version presented as finished and no "good enough for now"; if a part cannot be
+built fully, stop and say so. This asks for complete work, not for extras
+nobody wanted, and it never loosens a permission or safety rule below.
+
 ## Tech Stack
 - Language: **Rust** (edition 2024, one crate, one binary). The Python version
   was replaced on 2026-12-26 at the owner's direction (`decisions.md`); do not
