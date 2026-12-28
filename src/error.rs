@@ -38,8 +38,6 @@ pub enum Error {
     },
     #[error("Permission denied: {0}")]
     Permission(String),
-    #[error("No approved plan: {0}")]
-    PhaseGate(String),
     #[error("Project not trusted: {0}")]
     Trust(String),
     #[error("Session '{0}' is already open in another process")]
@@ -80,7 +78,7 @@ impl Error {
         match self {
             Self::Config(_) => 2,
             Self::Credential(_) => 3,
-            Self::Permission(_) | Self::PhaseGate(_) | Self::Trust(_) => 4,
+            Self::Permission(_) | Self::Trust(_) => 4,
             Self::SessionBusy(_) | Self::SessionCorrupt(_) | Self::Ledger(_) => 5,
             Self::Backend { .. } => 6,
             Self::Cancelled => 130,

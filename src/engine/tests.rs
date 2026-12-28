@@ -312,8 +312,33 @@ async fn an_unapproved_plan_blocks_writes() {
         .await
         .unwrap();
     assert!(!b.dir.path().join("new.txt").exists());
-    plan::approve(&b.engine.workspace, "1. write it").unwrap();
-    assert!(plan::approved(&b.engine.workspace));
+    // A file that came with the project is nobody's approval.
+    std::fs::write(b.dir.path().join(".varuna/plan.md"), "1. anything").unwrap();
+    let config = Config {
+        require_plan: true,
+        ..test_config()
+    };
+    let root = b.dir.path();
+    let opened = async |resume| {
+        start(
+            root,
+            config.clone(),
+            vec![],
+            vec![],
+            &b.seen,
+            resume,
+            100_000,
+        )
+        .await
+    };
+    let mut one = opened(None).await;
+    assert!(one.policy.plan_pending);
+    one.approve_plan("1. write it").unwrap();
+    assert!(!one.policy.plan_pending);
+    let id = one.session.id().to_owned();
+    drop(one);
+    assert!(!opened(Some(id)).await.policy.plan_pending);
+    assert!(opened(None).await.policy.plan_pending);
 }
 
 #[tokio::test]

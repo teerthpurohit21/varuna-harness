@@ -29,7 +29,6 @@ mod graph_tool;
 mod mention;
 mod model;
 mod pipeline;
-pub mod plan;
 pub mod prompt;
 pub mod review;
 pub mod router;
@@ -48,6 +47,7 @@ const MAX_LESSONS: usize = 5;
 const MAX_CHAT: usize = 16_000;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
+const PLAN_APPROVED: &str = "plan_approved";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,7 +201,8 @@ impl Engine {
             registry.register(Arc::new(team::TeamTool::new(config.clone())));
         }
 
-        let plan_pending = config.require_plan && !plan::approved(&workspace);
+        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
+        let plan_pending = config.require_plan && !approved;
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
         let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
@@ -354,6 +355,14 @@ impl Engine {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.policy.mode = mode;
+    }
+
+    /// The user's yes to a plan, which is what `require_plan` waits for. It holds for this session, also
+    /// after it was resumed, and ends with it: a new session needs its own.
+    pub fn approve_plan(&mut self, text: &str) -> Result<()> {
+        self.session.append(PLAN_APPROVED, json!({"text": text}))?;
+        self.policy.plan_pending = false;
+        Ok(())
     }
 
     /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
