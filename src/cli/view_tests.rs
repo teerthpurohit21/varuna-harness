@@ -562,6 +562,22 @@ fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
     assert_eq!(turn.view.asker("x"), "claude");
 }
 
+/// Each agent numbers its calls itself.
+#[test]
+fn agents_with_the_same_number_for_a_call_are_both_named() {
+    let mut turn = Turn::new();
+    let asks = |agent: &str, id: &str| {
+        let mut call = call("bash", json!({"command": "ls"}));
+        call.id = id.into();
+        from(agent, LiveEvent::ToolStart { call })
+    };
+    turn.send(&asks("claude", "1"));
+    turn.send(&asks("codex", "1"));
+    turn.send(&asks("codex", "2"));
+    assert_eq!(turn.view.asker("1"), "claude or codex");
+    assert_eq!(turn.view.asker("2"), "codex");
+}
+
 #[test]
 fn details_also_show_what_helpers_do() {
     let mut turn = Turn::new();

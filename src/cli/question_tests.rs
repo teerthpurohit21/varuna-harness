@@ -2,6 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
 use super::*;
+use crate::cli::screen;
+use crate::cli::text::Fit;
 use crate::protocol::ToolCall;
 
 fn question(name: &str, arguments: Value, reason: &str, rule: &str) -> (Asked, Waits) {
@@ -70,6 +72,45 @@ fn a_command_is_shown_alone_and_answered_once() {
         card,
         "╭ claude:sonnet wants to run this command\n│ $ cargo publish\n╰ yes, once\n"
     );
+}
+
+/// Signs that some terminals draw wider than others, enough of them to fill a window twice.
+const UNSURE: [&str; 9] = [
+    "ក្ក",
+    "👍🏽",
+    "👩\u{200d}💻",
+    "🇮🇳",
+    "क्ष",
+    "لا",
+    "❤\u{fe0f}",
+    "\u{1100}",
+    "가\u{301}",
+];
+
+#[test]
+fn no_part_of_a_command_is_beside_the_screen() {
+    for sign in UNSURE {
+        for wide in [40, 80] {
+            let command = format!("echo {} ; touch HIDDEN #", sign.repeat(wide));
+            let run = json!({"command": command});
+            let (mut asked, _waits) = question("bash", run, "bash: run it", "bash(echo)");
+            let panel = asked.panel.draw(Paint::none(), wide, 200).rows;
+            let After::Done { lines, .. } = asked.answered(Reply::Picked(0), Paint::none()) else {
+                panic!("still open");
+            };
+            let fit = Fit {
+                room: wide,
+                edge: Some(wide),
+            };
+            let card = lines.iter().flat_map(|line| line.rows(Paint::none(), fit));
+            for rows in [panel, card.collect()] {
+                let shown = screen::seen(&rows, u16::try_from(wide).unwrap());
+                let words: String = shown.split(['│', ' ', '\n']).collect();
+                assert!(words.contains(";touchHIDDEN#"), "{sign}: {shown}");
+                assert!(!shown.contains('…'), "{sign}: {shown}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -219,10 +260,28 @@ fn a_question_of_a_model_gets_the_words_of_the_option() {
     }
 }
 
+/// "no, not today" once confirmed a rule for good, with the y of its last word.
+#[test]
+fn a_no_in_words_confirms_no_rule() {
+    let (asked, mut waits) = publish();
+    let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+    seen(&mut sure);
+    for letter in "no, not today".chars() {
+        let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE);
+        assert_eq!(sure.panel.key(&key), None);
+    }
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let reply = sure.panel.key(&enter).unwrap();
+    let mut back = open(sure.answered(reply, Paint::none()));
+    assert!(seen(&mut back).contains("Permission required"));
+    assert!(waits.try_recv().is_err(), "nothing is allowed");
+}
+
 #[test]
 fn a_question_counts_as_seen_after_a_pause_with_it_on_screen() {
     let (mut asked, _waits) = publish();
     assert!(!asked.settled(Duration::MAX), "it was never on screen");
+    seen(&mut asked);
     asked.shown_since(Instant::now() - SETTLE);
     assert!(!asked.settled(Duration::ZERO), "someone is typing");
     assert!(asked.settled(SETTLE));

@@ -228,7 +228,8 @@ impl Picture {
             .enumerate()
             .map(|(n, row)| Drawn {
                 text: text::cut(&row.text.replace(['\n', '\r', '\t'], " "), columns),
-                runs_on: row.joint == Joint::Edge && n < last,
+                // Where terminals may not agree on the end of the row, each row is drawn for itself.
+                runs_on: row.joint == Joint::Edge && n < last && text::fills(&row.text, columns),
             })
             .collect();
         new.resize(
@@ -265,8 +266,8 @@ impl Picture {
             Some((row, column)) => format!("\x1b[{};{}H\x1b[?25h", row + 1, column + 1),
             None => "\x1b[?25l".into(),
         };
-        // All at once, in terminals that can, and without wrapping: a character the terminal finds wider
-        // than we do must not move everything below it.
+        // All at once, in terminals that can, and without wrapping: what is too wide after all must not
+        // move everything below it.
         format!("\x1b[?2026h\x1b[?25l\x1b[?7l{body}\x1b[?7h{end}\x1b[?2026l")
     }
 }
@@ -280,13 +281,29 @@ fn draw(rows: &[Drawn], at: usize, columns: usize) -> String {
         } else {
             ""
         };
-        return format!("\x1b[{};1H{}{clear}", at + 1, row.text);
+        return format!("\x1b[{};1H{}{clear}", at + 1, text::anchored(&row.text, at));
     }
     let blank: String = (at..at + rows.len())
         .map(|row| format!("\x1b[{};1H\x1b[K", row + 1))
         .collect();
-    let text: String = rows.iter().map(|row| row.text.as_str()).collect();
+    let text: String = rows
+        .iter()
+        .enumerate()
+        .map(|(n, row)| text::anchored(&row.text, at + n))
+        .collect();
     format!("{blank}\x1b[{};1H\x1b[?7h{text}\x1b[?7l", at + 1)
+}
+
+/// What a terminal that draws every character alone makes of these rows.
+#[cfg(test)]
+pub fn seen(rows: &[Row], columns: u16) -> String {
+    let high = u16::try_from(rows.len()).unwrap();
+    let [lines, wide] = [high, columns].map(|n| std::num::NonZeroU16::new(n).unwrap());
+    let mut terminal = vt100::Parser::new(lines, wide, 0);
+    let size = (columns.into(), high.into());
+    let bytes = Picture::default().change(rows, None, size);
+    terminal.process(bytes.as_bytes());
+    terminal.screen().contents()
 }
 
 #[cfg(test)]
@@ -318,6 +335,27 @@ mod tests {
         assert_eq!(terminal.screen().contents(), "one\n2\n> ");
         let same = picture.change(&rows(&["one", "2", "> "]), Some((2, 2)), size);
         assert_eq!(same, "");
+    }
+
+    #[test]
+    fn a_character_drawn_wider_than_we_count_moves_nothing_after_it() {
+        for sign in ["👍🏽", "👩\u{200d}💻", "ក្ក"] {
+            let mut terminal = terminal(20, 2);
+            let row = text::pad(&format!("{} end", sign.repeat(3)), 19) + "│";
+            let bytes = Picture::default().change(&rows(&[&row]), None, (20, 2));
+            terminal.process(bytes.as_bytes());
+            let shown = terminal.screen().contents();
+            assert!(shown.contains(" end"), "{sign}: {shown}");
+            assert_eq!(terminal.screen().cell(0, 19).unwrap().contents(), "│");
+        }
+    }
+
+    #[test]
+    fn nothing_old_stays_beside_a_character_that_is_drawn_narrower() {
+        let mut picture = Picture::default();
+        picture.change(&rows(&["abcdef"]), None, (20, 1));
+        let bytes = picture.change(&rows(&["日x"]), None, (20, 1));
+        assert!(bytes.contains("\u{1b}[2X日"), "{bytes:?}");
     }
 
     #[test]

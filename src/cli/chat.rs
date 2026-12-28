@@ -542,7 +542,7 @@ impl Chat {
         let paint = self.paint;
         let asked = match asking {
             Asking::Approval(question) => {
-                let who = self.view.asker(&question.call.id).to_owned();
+                let who = self.view.asker(&question.call.id);
                 let careful = !self.input.text().is_empty();
                 Asked::permission(question, &who, careful, paint)
             }
@@ -551,7 +551,7 @@ impl Chat {
                 options,
                 answer,
             } => {
-                let who = self.view.asker("").to_owned();
+                let who = self.view.asker("");
                 Asked::by_model(&text, options, answer, &who, paint)
             }
         };

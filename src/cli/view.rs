@@ -206,13 +206,19 @@ impl View {
         self.reply.work();
     }
 
-    /// Who wants to do this, by the full name.
-    pub fn asker(&self, call_id: &str) -> &str {
-        match self.team.asks(call_id) {
-            Some(name) => name,
-            None if self.speaker.is_empty() => "varuna",
-            None => &self.speaker,
+    /// Who wants to do this, by the full name. Everyone it could be, rather than the wrong one.
+    pub fn asker(&self, call_id: &str) -> String {
+        let mut names = self.team.asks(call_id);
+        if names.is_empty() || self.runs(call_id) {
+            names.insert(
+                0,
+                match self.speaker.as_str() {
+                    "" => "varuna",
+                    speaker => speaker,
+                },
+            );
         }
+        names.join(" or ")
     }
 
     pub fn runs(&self, call_id: &str) -> bool {

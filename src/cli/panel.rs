@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::edge::{BETWEEN, Edge, SIDES, framed};
 use super::input::{Input, Typed};
 use super::line::Lines;
-use super::page::{Page, Pane, Place};
+use super::page::{Page, Pane};
 use super::text::{self, Fit, Row};
 use super::ui::{Paint, plain};
 
@@ -31,8 +31,19 @@ pub struct Panel {
     /// Below each other with numbers, instead of as buttons.
     listed: bool,
     at: Option<usize>,
+    /// What is selected as long as the user has not selected anything, once all of it can have been read.
+    first: Option<usize>,
+    /// The user has selected something.
+    selected: bool,
+    /// The end of what the question is about was in view.
+    read: bool,
+    /// How many rows are above each line of it, for the room it had last.
+    starts: Option<(usize, Vec<usize>)>,
     /// Letters of the word for a choice, so far.
     typed: String,
+    /// Something was typed that is no answer. From then on letters select nothing: a sentence such as
+    /// "no, any other day" has a yes in it somewhere.
+    astray: bool,
     line: Option<Entry>,
     /// The choice that Escape stands for. Without one it goes back.
     escape: Option<usize>,
@@ -117,10 +128,15 @@ impl Panel {
             title: title.into(),
             from: String::new(),
             body: Page::default(),
-            at: (!choices.is_empty()).then_some(0),
+            at: None,
+            first: (!choices.is_empty()).then_some(0),
+            selected: false,
+            read: false,
+            starts: None,
             choices,
             listed: false,
             typed: String::new(),
+            astray: false,
             line: None,
             escape: None,
             hint: None,
@@ -160,14 +176,14 @@ impl Panel {
     }
 
     pub fn about(mut self, lines: Lines) -> Self {
-        self.body.add(lines);
-        self.body.go_to_start();
+        self.body = Page::of(lines);
+        self.starts = None;
         self
     }
 
-    /// Which choice is selected at first, if any.
+    /// Which choice is selected at first, if any. Until all of it was in view, the one that says no is.
     pub fn at(mut self, at: Option<usize>) -> Self {
-        self.at = at;
+        self.first = at;
         self
     }
 
@@ -211,7 +227,7 @@ impl Panel {
     pub fn paste(&mut self, text: &str) {
         if self.line.is_none() {
             let typed = std::mem::take(&mut self.typed);
-            self.open_line(&typed);
+            self.words(&typed);
         }
         if let Some(line) = &mut self.line {
             line.input.paste(text);
@@ -223,7 +239,7 @@ impl Panel {
         let Some(ask) = choice.asks else {
             return Some(Reply::Picked(at));
         };
-        self.at = Some(at);
+        self.select(Some(at));
         self.typed.clear();
         self.line = Some(Entry {
             label: ask.label.into(),
@@ -234,39 +250,61 @@ impl Panel {
         None
     }
 
+    fn select(&mut self, at: Option<usize>) {
+        self.at = at;
+        self.selected = true;
+    }
+
+    /// The choice that says no.
+    fn refusal(&self) -> Option<usize> {
+        let says_no = |choice: &Choice| choice.words.iter().any(|word| word == "no");
+        self.choices.iter().position(says_no)
+    }
+
     fn step(&mut self, on: bool) {
         self.typed.clear();
+        self.astray = false;
         let count = self.choices.len();
-        self.at = match self.at {
+        self.select(match self.at {
             None => Some(0),
             Some(at) if on => Some((at + 1) % count.max(1)),
             Some(at) => Some(at.checked_sub(1).unwrap_or(count.saturating_sub(1))),
-        };
+        });
     }
 
     /// `n` selects "Reject", and so does the rest of `no`. Any other letter begins a sentence.
     fn letter(&mut self, letter: char) {
+        if self.astray {
+            return;
+        }
         let typed = format!("{}{}", self.typed, letter.to_lowercase());
         let whole = |choice: &Choice| choice.words.contains(&typed);
         let begun = |choice: &Choice| choice.words.iter().any(|word| word.starts_with(&typed));
         let found = self.choices.iter().position(whole);
         if let Some(at) = found.or_else(|| self.choices.iter().position(begun)) {
-            self.at = Some(at);
+            self.select(Some(at));
             self.typed = typed;
             return;
         }
         let text = format!("{}{letter}", std::mem::take(&mut self.typed));
-        self.open_line(&text);
+        self.words(&text);
     }
 
-    /// The line of the choice that has one, begun with this text.
-    fn open_line(&mut self, text: &str) {
-        if let Some(at) = self.choices.iter().position(|choice| choice.asks.is_some()) {
+    /// The beginning of words that are none of the answers. They go into the line that says no with a
+    /// reason, or that is for an answer of the user's own. Anywhere else they only are no yes: a line for
+    /// wishes would start work with "no, not today".
+    fn words(&mut self, text: &str) {
+        let refusal = self.refusal();
+        let line = self.choices.iter().position(|choice| choice.asks.is_some());
+        if let Some(at) = line.filter(|_| self.listed || line == refusal) {
             self.pick(at);
             if let Some(line) = &mut self.line {
                 line.input.paste(text);
             }
+            return;
         }
+        self.select(refusal);
+        self.astray = true;
     }
 
     fn writing(&mut self, key: &KeyEvent) -> Option<Reply> {
@@ -317,35 +355,59 @@ impl Panel {
     pub fn draw(&mut self, paint: Paint, wide: usize, most: usize) -> Drawn {
         let room = wide.saturating_sub(SIDES).max(1);
         let inner = most.saturating_sub(2);
-        let mut foot = self.foot(paint, room, (inner / LIST_SHARE).max(1));
-        let left = inner.saturating_sub(foot.rows.len());
+        let share = (inner / LIST_SHARE).max(1);
+        // What is selected does not change how many rows the choices take.
+        let left = inner.saturating_sub(self.foot(paint, room, share).rows.len());
         let blank = usize::from(!self.body.is_empty() && left > 2);
-        let long = self.body.taller(&pane(paint, wide, left - blank));
+        let starts = match self.starts.take() {
+            Some((known, starts)) if known == room => starts,
+            _ => self.body.starts(&pane(paint, wide, 0)),
+        };
+        let all = starts.last().copied().unwrap_or(0);
+        let long = all > left - blank;
         // Where only one row is left, it shows the thing itself.
         let told = long && left - blank > 1;
         let height = left - blank - usize::from(told);
-        let unseen = height == 0 && !self.body.is_empty();
-        if unseen {
-            let text = paint.yellow("make the window higher to read it");
-            foot = Foot::default();
-            foot.rows.push(Row::new(text::cut(&text, room)));
-        }
+        let unseen = all > 0 && (height == 0 || room < text::WIDEST);
         if !long {
             self.body.go_to_start();
         }
         let sight = self.body.sight(&pane(paint, wide, height));
         let mut inside: Vec<Row> = sight.rows.iter().map(|(_, row)| row.clone()).collect();
         let body = 1..1 + inside.len();
-        if let (true, Some((first, _)), Some((last, _))) =
-            (told, sight.rows.first(), sight.rows.last())
-        {
-            inside.push(Row::new(self.position(paint, *first, *last, room)));
+        let first = sight
+            .rows
+            .first()
+            .map_or(0, |(place, _)| place.above(&starts));
+        let last = first + inside.len();
+        self.starts = Some((room, starts));
+        self.read |= !unseen && last == all;
+        if !self.selected {
+            self.at = match self.read {
+                true => self.first,
+                false => self.first.and_then(|_| self.refusal()),
+            };
+        }
+        let mut foot = self.foot(paint, room, share);
+        if unseen {
+            let text = paint.yellow("make the window larger to read it");
+            foot = Foot::default();
+            foot.rows.push(Row::new(text::cut(&text, room)));
+        }
+        let place = format!("{} to {last} of {all}", first + 1);
+        if told {
+            inside.push(Row::new(self.position(paint, &place, room)));
         }
         inside.extend((blank > 0).then(Row::default));
         let down = 1 + inside.len();
         inside.extend(foot.rows);
         let tint = |text: &str| paint.yellow(text);
-        let edges = [self.head(paint, room), self.hints(paint, long)];
+        // A low window has no row for it, and must say all the same that there is more.
+        let place = (long && !told).then(|| match height {
+            1 => format!("row {last} of {all}"),
+            _ => format!("rows {place}"),
+        });
+        let edges = [self.head(paint, room), self.hints(paint, long, place)];
         let texts: Vec<String> = inside.iter().map(|row| row.text.clone()).collect();
         let framed = framed(&texts, wide, edges, paint, &tint);
         let mut rows: Vec<Row> = framed.into_iter().map(Row::new).collect();
@@ -373,14 +435,12 @@ impl Panel {
     }
 
     /// Which part of a long text is in view.
-    fn position(&self, paint: Paint, first: Place, last: Place, room: usize) -> String {
-        let all = self.body.len();
-        let (first, last) = (first.line() + 1, last.line() + 1);
+    fn position(&self, paint: Paint, place: &str, room: usize) -> String {
         let keys = match self.listed || self.line.is_some() {
             true => "pgup/pgdn",
             false => "↑/↓",
         };
-        let text = format!("lines {first} to {last} of {all}, {keys} shows the rest");
+        let text = format!("rows {place}, {keys} shows the rest");
         text::cut(&paint.yellow(&text), room)
     }
 
@@ -402,18 +462,27 @@ impl Panel {
         }
     }
 
-    fn hints(&self, paint: Paint, long: bool) -> Edge {
+    /// `place` is said first, when it is not said elsewhere.
+    fn hints(&self, paint: Paint, long: bool, place: Option<String>) -> Edge {
         if let Some(hint) = &self.hint {
             return Edge {
                 left: vec![paint.yellow(hint)],
                 ..Edge::default()
             };
         }
+        let asks = |at| {
+            self.choices
+                .get(at)
+                .is_some_and(|c: &Choice| c.asks.is_some())
+        };
         let keys = match (&self.line, self.listed) {
             (Some(_), _) if self.choices.is_empty() => "enter sends   esc goes back",
             (Some(_), _) => "enter sends   esc back to the choices",
             (None, true) => "↑/↓ select   enter confirm   esc no answer",
-            (None, false) if self.escape.is_some() => "←/→ select   enter confirm   esc reject",
+            (None, false) if self.escape.is_some_and(asks) => {
+                "←/→ select   enter confirm   esc reject"
+            }
+            (None, false) if self.escape.is_some() => "←/→ select   enter confirm   esc says no",
             (None, false) => "←/→ select   enter confirm   esc back",
         };
         let more = if long && self.line.is_none() && !self.listed {
@@ -423,9 +492,11 @@ impl Panel {
         };
         // The first ones stay when there is no room for all.
         let keys = format!("{keys}{more}");
+        let astray = self.astray.then(|| "that is not an answer".to_owned());
+        let first = place.or(astray).map(|text| paint.yellow(&text));
         let parts = keys.split("   ").map(|key| paint.keys(key));
         Edge {
-            left: parts.collect(),
+            left: first.into_iter().chain(parts).collect(),
             ..Edge::default()
         }
     }

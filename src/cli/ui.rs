@@ -66,7 +66,7 @@ impl Ui {
                             Asking::Approval(question) => question.call.id.clone(),
                             Asking::Open { .. } => String::new(),
                         };
-                        let who = painter.view.asker(&call).to_owned();
+                        let who = painter.view.asker(&call);
                         let allowed = tokio::task::spawn_blocking(move || match question {
                             Asking::Approval(question) => ask(question, &who),
                             Asking::Open { text, options, answer } => {
@@ -431,15 +431,18 @@ pub fn one_line(text: &str) -> String {
     visible(text).replace('\n', "\\u{a}")
 }
 
-/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled.
+/// For what the user is asked to allow: nothing in it may be left out, so what cannot be seen is spelled,
+/// and so is what only looks like a blank or that a terminal may draw over.
 pub fn visible(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         // Not everything of no width: the vowel signs of many scripts have none either.
-        let blank = matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        let hidden = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{200c}' | '\u{200d}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-        if blank || unseen(c) {
+        let blank = c != ' ' && c.is_whitespace() && !matches!(c, '\n' | '\t');
+        let colour_of_a_hand = matches!(c, '\u{1f3fb}'..='\u{1f3ff}');
+        if hidden || blank || colour_of_a_hand || unseen(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -451,7 +454,9 @@ pub fn visible(text: &str) -> String {
 fn unseen(c: char) -> bool {
     !matches!(c, '\n' | '\t')
         && (c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+            || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'))
 }
 
 /// Strip control characters and hidden ones that reorder or disguise text. Model and tool output must not be
@@ -837,6 +842,18 @@ mod tests {
         let agent = ask("agent", json!({"agents": ["claude"], "tasks": tasks}));
         assert!(agent.contains("delete the tests"), "{agent}");
         assert_eq!(visible("a\u{200b}b\u{3164}नि"), "a\\u{200b}b\\u{3164}नि");
+        // Old switches of direction and shape, and the marks around a note between the lines.
+        for hidden in ['\u{206a}', '\u{206f}', '\u{fff9}', '\u{fffb}', '\u{1d173}'] {
+            assert_eq!(
+                visible(&hidden.to_string()),
+                hidden.escape_unicode().to_string()
+            );
+            assert_eq!(plain(&hidden.to_string()), "");
+        }
+        // Blanks of another width, which a shell does not take for one, and the colour of a hand.
+        assert_eq!(visible("rm\u{2003}a"), "rm\\u{2003}a");
+        assert_eq!(visible("rm\u{3000}a"), "rm\\u{3000}a");
+        assert_eq!(visible("👍🏽"), "👍\\u{1f3fd}");
     }
 
     #[test]

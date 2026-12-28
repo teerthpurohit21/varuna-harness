@@ -37,9 +37,9 @@ pub struct Place {
 }
 
 impl Place {
-    /// The number of the line, from 0.
-    pub fn line(self) -> usize {
-        self.entry
+    /// How many rows of the page are above it. `starts` is what `Page::starts` gave.
+    pub fn above(self, starts: &[usize]) -> usize {
+        starts.get(self.entry).copied().unwrap_or(0) + self.row
     }
 }
 
@@ -63,6 +63,14 @@ pub struct Sight {
 }
 
 impl Page {
+    /// All of these lines, from the first one on, however many there are.
+    pub fn of(lines: Lines) -> Self {
+        Self {
+            entries: lines.into_iter().map(Entry::Line).collect(),
+            top: Some(Place { entry: 0, row: 0 }),
+        }
+    }
+
     /// Returns how many old lines were let go for them.
     pub fn add(&mut self, lines: Lines) -> usize {
         self.entries.extend(lines.into_iter().map(Entry::Line));
@@ -161,35 +169,35 @@ impl Page {
         }
     }
 
-    /// Move by some rows, back when `by` is negative.
+    /// Move by some rows, back when `by` is negative. `isize::MIN` and `MAX` go to the start and the end.
     pub fn scroll(&mut self, by: isize, pane: &Pane) {
-        let Some((mut place, _)) = self.sight(pane).rows.first().cloned() else {
-            return;
-        };
-        for _ in 0..by.unsigned_abs() {
-            let moved = if by < 0 {
-                self.before(place, pane)
-            } else {
-                self.after(place, pane)
-            };
-            match moved {
-                Some(next) => place = next,
-                None => break,
+        match by {
+            isize::MAX => return self.go_to_end(),
+            isize::MIN => self.go_to_start(),
+            _ => {
+                let Some((from, _)) = self.sight(pane).rows.first().cloned() else {
+                    return;
+                };
+                let rows = by.unsigned_abs();
+                self.top = Some(if by < 0 {
+                    self.back(from, rows, pane)
+                } else {
+                    self.on(from, rows, pane)
+                });
             }
         }
-        self.top = Some(place);
         self.settle(pane);
     }
 
-    /// Whether the pane cannot show all of it.
-    pub fn taller(&self, pane: &Pane) -> bool {
-        let mut left = pane.height;
-        (0..self.total(pane)).any(|entry| {
-            let rows = self.rows(entry, pane).len();
-            let over = rows > left;
-            left = left.saturating_sub(rows);
-            over
-        })
+    /// How many rows are above each line in this pane, and at the end how many there are.
+    pub fn starts(&self, pane: &Pane) -> Vec<usize> {
+        let mut rows = 0;
+        let mut starts = vec![rows];
+        starts.extend((0..self.total(pane)).map(|entry| {
+            rows += self.rows(entry, pane).len();
+            rows
+        }));
+        starts
     }
 
     /// The rows that fill the pane, or all of them if there are fewer.
@@ -239,24 +247,24 @@ impl Page {
     /// The text from one place to another, as it was before it was broken into rows.
     pub fn copy(&self, from: (Place, usize), to: (Place, usize), pane: &Pane) -> String {
         let mut out = String::new();
-        let mut place = Some(from.0);
-        while let Some(now) = place.filter(|now| *now <= to.0) {
-            let row = self.rows(now.entry, pane).into_iter().nth(now.row);
-            let Some(row) = row else { break };
-            let start = if now == from.0 { from.1 } else { 0 };
-            let end = if now == to.0 { to.1 } else { usize::MAX };
-            out += &text::slice(&row.text, start.max(row.lead), end);
-            if now != to.0 {
-                match row.joint {
-                    Joint::End => {
-                        out.truncate(out.trim_end_matches(' ').len());
-                        out.push('\n');
+        for entry in from.0.entry..self.total(pane).min(to.0.entry + 1) {
+            let rows = self.rows(entry, pane).into_iter().enumerate();
+            let rows = rows.map(|(row, text)| (Place { entry, row }, text));
+            for (now, row) in rows.filter(|(now, _)| (from.0..=to.0).contains(now)) {
+                let start = if now == from.0 { from.1 } else { 0 };
+                let end = if now == to.0 { to.1 } else { usize::MAX };
+                out += &text::slice(&row.text, start.max(row.lead), end);
+                if now != to.0 {
+                    match row.joint {
+                        Joint::End => {
+                            out.truncate(out.trim_end_matches(' ').len());
+                            out.push('\n');
+                        }
+                        Joint::Blank => out.push(' '),
+                        Joint::Word | Joint::Edge => {}
                     }
-                    Joint::Blank => out.push(' '),
-                    Joint::Word | Joint::Edge => {}
                 }
             }
-            place = self.after(now, pane);
         }
         out.truncate(out.trim_end().len());
         out
@@ -288,32 +296,45 @@ impl Page {
         }
     }
 
-    fn before(&self, place: Place, pane: &Pane) -> Option<Place> {
-        if place.row > 0 {
-            return Some(Place {
-                row: place.row - 1,
-                ..place
-            });
+    /// The place so many rows before this one, or the first one there is. Each line is broken into rows
+    /// once: a single one can fill a hundred windows.
+    fn back(&self, from: Place, mut by: usize, pane: &Pane) -> Place {
+        if by <= from.row {
+            let row = from.row - by;
+            return Place { row, ..from };
         }
-        let earlier = (0..place.entry).rev();
-        let mut earlier = earlier.map(|entry| (entry, self.rows(entry, pane).len()));
-        let (entry, rows) = earlier.find(|(_, rows)| *rows > 0)?;
-        Some(Place {
-            entry,
-            row: rows - 1,
-        })
+        by -= from.row;
+        let mut first = Place { row: 0, ..from };
+        for entry in (0..from.entry).rev() {
+            let rows = self.rows(entry, pane).len();
+            if by <= rows {
+                let row = rows - by;
+                return Place { entry, row };
+            }
+            by -= rows;
+            if rows > 0 {
+                first = Place { entry, row: 0 };
+            }
+        }
+        first
     }
 
-    fn after(&self, place: Place, pane: &Pane) -> Option<Place> {
-        if place.row + 1 < self.rows(place.entry, pane).len() {
-            return Some(Place {
-                row: place.row + 1,
-                ..place
-            });
+    /// The place so many rows after this one, or the last one there is.
+    fn on(&self, from: Place, by: usize, pane: &Pane) -> Place {
+        let mut row = from.row + by;
+        let mut last = from;
+        for entry in from.entry..self.total(pane) {
+            let rows = self.rows(entry, pane).len();
+            if row < rows {
+                return Place { entry, row };
+            }
+            row -= rows;
+            if rows > 0 {
+                let row = rows - 1;
+                last = Place { entry, row };
+            }
         }
-        let mut later = place.entry + 1..self.total(pane);
-        let entry = later.find(|entry| !self.rows(*entry, pane).is_empty())?;
-        Some(Place { entry, row: 0 })
+        last
     }
 }
 
@@ -468,6 +489,43 @@ mod tests {
             page.copy((first, 0), (last, 4), pane)
         });
         assert_eq!(text, "one two three\na  =  b\nen");
+    }
+
+    /// Breaking a line into rows is the work, and here it is counted.
+    #[test]
+    fn a_line_is_broken_a_few_times_and_not_once_for_each_of_its_rows() {
+        let mut page = Page::default();
+        page.add_agent(0);
+        let work = std::cell::Cell::new(0);
+        let agent = |_| {
+            work.set(work.get() + 1);
+            vec![Row::new("row"); 2000]
+        };
+        let pane = Pane {
+            paint: Paint::none(),
+            fit: Fit {
+                room: 20,
+                edge: None,
+            },
+            height: 5,
+            open: &[],
+            agent: &agent,
+        };
+        let first = Place { entry: 0, row: 0 };
+        page.go_to_start();
+        for by in [1500, -1200, isize::MAX, isize::MIN] {
+            work.set(0);
+            page.scroll(by, &pane);
+            assert!(work.get() < 6, "{by}: {}", work.get());
+        }
+        assert_eq!(page.sight(&pane).rows[0].0, first);
+        page.scroll(1500, &pane);
+        let last = page.sight(&pane).rows[4].0;
+        assert_eq!(last.row, 1504);
+        work.set(0);
+        let text = page.copy((first, 0), (last, 9), &pane);
+        assert!(work.get() < 6, "{}", work.get());
+        assert_eq!(text.lines().count(), 1505);
     }
 
     #[test]
