@@ -26,6 +26,27 @@ fn a_task_does_not_need_a_large_main_stack() {
     assert!(said.contains("ollama serve"), "{}: {said}", out.status);
 }
 
+/// `varuna config | head -1`: like any program that lost its reader, and not as if all went well.
+#[test]
+fn a_closed_pipe_is_not_a_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_varuna"))
+        .arg("config")
+        .current_dir(dir.path())
+        .env("VARUNA_HOME", dir.path().join("home"))
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Everything that needs a terminal, a shell or a fake program on the PATH.
 #[cfg(unix)]
 mod unix {
@@ -315,6 +336,47 @@ mod unix {
         assert!(
             said(&out.stderr).contains("codex"),
             "the plan is still shown"
+        );
+    }
+
+    #[test]
+    fn testing_a_key_fails_when_no_key_works() {
+        let place = Place::new();
+        std::fs::write(
+            place.0.path().join("home/config.toml"),
+            "[providers.openai]\nbase_url = \"http://127.0.0.1:9\"\n",
+        )
+        .unwrap();
+        let mut command = place.varuna(&["auth", "test", "openai"]);
+        let out = command.env("OPENAI_API_KEY", "sk-x").output().unwrap();
+        assert!(
+            said(&out.stdout).contains("could not connect"),
+            "{}",
+            said(&out.stdout)
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out.stderr));
+    }
+
+    #[test]
+    fn the_result_says_how_many_steps_were_refused() {
+        let place = Place::new();
+        let model = Model::saying(vec![
+            call("write", json!({"path": "made.txt", "content": "x"})),
+            json!({"content": "I could not write it."}),
+        ]);
+        let out = model
+            .run(&place, &["--output-format", "json"])
+            .output()
+            .unwrap();
+        let lines = said(&out.stdout);
+        let result: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (&result["type"], &result["refused"]),
+            (&json!("result"), &json!(1))
+        );
+        assert!(
+            out.status.success(),
+            "whether that is a failure is for the caller to say"
         );
     }
 }

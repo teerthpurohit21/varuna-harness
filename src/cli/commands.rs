@@ -407,6 +407,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         _ => deny_all(),
     };
     let mut engine = cx.engine(ui.live.clone(), approver).await?;
+    let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c();
     let outcome = engine.turn(&prompt, &cancel).await;
     let spoke = ui.settle().await;
@@ -416,11 +417,19 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         Err(error) => return Ok(ExitCode::from(error.exit_code())),
     };
     if cx.global.output_format == Format::Json {
+        // From the ledger, because a wrapped agent reports a refused step like any other failed one.
+        let events = engine.session.events().iter().skip(earlier);
+        let decisions = events.filter(|e| e.kind == "permission");
+        let refused = decisions.filter(|e| {
+            let decision = e.payload["decision"].as_str().unwrap_or_default();
+            decision.to_lowercase().starts_with("den")
+        });
         println!(
             "{}",
             json!({
                 "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
                 "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
+                "refused": refused.count(),
             })
         );
     } else {
@@ -828,11 +837,20 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
             println!("Signed in. Saved {}.", saved.id);
         }
         AuthCommand::Test { provider } => {
+            let mut works = false;
             for credential in auth::resolve(&provider, None).await? {
                 match probe(&credential, config).await {
-                    Ok(()) => println!("{}: works", credential.summary.id),
+                    Ok(()) => {
+                        works = true;
+                        println!("{}: works", credential.summary.id);
+                    }
                     Err(error) => println!("{}: {error}", credential.summary.id),
                 }
+            }
+            if !works {
+                return Err(Error::Other(format!(
+                    "no key or sign-in for {provider} works"
+                )));
             }
         }
         AuthCommand::Remove { id } => {
