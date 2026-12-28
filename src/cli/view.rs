@@ -53,6 +53,8 @@ pub struct View {
     /// The next words begin a new part of the reply, which gets the speaker's mark.
     fresh: bool,
     turns: usize,
+    /// The user named who works, so every answer stands under its agent's name.
+    named: bool,
     /// Show thinking, whole tool output and what helpers do.
     pub details: bool,
     markdown: Markdown,
@@ -187,6 +189,7 @@ impl View {
             speaker: String::new(),
             fresh: true,
             turns: 0,
+            named: false,
             details: false,
             markdown: Markdown::default(),
             open: String::new(),
@@ -217,6 +220,7 @@ impl View {
         self.after = After::Words;
         self.spoke = false;
         self.fresh = true;
+        self.named = false;
         self.turns += 1;
     }
 
@@ -371,6 +375,7 @@ impl View {
                     String::new()
                 }
                 "named_by_user" => {
+                    self.named = true;
                     backend.split(" + ").for_each(|name| self.join(name, now));
                     String::new()
                 }
@@ -646,12 +651,11 @@ impl View {
         };
         let totals = totals(paint, diff);
         let mut hunks = 0;
-        let lines = diff.lines().filter(|line| {
-            hunks += usize::from(line.starts_with("@@"));
+        let lines = changed_lines(diff).filter(|line| {
+            let hunk = line.starts_with("@@");
+            hunks += usize::from(hunk);
             // Where it is matters only between two places.
-            !line.starts_with("---")
-                && !line.starts_with("+++")
-                && !(line.starts_with("@@") && hunks == 1)
+            !(hunk && hunks == 1)
         });
         let lines: Vec<&str> = lines.collect();
         let most = if self.details { usize::MAX } else { MAX_DIFF };
@@ -921,8 +925,8 @@ impl View {
             return String::new();
         }
         // The answers of a team come one after the other, each under its agent's name.
-        let named = line.strip_prefix("## ");
-        if let Some(name) = named.filter(|name| self.team.iter().any(|(n, _)| same(n, name))) {
+        let heading = line.strip_prefix("## ").filter(|_| self.named);
+        if let Some(name) = heading.filter(|name| self.team.iter().any(|(n, _)| same(n, name))) {
             let gap = if self.spaced { "" } else { "\n" };
             self.speaker = plain(name);
             self.spaced = false;
@@ -1031,14 +1035,16 @@ fn same(a: &str, b: &str) -> bool {
     a.eq(b)
 }
 
+/// A diff without the two lines that name the file. A removed `-- x` looks the same further down.
+fn changed_lines(diff: &str) -> impl Iterator<Item = &str> {
+    diff.lines().skip(match diff.starts_with("--- ") {
+        true => 2,
+        false => 0,
+    })
+}
+
 fn totals(paint: Paint, diff: &str) -> String {
-    let count = |sign: char| {
-        let head = sign.to_string().repeat(3);
-        let lines = diff.lines();
-        lines
-            .filter(|l| l.starts_with(sign) && !l.starts_with(&head))
-            .count()
-    };
+    let count = |sign: char| changed_lines(diff).filter(|l| l.starts_with(sign)).count();
     format!(
         "{} {}",
         paint.green(&format!("+{}", count('+'))),

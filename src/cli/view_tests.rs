@@ -438,3 +438,30 @@ fn a_helper_that_failed_does_not_read_as_done() {
     let live = turn.view.live(turn.now).join("\n");
     assert!(live.contains("failed"), "{live}");
 }
+
+#[test]
+fn a_changed_line_that_looks_like_the_name_of_a_file_is_shown_and_counted() {
+    let mut turn = Turn::new();
+    turn.start("edit", json!({"path": "x.sql"}));
+    let diff = "--- a/x.sql\n+++ b/x.sql\n@@ -1,2 +1,2 @@\n--- never run this\n-old\n+new\n+++i";
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(diff)),
+    });
+    assert_eq!(
+        turn.end(),
+        "╭ ± x.sql\n│ --- never run this\n│ -old\n│ +new\n│ +++i\n╰ +2 -2\n"
+    );
+}
+
+#[test]
+fn a_heading_with_a_helpers_name_does_not_change_who_speaks() {
+    let mut turn = Turn::new();
+    turn.send(&LiveEvent::Routing {
+        role: Role::Edit,
+        backend: "claude".into(),
+        trigger: "default".into(),
+    });
+    turn.start("agent", json!({"tasks": [{"agent": "codex", "task": "x"}]}));
+    turn.say("## codex\nIt is done.\n");
+    assert_eq!(turn.view.speaker(), "claude");
+}
