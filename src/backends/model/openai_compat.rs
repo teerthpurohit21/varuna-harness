@@ -222,8 +222,8 @@ impl Decoder {
         let id = text(&fragment["id"]);
         let function = &fragment["function"];
         let name = text(&function["name"]);
-        // Some servers number every parallel call 0, or not at all: a new id is a new call, and
-        // without an index so is a new name.
+        // Some servers number every parallel call 0, or not at all, and some send a new id with every
+        // fragment. So a new call is one with a name, and with a new id or no index.
         let existing = self
             .calls
             .iter()
@@ -231,7 +231,7 @@ impl Decoder {
             .filter(|&at| {
                 let same_id =
                     id.is_empty() || self.calls[at].id.is_empty() || self.calls[at].id == id;
-                same_id && (index.is_some() || name.is_empty())
+                name.is_empty() || (same_id && index.is_some())
             });
         let at = existing.unwrap_or_else(|| {
             self.calls.push(Partial {
@@ -646,6 +646,28 @@ mod tests {
             events.last(),
             Some(&BackendEvent::Stop(StopReason::ToolUse))
         );
+    }
+
+    #[test]
+    fn a_new_id_on_every_fragment_does_not_split_a_call() {
+        let part = |id: &str, name: Value, arguments: &str| {
+            call(json!({"index": 0, "id": id, "function": {"name": name, "arguments": arguments}}))
+        };
+        let events = [
+            part("r1", json!("read"), ""),
+            part("r2", Value::Null, "{\"path\":"),
+            part("r3", json!(""), "\"a\"}"),
+            part("r4", json!("ls"), "{}"),
+            finish("tool_calls"),
+        ];
+        let found = calls(&run("lan", "m", &events));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            (found[0].id.as_str(), found[0].name.as_str()),
+            ("r1", "read")
+        );
+        assert_eq!(found[0].arguments, json!({"path": "a"}));
+        assert_eq!(found[1].name, "ls");
     }
 
     #[test]
