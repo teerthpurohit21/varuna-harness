@@ -348,19 +348,31 @@ async fn browser(chat: &mut Chat, provider: &str) -> Result<Option<String>> {
 
 /// Open a page in the user's browser. The address is on screen too, so failing here is no problem.
 fn show(address: &str) {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
     let quiet = std::process::Stdio::null;
-    let mut command = tokio::process::Command::new("sh");
-    agent::process::scrub_env(&mut command);
-    // Through a shell that ends at once: a browser started here is the user's, and must not end with Varuna.
+    // A browser started here is the user's, and must not end with Varuna. So a program starts it that
+    // ends at once, or on Windows one that runs already.
     #[cfg(unix)]
-    command.process_group(0);
+    let mut command = {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", r#""$0" "$1" &"#, program, address])
+            .process_group(0);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("explorer");
+        // It splits an address without quotes at commas and equal signs.
+        command.raw_arg(format!("\"{}\"", address.replace('"', "%22")));
+        command
+    };
+    agent::process::scrub_env(&mut command);
     let child = command
-        .args(["-c", r#""$0" "$1" &"#, program, address])
         .stdin(quiet())
         .stdout(quiet())
         .stderr(quiet())

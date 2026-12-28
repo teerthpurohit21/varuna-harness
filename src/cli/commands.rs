@@ -897,8 +897,23 @@ fn read_secret(prompt: &str) -> Result<String> {
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
         read
     };
-    #[cfg(not(unix))]
-    let read = stdin.read_line(&mut line);
+    #[cfg(windows)]
+    let read = {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode,
+        };
+        let console = std::os::windows::io::AsRawHandle::as_raw_handle(&stdin);
+        let mut saved = 0;
+        // SAFETY: the standard input is a console, checked above, and stays open. So for all three calls.
+        if unsafe { GetConsoleMode(console, &mut saved) } == 0
+            || unsafe { SetConsoleMode(console, saved & !ENABLE_ECHO_INPUT) } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let read = stdin.read_line(&mut line);
+        unsafe { SetConsoleMode(console, saved) };
+        read
+    };
     eprintln!();
     read?;
     Ok(line.trim().to_string())
@@ -945,10 +960,7 @@ async fn doctor(cx: &Context) -> Result<()> {
         "{} git repository",
         mark(git::is_repo(cx.workspace.root()).await)
     );
-    let gh = std::process::Command::new("gh")
-        .arg("--version")
-        .output()
-        .is_ok();
+    let gh = backends::agent::process::find(std::path::Path::new("gh")).is_some();
     println!("{} gh (for pull requests)", mark(gh));
     Ok(())
 }

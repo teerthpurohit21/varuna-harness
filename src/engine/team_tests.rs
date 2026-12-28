@@ -156,7 +156,7 @@ async fn ask_lead(lead: &team::LeadServer, tasks: Value) -> Value {
 
 async fn call_lead(lead: &team::LeadServer, tool: &str, arguments: Value) -> Value {
     let socket = lead.offered.args.last().unwrap();
-    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let mut stream = crate::mcp::local::connect(socket.as_ref()).await.unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}});
     stream
@@ -391,7 +391,9 @@ async fn an_agents_changes_go_through_the_same_rules_and_the_same_question() {
     may(&lead, "Bash", json!({"command": "git status"})).await;
     assert_eq!(*asked.lock().unwrap(), ["bash: run `cargo test`"]);
 
-    let file = dir.path().canonicalize().unwrap().join("a.txt");
+    let file = crate::workspace::real_path(dir.path())
+        .unwrap()
+        .join("a.txt");
     may(
         &lead,
         "Edit",

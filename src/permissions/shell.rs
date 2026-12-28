@@ -1,6 +1,9 @@
 //! Just enough shell parsing to judge a command. When in doubt it says `opaque`, which means Ask.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+use super::{FOLD_CASE, fold};
 
 #[derive(Debug, Default)]
 pub(super) struct Segment {
@@ -206,7 +209,52 @@ pub(super) fn parse(command: &str) -> Parsed {
 }
 
 pub(super) fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
+    let slashes: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    word.rsplit(slashes).next().unwrap_or(word)
+}
+
+/// The program that a word starts: `rm` for `/bin/rm`, and where the system reads them so, for `RM`
+/// and `rm.exe`.
+pub(super) fn program(word: &str) -> String {
+    let name = fold(basename(word), FOLD_CASE);
+    match name.strip_suffix(".exe") {
+        Some(short) if cfg!(windows) => short.into(),
+        _ => name,
+    }
+}
+
+/// The file a word of a command names, for a command that runs in `base`.
+pub(super) fn place(base: &Path, word: &str) -> PathBuf {
+    base.join(native(word).as_ref())
+}
+
+/// A path from a command or a rule, as this system writes it.
+pub(super) fn native(word: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        from_git_bash(word)
+    } else {
+        word.into()
+    }
+}
+
+/// Git's shell calls `C:/a` also `/c/a`, and the folder for temporary files `/tmp`.
+pub(super) fn from_git_bash(word: &str) -> Cow<'_, str> {
+    let drives = ["/proc/cygdrive/", "/cygdrive/", "/"];
+    let Some(rest) = drives.iter().find_map(|start| word.strip_prefix(start)) else {
+        return word.into();
+    };
+    let (first, after) = rest.split_once('/').unwrap_or((rest, ""));
+    if first.len() == 1 && first.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        format!("{}:/{after}", first.to_uppercase()).into()
+    } else if first == "tmp" && word.starts_with("/tmp") {
+        std::env::temp_dir()
+            .join(after)
+            .to_string_lossy()
+            .into_owned()
+            .into()
+    } else {
+        word.into()
+    }
 }
 
 pub(super) fn is_assignment(word: &str) -> bool {
@@ -225,7 +273,7 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
     let mut rest = words;
     let mut wrapped = false;
     while let Some(first) = rest.first() {
-        let wrapper = WRAPPERS.contains(&basename(first));
+        let wrapper = WRAPPERS.contains(&program(first).as_str());
         let argument =
             wrapped && (first.starts_with('-') || first.starts_with(|c: char| c.is_ascii_digit()));
         if !(wrapper || argument || is_assignment(first)) {
@@ -245,7 +293,7 @@ pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) 
     let mut inner = parsed.nested;
     for segment in &parsed.segments {
         let words = unwrap(&segment.words);
-        match words.first().map(|w| basename(w)) {
+        match words.first().map(|w| program(w)).as_deref() {
             Some("sh" | "bash" | "zsh" | "dash") => {
                 let flag = words
                     .iter()
@@ -279,7 +327,8 @@ pub(super) struct Written {
 
 pub(super) fn written(segment: &Segment) -> Written {
     let words = unwrap(&segment.words);
-    let program = words.first().map(|w| basename(w)).unwrap_or_default();
+    let program = words.first().map(|w| program(w)).unwrap_or_default();
+    let program = program.as_str();
     let args = words.get(1..).unwrap_or_default();
     let mut out = Written::default();
     let mut into = None;
@@ -332,7 +381,7 @@ pub(super) fn written(segment: &Segment) -> Written {
         }
         _ => acts = false,
     }
-    let piped = segment.words.iter().any(|w| basename(w) == "xargs");
+    let piped = segment.words.iter().any(|w| self::program(w) == "xargs");
     out.unseen = (acts && (segment.glob || piped)) || segment.writes.iter().any(|w| has_glob(w));
     out.paths.extend(segment.writes.iter().map(PathBuf::from));
     // Not files: `/dev/null`, `/dev/stdout`.
@@ -355,8 +404,8 @@ pub(super) fn places<'a>(segments: &'a [Segment], base: &Path) -> Vec<(&'a Segme
             && let Some(dir) = words[1..].iter().find(|w| !w.starts_with('-'))
         {
             // Where a subshell ends is not tracked, so the directory it left stays possible too.
-            let moved = places.last().map(|last| last.join(dir));
-            places.push(base.join(dir));
+            let moved = places.last().map(|last| place(last, dir));
+            places.push(place(base, dir));
             places.extend(moved);
         }
     }

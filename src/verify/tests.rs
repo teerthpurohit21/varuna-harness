@@ -44,10 +44,12 @@ async fn statuses_never_turn_into_a_false_pass() {
         Status::Unavailable
     );
     let killed = test_status("kill -TERM $$", 30).await;
-    assert_eq!(
-        (killed.status, killed.signal),
+    let expected = if cfg!(windows) {
+        (Status::Failed, None)
+    } else {
         (Status::Signalled, Some(15))
-    );
+    };
+    assert_eq!((killed.status, killed.signal), expected);
     let slow = test_status("sleep 30", 1).await;
     assert_eq!(slow.status, Status::TimedOut);
     assert!(slow.duration_ms < 10_000);
@@ -83,10 +85,15 @@ async fn cancel_is_not_a_pass() {
     let cancel = CancellationToken::new();
     let started = dir.path().join("started");
     let canceller = async {
-        while !started.exists() {
-            tokio::task::yield_now().await;
-        }
+        let start = async {
+            while !started.exists() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        let in_time = tokio::time::timeout(limit, start).await;
         cancel.cancel();
+        in_time.expect("the check starts");
     };
     let (evidence, ()) = tokio::join!(ladder.tests(&[], &cancel), canceller);
     assert_eq!(evidence[0].status, Status::Inconclusive);

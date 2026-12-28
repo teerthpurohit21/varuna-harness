@@ -198,9 +198,11 @@ pub(super) fn forget(workspace: &Workspace, id: &str) {
 }
 
 fn lock(dir: &Path, id: &str) -> Result<File> {
+    // Windows does not lock a file that is open for appending only.
     let file = OpenOptions::new()
-        .append(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .open(dir.join(format!("{id}.lock")))?;
     // A child that is just being started holds a copy until it runs its program.
     for _ in 0..50 {

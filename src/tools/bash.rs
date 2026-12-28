@@ -7,12 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{int_arg, opt_str, spec, str_arg};
-use crate::backends::agent::process::{Group, detach};
+use crate::backends::agent::process::{self, Group, detach};
 use crate::protocol::{LiveEvent, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -109,9 +108,9 @@ impl Tool for Bash {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut process = Command::new("bash");
+        let mut process =
+            process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
         process
-            .args(["-c", command])
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -126,7 +125,7 @@ impl Tool for Bash {
         let mut child = process
             .spawn()
             .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
-        let group = Group(child.id());
+        let group = Group::of(&child);
 
         let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(64);
         let mut pumps = tokio::task::JoinSet::new();
@@ -175,10 +174,7 @@ impl Tool for Bash {
             return Err(Error::Cancelled);
         }
 
-        #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-        #[cfg(not(unix))]
-        let signal: Option<i32> = None;
+        let signal = process::signal(status);
         let exit_code = status.code();
         let mut content =
             super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;
@@ -204,7 +200,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION, process_gone};
+    use crate::extend::{SLEEP_IN_OWN_SESSION, process_gone};
     use crate::protocol::LiveSink;
     use crate::tools::test_ctx;
 
@@ -229,7 +225,10 @@ mod tests {
         );
         assert!(failed.content.contains("out") && failed.content.contains("err"));
         let killed = run(&ctx, "kill -TERM $$").await;
-        assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
+        assert!(killed.is_error);
+        if cfg!(unix) {
+            assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
+        }
         let slow = Bash
             .run(json!({"command": "sleep 30", "timeout_secs": 1}), &ctx)
             .await
@@ -269,11 +268,13 @@ mod tests {
         assert_dead(out.content.lines().next().unwrap());
     }
 
+    // Windows has no sessions: its children get no console at all.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_gets_its_own_session_and_no_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        let out = run(&ctx, PRINT_SESSION).await;
+        let out = run(&ctx, crate::extend::PRINT_SESSION).await;
         let mut ids = out.content.split_whitespace();
         assert_eq!(ids.next(), ids.next());
     }

@@ -197,6 +197,10 @@ async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
             "refused: Write",
         ),
     ] {
+        // It gets its prompt as an argument, and the `.cmd` file that stands in for it takes no line ends.
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let agent = CliAgent {
             cli: CLIS.iter().find(|c| c.id == id).unwrap(),
@@ -340,13 +344,24 @@ fn session_variables_are_scrubbed_but_sign_in_is_kept() {
 fn fake(dir: &Path, script: &str) -> CliAgent {
     let program = dir.join("fake-claude");
     // Written by a child so no writable descriptor can leak into a concurrently spawned process.
-    let status = std::process::Command::new("sh")
-        .args(["-c", r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#, "sh"])
-        .arg(format!("#!/bin/sh\n{script}"))
-        .arg(&program)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(format!("#!/bin/sh\n{script}"))
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(windows)]
+    {
+        let shell = process::shell("sh", "").unwrap();
+        let shell = Path::new(shell.as_std().get_program());
+        let starter = format!("@\"{}\" \"%~dpn0\" %*\r\n", shell.display());
+        std::fs::write(program.with_extension("cmd"), starter).unwrap();
+        std::fs::write(&program, script).unwrap();
+    }
     CliAgent {
         cli: &CLIS[0],
         program,
@@ -468,6 +483,8 @@ wait"#,
     assert_dies(&std::fs::read_to_string(dir.path().join("a.pid")).unwrap());
 }
 
+// Windows has no sessions: its children get no console at all.
+#[cfg(unix)]
 #[tokio::test]
 async fn children_run_in_a_new_session_without_the_terminal() {
     let script = format!("{} > session", crate::extend::PRINT_SESSION);
@@ -499,6 +516,8 @@ fn editors_and_pagers_never_wait_unless_the_user_chose_them() {
     }
 }
 
+// Windows has jobs for this and for the next one.
+#[cfg(unix)]
 #[test]
 fn descendants_are_found_from_ps_output() {
     let macos = "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
@@ -508,6 +527,7 @@ fn descendants_are_found_from_ps_output() {
     assert!(process::below(900, &table).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn programs_at_work_in_a_folder_are_found_from_lsof_output() {
     let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";

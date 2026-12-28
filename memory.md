@@ -1716,3 +1716,29 @@ free Mac. There is no Windows program yet.
   approval covered all five.
 - npm shows an empty `0.0.0-stage` that it made itself. `latest` is 0.2.0.
 - Do not compile in `/tmp` here: it is memory, and small.
+
+## 2026-12-28 - Varuna runs on Windows (branch `feature/windows-support`)
+
+**Did:** The plan in `plan.md`: job objects, named pipes, npm's `.cmd` files, Git Bash,
+Windows paths in the permission rules, a Windows machine in `ci.yml`, and a
+`win32-x64` program in the npm package. The version is 0.3.0 and not published.
+The chat was also driven in a real Windows console on GitHub, by a script with
+`pywinpty` and a fake model: typing, pasting, a permission question, a command and
+leaving. That script is in this branch's history (`.github/console.py`), not in the
+tree.
+**Gotchas:**
+- Windows gives the main thread 1 MB of stack, and the chat crashed on start. `main.rs`
+  runs everything on a thread with 8 MB. `ulimit -s 1024` shows such a crash on Linux.
+- A file opened for appending only can be neither locked nor shortened there.
+- crossterm sends a paste as single keys there; `cli/keys.rs` puts them together. An
+  `execute!` stops at the first command Windows does not know, so that one goes last.
+- `canonicalize` gives `\\?\C:\...`, which git does not read. Use `workspace::real_path`,
+  and `slashed` for a path that a model, git or a command reads.
+- Git Bash writes `C:\a` as `/c/a`. Rules read both, see `permissions/shell.rs::native`.
+- A rule about `rm` is compared with the program's own name (`shell.rs::program`), so it
+  also covers `/bin/rm`, and where the system reads them so, `RM` and `rm.exe`.
+- Two processes that share a standard input wait for each other there. Give a helper
+  none.
+- GitHub deletes the log of a cancelled job. The test step has a time limit instead.
+- The Windows tests take about 2 minutes, because git starts slowly there.
+- `graphify` is not installed on the Linux computer, so the graph was not updated.

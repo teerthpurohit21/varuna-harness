@@ -17,7 +17,7 @@ use crate::protocol::LiveSink;
 use crate::tools::{Registry, Subject, ToolCtx};
 use crate::workspace::Workspace;
 
-use super::{HANDSHAKE_PROTOCOL, META_VERSION, PROTOCOL, read_message};
+use super::{HANDSHAKE_PROTOCOL, META_VERSION, PROTOCOL, local, read_message};
 
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
@@ -56,10 +56,10 @@ pub(crate) fn context(workspace: Workspace, live: LiveSink, stop: CancellationTo
     }
 }
 
-/// Join stdin and stdout to a server another Varuna runs on `socket`. An agent can only start a
+/// Join stdin and stdout to a server another Varuna runs at `address`. An agent can only start a
 /// program, and the tools must run where the user sees their progress and is asked.
-pub async fn connect_stdio(socket: &std::path::Path) -> Result<()> {
-    let (mut from, mut to) = tokio::net::UnixStream::connect(socket).await?.into_split();
+pub async fn connect_stdio(address: &std::path::Path) -> Result<()> {
+    let (mut from, mut to) = tokio::io::split(local::connect(address).await?);
     let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
     tokio::select! {
         done = tokio::io::copy(&mut from, &mut stdout) => done?,

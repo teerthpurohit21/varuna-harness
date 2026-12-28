@@ -15,7 +15,7 @@ use crate::Result;
 use crate::config::Config;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, slashed};
 
 /// One agent's part.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -129,10 +129,14 @@ pub async fn team(
     // Agents name files by their path in a copy that is gone now.
     let copies = workspace.state_dir().join("worktrees").join(&swarm.id);
     let top = git::run(repo, &["rev-parse", "--show-toplevel"]).await?;
+    let top: PathBuf = Path::new(&top).components().collect();
     for task in swarm.tasks.iter_mut().filter(|t| t.worktree.is_none()) {
         if let Some(result) = &mut task.result {
-            let copy = copies.join(&task.id).display().to_string();
-            result.summary = result.summary.replace(&copy, &top);
+            let copy = copies.join(&task.id);
+            // Windows has two ways to write a path, and an agent may use either.
+            for text in [|path: &Path| path.display().to_string(), slashed] {
+                result.summary = result.summary.replace(&text(&copy), &text(&top));
+            }
         }
     }
 

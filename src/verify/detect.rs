@@ -5,6 +5,15 @@ use std::path::{Path, PathBuf};
 
 use super::Rung;
 use super::run::Job;
+use crate::backends::agent::process::find;
+use crate::workspace::slashed;
+
+/// Where a Python environment keeps its programs.
+const VENV: &str = if cfg!(windows) {
+    ".venv/Scripts"
+} else {
+    ".venv/bin"
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -138,7 +147,7 @@ pub(super) fn jobs(
                 let packages: BTreeSet<String> = changed
                     .iter()
                     .filter_map(|f| f.parent().filter(|d| d.is_dir())?.strip_prefix(dir).ok())
-                    .map(|p| format!("./{}", p.display()))
+                    .map(|p| format!("./{}", slashed(p)))
                     .collect();
                 if whole || packages.is_empty() {
                     vec![words("go test ./...")]
@@ -154,8 +163,8 @@ pub(super) fn jobs(
             let local = |tool: &str| {
                 [dir, root]
                     .iter()
-                    .map(|d| d.join(".venv/bin").join(tool))
-                    .find(|p| p.is_file())
+                    .map(|d| d.join(VENV).join(tool))
+                    .find(|p| find(p).is_some())
                     .map(|p| p.display().to_string())
             };
             let tool = |name: &str| local(name).unwrap_or_else(|| name.to_string());
@@ -171,7 +180,7 @@ pub(super) fn jobs(
                     let wants_mypy = dir.join("mypy.ini").is_file()
                         || std::fs::read_to_string(dir.join("pyproject.toml"))
                             .is_ok_and(|t| t.contains("[tool.mypy"));
-                    let has = |name: &str| local(name).is_some() || on_path(name);
+                    let has = |name: &str| local(name).is_some() || find(Path::new(name)).is_some();
                     if wants_mypy || (!has("pyright") && has("mypy")) {
                         vec![argv("mypy", &["."])]
                     } else {
@@ -185,9 +194,9 @@ pub(super) fn jobs(
                     let mut job = argv("pytest", &[]);
                     if narrow {
                         job.argv.extend(
-                            changed.iter().filter_map(|f| {
-                                f.strip_prefix(dir).ok()?.to_str().map(String::from)
-                            }),
+                            changed
+                                .iter()
+                                .filter_map(|f| f.strip_prefix(dir).ok().map(slashed)),
                         );
                     }
                     vec![job]
@@ -204,11 +213,6 @@ fn is_python_test(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".py"))
         .is_some_and(|n| n.starts_with("test_") || n.ends_with("_test"))
-}
-
-fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(name).is_file()))
 }
 
 fn node(root: &Path, dir: &Path, rung: Rung) -> Option<Vec<String>> {

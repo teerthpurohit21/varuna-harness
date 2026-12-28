@@ -28,7 +28,8 @@ varuna undo               # puts the files back
 varuna --help
 ```
 
-Works on Linux and Mac, on Intel/AMD and ARM. On Windows, use it inside WSL.
+Works on Linux and Mac, on Intel/AMD and ARM, and on Windows on Intel/AMD. On
+Windows it needs [Git for Windows](https://git-scm.com), whose bash runs the commands.
 Early, but usable: keep your work in git.
 
 This is for personal use with your own accounts: not resale, not serving other

@@ -5,11 +5,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::{Evidence, Rung, Status};
-use crate::backends::agent::process::{Group, detach};
+use crate::backends::agent::process::{self, Group, detach};
 
 /// Kept from each end of each stream.
 const CAPTURE: usize = 32 * 1024;
@@ -28,9 +27,15 @@ pub(super) struct Job {
 
 impl Job {
     pub fn command(&self) -> String {
+        self.script()
+            .map_or_else(|| self.argv.join(" "), str::to_owned)
+    }
+
+    /// The command line, when the user wrote one for the shell.
+    fn script(&self) -> Option<&str> {
         match self.argv.as_slice() {
-            [sh, flag, script] if sh == "sh" && flag == "-c" => script.clone(),
-            argv => argv.join(" "),
+            [sh, flag, script] if sh == "sh" && flag == "-c" => Some(script),
+            _ => None,
         }
     }
 
@@ -90,8 +95,19 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
     if cancel.is_cancelled() {
         return job.evidence(Status::Inconclusive, "cancelled before it ran");
     }
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&job.dir).kill_on_drop(true);
+    let command = match job.script() {
+        Some(script) => process::shell("sh", script),
+        None => {
+            let mut command = process::program(program);
+            command.args(args);
+            Ok(command)
+        }
+    };
+    let mut command = match command {
+        Ok(command) => command,
+        Err(e) => return job.evidence(Status::Unavailable, e.to_string()),
+    };
+    command.current_dir(&job.dir).kill_on_drop(true);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -121,7 +137,7 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
             return job.evidence(status, format!("could not start {program}: {e}. Install it or set a verify command in varuna.toml."));
         }
     };
-    let group = Group(child.id());
+    let group = Group::of(&child);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (mut out, mut err) = (Capture::default(), Capture::default());
     let (ended, status) = {
@@ -151,10 +167,7 @@ pub(super) async fn run(job: &Job, limit: Duration, cancel: &CancellationToken) 
     };
     let text = format!("{}{}", err.text(), out.text());
     let exit_code = status.and_then(|s| s.code());
-    #[cfg(unix)]
-    let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
-    #[cfg(not(unix))]
-    let signal = None;
+    let signal = status.and_then(process::signal);
     let status = ended.unwrap_or_else(|| classify(job, exit_code, signal, &text));
     let note = match ended {
         Some(Status::TimedOut) => format!("timed out after {}s\n", limit.as_secs()),
@@ -249,7 +262,8 @@ fn trim(text: &str, status: Status) -> String {
     kept
 }
 
-#[cfg(test)]
+// Windows has no sessions: its children get no console at all.
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
     use crate::extend::{PRINT_SESSION, SLEEP_IN_OWN_SESSION};

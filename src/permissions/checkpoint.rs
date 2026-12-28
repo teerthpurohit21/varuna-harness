@@ -92,8 +92,11 @@ async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Ctrl-C must not reach it halfway through a write.
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command.spawn().map_err(|e| {
         Error::tool(format!(
             "Cannot run git ({e}). Install git to use checkpoints."
@@ -722,19 +725,25 @@ mod tests {
                 .unwrap();
             assert!(git.success());
         };
+        // Characters that mean something to git. Windows allows no star.
+        let gone = if cfg!(windows) {
+            "gone [1].bin"
+        } else {
+            "gone [1]*.bin"
+        };
         user(&["init", "-q"]);
         big("tracked.bin");
         user(&["add", "tracked.bin"]);
-        for path in ["gone [1]*.bin", "shrinks"] {
+        for path in [gone, "shrinks"] {
             big(path);
         }
         put(&root, "grows", "small");
         let first = create(&ws, "start", "unknown").await.unwrap();
-        assert_eq!(first.skipped, ["gone [1]*.bin", "shrinks"]);
+        assert_eq!(first.skipped, [gone, "shrinks"]);
         assert!(first.label.contains("shrinks"), "{}", first.label);
         assert_eq!(list(&ws).await.unwrap()[0], first);
 
-        fs::remove_file(root.join("gone [1]*.bin")).unwrap();
+        fs::remove_file(root.join(gone)).unwrap();
         put(&root, "shrinks", "only copy");
         put(&root, "tracked.bin", "overwritten");
         put(&root, "b", "new");
@@ -747,7 +756,7 @@ mod tests {
         assert_eq!(get(&root, "shrinks").unwrap(), "only copy");
         assert_eq!(size("grows"), Some(MAX_UNTRACKED + 1));
         assert_eq!(size("new.bin"), Some(MAX_UNTRACKED + 1));
-        let left = ["gone [1]*.bin", "grows", "new.bin", "shrinks"].map(PathBuf::from);
+        let left = [gone, "grows", "new.bin", "shrinks"].map(PathBuf::from);
         assert_eq!(uncovered(&ws, &first.id).await.unwrap(), left);
     }
 

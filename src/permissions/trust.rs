@@ -136,7 +136,7 @@ mod tests {
         let data = data.path().join("not/yet");
         let project = tempfile::tempdir().unwrap();
         let links = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(project.path(), links.path().join("p")).unwrap();
+        crate::workspace::symlink(project.path(), links.path().join("p")).unwrap();
         let ws = Workspace::at(project.path()).unwrap();
 
         assert!(!trusted_in(&data, &ws));

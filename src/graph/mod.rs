@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::workspace::{STATE_DIR, Workspace};
+use crate::workspace::{STATE_DIR, Workspace, slashed};
 use crate::{Error, Result};
 
 mod extract;
@@ -133,9 +133,11 @@ impl Graph {
             if meta.len() > MAX_FILE_BYTES {
                 continue;
             }
-            let Some(name) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
+            let relative = path.strip_prefix(&self.root).ok();
+            let Some(name) = relative.filter(|p| p.to_str().is_some()).map(slashed) else {
                 continue;
             };
+            let name = name.as_str();
             let mtime = meta
                 .modified()
                 .ok()
@@ -410,7 +412,7 @@ impl Graph {
     pub fn dependents(&self, path: &Path) -> Vec<PathBuf> {
         let relative = path.strip_prefix(&self.root).unwrap_or(path);
         let relative = relative.strip_prefix(".").unwrap_or(relative);
-        let Some(found) = relative.to_str().and_then(|p| self.dependents.get(p)) else {
+        let Some(found) = self.dependents.get(&slashed(relative)) else {
             return Vec::new();
         };
         let shared = |other: &Path| {
@@ -625,14 +627,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_out_of_the_workspace_are_not_followed() {
         let (dir, ws) = fixture();
         let outside = tempfile::tempdir().unwrap();
         write(outside.path(), "s.rs", "fn secret_outside() {}\n");
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-        std::os::unix::fs::symlink(outside.path().join("s.rs"), dir.path().join("s.rs")).unwrap();
+        crate::workspace::symlink(outside.path(), dir.path().join("link")).unwrap();
+        crate::workspace::symlink(outside.path().join("s.rs"), dir.path().join("s.rs")).unwrap();
         assert!(
             !Graph::open(&ws)
                 .unwrap()
@@ -641,7 +642,7 @@ mod tests {
         );
 
         let (dir, ws) = fixture();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join(STATE_DIR)).unwrap();
+        crate::workspace::symlink(outside.path(), dir.path().join(STATE_DIR)).unwrap();
         assert!(Graph::open(&ws).is_err());
     }
 

@@ -7,7 +7,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::Value;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::agent::process::{self, End, clip};
@@ -106,7 +105,7 @@ pub fn github(dir: impl Into<PathBuf>) -> GitHub {
 }
 
 async fn run_gh(dir: PathBuf, args: Vec<String>) -> Result<GhOutput> {
-    let mut command = Command::new("gh");
+    let mut command = process::program("gh");
     command
         .args(args)
         .current_dir(dir)

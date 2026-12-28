@@ -240,9 +240,36 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn wait_for_line<T>(_: &oneshot::Sender<T>) -> bool {
-    true
+#[cfg(windows)]
+fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
+    use windows_sys::Win32::System::Console::{
+        FlushConsoleInputBuffer, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
+    };
+    const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    let console = std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdin());
+    // SAFETY: the standard input stays open for the process lifetime. So for the calls below, which
+    // also get one record to fill and a count.
+    unsafe { FlushConsoleInputBuffer(console) };
+    while !answer.is_closed() {
+        let (mut record, mut count) = (INPUT_RECORD::default(), 0);
+        if unsafe { PeekConsoleInputW(console, &mut record, 1, &mut count) } == 0 {
+            // Not a console.
+            return true;
+        }
+        if count == 0 {
+            std::thread::sleep(POLL);
+            continue;
+        }
+        // SAFETY: `EventType` says which part of the union the system filled.
+        let pressed = u32::from(record.EventType) == KEY_EVENT
+            && unsafe { record.Event.KeyEvent }.bKeyDown != 0;
+        if pressed {
+            return true;
+        }
+        // The release of an earlier key, or the mouse.
+        unsafe { ReadConsoleInputW(console, &mut record, 1, &mut count) };
+    }
+    false
 }
 
 /// What the user is really approving: the whole command, or the change itself.
@@ -324,7 +351,11 @@ pub struct Paint(bool);
 
 impl Paint {
     pub fn detect() -> Self {
-        Self(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+        let wanted = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        // Asking also turns colours on: a Windows console starts with them off.
+        #[cfg(windows)]
+        let wanted = wanted && crossterm::ansi_support::supports_ansi();
+        Self(wanted)
     }
 
     #[cfg(test)]

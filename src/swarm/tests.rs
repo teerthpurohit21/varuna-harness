@@ -10,6 +10,7 @@ use super::*;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation};
 use crate::session::SessionStore;
 use crate::vcs::git::{self, tests::repo};
+use crate::workspace::slashed;
 
 type Script = Box<dyn Fn(&Delegation, usize) -> DelegateStatus + Send + Sync>;
 
@@ -291,7 +292,6 @@ async fn a_conflict_keeps_the_branch_and_blocks_dependants() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_check_is_retried_once_with_the_evidence() {
     let dir = repo().await;
@@ -331,7 +331,6 @@ async fn a_failed_check_is_retried_once_with_the_evidence() {
     assert!(report.tasks[0].branch.is_some() && report.tasks[0].evidence.len() == 2);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_check_that_fails_only_after_merging_is_undone() {
     let dir = repo().await;
@@ -596,13 +595,17 @@ async fn a_crashed_swarm_continues_where_it_stopped() {
     drop(swarm);
 
     // An agent that outlived a killed Varuna would write to the same files.
-    let mut orphan = crate::extend::child_command("sleep");
-    orphan.arg("30").current_dir(b.worktree.as_ref().unwrap());
-    let mut orphan = orphan.spawn().unwrap();
-    let refused = interrupted(&id, &workspace).unwrap_err().to_string();
-    let pid = orphan.id().unwrap();
-    assert!(refused.contains(&format!("process {pid} ")), "{refused}");
-    orphan.kill().await.unwrap();
+    // On Windows none does.
+    #[cfg(unix)]
+    {
+        let mut orphan = crate::extend::child_command("sleep");
+        orphan.arg("30").current_dir(b.worktree.as_ref().unwrap());
+        let mut orphan = orphan.spawn().unwrap();
+        let refused = interrupted(&id, &workspace).unwrap_err().to_string();
+        let pid = orphan.id().unwrap();
+        assert!(refused.contains(&format!("process {pid} ")), "{refused}");
+        orphan.kill().await.unwrap();
+    }
 
     let agent = Arc::new(Fake::new(writes));
     let report = carry_on(dir, vec![agent.clone()]).await;
@@ -1221,7 +1224,8 @@ async fn answers_name_the_users_files_and_not_the_copies() {
             let mut result = Fake::new(|_, _| DelegateStatus::Completed)
                 .run(task.clone(), live, cancel)
                 .await?;
-            result.summary = format!("see {}", task.workdir.join("a.txt").display());
+            let file = task.workdir.join("a.txt");
+            result.summary = format!("see {} or {}", file.display(), slashed(&file));
             Ok(result)
         }
     }
@@ -1237,7 +1241,8 @@ async fn answers_name_the_users_files_and_not_the_copies() {
     )
     .await
     .unwrap();
-    let expected = format!("see {}/a.txt", workspace.root().display());
+    let file = workspace.root().join("a.txt");
+    let expected = format!("see {} or {}", file.display(), slashed(&file));
     assert!(report.text().contains(&expected), "{}", report.text());
 }
 

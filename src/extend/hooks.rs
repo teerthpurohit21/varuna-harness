@@ -14,7 +14,8 @@ use crate::config::Config;
 use crate::protocol::{ToolCall, ToolResult};
 use crate::workspace::Workspace;
 
-use super::{KillGroup, child_command, clip, read_small};
+use super::{KillGroup, clip, read_small, third_party};
+use crate::backends::agent::process;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PIPE: usize = 64 * 1024;
@@ -217,7 +218,9 @@ impl Hooks {
             && input.get("file_path").is_none()
             && let Some(path) = input["path"].as_str()
         {
-            input["file_path"] = json!(self.root.join(path));
+            // In one way of writing: Windows takes both kinds of slash.
+            let path: PathBuf = self.root.join(path).components().collect();
+            input["file_path"] = json!(path);
         }
         names.extend(claude.map(str::to_string));
         names.push(call.name.clone());
@@ -236,15 +239,15 @@ impl Hooks {
         // Only the program name: the rest of a command line may carry a token.
         let program = entry.command.split_whitespace().next().unwrap_or("?");
 
-        let spawned = child_command("/bin/sh")
-            .arg("-c")
-            .arg(&entry.command)
-            .current_dir(&self.root)
-            .env("CLAUDE_PROJECT_DIR", &self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        let spawned = process::shell("/bin/sh", &entry.command).and_then(|command| {
+            third_party(command)
+                .current_dir(&self.root)
+                .env("CLAUDE_PROJECT_DIR", &self.root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -252,7 +255,7 @@ impl Hooks {
                 return Reply::default();
             }
         };
-        let group = KillGroup(child.id());
+        let group = KillGroup::of(&child);
         let stdin = child.stdin.take();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let stdout = child.stdout.take();
@@ -450,7 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdin_matcher_env_and_context() {
-        let script = r#"input=$(cat); case "$input" in *'"tool_name":"Edit"'*'"file_path":"'"$CLAUDE_PROJECT_DIR"'/a.rs"'*) echo '{"hookSpecificOutput":{"additionalContext":"seen"}}';; *) exit 2;; esac"#;
+        let script = r#"input=$(cat); [ -d "$CLAUDE_PROJECT_DIR/.claude" ] || exit 3; dir=$(printf %s "$CLAUDE_PROJECT_DIR" | sed 's/\\/&&/g'); case "$input" in *'"tool_name":"Edit"'*'"file_path":"'"$dir"[/\\]*'a.rs"'*) echo '{"hookSpecificOutput":{"additionalContext":"seen"}}';; *) exit 2;; esac"#;
         let (_dir, hooks) = hooks(pre("Edit|Write", script), true);
         let edit = call("edit", json!({"path": "a.rs"}));
         assert_eq!(hooks.pre_tool("s", &edit).await, HookVerdict::Abstain);

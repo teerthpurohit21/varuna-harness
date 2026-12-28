@@ -1,5 +1,6 @@
 //! The workspace boundary. Every path a tool touches is resolved here.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,7 +18,7 @@ impl Workspace {
     /// Use exactly this directory as the root.
     pub fn at(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
-        let canonical = root.canonicalize().map_err(|e| {
+        let canonical = real_path(root).map_err(|e| {
             Error::Config(format!("workspace {} is not usable: {e}", root.display()))
         })?;
         if !canonical.is_dir() {
@@ -67,6 +68,12 @@ impl Workspace {
                 self.root.display()
             ))
         };
+        if requested.components().any(is_alias) {
+            return Err(Error::tool(format!(
+                "Windows reads {} as another name. Use a name without a colon, and without a dot or space at its end.",
+                requested.display()
+            )));
+        }
         let joined = self.root.join(requested);
         let mut existing = joined.as_path();
         let mut missing = Vec::new();
@@ -81,7 +88,7 @@ impl Workspace {
         {
             return Err(outside());
         }
-        let mut resolved = existing.canonicalize().map_err(|_| outside())?;
+        let mut resolved = real_path(existing).map_err(|_| outside())?;
         resolved.extend(missing.iter().rev());
         if resolved.starts_with(&self.root) {
             Ok(resolved)
@@ -92,13 +99,78 @@ impl Workspace {
 
     /// Home, or anything above it: copying or indexing that would take in the user's whole life.
     pub fn is_wide(&self) -> bool {
-        let home = dirs::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+        let home = dirs::home_dir().map(|home| real_path(&home).unwrap_or(home));
         is_wide(&self.root, home.as_deref())
     }
 
     /// Path relative to the root, for display.
-    pub fn relative<'a>(&self, path: &'a Path) -> &'a Path {
-        path.strip_prefix(&self.root).unwrap_or(path)
+    pub fn relative<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        let shown = path.strip_prefix(&self.root).unwrap_or(path);
+        if cfg!(windows) {
+            PathBuf::from(slashed(shown)).into()
+        } else {
+            shown.into()
+        }
+    }
+}
+
+/// A path as text, with `/` on Windows too: git writes it so, and models put it into commands.
+pub(crate) fn slashed(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// Text in which files of the project are named from its folder.
+pub(crate) fn without_root(text: &str, root: &Path) -> String {
+    let short = text.replace(&format!("{}/", slashed(root)), "");
+    if cfg!(windows) {
+        short.replace(&format!("{}\\", root.display()), "")
+    } else {
+        short
+    }
+}
+
+/// Where a path leads, without its links. Windows would add a prefix that git and others do not read.
+pub(crate) fn real_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let real = path.as_ref().canonicalize()?;
+    #[cfg(windows)]
+    if let Some(text) = real.to_str() {
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!(r"\\{share}").into());
+        }
+        if let Some(plain) = text.strip_prefix(r"\\?\") {
+            return Ok(plain.into());
+        }
+    }
+    Ok(real)
+}
+
+/// Windows opens `.git` for `.git.` too, and a part of `a` for `a:b`.
+fn is_alias(part: Component) -> bool {
+    let Component::Normal(name) = part else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' ']))
+}
+
+/// A link for a test. Windows wants to know what it leads to.
+#[cfg(test)]
+pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    {
+        let (target, link) = (target.as_ref(), link.as_ref());
+        if link.parent().unwrap_or(link).join(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
     }
 }
 
@@ -145,11 +217,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-            std::os::unix::fs::symlink("/nope/missing", dir.path().join("dangling")).unwrap();
-        }
+        symlink(outside.path(), dir.path().join("link")).unwrap();
+        symlink("/nope/missing", dir.path().join("dangling")).unwrap();
         let ws = Workspace::at(dir.path()).unwrap();
         assert!(
             ws.resolve("src/new/deep.rs")
@@ -166,5 +235,19 @@ mod tests {
         ] {
             assert!(ws.resolve(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_name_for_a_file_is_refused_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "x").unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        assert!(!ws.root().to_string_lossy().starts_with(r"\\?"));
+        for bad in ["a.", "a ", "a::$DATA", "a:b", ".git./config"] {
+            assert!(ws.resolve(bad).is_err(), "{bad} must be refused");
+        }
+        let deep = ws.resolve(r"src\new.rs").unwrap();
+        assert_eq!(ws.relative(&deep).display().to_string(), "src/new.rs");
     }
 }

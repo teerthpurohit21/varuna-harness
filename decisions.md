@@ -1296,3 +1296,24 @@ There is no in-process Python SDK; other programs use `--output-format json`,
 
 **Alternatives considered:** Keep Python and finish the tickets. Rejected by
 the owner.
+
+## Windows: jobs, named pipes and Git Bash (2026-12-28)
+
+**Decision:** Varuna supports Windows itself, not only inside WSL. Commands run in
+the bash of Git for Windows, which is therefore required there. Each child is put in
+a job object, and so is Varuna, so whatever it started ends with it. The team tools
+use a named pipe where Linux and Mac use a socket. The owner approved this.
+
+**Rationale:** The permission check judges a command by parsing bash. A second shell
+would need a second parser and a second set of rules, and a mistake there lets a
+command through. Varuna needs git anyway, and Claude Code asks for the same program.
+A job is stronger than what Linux offers: the system ends its processes even when
+Varuna is killed.
+
+**Consequences:** Without Git for Windows, commands and checks fail and say so.
+Children get no request to end first, because Windows has none for programs without
+a window. Every change is tested on Windows too.
+
+**Alternatives considered:**
+- *PowerShell or `cmd`.* Rejected for the second set of permission rules.
+- *Only WSL.* Rejected by the owner: one installation should work for everyone.
