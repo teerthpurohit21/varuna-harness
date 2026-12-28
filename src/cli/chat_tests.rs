@@ -1,13 +1,18 @@
-use crossterm::event::KeyCode::{Char, Enter, Esc, Tab, Up};
+use crossterm::event::KeyCode::{Char, Down, Enter, Esc, Right, Tab, Up};
 use futures::stream;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::*;
+use crate::cli::logo::Words;
+use crate::cli::panel::Choice;
+use crate::cli::text::{Row, width};
+use crate::cli::window::MAX_COMMANDS;
+use crate::permissions::Approval;
 use crate::protocol::ToolCall;
 
 /// A chat whose keys come from the test and whose screen nobody sees.
-fn chat() -> (Chat, UnboundedSender<Event>) {
+pub fn chat() -> (Chat, UnboundedSender<Event>) {
     let (keys, mut typed) = unbounded_channel();
     let stream = stream::poll_fn(move |cx| typed.poll_recv(cx).map(|e| e.map(Ok)));
     let screen = Screen::off(100, 30);
@@ -22,27 +27,27 @@ fn chat() -> (Chat, UnboundedSender<Event>) {
     (chat, keys)
 }
 
-fn press(keys: &UnboundedSender<Event>, code: KeyCode) {
+pub fn press(keys: &UnboundedSender<Event>, code: KeyCode) {
     hold(keys, code, KeyModifiers::NONE);
 }
 
-fn hold(keys: &UnboundedSender<Event>, code: KeyCode, modifiers: KeyModifiers) {
+pub fn hold(keys: &UnboundedSender<Event>, code: KeyCode, modifiers: KeyModifiers) {
     keys.send(Event::Key(KeyEvent::new(code, modifiers)))
         .unwrap();
 }
 
-fn write(keys: &UnboundedSender<Event>, text: &str) {
+pub fn write(keys: &UnboundedSender<Event>, text: &str) {
     text.chars().for_each(|c| press(keys, Char(c)));
 }
 
 /// Handle everything that is already waiting.
-async fn catch_up(chat: &mut Chat) -> Option<Did> {
+pub async fn catch_up(chat: &mut Chat) -> Option<Did> {
     tokio::time::timeout(Duration::from_millis(30), chat.next())
         .await
         .ok()
 }
 
-fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
+pub fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
     let approver = chat.approver();
     tokio::spawn(async move {
         let call = ToolCall {
@@ -57,16 +62,31 @@ fn ask(chat: &Chat) -> tokio::task::JoinHandle<Approval> {
 }
 
 /// As if the question had been on screen for a while.
-fn wait(chat: &mut Chat) {
+pub fn wait(chat: &mut Chat) {
     let long_ago = Instant::now() - Duration::from_secs(5);
     chat.last_key = long_ago;
     if let Seat::Asked(asked) = &mut chat.seat {
-        asked.since = Some(long_ago);
+        asked.shown_since(long_ago);
     }
 }
 
-fn seen(chat: &Chat) -> String {
-    chat.picture().0.join("\n")
+/// The whole window, as text.
+pub fn seen(chat: &mut Chat) -> String {
+    let rows: Vec<String> = rows(chat).into_iter().map(|row| row.text).collect();
+    rows.join("\n")
+}
+
+pub fn rows(chat: &mut Chat) -> Vec<Row> {
+    chat.compose().0
+}
+
+/// A question of the chat itself.
+fn sure() -> Panel {
+    let choices = vec![
+        Choice::new("Start them", "y yes"),
+        Choice::new("No", "n no"),
+    ];
+    Panel::new("Start these agents?", choices)
 }
 
 #[tokio::test]
@@ -90,16 +110,47 @@ async fn a_key_already_on_its_way_does_not_answer_a_question() {
     assert_eq!(chat.input.text(), "fix the by", "the draft is still there");
 }
 
+/// The selected answer is in plain sight, so Enter gives it. Before the question had buttons, Enter alone
+/// answered nothing.
 #[tokio::test]
-async fn enter_alone_answers_nothing_and_words_are_a_reason_to_say_no() {
+async fn enter_gives_the_selected_answer_once_the_question_was_seen() {
     let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished(), "it was already on its way");
+
+    wait(&mut chat);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert_eq!(answer.await.unwrap(), Approval::Once);
+    assert!(seen(&mut chat).contains("╰ yes, once"));
+}
+
+#[tokio::test]
+async fn enter_answers_nothing_when_the_question_came_in_the_middle_of_a_message() {
+    let (mut chat, keys) = chat();
+    write(&keys, "fix the bug");
+    catch_up(&mut chat).await;
     let answer = ask(&chat);
     catch_up(&mut chat).await;
     wait(&mut chat);
     press(&keys, Enter);
     catch_up(&mut chat).await;
     assert!(!answer.is_finished());
+    press(&keys, Right);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert_eq!(answer.await.unwrap(), Approval::Once);
+}
 
+#[tokio::test]
+async fn words_are_a_reason_to_say_no() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
     write(&keys, "add tests first");
     press(&keys, Enter);
     catch_up(&mut chat).await;
@@ -108,14 +159,48 @@ async fn enter_alone_answers_nothing_and_words_are_a_reason_to_say_no() {
 }
 
 #[tokio::test]
+async fn always_is_confirmed_in_a_second_step_that_must_be_seen_too() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    press(&keys, Right);
+    press(&keys, Enter);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished(), "one Enter too many confirms nothing");
+    let shown = seen(&mut chat);
+    assert!(
+        shown.contains("Always allow?") && shown.contains("cargo publish"),
+        "{shown}"
+    );
+
+    wait(&mut chat);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    let rule = Approval::Session("bash(cargo publish)".into());
+    assert_eq!(answer.await.unwrap(), rule);
+}
+
+#[tokio::test]
+async fn ctrl_c_in_a_question_is_a_no() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    hold(&keys, Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(catch_up(&mut chat).await, Some(Did::Quit));
+    assert!(matches!(answer.await.unwrap(), Approval::Deny(_)));
+}
+
+#[tokio::test]
 async fn a_question_nobody_waits_for_goes_away() {
     let (mut chat, _keys) = chat();
     let answer = ask(&chat);
     catch_up(&mut chat).await;
-    assert!(seen(&chat).contains("Allow this?"));
+    assert!(seen(&mut chat).contains("Permission required"));
     answer.abort();
     catch_up(&mut chat).await;
-    assert!(!seen(&chat).contains("Allow this?"));
+    assert!(!seen(&mut chat).contains("Permission required"));
 }
 
 #[tokio::test]
@@ -136,7 +221,7 @@ async fn messages_wait_for_the_turn_and_come_back_when_it_is_stopped() {
     chat.during(&cancel, cancel.cancelled()).await;
     assert_eq!(chat.waiting(), None, "nothing runs by itself after a stop");
     assert_eq!(chat.input.text(), "dra");
-    assert!(seen(&chat).contains("held: second"));
+    assert!(seen(&mut chat).contains("held: second"));
 
     chat.input.set("");
     press(&keys, Enter);
@@ -173,42 +258,93 @@ async fn someone_who_keeps_typing_answers_nothing() {
 }
 
 #[tokio::test]
+async fn a_key_that_came_too_early_is_told_so() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(seen(&mut chat).contains("╰─ that key came too early"));
+    answer.abort();
+}
+
+/// Otherwise a key right after the last scrolling key would do nothing.
+#[tokio::test]
+async fn scrolling_after_a_pause_shows_that_the_question_was_seen() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    press(&keys, KeyCode::PageDown);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert_eq!(answer.await.unwrap(), Approval::Once);
+}
+
+/// A command that nobody can see is not allowed by a key.
+#[tokio::test]
+async fn a_window_too_low_to_show_the_command_takes_no_answer() {
+    let (mut chat, keys) = chat();
+    chat.screen = Screen::off(60, 3);
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    assert!(seen(&mut chat).contains("make the window higher"));
+    chat.last_key = Instant::now() - Duration::from_secs(5);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert!(!answer.is_finished());
+    answer.abort();
+}
+
+#[tokio::test]
 async fn a_question_from_the_chat_itself_also_waits_for_a_pause() {
     let (mut chat, keys) = chat();
     write(&keys, "y");
     press(&keys, Enter);
-    let asked = chat.ask("Start these agents?", "y yes   n no", false);
+    let asked = chat.ask(sure());
     let answered = tokio::time::timeout(Duration::from_millis(30), asked).await;
     assert!(answered.is_err());
 }
 
-#[tokio::test]
-async fn a_long_script_leaves_room_for_the_question() {
-    let (mut chat, _keys) = chat();
-    let script = format!("python3 - <<'EOF'\n{}EOF", "print(1)\n".repeat(40));
+/// Hand over a question as an agent does, and wait until it is open.
+async fn asks(chat: &mut Chat, name: &str, arguments: serde_json::Value, reason: &str) -> Waits {
     let call = ToolCall {
         id: "1".into(),
-        name: "bash".into(),
-        arguments: json!({ "command": script }),
+        name: name.into(),
+        arguments,
     };
-    let approver = chat.approver();
-    let (reason, rule) = (format!("bash: run `{script}`"), format!("bash({script})"));
-    let answer = tokio::spawn(async move { approver.approve(&call, &reason, &rule).await });
+    let (approver, reason) = (chat.approver(), reason.to_owned());
+    let answer = tokio::spawn(async move { approver.approve(&call, &reason, "rule").await });
     let question = tokio::time::timeout(Duration::from_secs(5), chat.asked.recv()).await;
     chat.asked(question.unwrap().unwrap());
-    assert_eq!(
-        chat.above.matches("print(1)").count(),
-        40,
-        "all of it, once"
-    );
-    let live = seen(&chat);
+    answer
+}
+
+type Waits = tokio::task::JoinHandle<Approval>;
+
+#[tokio::test]
+async fn a_long_script_can_be_read_to_its_end_before_it_is_allowed() {
+    let (mut chat, keys) = chat();
+    let script: String = (1..=40).map(|n| format!("print({n})\n")).collect();
+    let run = json!({ "command": &script });
+    let answer = asks(&mut chat, "bash", run, &format!("bash: run `{script}`")).await;
+    let first = seen(&mut chat);
     assert!(
-        live.contains("Allow this? It is 44 rows long, scroll up to read all of it."),
-        "{live}"
+        first.contains("$ print(1)") && !first.contains("print(40)"),
+        "{first}"
     );
     assert!(
-        live.contains("in this chat: exactly this") && live.lines().count() <= QUESTION,
-        "{live}"
+        first.contains("[Allow once]") && first.contains("of 40"),
+        "{first}"
+    );
+    for _ in 0..5 {
+        press(&keys, KeyCode::PageDown);
+    }
+    catch_up(&mut chat).await;
+    let last = seen(&mut chat);
+    assert!(
+        last.contains("print(40)") && last.contains("[Allow once]"),
+        "{last}"
     );
     answer.abort();
 }
@@ -267,7 +403,7 @@ async fn nothing_is_asked_after_the_terminal_closed() {
     // It says so once, and the next question would wait for ever.
     let rest = async {
         let picked = chat.pick("which?", menu()).await;
-        (picked, chat.ask("sure?", "", false).await)
+        (picked, chat.ask(sure()).await)
     };
     let rest = tokio::time::timeout(Duration::from_secs(5), rest).await;
     assert_eq!(rest.unwrap(), (None, None));
@@ -294,60 +430,64 @@ async fn text_pasted_before_a_question_was_seen_does_not_answer_it() {
     assert_eq!(chat.input.text(), "y");
 }
 
-#[tokio::test]
-async fn a_wider_rule_is_spelled_out() {
-    let (chat, _keys) = chat();
-    let long = "x".repeat(200);
-    let always = |rule: &str| chat.always(rule);
-    assert!(always(&format!("bash({long})")).ends_with("exactly this"));
-    assert!(always(&format!("bash({long}*)")).ends_with(&format!("{long}*")));
-    assert!(always(&format!("fetch({long})")).ends_with(&long));
-    assert!(always("Read").ends_with("every use of Read"));
-    assert_eq!(always("agent(claude) agent(codex)"), "always in this chat");
+pub fn text(text: &str) -> LiveEvent {
+    LiveEvent::Text { text: text.into() }
+}
+
+pub fn route(backend: &str) -> LiveEvent {
+    LiveEvent::Routing {
+        role: crate::protocol::Role::Edit,
+        backend: backend.into(),
+        trigger: "default".into(),
+    }
+}
+
+pub fn team(names: &str) -> LiveEvent {
+    LiveEvent::Routing {
+        role: crate::protocol::Role::Edit,
+        backend: names.into(),
+        trigger: "named_by_user".into(),
+    }
+}
+
+/// What one agent of a team writes.
+pub fn from(agent: &str, words: &str) -> LiveEvent {
+    let event = Box::new(text(words));
+    LiveEvent::Agent {
+        agent: agent.into(),
+        event,
+    }
 }
 
 #[tokio::test]
 async fn a_question_says_who_wants_what_below_everything_said_before_it() {
     let (mut chat, _keys) = chat();
-    chat.take(&LiveEvent::Routing {
-        role: crate::protocol::Role::Edit,
-        backend: "claude:opus".into(),
-        trigger: "default".into(),
-    });
-    chat.take(&LiveEvent::Text {
-        text: "I will change it.".into(),
-    });
-    let call = ToolCall {
-        id: "1".into(),
-        name: "edit".into(),
-        arguments: json!({"path": "a.rs", "old": "x", "new": "y"}),
+    chat.take(&route("claude:opus"));
+    chat.take(&text("I will change it."));
+    let edit = json!({"path": "a.rs", "old": "x", "new": "y"});
+    let answer = asks(&mut chat, "edit", edit, "edit: edit a.rs").await;
+    let shown = seen(&mut chat);
+    let place = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {shown}"))
     };
-    let approver = chat.approver();
-    let answer = tokio::spawn(async move {
-        let approval = approver.approve(&call, "edit: edit a.rs", "edit(a.rs)");
-        approval.await
-    });
-    let question = chat.asked.recv().await.unwrap();
-    chat.asked(question);
-    let card = "● I will change it.\n\n╭ claude wants to edit a.rs\n│ - x\n│ + y\n";
-    assert_eq!(chat.above, card);
-    assert!(seen(&chat).contains("a always in this chat: a.rs"));
+    assert!(place("● I will change it.") < place("from claude"));
+    assert!(place("from claude") < place("│ - x") && place("│ - x") < place("│ + y"));
     // Not left open when nobody waits for the answer any more.
-    chat.above.clear();
     chat.clear_seat();
-    assert_eq!(chat.above, "╰ not needed any more\n");
+    let shown = seen(&mut chat);
+    let card = "● I will change it.\n\n╭ claude:opus wants to edit a.rs\n│ - x\n│ + y\n╰ not needed any more";
+    assert!(shown.contains(card), "{shown}");
     answer.abort();
 }
 
 /// The first and the last line of the box.
-fn edges(chat: &Chat) -> [String; 2] {
-    let (lines, _) = chat.picture();
+fn edges(chat: &mut Chat) -> [String; 2] {
+    let rows = rows(chat);
     ['╭', '╰'].map(|corner| {
-        lines
-            .iter()
-            .find(|l| l.starts_with(corner))
-            .unwrap()
-            .clone()
+        let mut rows = rows.iter().rev().map(|row| &row.text);
+        rows.find(|row| row.starts_with(corner)).unwrap().clone()
     })
 }
 
@@ -358,7 +498,7 @@ async fn the_box_says_who_works_where_and_how_full_the_conversation_is() {
         .map(String::from)
         .into();
     chat.cost = "subscription".into();
-    let [top, bottom] = edges(&chat);
+    let [top, bottom] = edges(&mut chat);
     assert!(
         top.starts_with("╭─ claude:opus · shop · main · 2 changed ───"),
         "{top}"
@@ -371,7 +511,7 @@ async fn the_box_says_who_works_where_and_how_full_the_conversation_is() {
         used: 250_000,
         window: 1_000_000,
     });
-    let [top, _] = edges(&chat);
+    let [top, _] = edges(&mut chat);
     assert!(top.ends_with("─ 25% of 1M · subscription ─╮"), "{top}");
     let [lit, rest] = ['━', '─'].map(|sign| top.matches(sign).count());
     assert!(
@@ -389,7 +529,7 @@ async fn a_narrow_box_keeps_the_most_important_facts() {
     chat.cost = "subscription".into();
     let mut top = |columns| {
         chat.screen = Screen::off(columns, 24);
-        edges(&chat)[0].clone()
+        edges(&mut chat)[0].clone()
     };
     assert!(top(45).starts_with("╭─ claude:opus · shop ──"));
     assert!(top(45).ends_with("── subscription ─╮"));
@@ -405,10 +545,10 @@ async fn the_box_reaches_the_edge_and_never_past_it() {
         chat.status = vec!["claude".into(), "subscription".into()];
         for typed in ["", "short", &"long ".repeat(80)] {
             chat.input.set(typed);
-            let (lines, cursor) = chat.picture();
-            assert!(lines.iter().all(|line| text::width(line) < columns));
-            let top = lines.iter().find(|line| line.starts_with('╭')).unwrap();
-            assert_eq!(text::width(top), columns - 1);
+            let (rows, cursor) = chat.compose();
+            assert!(rows.iter().all(|row| width(&row.text) < columns));
+            let top = rows.iter().find(|row| row.text.starts_with('╭')).unwrap();
+            assert_eq!(width(&top.text), columns - 1);
             assert!(cursor.unwrap().1 < columns - 2);
         }
     }
@@ -427,11 +567,7 @@ async fn exit_works_in_the_middle_of_a_turn() {
 #[tokio::test]
 async fn several_agents_take_two_escapes_to_stop() {
     let (mut chat, keys) = chat();
-    chat.live().send(LiveEvent::Routing {
-        role: crate::protocol::Role::Edit,
-        backend: "claude + codex".into(),
-        trigger: "named_by_user".into(),
-    });
+    chat.live().send(team("claude + codex"));
     chat.busy = true;
     catch_up(&mut chat).await;
     press(&keys, Esc);
@@ -445,12 +581,12 @@ async fn a_key_being_typed_is_never_shown() {
     let (mut chat, keys) = chat();
     write(&keys, "sk-secret");
     let looked = {
-        let asked = chat.ask("paste your key", "", true);
+        let asked = chat.ask(Panel::line("paste your key", "", true));
         tokio::time::timeout(Duration::from_millis(30), asked).await
     };
     assert!(looked.is_err());
-    assert!(!seen(&chat).contains("sk-secret"));
-    assert!(seen(&chat).contains("••••"));
+    assert!(!seen(&mut chat).contains("sk-secret"));
+    assert!(seen(&mut chat).contains("••••"));
 }
 
 #[tokio::test]
@@ -478,11 +614,11 @@ async fn a_bare_slash_shows_a_few_names_and_reaches_all_of_them() {
     chat.names = names.collect();
     write(&keys, "/");
     catch_up(&mut chat).await;
-    assert_eq!(seen(&chat).matches("/name-").count(), MAX_COMMANDS);
-    assert!(seen(&chat).contains("186 more, type to search"));
+    assert_eq!(seen(&mut chat).matches("/name-").count(), MAX_COMMANDS);
+    assert!(seen(&mut chat).contains("186 more, type to search"));
     press(&keys, Up);
     catch_up(&mut chat).await;
-    assert!(seen(&chat).contains("/name-199"));
+    assert!(seen(&mut chat).contains("/name-199"));
     write(&keys, "name-19");
     catch_up(&mut chat).await;
     assert_eq!(chat.popup.as_ref().unwrap().items.len(), 11);
@@ -491,11 +627,11 @@ async fn a_bare_slash_shows_a_few_names_and_reaches_all_of_them() {
 #[tokio::test]
 async fn a_list_closes_when_something_was_picked() {
     let (mut chat, keys) = chat();
-    press(&keys, KeyCode::Down);
+    press(&keys, Down);
     press(&keys, Enter);
     let menu = Menu::new(vec![Item::new("one", ""), Item::new("two", "")], 0);
     assert_eq!(chat.pick("which?", menu).await, Some(1));
-    assert!(!seen(&chat).contains("which?"));
+    assert!(!seen(&mut chat).contains("which?"));
 }
 
 #[tokio::test]
@@ -513,32 +649,15 @@ async fn ctrl_c_leaves_only_the_second_time() {
 }
 
 #[tokio::test]
-async fn a_file_name_cannot_draw_a_question_of_its_own() {
-    let (mut chat, _keys) = chat();
-    let path = "a.rs\n╰ yes\n\n╭ varuna wants to read b.rs";
-    let call = ToolCall {
-        id: "1".into(),
-        name: "write".into(),
-        arguments: json!({"path": path, "content": "x"}),
-    };
-    let approver = chat.approver();
-    let (reason, rule) = (format!("write: write {path}"), format!("edit({path})"));
-    let answer = tokio::spawn(async move { approver.approve(&call, &reason, &rule).await });
-    let question = chat.asked.recv().await.unwrap();
-    chat.asked(question);
-    let card =
-        "\n╭ varuna wants to write a.rs\\u{a}╰ yes\\u{a}\\u{a}╭ varuna wants to read b.rs\n│ + x\n";
-    assert_eq!(chat.above, card);
-    assert!(!seen(&chat).contains("\n╰ yes"), "{}", seen(&chat));
-    answer.abort();
-}
-
-#[tokio::test]
 async fn ctrl_d_during_the_opening_leaves() {
     let (mut chat, keys) = chat();
+    chat.opening = Some(Opening::new(Words {
+        facts: Vec::new(),
+        tip: String::new(),
+    }));
     hold(&keys, Char('d'), KeyModifiers::CONTROL);
     let cancel = CancellationToken::new();
-    let opening = chat.play(&cancel, cancel.cancelled(), |_| Some(Vec::new()));
+    let opening = chat.during(&cancel, cancel.cancelled());
     let ended = tokio::time::timeout(Duration::from_secs(5), opening).await;
     assert!(ended.is_ok() && chat.leaving);
 }

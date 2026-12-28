@@ -283,6 +283,11 @@ pub enum LiveEvent {
     Text {
         text: String,
     },
+    /// The final answer of one agent of a team. It takes the place of what was shown while it wrote.
+    Answer {
+        agent: String,
+        text: String,
+    },
     Thinking {
         text: String,
     },

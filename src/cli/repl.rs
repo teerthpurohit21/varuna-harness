@@ -9,9 +9,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did, or_cancelled};
 use super::commands::{self, ending, first_words, short, signed_in};
+use super::line::Line;
 use super::menu::{Item, Menu};
-use super::ui::{Format, Paint, plain, visible, yes_or_no};
-use super::{Context, OUTDATED, choose, logo, text};
+use super::panel::{Choice, Panel, Reply};
+use super::ui::{Format, Paint, plain, visible};
+use super::window::Opening;
+use super::{Context, OUTDATED, choose, logo};
 use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
@@ -76,6 +79,18 @@ const KEYS: &[(&str, &str)] = &[
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
     ("alt-enter", "new line"),
+    (
+        "pgup pgdn",
+        "back and forth in the conversation, end goes back down",
+    ),
+    (
+        "down",
+        "opens an agent of a team, left and right go to the others",
+    ),
+    (
+        "mouse",
+        "the wheel scrolls, dragging copies, shift and drag selects as the terminal does",
+    ),
 ];
 const TEAM_HELP: &str = "
   @claude fix X @codex test Y   gives work to several at once, also @claude:opus:high
@@ -111,9 +126,10 @@ pub(super) async fn login(cx: Context, way: Option<&str>) -> Result<ExitCode> {
     let now = cx.config.model.clone().unwrap_or_default();
     if let Some(name) = choose::model(&mut chat, &cx, &now, Some(&source)).await? {
         config::remember_model(&name)?;
-        chat.say(&match set_elsewhere(&cx) {
-            Some(line) => chat.paint.yellow(&line),
-            None => format!("  varuna now uses {}", plain(&name)),
+        // The window goes with the chat.
+        chat.parting = Some(match set_elsewhere(&cx) {
+            Some(line) => chat.paint.yellow(line.trim_start()),
+            None => format!("varuna now uses {}", plain(&name)),
         });
     }
     Ok(ExitCode::SUCCESS)
@@ -172,23 +188,18 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                 }
             },
         };
-        chat.say(&echo(&chat, &message));
         if matches!(message.as_str(), "/exit" | "/quit") {
             break;
         }
+        chat.echo(&message);
         // A failed command or turn is shown and the session goes on.
         if let Err(error) = session.step(&mut chat, &message).await {
             session.trouble(&mut chat, &message, &error);
         }
+        let said = |event: &Event| event.kind == "user_message";
+        let begun = session.engine.session.events().iter().any(said);
+        chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
-    }
-    let said = |e: &Event| e.kind == "user_message";
-    if session.engine.session.events().iter().any(said) {
-        let id = session.engine.session.id();
-        let there = session.cx.global.dir.as_ref();
-        let there = there.map(|dir| format!("-C '{}' ", dir.display()));
-        let line = format!("\nvaruna {}--resume {id}", there.unwrap_or_default());
-        chat.say(&chat.paint.dim(&plain(&line)));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -196,29 +207,28 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
 /// The opening, the question about trust, and a sign-in when nothing can run yet.
 async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
     let live = chat.live();
-    let size = (chat.columns(), chat.rows());
     let agents = tokio::spawn(signed_in());
-    let mut words = opening_words(chat.paint);
-    let cancel = CancellationToken::new();
-    let resumed = cx.global.resume.is_some();
-    let light = |time| (!resumed).then(|| logo::moving(time, size, &words))?;
-    let mut engine = if cx.trusted {
+    chat.opening = Some(Opening::new(opening_words(chat.paint)));
+    let mut engine = None;
+    if cx.trusted {
+        let cancel = CancellationToken::new();
         let work = or_cancelled(&cancel, cx.engine(live.clone(), chat.approver()));
-        Some(chat.play(&cancel, work, light).await)
-    } else {
-        chat.play(&cancel, async {}, light).await;
-        None
+        engine = Some(chat.during(&cancel, work).await);
+        if cancel.is_cancelled() {
+            chat.parting = Some("stopped before it was ready".into());
+            return Ok(None);
+        }
+    }
+    let agents = chat.wait(async { Ok(agents.await.unwrap_or_default()) });
+    let agents = match agents.await {
+        Err(Error::Cancelled) => return Ok(None),
+        agents => agents?,
     };
-    if cancel.is_cancelled() {
-        chat.say("  stopped before it was ready");
-        return Ok(None);
+    let fact = agents_fact(chat.paint, &agents);
+    let last = chat.opening.as_mut().and_then(|o| o.words.facts.last_mut());
+    if let Some(last) = last {
+        *last = fact;
     }
-    let agents = agents.await.unwrap_or_default();
-    if let Some(last) = words.facts.last_mut() {
-        *last = agents_fact(chat.paint, &agents);
-    }
-    let card = logo::opening(logo::Colours::detect(), size, &words, 1.0);
-    chat.say(&card.join("\n"));
     if engine.is_none() && !ask_trust(chat, cx).await? {
         return Ok(None);
     }
@@ -260,27 +270,27 @@ async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Engine>> {
 /// Ask whether this folder may run its own things. `false` when the user leaves instead.
 async fn ask_trust(chat: &mut Chat, cx: &mut Context) -> Result<bool> {
     let root = visible(&home(cx.workspace.root()));
-    let again = match trust::is_outdated(&cx.workspace) {
-        true => format!("{OUTDATED}. Look at them first. "),
-        false => String::new(),
-    };
-    let title = format!(
-        "Do you trust {root}?\n{again}Claude, Codex and Antigravity only work in a folder you trust. Its own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent."
-    );
-    let choices = "y yes   n no, only API and local models work here   esc leaves";
-    loop {
-        let Some(answer) = chat.ask(&title, choices, false).await else {
-            return Ok(false);
-        };
-        let Some(yes) = yes_or_no(&answer) else {
-            continue;
-        };
-        if yes {
-            trust::set_trusted(&cx.workspace, true)?;
-            *cx = Context::load(cx.global.clone())?;
-        }
-        return Ok(true);
+    let again = trust::is_outdated(&cx.workspace);
+    let again = again.then(|| format!("{OUTDATED}. Look at them first."));
+    let mut lines = vec![Line::words(chat.paint.bold(&root)), Line::blank()];
+    lines.extend(again.map(|again| Line::words(chat.paint.yellow(&again))));
+    lines.push(Line::words(
+        "Claude, Codex and Antigravity only work in a folder you trust. Its own hooks, MCP servers and settings take effect too, also what runs without asking and where your API keys are sent.",
+    ));
+    lines.push(Line::words(
+        "Without trust only API and local models work here.",
+    ));
+    let choices = vec![
+        Choice::new("Yes, trust it", "y yes"),
+        Choice::new("No, go on without", "n no"),
+    ];
+    let panel = Panel::new("Do you trust this folder?", choices);
+    let answer = chat.ask(panel.about(lines).at(Some(1))).await;
+    if answer == Some(Reply::Picked(0)) {
+        trust::set_trusted(&cx.workspace, true)?;
+        *cx = Context::load(cx.global.clone())?;
     }
+    Ok(answer.is_some())
 }
 
 /// Do not start with an agent that is signed out: the user would only learn it after the first task.
@@ -385,32 +395,46 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
-/// Where an earlier session stopped.
+/// Show an earlier conversation, all that was said in it.
 fn recall(chat: &mut Chat, cx: &Context, engine: &Engine) -> Result<()> {
-    let events = cx.store().read(engine.session.id())?;
-    let (question, answer) = last_exchange(&events);
-    if let Some(question) = question {
-        chat.say(&echo(chat, first_words(&question, 400).as_str()));
-    }
-    if let Some(answer) = answer {
-        let shown = chat.view.reply(&answer);
-        chat.say(&shown);
+    for said in conversation(&cx.store().read(engine.session.id())?) {
+        match said {
+            Said::User(text) => chat.echo(&text),
+            Said::Agent(text) => chat.answer(&text),
+        }
     }
     Ok(())
 }
 
-fn last_exchange(events: &[Event]) -> (Option<String>, Option<String>) {
-    let last = |kind: &str, wanted: &dyn Fn(&Event) -> bool| {
-        let found = events.iter().rev().find(|e| e.kind == kind && wanted(e))?;
-        found.payload["text"].as_str().map(String::from)
-    };
-    (
-        last("user_message", &|e| e.payload["source"] == "user"),
-        last("assistant_message", &|e| e.payload["text"] != ""),
-    )
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    User(String),
+    Agent(String),
+}
+
+/// What the user and the agents said, without the notes that Varuna wrote to a model.
+fn conversation(events: &[Event]) -> Vec<Said> {
+    let said = events.iter().filter_map(|event| {
+        let text = event.payload["text"].as_str().filter(|t| !t.is_empty())?;
+        match event.kind.as_str() {
+            "user_message" if event.payload["source"] == "user" => Some(Said::User(text.into())),
+            "assistant_message" => Some(Said::Agent(text.into())),
+            _ => None,
+        }
+    });
+    said.collect()
 }
 
 impl Session {
+    /// How to go on with this chat after leaving it.
+    fn way_back(&self, paint: Paint) -> String {
+        let id = self.engine.session.id();
+        let there = self.cx.global.dir.as_ref();
+        let there = there.map(|dir| format!("-C '{}' ", dir.display()));
+        let command = format!("varuna {}--resume {id}", there.unwrap_or_default());
+        format!("{} {}", paint.dim("go on with this chat:"), plain(&command))
+    }
+
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
         let Some(command) = line.strip_prefix('/') else {
             self.talk(chat, line, Order::Typed(line)).await?;
@@ -422,15 +446,15 @@ impl Session {
         let rest = rest.trim();
         match name {
             "help" => {
-                /// Where the explanations begin.
-                const COLUMN: usize = 13;
+                /// Below the key, where the explanations go on.
+                const COLUMN: &str = "             ";
                 let paint = chat.paint;
                 for list in [HELP, KEYS] {
                     chat.say("");
                     for (key, what) in list {
                         let key = paint.accent(&format!("{key:<10}"));
-                        let line = format!("  {key} {}", paint.dim(what));
-                        chat.say(&text::wrap(&line, chat.columns(), COLUMN).join("\n"));
+                        let line = Line::words(paint.dim(what));
+                        chat.show(vec![line.behind(&format!("  {key} "), COLUMN)]);
                     }
                 }
                 chat.say(&paint.dim(TEAM_HELP));
@@ -496,11 +520,12 @@ impl Session {
                 global.resume = None;
                 global.model = Some(self.engine.router.main().label().to_owned());
                 self.restart(chat, global).await?;
-                chat.say(
-                    &chat
-                        .paint
-                        .dim("  a fresh chat. /resume goes back to an earlier one"),
-                );
+                chat.clear();
+                let mut words = opening_words(chat.paint);
+                words.tip = chat
+                    .paint
+                    .dim("a fresh chat. /resume goes back to an earlier one");
+                chat.opening = Some(Opening::new(words));
             }
             "cost" => {
                 let session = &self.engine.session;
@@ -544,6 +569,8 @@ impl Session {
     /// get the same again. `false` then.
     async fn talk(&mut self, chat: &mut Chat, line: &str, order: Order<'_>) -> Result<bool> {
         let cancel = CancellationToken::new();
+        // Before the turn, which a second ctrl-c or a crash can end at any time.
+        chat.parting = Some(self.way_back(chat.paint));
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
             Order::Written(text) => {
@@ -575,8 +602,7 @@ impl Session {
         }
         // Why an agent failed is on screen already.
         if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
-            let shown = chat.view.reply(&outcome.text);
-            chat.say(&shown);
+            chat.answer(&outcome.text);
         }
         let planning = self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending;
         let planned = outcome.stop == Stop::Done && !outcome.text.trim().is_empty();
@@ -609,19 +635,18 @@ impl Session {
                 self.set_mode(chat, before);
                 return talked.map(drop);
             }
-            let answer = chat.ask(
-                "Carry out this plan?",
-                "y yes   n not now   or type what to change",
-                false,
-            );
-            let Some(answer) = answer.await else {
-                break false;
-            };
-            if let Some(yes) = yes_or_no(&answer) {
-                break yes;
+            let choices = vec![
+                Choice::new("Carry it out", "y yes"),
+                Choice::new("Not now", "n no"),
+                Choice::new("Change it", "").say("what should be different?"),
+            ];
+            match chat.ask(Panel::new("Carry out this plan?", choices)).await {
+                Some(Reply::Said(wish)) => {
+                    chat.echo(&wish);
+                    task = wish;
+                }
+                answer => break answer == Some(Reply::Picked(0)),
             }
-            chat.say(&echo(chat, &answer));
-            task = answer;
         };
         self.set_mode(chat, before);
         if agreed {
@@ -674,10 +699,18 @@ impl Session {
             cancel.clone(),
         );
         let plan = chat.during(&cancel, work).await?;
-        chat.say(&commands::plan_text(&plan));
-        let title = format!("Start these agents?{}", chat.too_tall());
-        let answer = chat.ask(&title, "y yes   n no", false).await;
-        if answer.as_deref().and_then(yes_or_no) != Some(true) {
+        let text = commands::plan_text(&plan);
+        let choices = vec![
+            Choice::new("Start them", "y yes"),
+            Choice::new("No", "n no"),
+        ];
+        let panel = Panel::new("Start these agents?", choices);
+        let panel = panel.about(text.trim_matches('\n').lines().map(Line::said).collect());
+        let answer = chat.ask(panel).await;
+        // It stays to be read while they work.
+        chat.say(&text);
+        if answer != Some(Reply::Picked(0)) {
+            chat.say(&chat.paint.dim("  nothing was started"));
             return Ok(());
         }
         let cancel = CancellationToken::new();
@@ -719,21 +752,19 @@ impl Session {
         let work = commands::review_now(&self.cx, &reviewer, None, live, cancel.clone());
         let review = chat.during(&cancel, work).await?;
         if !chat.view.spoke() {
-            let shown = chat.view.reply(&review.report);
-            chat.say(&shown);
+            chat.answer(&review.report);
         }
         chat.say(&format!("\n{}", commands::review_notes(&review)));
-        let title = format!("Send this to {author} to fix?");
-        let answer = chat
-            .ask(&title, "y yes   n no   or say what to fix", false)
-            .await;
-        let wish = match answer {
-            None => return Ok(()),
-            Some(answer) => match yes_or_no(&answer) {
-                Some(false) => return Ok(()),
-                Some(true) => String::new(),
-                None => format!("\n\nThe user adds: {answer}"),
-            },
+        let choices = vec![
+            Choice::new("Send it", "y yes"),
+            Choice::new("No", "n no"),
+            Choice::new("Say what to fix", "").say("what should be fixed?"),
+        ];
+        let title = format!("Send this to {} to fix?", plain(&author));
+        let wish = match chat.ask(Panel::new(&title, choices)).await {
+            Some(Reply::Picked(0)) => String::new(),
+            Some(Reply::Said(wish)) => format!("\n\nThe user adds: {wish}"),
+            _ => return Ok(()),
         };
         // Marked as a report, so it can also be held and sent again without starting whoever it names.
         let order = format!(
@@ -786,6 +817,7 @@ impl Session {
         // The session's own model, not the one this chat was started with.
         global.model = None;
         self.restart(chat, global).await?;
+        chat.clear();
         recall(chat, &self.cx, &self.engine)
     }
 
@@ -919,21 +951,6 @@ fn way_out(error: &Error) -> Option<&'static str> {
     (signed_out(error) && !said).then_some("  /login signs in, then send the message again")
 }
 
-fn echo(chat: &Chat, message: &str) -> String {
-    // The screen keeps the last column free, and the band as much on its right as on its left.
-    let wide = chat.columns().saturating_sub(1);
-    let message = plain(message);
-    let rows = message
-        .lines()
-        .flat_map(|line| text::wrap(line, wide.saturating_sub(4), 0));
-    let rows = rows.enumerate().map(|(n, row)| match n {
-        0 => format!("❯ {row}"),
-        _ => format!("  {row}"),
-    });
-    let rows: Vec<String> = rows.collect();
-    format!("\n{}\n", chat.paint.band(&rows, wide).join("\n"))
-}
-
 /// Who is in charge, and with which account when there are several.
 fn who(paint: Paint, engine: &Engine) -> Vec<String> {
     let name = engine.router.main().label();
@@ -1045,7 +1062,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_resumed_chat_shows_where_it_stopped() {
+    fn a_resumed_chat_shows_all_that_was_said() {
         let event = |kind: &str, payload| Event {
             schema_version: 1,
             event_id: String::new(),
@@ -1066,9 +1083,12 @@ mod tests {
             ),
             event("assistant_message", json!({"text": ""})),
         ];
-        let (question, answer) = last_exchange(&events);
-        assert_eq!(question.as_deref(), Some("second"));
-        assert_eq!(answer.as_deref(), Some("two"));
+        let (user, agent) = (
+            |t: &str| Said::User(t.into()),
+            |t: &str| Said::Agent(t.into()),
+        );
+        let all = [user("first"), agent("one"), user("second"), agent("two")];
+        assert_eq!(conversation(&events), all);
     }
 
     #[test]

@@ -53,6 +53,7 @@ mod unix {
     use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -117,7 +118,7 @@ mod unix {
     struct Terminal {
         keyboard: File,
         child: Child,
-        seen: Arc<Mutex<String>>,
+        seen: Arc<Mutex<Vec<u8>>>,
         reader: std::thread::JoinHandle<()>,
     }
 
@@ -159,13 +160,12 @@ mod unix {
             let child = command.spawn().unwrap();
             // The command holds copies of the terminal, and the reader waits until all are closed.
             drop((command, far));
-            let seen = Arc::new(Mutex::new(String::new()));
+            let seen = Arc::new(Mutex::new(Vec::new()));
             let (mut screen, shown) = (keyboard.try_clone().unwrap(), seen.clone());
             let reader = std::thread::spawn(move || {
                 let mut chunk = [0; 4096];
                 while let Ok(count @ 1..) = screen.read(&mut chunk) {
-                    let text = String::from_utf8_lossy(&chunk[..count]);
-                    shown.lock().unwrap().push_str(&text);
+                    shown.lock().unwrap().extend(&chunk[..count]);
                 }
             });
             Self {
@@ -177,7 +177,46 @@ mod unix {
         }
 
         fn seen(&self) -> String {
-            self.seen.lock().unwrap().clone()
+            said(&self.seen.lock().unwrap())
+        }
+
+        /// What a window of this size shows, after everything that was written since `from`.
+        fn window(&self, from: usize, columns: u16, rows: u16) -> vt100::Parser {
+            let [rows, columns] = [rows, columns].map(|n| std::num::NonZeroU16::new(n).unwrap());
+            let mut window = vt100::Parser::new(rows, columns, 0);
+            window.process(&self.seen.lock().unwrap()[from..]);
+            window
+        }
+
+        /// Until `text` is in the window, which gets `keys` again and again. Each time after a pause, as
+        /// from somebody who reads first.
+        fn press_until(&mut self, keys: &str, text: &str) -> String {
+            const READS: Duration = Duration::from_millis(700);
+            let begun = Instant::now();
+            loop {
+                let shown = self.window(0, 80, 24).screen().contents();
+                if shown.contains(text) {
+                    return shown;
+                }
+                if begun.elapsed() > LIMIT {
+                    let _ = self.child.kill();
+                    panic!("{text:?} was not shown: {shown}");
+                }
+                self.press(keys);
+                std::thread::sleep(READS);
+            }
+        }
+
+        fn resize(&self, columns: u16, rows: u16) {
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: a plain call on an open terminal with a filled struct.
+            let set = unsafe { libc::ioctl(self.keyboard.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+            assert_eq!(set, 0);
         }
 
         fn wait_for(&mut self, text: &str) {
@@ -209,8 +248,7 @@ mod unix {
                 std::thread::sleep(Duration::from_millis(20));
             };
             let _ = self.reader.join();
-            let seen = self.seen.lock().unwrap().clone();
-            (status, seen)
+            (status, said(&self.seen.lock().unwrap()))
         }
     }
 
@@ -256,6 +294,15 @@ mod unix {
             command.args(args).env("OLLAMA_HOST", self.server.uri());
             command
         }
+
+        /// A chat, in a window that is ready for the first message.
+        fn chat(&self, place: &Place) -> Terminal {
+            let mut command = place.varuna(&["--model", "ollama/x"]);
+            command.env("OLLAMA_HOST", self.server.uri());
+            let mut terminal = Terminal::start(command, "", None);
+            terminal.wait_for("what shall we make?");
+            terminal
+        }
     }
 
     fn call(name: &str, arguments: Value) -> Value {
@@ -292,7 +339,11 @@ mod unix {
             "{seen}{}",
             read(&log)
         );
-        assert!(!read(&log).contains("Allow?"), "{}", read(&log));
+        assert!(
+            !read(&log).contains("Permission required"),
+            "{}",
+            read(&log)
+        );
         assert!(
             read(&log).contains("$ echo hi > made.txt"),
             "{}",
@@ -690,5 +741,123 @@ mod unix {
         let model = Model::saying(vec![json!({"content": reply})]);
         let out = model.run(&place, &[]).output().unwrap();
         assert_eq!(said(&out.stdout), format!("{reply}\n"));
+    }
+
+    #[test]
+    fn a_chat_has_a_window_of_its_own_and_gives_the_terminal_back() {
+        let place = Place::new().trusted();
+        let model = Model::saying(vec![json!({"content": "Good morning."})]);
+        let mut terminal = model.chat(&place);
+        assert!(terminal.window(0, 80, 24).screen().alternate_screen());
+        terminal.press("hi\r");
+        terminal.wait_for("Good morning.");
+        let shown = terminal.window(0, 80, 24).screen().contents();
+        let last = shown.lines().last().unwrap();
+        assert!(
+            last.starts_with('╰') && shown.lines().count() == 24,
+            "{shown}"
+        );
+
+        terminal.press("\u{4}");
+        let keyboard = terminal.keyboard.try_clone().unwrap();
+        let (status, seen) = terminal.end();
+        assert!(status.success(), "{seen}");
+        assert!(echoes(&keyboard), "the user would type blind from here on");
+        let mut after = vt100::Parser::default();
+        after.process(seen.as_bytes());
+        let after = after.screen();
+        assert!(!after.alternate_screen() && !after.hide_cursor());
+        assert_eq!(after.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        let left = after.contents();
+        assert!(left.contains("varuna --resume "), "{left}");
+        assert!(!left.contains("Good morning."), "{left}");
+    }
+
+    /// A vendor's program that asks for a code to sign in, and ends in the middle of a line.
+    const CODEX: &str = r#"#!/bin/sh
+case "$*" in
+    "login status") test -e "$HOME/signed-in" ;;
+    login) printf 'type the code: '; read code; : > "$HOME/signed-in"; printf 'got %s' "$code" ;;
+esac
+"#;
+
+    #[test]
+    fn a_sign_in_gets_the_normal_terminal_and_the_window_comes_back() {
+        let place = Place::new().trusted();
+        let codex = place.0.path().join("bin/codex");
+        std::fs::write(&codex, CODEX).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = Model::saying(vec![json!({"content": "Good morning."})]);
+        let mut terminal = model.chat(&place);
+        terminal.press("hi\r");
+        terminal.press_until("", "Good morning.");
+        terminal.press("/login codex\r");
+        terminal.wait_for("type the code: ");
+        let lent = terminal.window(0, 80, 24);
+        assert!(!lent.screen().alternate_screen() && !lent.screen().hide_cursor());
+        let mouse = lent.screen().mouse_protocol_mode();
+        assert_eq!(mouse, vt100::MouseProtocolMode::None);
+        assert!(echoes(&terminal.keyboard));
+
+        terminal.press("1234\r");
+        let shown = terminal.press_until("", "codex is signed in");
+        assert!(terminal.window(0, 80, 24).screen().alternate_screen());
+        assert!(!shown.contains("type the code"), "{shown}");
+
+        terminal.press_until("", "pick a model");
+        terminal.press("\u{1b}");
+        terminal.press_until("", "what shall we make?");
+        terminal.press("\u{4}");
+        let (status, seen) = terminal.end();
+        assert!(status.success(), "{seen}");
+        let mut after = vt100::Parser::default();
+        after.process(seen.as_bytes());
+        let left = after.screen().contents();
+        let mut lines = left.lines();
+        assert!(lines.any(|line| line.starts_with("go on with")), "{left}");
+    }
+
+    #[test]
+    fn enter_allows_a_command_that_was_seen() {
+        let place = Place::new().trusted();
+        let model = Model::saying(vec![
+            call("bash", json!({"command": "echo hi > made.txt"})),
+            json!({"content": "All done."}),
+        ]);
+        let mut terminal = model.chat(&place);
+        terminal.press("make it\r");
+        terminal.wait_for("[Allow once]");
+        assert!(!place.project().join("made.txt").exists());
+        terminal.press_until("\r", "╰ yes, once");
+        terminal.wait_for("All done.");
+        assert!(place.project().join("made.txt").exists());
+        terminal.press("\u{4}");
+        assert!(terminal.end().0.success());
+    }
+
+    #[test]
+    fn a_window_that_changes_its_size_is_filled_again() {
+        let place = Place::new().trusted();
+        let model = Model::saying(vec![json!({"content": "Good morning."})]);
+        let mut terminal = model.chat(&place);
+        terminal.press("hi\r");
+        terminal.wait_for("Good morning.");
+        for (columns, rows) in [(40, 12), (120, 40)] {
+            let from = terminal.seen.lock().unwrap().len();
+            terminal.resize(columns, rows);
+            let begun = Instant::now();
+            loop {
+                let shown = terminal.window(from, columns, rows).screen().contents();
+                let last = shown.lines().nth(usize::from(rows) - 1).unwrap_or_default();
+                if last.starts_with('╰') && last.chars().count() == usize::from(columns) - 1 {
+                    assert!(shown.contains("Good morning."), "{shown}");
+                    break;
+                }
+                assert!(begun.elapsed() < LIMIT, "{columns}x{rows}: {shown}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        terminal.press("\u{4}");
+        assert!(terminal.end().0.success());
     }
 }

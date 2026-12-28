@@ -719,6 +719,10 @@ impl View {
                 self.spoke = true;
                 chunk("agent_message_chunk", &text)
             }
+            LiveEvent::Answer { agent, text } => {
+                self.spoke = true;
+                chunk("agent_message_chunk", &format!("## {agent}\n{text}\n\n"))
+            }
             LiveEvent::Thinking { text } => chunk("agent_thought_chunk", &text),
             LiveEvent::ToolStart { call } => {
                 let mut card = self.card(&call);

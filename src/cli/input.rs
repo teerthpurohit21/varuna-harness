@@ -63,7 +63,12 @@ impl Input {
 
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.insert(&super::ui::plain(&text));
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        // The last line may go on.
+        if let Some((_, whole)) = lines.split_last_mut() {
+            whole.iter_mut().for_each(|line| *line = line.trim_end());
+        }
+        self.insert(&super::ui::plain(&lines.join("\n")));
     }
 
     /// The word the cursor is at the end of.
@@ -322,6 +327,14 @@ mod tests {
         let mut input = typed("a\\");
         press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(input.text(), "a\n");
+    }
+
+    /// Text copied from another terminal often fills each line up to its width.
+    #[test]
+    fn a_paste_loses_the_blanks_at_the_ends_of_its_lines() {
+        let mut input = Input::default();
+        input.paste("fn main() {   \r\n    run();\t \n}\n\nand ");
+        assert_eq!(input.text(), "fn main() {\n    run();\n}\n\nand ");
     }
 
     #[test]
