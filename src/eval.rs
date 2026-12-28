@@ -179,7 +179,12 @@ impl Case {
         let words = self
             .verify
             .split(|c: char| c.is_whitespace() || ";&|()'\"".contains(c))
-            .map(|word| word.trim_start_matches("./"));
+            // A runner reads a file of its own that says what to run.
+            .map(|word| match word {
+                "make" => "Makefile",
+                "npm" | "pnpm" | "yarn" | "bun" => "package.json",
+                word => word.trim_start_matches("./"),
+            });
         words
             .filter(|word| !word.is_empty() && root.join(word).is_file())
             .filter(|word| !self.prompt_names(word) && judges.iter().all(|j| j.name != *word))
@@ -1444,5 +1449,31 @@ pub(crate) mod tests {
 
         case.protected = Some(vec!["missing.sh".into()]);
         assert!(case.judges(dir.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_the_runner_reads_by_itself_is_named_too() {
+        let suite = r#"
+        [[case]]
+        id = "runner"
+        prompt = "fix cli.py"
+        files = { "Makefile" = "", "package.json" = "{}", "tests/conftest.py" = "", "cli.py" = "" }
+        verify = "make check"
+        "#;
+        let mut suite = Suite::parse(suite).unwrap();
+        let case = &mut suite.cases[0];
+        let dir = prepare(case, Path::new(".")).await.unwrap();
+        let judges = case.judges(dir.path()).await.unwrap();
+        for (verify, named) in [
+            ("make check", "Makefile"),
+            ("cd . && npm test", "package.json"),
+            ("pnpm run test", "package.json"),
+        ] {
+            case.verify = verify.into();
+            assert_eq!(case.unprotected(dir.path(), &judges), [named], "{verify}");
+        }
+        case.verify = "python cli.py".into();
+        case.prompt = "write the Makefile".into();
+        assert_eq!(case.unprotected(dir.path(), &judges), ["cli.py"]);
     }
 }

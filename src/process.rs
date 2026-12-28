@@ -113,7 +113,10 @@ fn is_private(name: &str, passed: &str) -> bool {
     let upper = name.to_uppercase();
     let secret = ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"]
         .iter()
-        .any(|word| upper.contains(word));
+        .any(|word| upper.contains(word))
+        // `MYSQL_PWD` and `GH_PAT`, but not `PWD`.
+        || upper.ends_with("_PWD")
+        || upper.ends_with("_PAT");
     // Holds the name of a setting. Git refuses to run when one that is counted is missing.
     let git_setting = upper.starts_with("GIT_CONFIG_KEY_");
     secret && !git_setting && !passed.split(',').any(|allowed| allowed.trim() == name)
@@ -407,6 +410,8 @@ mod tests {
             "PGPASSWORD",
             "npm_config__authToken",
             "GOOGLE_APPLICATION_CREDENTIALS",
+            "MYSQL_PWD",
+            "GH_PAT",
         ] {
             assert!(is_private(name, ""), "{name}");
             assert!(!is_private(name, &format!("OTHER, {name}")), "{name}");
@@ -414,6 +419,8 @@ mod tests {
         for name in [
             "GIT_CONFIG_KEY_0",
             "PATH",
+            "PWD",
+            "OLDPWD",
             "HOME",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",

@@ -234,7 +234,7 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
 /// Asks a vendor's program about itself. `None` when it is missing, fails or is slow.
 /// Runs outside the project, whose own settings and hooks it would otherwise load.
 pub async fn ask(id: &str, args: &[&str]) -> Option<String> {
-    ask_with(vendor(id), args, "", ASK_LIMIT).await
+    ask_with(vendor(id, id), args, "", ASK_LIMIT).await
 }
 
 /// What claude tells a program that connects to it, its models included. It has no command for that.
@@ -253,28 +253,35 @@ pub async fn greet_claude() -> Option<String> {
         "--setting-sources",
         "",
     ];
-    ask_with(vendor("claude"), &args, hello, ASK_LIMIT).await
+    ask_with(vendor("claude", "claude"), &args, hello, ASK_LIMIT).await
 }
 
-/// Whether an agent signs in with this variable. Others that look like secrets stay with us.
-fn signs_in(name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
+/// Whether this vendor's program signs in with this variable. Others that look like secrets stay with us.
+fn signs_in(id: &str, name: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
     let cloud = |switch: &str, prefixes: &[&str]| {
         is_set(switch) && prefixes.iter().any(|prefix| name.starts_with(prefix))
     };
-    matches!(
-        name,
-        "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_AUTH_TOKEN" | "CODEX_API_KEY"
-    ) || cloud("CLAUDE_CODE_USE_BEDROCK", &["AWS_"])
-        || cloud("CLAUDE_CODE_USE_VERTEX", &["GOOGLE_"])
-        || cloud("CLAUDE_CODE_USE_FOUNDRY", &["ANTHROPIC_FOUNDRY_", "AZURE_"])
+    match id {
+        "claude" => {
+            ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"].contains(&name)
+                || cloud("CLAUDE_CODE_USE_BEDROCK", &["AWS_"])
+                || cloud("CLAUDE_CODE_USE_VERTEX", &["GOOGLE_"])
+                || cloud("CLAUDE_CODE_USE_FOUNDRY", &["ANTHROPIC_FOUNDRY_", "AZURE_"])
+        }
+        "codex" => name == "CODEX_API_KEY",
+        _ => false,
+    }
 }
 
-/// A vendor's program, without the user's API keys and with the account they picked.
-pub fn vendor(program: impl AsRef<std::ffi::OsStr>) -> Command {
+/// The program of the vendor `id`, without the user's API keys and with the account they picked.
+pub fn vendor(id: &str, program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = process::program(program);
     let ours = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
     let is_set = |name: &str| std::env::var_os(name).is_some();
-    process::pass(&mut command, ours.filter(|name| signs_in(name, &is_set)));
+    process::pass(
+        &mut command,
+        ours.filter(|name| signs_in(id, name, &is_set)),
+    );
     process::scrub(&mut command);
     account::apply(&mut command);
     command
@@ -430,7 +437,7 @@ impl AgentBackend for CliAgent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut command = vendor(&self.program);
+        let mut command = vendor(id, &self.program);
         command
             .args((self.cli.args)(&task))
             .current_dir(&task.workdir);

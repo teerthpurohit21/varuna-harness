@@ -53,7 +53,6 @@ struct Index {
 }
 
 /// Persisted at `.varuna/graph.json`.
-#[derive(Debug)]
 pub struct Graph {
     root: PathBuf,
     index: PathBuf,
@@ -62,6 +61,8 @@ pub struct Graph {
     dependents: HashMap<String, BTreeSet<String>>,
     rank: HashMap<String, f64>,
     stats: RefreshStats,
+    /// Files that answers leave out.
+    hidden: Box<dyn Fn(&Path) -> bool + Send>,
 }
 
 /// Gitignore-aware files under `root`. Symlinks are skipped, so nothing leaves the workspace.
@@ -108,9 +109,22 @@ impl Graph {
             dependents: HashMap::new(),
             rank: HashMap::new(),
             stats: RefreshStats::default(),
+            hidden: Box::new(|_| false),
         };
         graph.stats = graph.refresh()?;
         Ok(graph)
+    }
+
+    /// Never names the files that `hidden` says yes to. It gets whole paths.
+    pub fn without(self, hidden: impl Fn(&Path) -> bool + Send + 'static) -> Self {
+        Self {
+            hidden: Box::new(hidden),
+            ..self
+        }
+    }
+
+    fn hides(&self, file: &str) -> bool {
+        (self.hidden)(&self.root.join(file))
     }
 
     /// Re-parse only files whose content hash changed. Gitignore-aware.
@@ -356,7 +370,7 @@ impl Graph {
                         score += 1.0;
                     }
                 }
-                if score + path_score == 0.0 {
+                if score + path_score == 0.0 || self.hides(file) {
                     continue;
                 }
                 if in_scope(file, scope) {
@@ -400,7 +414,7 @@ impl Graph {
         let mut files: Vec<(&String, &Entry)> = self
             .files
             .iter()
-            .filter(|(f, e)| !e.defs.is_empty() && in_scope(f, scope))
+            .filter(|(f, e)| !e.defs.is_empty() && in_scope(f, scope) && !self.hides(f))
             .collect();
         let rank = |f: &str| self.rank.get(f).copied().unwrap_or(0.0);
         files.sort_by(|a, b| rank(b.0).total_cmp(&rank(a.0)).then_with(|| a.0.cmp(b.0)));

@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Plan, Task, validate};
 use crate::config::Config;
+use crate::permissions::check_agent;
 use crate::protocol::{AgentBackend, DelegateAccess, DelegateStatus, Delegation, LiveSink};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -36,6 +37,7 @@ pub(super) async fn plan(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Plan> {
+    check_agent(backend.id(), &config.permissions.deny)?;
     if !backend.available() {
         return Err(Error::Config(format!(
             "'{}' is not installed or not on PATH",

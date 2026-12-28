@@ -418,6 +418,26 @@ async fn failing_tests_escalate_with_evidence_and_no_transcript() {
     assert_ledger_closed(&b.engine);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_check_that_crashes_goes_back_to_the_same_model() {
+    let main = vec![
+        call("write", json!({"path": "b.txt", "content": "bad"})),
+        say("done"),
+        say("still done"),
+    ];
+    let mut config = test_config();
+    config.verify.test = Some("kill -9 $$".into());
+    config.roles.insert(Role::Escalate, "fake/strong".into());
+    let mut b = bench(config, main, vec![]).await;
+    let cancel = CancellationToken::new();
+    let outcome = b.engine.turn("make b good", &cancel).await.unwrap();
+    assert_eq!(outcome.stop, Stop::VerifyFailed);
+    let events = b.engine.session.events();
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!((count("attempt_failed"), count("escalated")), (2, 0));
+}
+
 fn edit2(old: &str, new: &str) -> Script {
     call("edit", json!({"path": "b.txt", "old": old, "new": new}))
 }

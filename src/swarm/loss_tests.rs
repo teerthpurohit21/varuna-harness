@@ -233,6 +233,53 @@ async fn work_that_git_does_not_record_is_named_and_kept() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn work_in_the_folder_of_another_repository_is_named_and_kept() {
+    let dir = repo().await;
+    let root = dir.path();
+    let inner = "mkdir sub; cd sub; git init -q; echo code > main.txt; git add -A; \
+                 git -c user.name=a -c user.email=a@b commit -qm x";
+    sh(root, inner);
+    // In a copy that folder is empty, or the agent gets its files itself.
+    let fetch = format!("rmdir sub; git clone -q {}/sub sub", root.display());
+    for (fetch, objective) in [
+        ("true", "a.txt=A"),
+        ("true", "only in there"),
+        (&fetch, "a.txt=A"),
+    ] {
+        let fetch = fetch.to_owned();
+        let agent = Arc::new(Fake::new(move |task, n| {
+            sh(&task.workdir, &fetch);
+            put(&task.workdir, "sub/new.py", "N");
+            if task.objective.contains('=') {
+                writes(task, n);
+            }
+            DelegateStatus::Completed
+        }));
+        let jobs = vec![job("claude", objective)];
+        let (report, _) = team_with(root, Config::default(), agent.clone(), jobs).await;
+        let task = &report.swarm.tasks[0];
+        let copy = task.worktree.clone().expect("the copy is kept");
+        assert_eq!(read(&copy, "sub/new.py"), "N");
+        assert!(report.text().contains("NOT in your files") && report.text().contains("sub"));
+        sh(root, "rm -f a.txt");
+
+        sh(root, "git add sub; git commit -qm sub");
+        let tasks = vec![super::task("a", objective)];
+        let report = swarm(root, &agent, tasks, CancellationToken::new()).await;
+        let task = &report.tasks[0];
+        let copy = task.worktree.clone().expect("the copy is kept");
+        assert_eq!(read(&copy, "sub/new.py"), "N");
+        assert!(
+            task.note.contains("does not record it: sub"),
+            "{}",
+            task.note
+        );
+        sh(root, "git reset -q HEAD~1");
+    }
+}
+
 #[tokio::test]
 async fn build_output_and_what_the_checks_leave_do_not_keep_a_copy() {
     let dir = repo().await;

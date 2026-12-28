@@ -308,7 +308,7 @@ fn lock(state: &Mutex<SharedState>) -> std::sync::MutexGuard<'_, SharedState> {
 }
 
 #[cfg(test)]
-fn test_ctx(dir: &std::path::Path) -> ToolCtx {
+pub(crate) fn test_ctx(dir: &std::path::Path) -> ToolCtx {
     ToolCtx {
         workspace: Workspace::at(dir).unwrap(),
         state: Arc::default(),

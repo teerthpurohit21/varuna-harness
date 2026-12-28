@@ -14,7 +14,7 @@ use super::leftover::unrecorded;
 use super::{AgentRun, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::backends::split;
 use crate::config::{Config, PermissionConfig, VerifyConfig};
-use crate::permissions::refused;
+use crate::permissions::{check_agent, refused};
 use crate::process::clip;
 use crate::protocol::{
     AgentBackend, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveEvent, LiveSink,
@@ -65,15 +65,6 @@ impl Checks {
             None => (self.project)(dir.to_path_buf(), cancel.clone()).await,
         }
     }
-}
-
-fn rejected(evidence: &[Evidence]) -> bool {
-    evidence.iter().any(|e| {
-        matches!(
-            e.status,
-            Status::Failed | Status::TimedOut | Status::Signalled
-        )
-    })
 }
 
 /// What merged work can be called. That it parses says nothing about whether it works.
@@ -678,7 +669,10 @@ impl Swarm {
             }
             let now = unrecorded(&work.worktree, &range).await?;
             work.from_checks.extend(now.difference(&made).cloned());
-            let verdict = rejected(&evidence).then(|| failures(&evidence));
+            let verdict = evidence
+                .iter()
+                .any(Evidence::rejects)
+                .then(|| failures(&evidence));
             self.record(work, evidence);
             if let Some(why) = verdict {
                 return Ok(failed(TaskState::VerifyFailed, why, true));
@@ -909,7 +903,10 @@ impl Swarm {
         std::fs::create_dir_all(&dir)?;
         let evidence = self.checks.run(&work.record.task, &dir, &self.cancel).await;
         tidy(&self.integration, &self.branch).await?;
-        let why = rejected(&evidence).then(|| failures(&evidence));
+        let why = evidence
+            .iter()
+            .any(Evidence::rejects)
+            .then(|| failures(&evidence));
         let proof = proof(&evidence);
         self.record(work, evidence);
         if self.cancel.is_cancelled() {
@@ -1079,12 +1076,19 @@ pub(super) struct Crew {
     reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
 }
 
+/// The installed agents that no rule in `deny` keeps from being used.
+fn usable(mut agents: Vec<Arc<dyn AgentBackend>>, deny: &[String]) -> Vec<Arc<dyn AgentBackend>> {
+    agents.retain(|a| a.available() && check_agent(a.id(), deny).is_ok());
+    agents
+}
+
 pub(super) fn crew(
     tasks: &[Record],
     agents: Vec<Arc<dyn AgentBackend>>,
     config: &Config,
 ) -> Result<Crew> {
-    let installed: Vec<_> = agents.into_iter().filter(|a| a.available()).collect();
+    let deny = &config.permissions.deny;
+    let installed = usable(agents, deny);
     let mut authors = Vec::new();
     for record in tasks {
         if record.finished() {
@@ -1092,6 +1096,7 @@ pub(super) fn crew(
             continue;
         }
         let (task, id) = (&record.task.id, &record.report.agent);
+        check_agent(id, deny)?;
         let author = installed
             .iter()
             .find(|a| a.id() == split(id).0)
@@ -1114,15 +1119,21 @@ pub(super) fn crew(
 }
 
 /// Tasks that name no agent are spread across the installed ones.
-pub(super) fn assign(plan: Plan, agents: &[Arc<dyn AgentBackend>]) -> Result<Vec<Record>> {
-    let installed: Vec<_> = agents.iter().filter(|a| a.available()).collect();
+pub(super) fn assign(
+    plan: Plan,
+    agents: &[Arc<dyn AgentBackend>],
+    config: &Config,
+) -> Result<Vec<Record>> {
+    let installed = usable(agents.to_vec(), &config.permissions.deny);
     let mut turn = installed.iter().cycle();
     let mut records = Vec::new();
     for task in plan.tasks {
         let agent = match &task.agent {
             Some(id) => id.clone(),
             None => turn.next().map(|a| a.id().to_owned()).ok_or_else(|| {
-                Error::Config("no agent CLI found; install claude, codex or agy".into())
+                Error::Config(
+                    "no agent CLI found that the rules allow; install claude, codex or agy".into(),
+                )
             })?,
         };
         records.push(Record {
@@ -1158,7 +1169,7 @@ pub(super) async fn run(
 ) -> Result<SwarmReport> {
     validate(&plan)?;
     check_repo(workspace.root()).await?;
-    let tasks = assign(plan, &agents)?;
+    let tasks = assign(plan, &agents, config)?;
     let crew = crew(&tasks, agents, config)?;
     ignore_state_dir(workspace.root()).await?;
     let journal = Journal::create(workspace, tasks, false)?;

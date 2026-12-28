@@ -985,6 +985,47 @@ async fn a_review_without_a_verdict_is_neither_yes_nor_no() {
 }
 
 #[tokio::test]
+async fn a_denied_agent_has_no_part_in_a_swarm() {
+    let dir = repo().await;
+    let workspace = Workspace::at(dir.path()).unwrap();
+    let mut config = Config::default();
+    config.permissions.deny = vec!["agent(codex)".into()];
+    let codex = || Fake {
+        id: "codex",
+        family: "other",
+        ..Fake::new(writes)
+    };
+    let agents =
+        || -> Vec<Arc<dyn AgentBackend>> { vec![Arc::new(codex()), Arc::new(Fake::new(writes))] };
+    let run = |tasks: Vec<Task>, config: Config| {
+        let (plan, live, stop) = (Plan { tasks }, LiveSink::null(), CancellationToken::new());
+        let workspace = &workspace;
+        async move { exec::run(plan, workspace, &config, agents(), no_checks(), live, stop).await }
+    };
+    let named = Task {
+        agent: Some("codex/gpt-5".into()),
+        ..task("a", "a.txt=A")
+    };
+    let refused = run(vec![named], config.clone()).await;
+    assert!(matches!(refused, Err(Error::Permission(why)) if why.contains("agent(codex)")));
+
+    let reviewed = Config {
+        swarm_review: true,
+        ..config.clone()
+    };
+    let refused = run(vec![task("a", "a.txt=A")], reviewed).await;
+    assert!(matches!(refused, Err(Error::Config(why)) if why.contains("another vendor")));
+
+    let tasks = vec![task("a", "a.txt=A"), task("b", "b.txt=B")];
+    let report = run(tasks, config.clone()).await.unwrap();
+    assert!(report.tasks.iter().all(|task| task.agent == "claude"));
+
+    let (live, stop) = (LiveSink::null(), CancellationToken::new());
+    let refused = plan("goal", "codex", &workspace, &config, live, stop).await;
+    assert!(matches!(refused, Err(Error::Permission(_))));
+}
+
+#[tokio::test]
 async fn review_needs_another_vendor_before_anything_starts() {
     let dir = repo().await;
     let workspace = Workspace::at(dir.path()).unwrap();

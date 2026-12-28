@@ -326,12 +326,16 @@ fn flags_never_bypass_permissions() {
 #[test]
 fn an_agent_gets_its_own_sign_in_and_no_other_secret() {
     let nothing = |_: &str| false;
-    assert!(signs_in("CLAUDE_CODE_OAUTH_TOKEN", &nothing));
-    assert!(!signs_in("GITHUB_TOKEN", &nothing));
-    assert!(!signs_in("AWS_SECRET_ACCESS_KEY", &nothing));
+    assert!(signs_in("claude", "CLAUDE_CODE_OAUTH_TOKEN", &nothing));
+    assert!(signs_in("codex", "CODEX_API_KEY", &nothing));
+    assert!(!signs_in("codex", "ANTHROPIC_AUTH_TOKEN", &nothing));
+    assert!(!signs_in("claude", "CODEX_API_KEY", &nothing));
+    assert!(!signs_in("claude", "GITHUB_TOKEN", &nothing));
+    assert!(!signs_in("claude", "AWS_SECRET_ACCESS_KEY", &nothing));
     let bedrock = |name: &str| name == "CLAUDE_CODE_USE_BEDROCK";
-    assert!(signs_in("AWS_SECRET_ACCESS_KEY", &bedrock));
-    assert!(!signs_in("GITHUB_TOKEN", &bedrock));
+    assert!(signs_in("claude", "AWS_SECRET_ACCESS_KEY", &bedrock));
+    assert!(!signs_in("codex", "AWS_SECRET_ACCESS_KEY", &bedrock));
+    assert!(!signs_in("claude", "GITHUB_TOKEN", &bedrock));
 }
 
 /// A shell script standing in for the claude binary.

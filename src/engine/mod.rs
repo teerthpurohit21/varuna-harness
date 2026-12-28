@@ -188,7 +188,9 @@ impl Engine {
         let agent_skills = agent_skills(session.events());
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
-        let (graph, repo_map) = graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT).await;
+        let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
+        let (graph, repo_map) =
+            graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT, &rules).await;
         let mut registry = tools::builtin(&config.permissions);
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);

@@ -656,7 +656,7 @@ impl Session {
         commands::require_trust(&self.cx)?;
         let planner = match self.engine.router.main() {
             Target::Agent(name) => backends::split(name).0.to_owned(),
-            Target::Model(_) => commands::swarm_planner()?,
+            Target::Model(_) => commands::swarm_planner(&self.cx.config.permissions.deny)?,
         };
         chat.say(
             &chat

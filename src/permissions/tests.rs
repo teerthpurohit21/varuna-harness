@@ -289,7 +289,7 @@ fn suggested_rules_stay_narrow_and_work() {
         ("cargo test --lib", "bash(cargo test*)"),
         ("git add src", "bash(git add*)"),
         ("git push origin x", "bash(git push origin x)"),
-        ("npm run build -- -w", "bash(npm run build*)"),
+        ("npm run build -- -w", "bash(npm run build *)"),
         ("cargo run -- x", "bash(cargo run -- x)"),
         ("rm -rf target", "bash(rm -rf target)"),
         ("ls a*b", "bash(ls a\\*b)"),
@@ -952,6 +952,8 @@ fn a_rule_for_always_allows_no_more_than_was_shown() {
         ("gh api user", "gh api -X DELETE repos/me/x"),
         ("npm unpublish --dry-run x", "npm unpublish x --force"),
         ("npm run release -- --dry-run", "npm run release"),
+        ("npm run build", "npm run build:publish"),
+        ("npm run build -- -w", "npm run build:publish"),
         ("npm install", "npm install evil"),
         ("docker system df", "docker system prune -af"),
         ("kubectl delete pod a", "kubectl delete namespace prod"),
@@ -972,7 +974,8 @@ fn a_rule_for_always_allows_no_more_than_was_shown() {
         ("git commit -m x", "bash(git commit*)"),
         ("go test ./...", "bash(go test*)"),
         ("gh pr view 1", "bash(gh pr view*)"),
-        ("npm run test:unit -- -w", "bash(npm run test:unit*)"),
+        ("npm run test:unit -- -w", "bash(npm run test:unit *)"),
+        ("npm run build", "bash(npm run build)"),
         ("uv run pytest -k x", "bash(uv run pytest*)"),
     ] {
         let subjects = [Subject::Exec(command.into())];
@@ -1046,5 +1049,221 @@ fn one_list_names_the_files_that_hold_secrets() {
         "..",
     ] {
         assert!(!is_secret(Path::new(plain)), "{plain}");
+    }
+}
+
+#[test]
+fn a_file_after_a_less_than_is_read_and_is_no_argument() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::write(root.join("notes.txt"), "a").unwrap();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/x"), "a").unwrap();
+    // What bash really passes on writes or starts something.
+    let plan = policy(Mode::Plan, &[], &[], &[]);
+    for command in [
+        "sed -n < 1 'e touch x'",
+        "sed -n <1 'e touch x'",
+        "sed -n 0<notes.txt 'e touch x'",
+        "sed -n <&0 'e touch x'",
+        "uniq '1'>/dev/null notes.txt",
+        "uniq \\1>/dev/null notes.txt",
+        "uniq \"\">/dev/null notes.txt",
+        "uniq 99999999999>/dev/null notes.txt",
+    ] {
+        let decision = exec(&plan, &f.ws, command);
+        assert!(denied(&decision), "{command}: {decision:?}");
+    }
+    let ask = policy(Mode::Ask, &[], &[], &[]);
+    for fine in [
+        "cat < notes.txt",
+        "sort <notes.txt 2>/dev/null",
+        "wc -l 0<notes.txt",
+    ] {
+        assert_eq!(exec(&ask, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+    assert!(denied(&exec(&ask, &f.ws, "cat < .env")));
+    assert!(asks(&exec(&ask, &f.ws, "cat < /etc/hosts")));
+    let rule = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    for command in [
+        "cat < private/x",
+        "cat <private/x",
+        "cat 0<private/x",
+        // Its input is no pipe that `rg` would read instead.
+        "rg a < src",
+        "echo | rg a </dev/null",
+        "echo |\\\n| rg a",
+        "grep -r a < notes.txt",
+    ] {
+        let decision = exec(&rule, &f.ws, command);
+        assert!(denied(&decision), "{command}: {decision:?}");
+    }
+    assert_eq!(exec(&rule, &f.ws, "cat < notes.txt"), Decision::Allow);
+}
+
+#[test]
+fn a_search_counts_every_folder_it_may_run_in() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.root().join("private")).unwrap();
+    std::fs::write(f.ws.root().join("private/x"), "a").unwrap();
+    let rule = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    // Each of these searches the first folder, not `src`.
+    for command in [
+        "cd src | grep -r a . --exclude=.env",
+        "ls | cd src; grep -r a . --exclude=.env",
+        "cd src & grep -r a . --exclude=.env",
+        "false && cd src; grep -r a . --exclude=.env",
+        "true || cd src; grep -r a . --exclude=.env",
+        "cd src; cd -; grep -r a . --exclude=.env",
+        "env cd src; grep -r a . --exclude=.env",
+        "bash -c 'cd src'; bash -c 'grep -r a . --exclude=.env'",
+        "if false; then\ncd src\nfi\ngrep -r a . --exclude=.env",
+        "{ cd ..; }; cd private; grep -r a .",
+    ] {
+        let decision = exec(&rule, &f.ws, command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+    for fine in [
+        "cd src && grep -rn a . | head",
+        "cd src; grep -rn a .",
+        "ls && cd src && grep -rn a .",
+    ] {
+        assert_eq!(exec(&rule, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn what_git_prints_of_a_file_counts_as_reading_it() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/x"), "the private text\n").unwrap();
+    std::fs::write(root.join("src/a.rs"), "a\n").unwrap();
+    std::fs::write(root.join("server.pem"), "K\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "src/a.rs"]);
+    git(root, &["commit", "-qm", "first"]);
+    git(root, &["add", "private/x"]);
+    git(root, &["commit", "-qm", "second"]);
+    let hash = git(root, &["rev-parse", "HEAD:private/x"]);
+    std::fs::write(root.join("src/a.rs"), "b\n").unwrap();
+    git(root, &["commit", "-qam", "third"]);
+    std::fs::write(root.join("private/x"), "more\n").unwrap();
+
+    let deny = policy(Mode::Ask, &["bash"], &["read(private/**)"], &[]);
+    for command in [
+        "git log -p",
+        "git log -p --check --graph",
+        "git log --oneline --patch -5",
+        "git --no-pager log -U3",
+        "git show HEAD~1",
+        "git -C src log -p",
+        "cd src && git log -p",
+        "git diff",
+        "git diff HEAD",
+        "git diff HEAD~2 HEAD~1 -- .",
+        "git grep text",
+        "git show HEAD:private/x",
+    ] {
+        let decision = exec(&deny, &f.ws, command);
+        assert!(denied(&decision), "{command}: {decision:?}");
+    }
+    let default = policy(Mode::Ask, &[], &["read(private/**)"], &[]);
+    for fine in [
+        "git log --oneline -5",
+        "git log --stat",
+        "git show",
+        "git show HEAD src/a.rs",
+        "git diff --stat",
+        "git diff -- src",
+        "git diff HEAD~1 HEAD",
+        "git status",
+        "git status -v",
+        "git log -p -1",
+        "git show HEAD:src/a.rs",
+        "git show --stat HEAD~1",
+        "git show --name-only HEAD~1",
+        "git log -p -n 1 --graph --oneline",
+    ] {
+        assert_eq!(exec(&default, &f.ws, fine), Decision::Allow, "{fine}");
+    }
+    // These hide which file they print.
+    for command in [
+        format!("git show {hash}"),
+        format!("git show HEAD {hash}"),
+        format!("git diff {hash} HEAD:src/a.rs"),
+        format!("git show HEAD '{hash}^{{blob}}'"),
+        "git status -v -v".into(),
+        "git log -p --grep --check".into(),
+        "git diff --submodule=diff".into(),
+        "git log -p $X".into(),
+    ] {
+        let decision = exec(&default, &f.ws, &command);
+        assert!(!matches!(decision, Decision::Allow), "{command}");
+    }
+
+    git(root, &["checkout", "-q", "private/x"]);
+    git(root, &["add", "server.pem"]);
+    let open = policy(Mode::Ask, &["bash"], &[], &[]);
+    let decision = exec(&open, &f.ws, "git diff --cached");
+    assert!(
+        matches!(&decision, Decision::Ask(why) if why.contains("server.pem")),
+        "{decision:?}"
+    );
+    assert!(asks(&exec(&open, &f.ws, "git status -v")));
+    assert_eq!(exec(&open, &f.ws, "git diff"), Decision::Allow);
+}
+
+#[test]
+fn config_behind_a_link_is_still_config() {
+    let f = fixture();
+    let root = f.ws.root();
+    std::fs::create_dir_all(root.join("cfg/hooks")).unwrap();
+    crate::workspace::symlink(root.join("cfg"), root.join(".claude")).unwrap();
+    let accept = policy(Mode::AcceptEdits, &["bash"], &[], &[]);
+    for file in ["cfg/settings.json", "cfg/hooks/x.sh", "cfg"] {
+        let write = [Subject::Write(root.join(file))];
+        let decision = accept.decide("write", &write, &f.ws);
+        assert!(asks(&decision), "{file}: {decision:?}");
+        let command = format!("cp x {file}");
+        assert!(asks(&exec(&accept, &f.ws, &command)), "{command}");
+    }
+    for file in ["cfg/notes.md", "src/a.rs"] {
+        let write = [Subject::Write(root.join(file))];
+        let decision = accept.decide("write", &write, &f.ws);
+        assert_eq!(decision, Decision::Allow, "{file}");
+        let command = format!("echo x > {file}");
+        assert_eq!(exec(&accept, &f.ws, &command), Decision::Allow, "{file}");
+    }
+}
+
+#[test]
+fn a_rule_can_keep_an_agent_from_being_used() {
+    let rules = |rule: &str| vec!["bash(rm*)".to_string(), rule.into()];
+    for rule in ["agent(codex)", "agent", "agent(c*)", "*"] {
+        assert!(check_agent("codex", &rules(rule)).is_err(), "{rule}");
+        assert!(check_agent("codex/gpt-5", &rules(rule)).is_err(), "{rule}");
+    }
+    for rule in ["agent(claude)", "bash", "read(codex)"] {
+        assert!(check_agent("codex", &rules(rule)).is_ok(), "{rule}");
     }
 }

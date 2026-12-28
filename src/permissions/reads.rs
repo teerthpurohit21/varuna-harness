@@ -10,8 +10,8 @@ use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use ignore::types::TypesBuilder;
 
-use super::is_secret;
-use super::shell::{self, Segment, program, unwrap};
+use super::shell::{self, Link, Segment, program, unwrap};
+use super::{git_files, is_secret};
 use crate::workspace::{Workspace, real_path};
 
 /// A search through more files than this is not looked at first.
@@ -19,7 +19,7 @@ const MAX_FOUND: usize = 300_000;
 
 /// Flags as getopt writes them: `k:` takes a value, `u::` only one that is glued to it. Long ones
 /// have `=` and `?` for the same.
-struct Flags {
+pub(super) struct Flags {
     short: &'static str,
     long: &'static str,
 }
@@ -70,7 +70,7 @@ const RG: Flags = Flags {
         no-messages no-config version help",
 };
 /// git takes the values of its short flags in more than one way, so here none swallows the next word.
-const GIT: Flags = Flags {
+pub(super) const GIT: Flags = Flags {
     short: "0123456789abcdDeEfFgilmopPqRstvwWzB::C::G::L::M::n::S::u::U::",
     long: "short branch porcelain? long verbose untracked-files? ignored? show-stash ahead-behind \
         no-ahead-behind column? no-column patch no-patch raw stat? shortstat numstat dirstat? \
@@ -108,16 +108,16 @@ const FIND: &str = "H L P E a amin and anewer atime cmin cnewer ctime daystart d
     writable xdev xtype";
 
 #[derive(Default)]
-struct Words<'a> {
+pub(super) struct Words<'a> {
     /// Each with its value, which is empty when it has none.
-    flags: Vec<(&'a str, &'a str)>,
+    pub flags: Vec<(&'a str, &'a str)>,
     operands: Vec<&'a str>,
     /// Flags that are not on the list.
-    unknown: Vec<&'a str>,
+    pub unknown: Vec<&'a str>,
 }
 
 impl Flags {
-    fn read<'a>(&self, args: impl IntoIterator<Item = &'a String>) -> Words<'a> {
+    pub(super) fn read<'a>(&self, args: impl IntoIterator<Item = &'a String>) -> Words<'a> {
         let mut out = Words::default();
         let mut args = args.into_iter().map(String::as_str);
         while let Some(word) = args.next() {
@@ -186,7 +186,7 @@ impl<'a> Words<'a> {
         word
     }
 
-    fn values<'b>(&'b self, names: &'b [&str]) -> impl Iterator<Item = &'a str> + 'b {
+    pub(super) fn values<'b>(&'b self, names: &'b [&str]) -> impl Iterator<Item = &'a str> + 'b {
         let named = self.flags.iter().filter(|(name, _)| names.contains(name));
         named.map(|(_, value)| *value)
     }
@@ -227,7 +227,11 @@ pub(super) fn is_read_only(command: &str, base: &Path, ws: &Workspace) -> bool {
 }
 
 pub(super) fn segment_read_only(segment: &Segment, base: &Path, ws: &Workspace) -> bool {
-    if segment.glob || segment.writes.iter().any(|w| w != "/dev/null") {
+    let outside = |file: &String| file != "/dev/null" && !stays_inside(file, base, ws);
+    if segment.glob
+        || segment.writes.iter().any(|w| w != "/dev/null")
+        || segment.reads.iter().any(outside)
+    {
         return false;
     }
     let Some((program, args)) = segment.words.split_first() else {
@@ -342,31 +346,60 @@ fn stays_inside(arg: &str, base: &Path, ws: &Workspace) -> bool {
             .is_ok_and(|p| !is_secret(&ws.relative(&p)))
 }
 
-/// Shows `see` each file that the command reads without naming it, because it searches folders,
-/// until `see` returns false. False when some places could not be looked at.
+/// Whether the shell certainly is in the last folder that `cd` named: no command before this one ran
+/// in a subshell, was skipped, or belongs to an `if` or a loop.
+fn has_moved(before: &[Segment], this: &Segment) -> bool {
+    let links = || before.iter().skip(1).chain([this]).map(|s| s.link);
+    let plain = |segment: &Segment| {
+        let words = segment.words.as_slice();
+        unwrap(words).len() == words.len()
+            && match words {
+                [cd, dir] if cd == "cd" => !dir.starts_with('-') && !dir.contains(".."),
+                [first, ..] => !["cd", "pushd", "popd"].contains(&first.as_str()),
+                [] => true,
+            }
+    };
+    (links().all(|l| l == Link::And) || links().all(|l| l == Link::Next))
+        && before.iter().all(plain)
+}
+
+/// Shows `see` each file that the command reads without naming it, because it searches folders or asks
+/// git, until `see` returns false. False when some places could not be looked at.
 pub(super) fn find(command: &str, base: &Path, see: &mut dyn FnMut(PathBuf) -> bool) -> bool {
     let mut segments = Vec::new();
-    shell::all_segments(command, 0, &mut segments);
+    let clear = shell::all_segments(command, 0, &mut segments);
     let mut left = MAX_FOUND;
-    for (segment, places) in shell::places(&segments, base) {
+    for (at, (segment, places)) in shell::places(&segments, base).into_iter().enumerate() {
         let Some((name, args)) = unwrap(&segment.words).split_first() else {
             continue;
         };
-        let search: fn(&[String], &Path) -> Option<Search> = match program(name).as_str() {
-            "grep" | "egrep" | "fgrep" => grep,
+        let search: Option<Reader> = match program(name).as_str() {
+            "grep" | "egrep" | "fgrep" => Some(grep),
             // It reads the pipe instead.
-            "rg" if segment.piped && RG.read(args).searched().is_empty() => continue,
-            "rg" => rg,
+            "rg" if segment.link == Link::Pipe
+                && segment.reads.is_empty()
+                && RG.read(args).searched().is_empty() =>
+            {
+                continue;
+            }
+            "rg" => Some(rg),
+            "git" => None,
             _ => continue,
         };
-        // Only a subshell comes back from where `cd` went.
         let last = places
             .last()
-            .filter(|dir| dir.is_dir() && !command.contains(['(', '`']));
+            .filter(|dir| dir.is_dir() && clear && has_moved(&segments[..at], segment));
         for place in last.map_or(&places[..], std::slice::from_ref) {
-            let done = match search(args, place) {
-                Some(search) => search.run(&mut left, see),
-                None => false,
+            let done = match search {
+                Some(search) => search(args, place).is_some_and(|s| s.run(&mut left, see)),
+                None => git_files::printed(args, place).is_some_and(|files| {
+                    for file in files {
+                        if !see(file) {
+                            break;
+                        }
+                    }
+                    true
+                }),
             };
             if !done {
                 return false;
@@ -375,6 +408,9 @@ pub(super) fn find(command: &str, base: &Path, see: &mut dyn FnMut(PathBuf) -> b
     }
     true
 }
+
+/// Works out what the arguments of a program make it search in a folder.
+type Reader = fn(&[String], &Path) -> Option<Search>;
 
 struct Search {
     walks: Vec<WalkBuilder>,

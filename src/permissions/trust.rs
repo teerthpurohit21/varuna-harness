@@ -37,10 +37,23 @@ const EXECUTABLE_CONFIG: [&str; 16] = [
 /// Canonical directory to the fingerprint of its executable config when it was trusted.
 type Trusted = BTreeMap<PathBuf, String>;
 
+/// Whether changing this file or folder of the workspace can start a program, also when the project
+/// keeps such config behind a link.
+/// shortcut: links only count at the root of the workspace; look below it too if projects use them there.
+pub(super) fn starts_programs(path: &Path, ws: &Workspace) -> bool {
+    let real = ws.resolve(path).unwrap_or_else(|_| path.to_path_buf());
+    let behind = |entry: &&str| {
+        ws.resolve(entry).is_ok_and(|config| {
+            real.starts_with(&config) || (real != ws.root() && config.starts_with(&real))
+        })
+    };
+    is_executable_config(&ws.relative(&real)) || EXECUTABLE_CONFIG.iter().any(behind)
+}
+
 /// Whether a path is one of those files, is in one of those folders, or holds them all. Case does not
 /// count, because macOS and Windows find the same file. Also below the root: somebody may open the
 /// folder there as a project.
-pub(super) fn is_executable_config(path: &Path) -> bool {
+fn is_executable_config(path: &Path) -> bool {
     let parts: Vec<String> = path
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_lowercase())

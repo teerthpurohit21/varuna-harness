@@ -115,7 +115,7 @@ pub async fn team(
     validate(&plan)?;
     let repo = workspace.root();
     check_repo(repo).await?;
-    let records = assign(plan, &agents)?;
+    let records = assign(plan, &agents, config)?;
     let crew = crew(&records, agents, config)?;
     ignore_state_dir(repo).await?;
 
@@ -184,7 +184,7 @@ pub async fn team(
             Ok(files) => report.landed = files,
             Err(error) => {
                 report.kept = Some(format!(
-                    "Your files changed meanwhile and the work does not fit them any more, so nothing was put into them. It is on branch {branch}. ({error})"
+                    "The work does not fit your files as they are now, so nothing was put into them. It is on branch {branch}. ({error})"
                 ));
             }
         }

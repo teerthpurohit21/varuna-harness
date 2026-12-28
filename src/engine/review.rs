@@ -9,6 +9,7 @@ use super::{delegate, describe};
 use crate::agents::{shani, yama};
 use crate::extend::{builtin, frontmatter};
 use crate::graph::Graph;
+use crate::permissions::check_agent;
 use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::vcs::{forge::untrusted, git};
@@ -36,9 +37,14 @@ pub struct Review {
 }
 
 /// The first installed agent whose model family is not one of the authors', signed in if possible.
-pub fn pick_reviewer(authors: &[String], signed_in: &[String]) -> Result<String> {
+/// Never one that a rule in `deny` keeps from being used.
+pub fn pick_reviewer(authors: &[String], signed_in: &[String], deny: &[String]) -> Result<String> {
     let mut agents = backends::agents();
-    agents.retain(|a| a.available() && !authors.iter().any(|f| f == a.family()));
+    agents.retain(|a| {
+        a.available()
+            && !authors.iter().any(|f| f == a.family())
+            && check_agent(a.id(), deny).is_ok()
+    });
     agents.sort_by_key(|a| !signed_in.iter().any(|id| id == a.id()));
     agents
         .first()
@@ -62,6 +68,7 @@ pub async fn review(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<Review> {
+    check_agent(reviewer, deny)?;
     // Before the checks, which can take minutes.
     let agent = delegate::installed(reviewer)?;
     let root = workspace.root();
@@ -585,6 +592,17 @@ mod tests {
             &Workspace::at(dir).unwrap(),
             &names.iter().map(PathBuf::from).collect::<Vec<_>>(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_denied_agent_reviews_nothing() {
+        let dir = repo().await;
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let ladder = Ladder::new(workspace.clone(), Default::default());
+        let deny = ["agent(codex)".to_string()];
+        let (live, stop) = (LiveSink::null(), CancellationToken::new());
+        let refused = review(&workspace, &ladder, "codex/gpt-5", None, &deny, live, stop).await;
+        assert!(matches!(refused, Err(Error::Permission(why)) if why.contains("agent(codex)")));
     }
 
     #[test]

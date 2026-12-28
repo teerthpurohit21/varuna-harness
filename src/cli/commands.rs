@@ -19,8 +19,8 @@ use crate::engine::router::Target;
 use crate::engine::{Stop, TurnOutcome, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
-use crate::permissions::{Approver, Policy, checkpoint, trust};
-use crate::protocol::LiveSink;
+use crate::permissions::{Approver, Policy, check_agent, checkpoint, trust};
+use crate::protocol::{AgentBackend, LiveSink};
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
@@ -537,7 +537,7 @@ async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<s
     cx.prepare_state()?;
     let planner = match planner {
         Some(id) => id.to_string(),
-        None => swarm_planner()?,
+        None => swarm_planner(&cx.config.permissions.deny)?,
     };
     eprintln!("{planner} is splitting the goal into tasks...");
     let (cancel, guard) = cancel_on_ctrl_c();
@@ -547,10 +547,14 @@ async fn plan_swarm(cx: &Context, goal: &str, planner: Option<&str>) -> Result<s
     plan
 }
 
-pub(super) fn swarm_planner() -> Result<String> {
-    let mut agents = backends::agents().into_iter().filter(|a| a.available());
-    let first = agents.next().map(|a| a.id().to_string());
-    first.ok_or_else(|| Error::Config("no coding agent is installed (claude, codex or agy)".into()))
+/// The first installed agent that no rule in `deny` keeps from being used.
+pub(super) fn swarm_planner(deny: &[String]) -> Result<String> {
+    let agents = backends::agents();
+    let usable = |a: &&Arc<dyn AgentBackend>| a.available() && check_agent(a.id(), deny).is_ok();
+    let first = agents.iter().find(usable).map(|a| a.id().to_string());
+    first.ok_or_else(|| {
+        Error::Config("no coding agent is installed and allowed (claude, codex or agy)".into())
+    })
 }
 
 async fn run_swarm(cx: &Context, plan: swarm::Plan) -> Result<SwarmReport> {
@@ -737,8 +741,9 @@ pub(super) async fn reviewer(cx: &Context, by: Option<String>, used: &[String]) 
         .filter(|(_, ready)| *ready)
         .map(|(id, _)| id)
         .collect();
+    let deny = &cx.config.permissions.deny;
     if !authors.is_empty() {
-        return review::pick_reviewer(&authors, &ready);
+        return review::pick_reviewer(&authors, &ready, deny);
     }
     let author = match cx.config.model.as_deref().map(Target::parse) {
         Some(Ok(target)) => family(cx, target.label()).await,
@@ -748,7 +753,7 @@ pub(super) async fn reviewer(cx: &Context, by: Option<String>, used: &[String]) 
             .find(|a| a.available())
             .map(|a| a.family().to_string()),
     };
-    review::pick_reviewer(&[author.unwrap_or_default()], &ready)
+    review::pick_reviewer(&[author.unwrap_or_default()], &ready, deny)
 }
 
 /// The installed agents, and whether each says it is signed in. A slow answer counts as yes.

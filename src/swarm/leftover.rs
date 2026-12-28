@@ -1,7 +1,7 @@
 //! What an agent made that git does not record, and that would go with its copy.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::vcs::git;
@@ -77,16 +77,48 @@ pub(super) async fn unrecorded(copy: &Path, range: &str) -> Result<BTreeSet<Stri
         let new = change.split(' ').nth(1)?;
         (new == "160000").then_some(*path)
     });
-    Ok(ignored.chain(nested).map(str::to_owned).collect())
+    // One that was there before is an empty folder in a copy, and git does not say when it gets files.
+    let changed: BTreeSet<PathBuf> = git::changed_files(copy).await?.into_iter().collect();
+    let tracked = git::run(copy, &["ls-files", "--stage", "-z"]).await?;
+    let filled = tracked.split('\0').filter_map(|entry| {
+        let path = entry.strip_prefix("160000 ")?.split_once('\t')?.1;
+        let folder = copy.join(path);
+        let empty = std::fs::read_dir(&folder).map_or(true, |mut inside| inside.next().is_none());
+        let recorded = folder.join(".git").exists() && !changed.contains(Path::new(path));
+        (!empty && !recorded).then_some(path)
+    });
+    let all = ignored.chain(nested).chain(filled);
+    Ok(all.map(str::to_owned).collect())
 }
 
 fn made_again(copy: &Path, path: &str) -> bool {
     let known = |part: &str| {
         let part = part.to_lowercase();
         MADE_AGAIN.contains(&part.as_str())
-            || part.contains("cache")
+            || part.trim_end_matches('_').ends_with("cache")
             || MADE_AGAIN_ENDS.iter().any(|end| part.ends_with(end))
     };
     // Cargo and others mark such a folder themselves.
     path.split('/').any(known) || copy.join(path).join("CACHEDIR.TAG").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_folders_and_files_named_as_a_cache_are_one() {
+        let copy = Path::new("/nowhere");
+        for made in [
+            "a/__pycache__/m",
+            ".eslintcache",
+            ".pytest_cache/",
+            ".npm-cache/x",
+        ] {
+            assert!(made_again(copy, made), "{made}");
+        }
+        for work in ["cached_results.json", "cache.db", "src/cachetools/a.py"] {
+            assert!(!made_again(copy, work), "{work}");
+        }
+    }
 }

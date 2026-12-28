@@ -72,9 +72,19 @@ pub struct Evidence {
     pub output: String,
 }
 
-/// Worst status that matters: any `Failed` fails; all-`Passed`/`Skipped` with at least one `Passed` passes.
+impl Evidence {
+    /// Speaks against the change. One that hangs or crashes does too: the change may be why.
+    pub fn rejects(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Failed | Status::TimedOut | Status::Signalled
+        )
+    }
+}
+
+/// Worst status that matters: any that rejects fails; all-`Passed`/`Skipped` with at least one `Passed` passes.
 pub fn verdict(evidence: &[Evidence]) -> Status {
-    if evidence.iter().any(|e| e.status == Status::Failed) {
+    if evidence.iter().any(Evidence::rejects) {
         Status::Failed
     } else if evidence
         .iter()
@@ -144,12 +154,7 @@ impl Ladder {
         for &rung in rungs {
             let from = evidence.len();
             self.rung(rung, changed, cancel, &mut evidence).await;
-            let failed = evidence[from..].iter().any(|e| {
-                matches!(
-                    e.status,
-                    Status::Failed | Status::TimedOut | Status::Signalled
-                )
-            });
+            let failed = evidence[from..].iter().any(Evidence::rejects);
             // Bad formatting says nothing about whether the code works.
             if cancel.is_cancelled() || (stop && failed && rung != Rung::Format) {
                 break;

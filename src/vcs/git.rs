@@ -293,6 +293,22 @@ pub async fn run(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(checked(dir, args, &[], None).await?.trim().to_owned())
 }
 
+/// `run` for a caller that cannot wait for a future. Longer than `limit` is an error.
+pub(crate) fn run_now(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    let work = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Other(format!("could not start git: {e}")))?;
+        runtime
+            .block_on(async { tokio::time::timeout(limit, run(dir, args)).await })
+            .unwrap_or_else(|_| Err(Error::Other(format!("git {} is slow", args.join(" ")))))
+    };
+    // Its own thread, because a runtime cannot block inside another one.
+    std::thread::scope(|scope| scope.spawn(work).join())
+        .unwrap_or_else(|_| Err(Error::Other("git could not be asked".into())))
+}
+
 pub async fn current_branch(dir: &Path) -> Result<String> {
     run(dir, &["symbolic-ref", "--short", "HEAD"])
         .await
@@ -310,22 +326,32 @@ const MAX_CHANGED_FILE: u64 = 2 << 20;
 /// A changed file that agents and reviewers do not get, and why.
 pub type LeftOut = (PathBuf, &'static str);
 
-fn left_out(top: &Path, changed: Vec<PathBuf>) -> Vec<LeftOut> {
-    let reason = |file: &Path| {
-        let meta = top.join(file).symlink_metadata();
-        if is_secret(file) {
-            Some("it may hold credentials")
-        } else if meta.is_ok_and(|m| m.is_file() && m.len() > MAX_CHANGED_FILE) {
-            Some("it is larger than 2 MB")
+async fn left_out(top: &Path, changed: Vec<PathBuf>) -> Vec<LeftOut> {
+    let mut out = Vec::new();
+    for file in changed {
+        let path = top.join(&file);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        let why = if is_secret(&file) {
+            "it may hold credentials"
+        } else if meta.is_file() && meta.len() > MAX_CHANGED_FILE {
+            "it is larger than 2 MB"
+        } else if meta.is_file() && std::fs::File::open(&path).is_err() {
+            "it cannot be read"
+        } else if meta.is_dir() && !has_commit(&path).await {
+            "it is a repository without a commit"
         } else {
-            None
-        }
-    };
-    let named = changed.into_iter().filter_map(|file| {
-        let why = reason(&file)?;
-        Some((file, why))
-    });
-    named.collect()
+            continue;
+        };
+        out.push((file, why));
+    }
+    out
+}
+
+async fn has_commit(dir: &Path) -> bool {
+    let head = ["rev-parse", "--verify", "-q", "HEAD"];
+    run(dir, &head).await.is_ok()
 }
 
 /// Put the files as they are now into the index that `env` names. Those left out stay as they are there.
@@ -345,14 +371,11 @@ pub async fn diff(dir: &Path) -> Result<String> {
     let temp = tempfile::tempdir()?;
     let index = temp.path().join("index");
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    let born = run(dir, &["rev-parse", "--verify", "-q", "HEAD"])
-        .await
-        .is_ok();
-    if born {
+    if has_commit(dir).await {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
-    let left_out = left_out(&top, changed_files(dir).await?);
+    let left_out = left_out(&top, changed_files(dir).await?).await;
     add_all(dir, &env, &left_out).await?;
     let mut text = checked(dir, &["diff", "--cached"], &env, None).await?;
     for (file, why) in &left_out {
@@ -379,7 +402,7 @@ pub async fn snapshot(dir: &Path) -> Result<(String, Vec<LeftOut>)> {
     if std::fs::copy(real, &index).is_err() {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
-    let left_out = left_out(&top, changed);
+    let left_out = left_out(&top, changed).await;
     add_all(dir, &env, &left_out).await?;
     let tree = checked(dir, &["write-tree"], &env, None).await?;
     let commit = [
@@ -492,6 +515,16 @@ pub async fn commit_paths(dir: &Path, paths: &[PathBuf], message: &str) -> Resul
             "still in conflict from a merge: {}. Solve that and finish the merge with git, or go back with `git merge --abort`",
             unmerged.join(", ")
         )));
+    }
+    // Git would refuse too, but only after `add`.
+    if run(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .await
+        .is_ok()
+    {
+        return Err(Error::Other(
+            "a merge is not finished, and git takes no other commit until then. Finish it with git, or go back with `git merge --abort`"
+                .into(),
+        ));
     }
     let present: Vec<&str> = paths
         .iter()
@@ -796,6 +829,49 @@ pub(crate) mod tests {
             let open = run(dir, &["ls-files", "-u"]).await.unwrap();
             assert_eq!(open.lines().count(), 3, "still a conflict: {open}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_git_refuses_during_a_merge_stages_nothing() {
+        let dir = repo().await;
+        let dir = dir.path();
+        run(dir, &["switch", "-q", "-c", "side"]).await.unwrap();
+        commit(dir, "side.txt", "side\n").await;
+        run(dir, &["switch", "-q", "main"]).await.unwrap();
+        run(dir, &["merge", "-q", "--no-commit", "--no-ff", "side"])
+            .await
+            .unwrap();
+        write(dir, "new.txt", "x");
+        let refused = commit_paths(dir, &["new.txt".into()], "m").await;
+        assert!(refused.unwrap_err().to_string().contains("merge --abort"));
+        let staged = run(dir, &["diff", "--cached", "--name-only"]).await;
+        assert_eq!(staged.unwrap(), "side.txt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_git_cannot_add_is_named_and_does_not_stop_a_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo().await;
+        let dir = dir.path();
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        run(&dir.join("empty"), &["init", "-q"]).await.unwrap();
+        write(dir, "empty/x.txt", "x");
+        write(dir, "new.txt", "hello\n");
+        write(dir, "locked", "x");
+        let locked = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(dir.join("locked"), locked).unwrap();
+        let mut expected = vec![PathBuf::from("empty/")];
+        // Nothing is unreadable for root.
+        if std::fs::read(dir.join("locked")).is_err() {
+            expected.push("locked".into());
+        }
+        let (commit, left_out) = snapshot(dir).await.unwrap();
+        let named: Vec<PathBuf> = left_out.into_iter().map(|(file, _)| file).collect();
+        assert_eq!(named, expected);
+        let new = format!("{commit}:new.txt");
+        assert_eq!(run(dir, &["show", &new]).await.unwrap(), "hello");
+        assert!(diff(dir).await.unwrap().contains("+hello"));
     }
 
     #[tokio::test]

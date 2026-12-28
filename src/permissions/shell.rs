@@ -7,15 +7,31 @@ use std::str::Chars;
 
 use super::{FOLD_CASE, fold};
 
+/// What stands between a command and the one before it, the most careful reading last.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Link {
+    /// `;` or a new line.
+    #[default]
+    Next,
+    /// `&&`
+    And,
+    /// `|`
+    Pipe,
+    /// `||`, `&` or the edge of a subshell.
+    Other,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Segment {
+    /// What the program gets: no redirection is in here.
     pub words: Vec<String>,
+    /// Targets of `<` redirections.
+    pub reads: Vec<String>,
     /// Targets of `>` redirections.
     pub writes: Vec<String>,
     /// Has an unquoted `*`, `?` or `[`, so the real arguments are not these.
     pub glob: bool,
-    /// Reads what the command before it prints.
-    pub piped: bool,
+    pub link: Link,
 }
 
 #[derive(Debug, Default)]
@@ -29,12 +45,20 @@ pub(super) struct Parsed {
     pub nested: Vec<String>,
 }
 
+/// The next word is the target of one of these.
+enum Redirect {
+    Read,
+    Write,
+}
+
 #[derive(Default)]
 struct Builder {
     parsed: Parsed,
     segment: Segment,
     word: Option<String>,
-    redirect: bool,
+    /// Some of the word was quoted, so it is a word even where bash would see something else.
+    quoted: bool,
+    redirect: Option<Redirect>,
 }
 
 impl Builder {
@@ -47,24 +71,52 @@ impl Builder {
         self.word.get_or_insert_default().push(c);
     }
 
+    fn quote(&mut self) {
+        self.quoted = true;
+        self.word.get_or_insert_default();
+    }
+
     fn end_word(&mut self) {
+        self.quoted = false;
         let Some(word) = self.word.take() else { return };
-        if std::mem::take(&mut self.redirect) {
-            self.parsed.opaque |= word != "/dev/null";
-            self.segment.writes.push(word);
-        } else {
-            self.segment.words.push(word);
+        match self.redirect.take() {
+            Some(Redirect::Write) => {
+                self.parsed.opaque |= word != "/dev/null";
+                self.segment.writes.push(word);
+            }
+            Some(Redirect::Read) => self.segment.reads.push(word),
+            None => self.segment.words.push(word),
         }
     }
 
-    fn end_segment(&mut self) {
+    /// Before `<` or `>`, where a number says which stream is meant and is no word.
+    fn end_stream(&mut self) {
+        let word = self.word.as_deref().unwrap_or_default();
+        if !self.quoted && !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) {
+            // Shells do not agree on longer ones.
+            if word.len() > 1 {
+                self.unclear();
+            } else {
+                self.word = None;
+            }
+        }
         self.end_word();
-        if std::mem::take(&mut self.redirect) {
-            self.unclear();
+    }
+
+    fn end_segment(&mut self, next: Link) {
+        self.end_word();
+        match self.redirect.take() {
+            Some(Redirect::Write) => self.unclear(),
+            // `<(command)`
+            Some(Redirect::Read) => self.parsed.opaque = true,
+            None => {}
         }
         let segment = std::mem::take(&mut self.segment);
-        if !segment.words.is_empty() || !segment.writes.is_empty() {
+        if segment.words.is_empty() && segment.reads.is_empty() && segment.writes.is_empty() {
+            self.segment.link = segment.link.max(next);
+        } else {
             self.parsed.segments.push(segment);
+            self.segment.link = next;
         }
     }
 }
@@ -80,7 +132,7 @@ fn join_lines(chars: &mut Peekable<Chars>) {
     }
 }
 
-/// After `>&`: whether a stream is meant, as in `>&2`, and not the file `2.txt`.
+/// After `>&` or `<&`: whether a stream is meant, as in `>&2`, and not the file `2.txt`.
 fn copies_stream(chars: &mut Peekable<Chars>) -> bool {
     let mut rest = chars.clone();
     let mut found = false;
@@ -94,6 +146,15 @@ fn copies_stream(chars: &mut Peekable<Chars>) -> bool {
     found
 }
 
+/// After `<` or `>`: whether a file follows, and not another stream.
+fn to_target(chars: &mut Peekable<Chars>) -> bool {
+    if chars.next_if_eq(&'&').is_none() {
+        return true;
+    }
+    join_lines(chars);
+    !copies_stream(chars)
+}
+
 pub(super) fn parse(command: &str) -> Parsed {
     let mut b = Builder::default();
     // Some builds of bash on Windows drop it, the others keep it as a letter.
@@ -102,26 +163,28 @@ pub(super) fn parse(command: &str) -> Parsed {
     }
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
-        if "$&<>".contains(c) {
+        if "$&|<>".contains(c) {
             join_lines(&mut chars);
         }
         match c {
             ' ' | '\t' | '\r' => b.end_word(),
-            '|' => {
-                b.end_segment();
-                b.segment.piped = chars.next_if_eq(&'|').is_none();
-            }
-            '\n' | ';' => b.end_segment(),
+            '|' if chars.next_if_eq(&'|').is_some() => b.end_segment(Link::Other),
+            '|' => b.end_segment(Link::Pipe),
+            '\n' | ';' => b.end_segment(Link::Next),
             '&' if chars.peek() == Some(&'>') => b.end_word(),
-            '&' => b.end_segment(),
+            '&' if chars.next_if_eq(&'&').is_some() => b.end_segment(Link::And),
+            '&' => b.end_segment(Link::Other),
             '#' if b.word.is_none() => while chars.next_if(|c| *c != '\n').is_some() {},
             '\\' => match chars.next() {
                 Some('\n') => {}
-                Some(next) => b.push(next),
+                Some(next) => {
+                    b.quote();
+                    b.push(next);
+                }
                 None => b.unclear(),
             },
             '\'' => {
-                b.word.get_or_insert_default();
+                b.quote();
                 loop {
                     match chars.next() {
                         Some('\'') => break,
@@ -134,7 +197,7 @@ pub(super) fn parse(command: &str) -> Parsed {
                 }
             }
             '"' => {
-                b.word.get_or_insert_default();
+                b.quote();
                 let start = b.word.as_ref().map_or(0, String::len);
                 let mut substitutes = false;
                 loop {
@@ -180,7 +243,7 @@ pub(super) fn parse(command: &str) -> Parsed {
             '$' if chars.peek() == Some(&'(') => {
                 chars.next();
                 b.unclear();
-                b.end_segment();
+                b.end_segment(Link::Other);
             }
             '$' if chars.peek() == Some(&'{') => {
                 b.unclear();
@@ -200,36 +263,27 @@ pub(super) fn parse(command: &str) -> Parsed {
             }
             '(' | ')' => {
                 b.parsed.opaque = true;
-                b.end_segment();
+                b.end_segment(Link::Other);
             }
             '`' => {
                 b.unclear();
-                b.end_segment();
+                b.end_segment(Link::Other);
             }
             '{' | '}' => {
                 b.unclear();
                 b.push(c);
             }
             '<' => {
-                b.end_word();
+                b.end_stream();
                 // `<<` and `<(` hide commands or data; a plain `<` just names a file to read.
                 b.parsed.opaque |= matches!(chars.peek(), Some('<' | '('));
-                while chars.next_if(|c| *c == '<' || *c == '&').is_some() {}
+                while chars.next_if_eq(&'<').is_some() {}
+                b.redirect = to_target(&mut chars).then_some(Redirect::Read);
             }
             '>' => {
-                if b.word
-                    .as_ref()
-                    .is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()))
-                {
-                    b.word = None;
-                }
-                b.end_word();
+                b.end_stream();
                 while chars.next_if(|c| *c == '>' || *c == '|').is_some() {}
-                b.redirect = true;
-                if chars.next_if_eq(&'&').is_some() {
-                    join_lines(&mut chars);
-                    b.redirect = !copies_stream(&mut chars);
-                }
+                b.redirect = to_target(&mut chars).then_some(Redirect::Write);
             }
             '*' | '?' | '[' => {
                 // `[` alone is the test command, not a pattern.
@@ -239,7 +293,7 @@ pub(super) fn parse(command: &str) -> Parsed {
             c => b.push(c),
         }
     }
-    b.end_segment();
+    b.end_segment(Link::Next);
     b.parsed
 }
 
@@ -324,6 +378,7 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
         ("while", ""),
         ("until", ""),
         ("!", ""),
+        ("{", ""),
     ];
     const LONG: &[&str] = &[
         "--user",
@@ -377,7 +432,12 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
 /// Every command that would run, including those inside substitutions, `sh -c` and `eval`.
 /// False when some of it stays unknown.
 pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) -> bool {
-    let parsed = parse(command);
+    let mut parsed = parse(command);
+    if depth > 0
+        && let Some(first) = parsed.segments.first_mut()
+    {
+        first.link = Link::Other;
+    }
     let mut clear = !parsed.unclear;
     let mut inner = parsed.nested;
     for segment in &parsed.segments {

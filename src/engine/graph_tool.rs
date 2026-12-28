@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::graph::Graph;
+use crate::permissions::kept_from;
 use crate::protocol::ToolSpec;
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
 use crate::workspace::Workspace;
@@ -18,30 +19,35 @@ type Shared = Arc<Mutex<Option<Graph>>>;
 
 struct GraphTool {
     graph: Shared,
+    /// Files that a `read` rule in here covers are left out.
+    rules: Vec<String>,
 }
 
-/// The tool, plus a repo map if the index was ready in time.
+/// The tool, plus a repo map if the index was ready in time. Both leave out what the `read` rules cover.
 pub(super) async fn open(
     workspace: &Workspace,
     map_tokens: usize,
     wait: Duration,
+    rules: &[String],
 ) -> (Arc<dyn Tool>, String) {
     let graph: Shared = Arc::default();
-    let (shared, ws) = (graph.clone(), workspace.clone());
+    let (shared, ws, own) = (graph.clone(), workspace.clone(), rules.to_vec());
     let job = tokio::task::spawn_blocking(move || {
-        with_graph(&shared, &ws, |g| g.repo_map(&[], map_tokens))
+        with_graph(&shared, &ws, &own, |g| g.repo_map(&[], map_tokens))
     });
     let map = match tokio::time::timeout(wait, job).await {
         Ok(Ok(Ok(map))) => map,
         // Too slow, or not indexable: the tool still answers later, with its own error if needed.
         _ => String::new(),
     };
-    (Arc::new(GraphTool { graph }), map)
+    let rules = rules.to_vec();
+    (Arc::new(GraphTool { graph, rules }), map)
 }
 
 fn with_graph<T>(
     shared: &Shared,
     workspace: &Workspace,
+    rules: &[String],
     use_it: impl FnOnce(&Graph) -> T,
 ) -> Result<T> {
     let mut slot = shared
@@ -51,7 +57,10 @@ fn with_graph<T>(
         Some(graph) => {
             graph.refresh()?;
         }
-        None => *slot = Some(Graph::open(workspace)?),
+        None => {
+            let kept = kept_from("graph", rules, workspace.root(), workspace);
+            *slot = Some(Graph::open(workspace)?.without(kept));
+        }
     }
     let graph = slot
         .as_ref()
@@ -105,8 +114,9 @@ impl Tool for GraphTool {
             })
             .unwrap_or_default();
         let (shared, workspace) = (self.graph.clone(), ctx.workspace.clone());
+        let rules = self.rules.clone();
         let found = tokio::task::spawn_blocking(move || {
-            with_graph(&shared, &workspace, |g| {
+            with_graph(&shared, &workspace, &rules, |g| {
                 g.query(&question, &scope, MAX_TOKENS)
             })
         })
@@ -117,5 +127,31 @@ impl Tool for GraphTool {
         } else {
             found
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::test_ctx;
+
+    #[tokio::test]
+    async fn the_index_does_not_show_what_a_read_rule_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["private", "src"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            let code = format!("pub fn launch_code_{folder}(pin: u32) {{}}\n");
+            std::fs::write(dir.path().join(folder).join("a.rs"), code).unwrap();
+        }
+        let ctx = test_ctx(dir.path());
+        let rules = ["read(private/**)".to_string()];
+        let wait = Duration::from_secs(20);
+        let (tool, map) = open(&ctx.workspace, 2_000, wait, &rules).await;
+        let question = json!({"question": "launch code"});
+        let found = tool.run(question, &ctx).await.unwrap().content;
+        for text in [map, found] {
+            assert!(text.contains("launch_code_src"), "{text}");
+            assert!(!text.contains("private"), "{text}");
+        }
     }
 }

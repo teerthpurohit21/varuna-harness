@@ -334,4 +334,8 @@ fn verdict_needs_a_real_pass() {
         verdict(&[job(Status::Passed), job(Status::Skipped)]),
         Status::Passed
     );
+    // The change may be what makes it hang or crash.
+    for status in [Status::TimedOut, Status::Signalled] {
+        assert_eq!(verdict(&[job(Status::Passed), job(status)]), Status::Failed);
+    }
 }

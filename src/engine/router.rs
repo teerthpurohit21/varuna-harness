@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::backends;
 use crate::config::Config;
-use crate::protocol::{ModelBackend, Role};
+use crate::permissions::check_agent;
+use crate::protocol::{AgentBackend, ModelBackend, Role};
 use crate::{Error, Result};
 
 /// What does the work for a session: a model Varuna drives, or a vendor agent it delegates to.
@@ -161,7 +162,9 @@ async fn default_target(config: &Config) -> Result<Target> {
     if let Some(spec) = backends::model::usable(config).await.into_iter().next() {
         return Ok(Target::Model(spec));
     }
-    if let Some(agent) = backends::agents().into_iter().find(|a| a.available()) {
+    let deny = &config.permissions.deny;
+    let usable = |a: &Arc<dyn AgentBackend>| a.available() && check_agent(a.id(), deny).is_ok();
+    if let Some(agent) = backends::agents().into_iter().find(usable) {
         return Ok(Target::Agent(agent.id().into()));
     }
     Err(Error::Credential(

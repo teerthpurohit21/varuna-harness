@@ -301,7 +301,7 @@ async fn sign_in(chat: &mut Chat, id: &str) -> Result<Option<String>> {
     let ended = chat
         .lend(async {
             // Outside the project, whose own settings and hooks it would load.
-            agent::vendor(program)
+            agent::vendor(id, program)
                 .args(args)
                 .current_dir(std::env::temp_dir())
                 .kill_on_drop(true)

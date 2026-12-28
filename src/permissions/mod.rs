@@ -14,6 +14,7 @@ pub(crate) use secrets::{is_secret, secret_patterns};
 use shell::{Segment, program, unwrap};
 
 pub mod checkpoint;
+mod git_files;
 mod reads;
 mod secrets;
 mod shell;
@@ -162,7 +163,7 @@ impl Policy {
         // Such config can start programs and grant permissions, so changing it is never silent.
         let config = |file: &str| format!("{what}, and {file} can start programs or allow more");
         if let Subject::Write(path) = subject
-            && trust::is_executable_config(&ws.relative(path))
+            && trust::starts_programs(path, ws)
         {
             return Decision::Ask(config("this file"));
         }
@@ -281,6 +282,23 @@ struct Found {
     secret: Option<String>,
     /// Not all of it could be looked at.
     unsure: bool,
+}
+
+/// An error when a deny rule keeps this agent from being used at all, such as `agent(codex)`.
+pub fn check_agent(name: &str, deny: &[String]) -> crate::Result<()> {
+    let id = name.split('/').next().unwrap_or(name);
+    let subject = format!("agent({id})");
+    let covers = |rule: &&String| {
+        let (tool, which) = split_rule(rule);
+        (wildcard(tool, "agent") || wildcard(tool, &subject))
+            && which.is_none_or(|which| wildcard(which, id))
+    };
+    match deny.iter().find(covers) {
+        Some(rule) => Err(crate::Error::Permission(format!(
+            "the agent {id} is denied by the rule `{rule}`"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
@@ -540,6 +558,7 @@ fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> 
     };
     words
         .into_iter()
+        .chain(segment.reads.iter().map(String::as_str))
         .chain(segment.writes.iter().map(String::as_str))
         .flat_map(word_paths)
         .find(|p| secret(p))
@@ -766,10 +785,7 @@ fn written_config(command: &str, base: &Path, ws: &Workspace) -> Option<String> 
                 .map(move |place| shell::place(place, &word))
                 .collect::<Vec<_>>()
         });
-        let config = paths.find(|path| {
-            let real = ws.resolve(path).unwrap_or_else(|_| path.clone());
-            trust::is_executable_config(&ws.relative(&real))
-        });
+        let config = paths.find(|path| trust::starts_programs(path, ws));
         config.map(|path| ws.relative(&path).display().to_string())
     })
 }
@@ -813,7 +829,7 @@ fn restricts(rule: &str, tool: &str, subject: &Subject, base: &Path, ws: &Worksp
         match (name, pattern) {
             ("read", Some(pattern)) => {
                 return shell::places(&segments, base).iter().any(|(s, places)| {
-                    let mut words = s.words.iter().flat_map(|w| word_paths(w));
+                    let mut words = s.words.iter().chain(&s.reads).flat_map(|w| word_paths(w));
                     words.any(|word| {
                         let mut paths = places.iter().map(|place| shell::place(place, word));
                         paths.any(|path| covers_word(pattern, &path, ws))
@@ -955,14 +971,15 @@ fn exec_pattern(command: &str) -> String {
         if let Some(wide) = WIDE.iter().find(starts) {
             return format!("{wide}*");
         }
-        if let ["npm" | "pnpm" | "yarn" | "bun", "run", script, ..] = words[..]
+        // The star comes after a space: `npm run build*` would allow `npm run build:publish`.
+        if let ["npm" | "pnpm" | "yarn" | "bun", "run", script, _, ..] = words[..]
             && script
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
             // Seen by others and hard to take back, so a dry run must not allow the real thing.
             && !["push", "publish", "deploy", "release"].iter().any(|w| script.contains(w))
         {
-            return format!("{} run {script}*", words[0]);
+            return format!("{} run {script} *", words[0]);
         }
     }
     command.trim().replace('*', "\\*")
