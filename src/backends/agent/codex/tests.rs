@@ -825,7 +825,7 @@ fn the_limits_hold_in_a_conversation_too() {
                 tools: Some(offered(0, false)),
                 ..task(dir.path(), access)
             };
-            let sent = Limits::of(&task).of_thread(&task);
+            let sent = Limits::of(&task, &Closed::default()).of_thread(&task);
             assert_eq!(sent["cwd"], json!(dir.path()));
             // It would win over our profile.
             assert!(sent["sandbox"].is_null() && sent["config"]["sandbox_mode"].is_null());
@@ -860,14 +860,14 @@ fn a_rule_about_commands_makes_codex_ask_about_them() {
         };
         // Nobody would hear the questions of `codex exec`, and it could do nothing.
         assert_eq!(
-            base(Limits::unasked(&task)),
+            base(Limits::unasked(&task, &Closed::default())),
             if deny == ["edit"] {
                 ":read-only"
             } else {
                 ":workspace"
             }
         );
-        base(Limits::of(&task))
+        base(Limits::of(&task, &Closed::default()))
     };
     assert_eq!(base(&[], &["read(x)", "edit(y)"], true), ":workspace");
     assert_eq!(base(&["bash(git push*)"], &[], true), ":read-only");

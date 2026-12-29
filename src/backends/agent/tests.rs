@@ -334,10 +334,11 @@ pub(super) fn offered(running: usize, approves: bool) -> OfferedTools {
 fn varunas_tools_are_offered_to_agents_that_can_take_them() {
     let line = |id: &str, access, tools| {
         let cli = CLIS.iter().find(|c| c.id == id).unwrap();
-        let args = (cli.args)(&Delegation {
+        let task = Delegation {
             tools,
             ..task(Path::new("/w"), access)
-        });
+        };
+        let args = (cli.args)(&task, &Closed::default());
         let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         args.join("\n")
     };
@@ -390,7 +391,7 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
 
 /// The settings that `codex exec` is started with, as codex puts them together from its flags.
 fn codex_settings(task: &Delegation) -> Value {
-    let args = codex::exec_args(task);
+    let args = codex::exec_args(task, &Closed::default());
     let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
     let set = args.windows(2).filter(|pair| pair[0] == "-c");
     let set = set.map(|pair| pair[1].to_string()).collect::<Vec<_>>();
@@ -467,7 +468,7 @@ fn flags_never_bypass_permissions() {
                     resume,
                     ..task(dir, access)
                 };
-                let args = (cli.args)(&task);
+                let args = (cli.args)(&task, &Closed::default());
                 let line = args
                     .iter()
                     .map(|a| a.to_string_lossy())
@@ -500,7 +501,11 @@ fn flags_never_bypass_permissions() {
         resume: Some("s1".into()),
         ..task(dir, DelegateAccess::ReadOnly)
     };
-    assert!(codex::exec_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
+    assert!(codex::exec_args(&resumed, &Closed::default()).ends_with(&[
+        "resume".into(),
+        "s1".into(),
+        "-".into()
+    ]));
 }
 
 #[test]
@@ -548,6 +553,8 @@ pub(super) fn fake(dir: &Path, script: &str) -> CliAgent {
         program,
         idle: IDLE_LIMIT,
         by_key: false,
+        // One with nothing in it, and not that of whoever runs the tests.
+        home: Some(dir.join("home")),
     }
 }
 
@@ -762,7 +769,7 @@ fn an_effort_becomes_each_programs_own_flag() {
         let cli = CLIS.iter().find(|c| c.id == id).unwrap();
         let mut task = task(Path::new("/w"), DelegateAccess::ReadOnly);
         task.model = Some(model.into());
-        let args = (cli.args)(&task);
+        let args = (cli.args)(&task, &Closed::default());
         let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         args.join(" ")
     };

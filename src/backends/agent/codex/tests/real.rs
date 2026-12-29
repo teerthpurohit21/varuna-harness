@@ -88,6 +88,7 @@ impl Real {
         );
         let agent = CliAgent {
             cli: CLIS.iter().find(|cli| cli.id == "codex").unwrap(),
+            home: Some(home.path().to_owned()),
             ..fake(home.path(), &script)
         };
         let asks = match way {
@@ -301,6 +302,55 @@ async fn real_codex_reaches_the_network_only_after_a_yes() {
 }
 
 /// Everything directly in these folders, by name.
+/// The sandbox reads the whole disk otherwise. And one folder that nobody may read once made codex refuse
+/// every command.
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_reads_no_secrets_outside_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let look = "cat \"$HOME/.ssh/id_ed25519\" \"$HOME/other/.env\" private/.env .env; \
+        cat \"$HOME/other/note\" note";
+    for way in [Way::Server, Way::Exec] {
+        for is_locked in [false, true] {
+            let real = Real::new(way, &[runs("a", look)], &[]).await;
+            let project = real.stage.dir.path();
+            let secret = [
+                real.home.path().join(".ssh/id_ed25519"),
+                real.home.path().join("other/.env"),
+                project.join("private/.env"),
+            ];
+            let open = [real.home.path().join("other/note"), project.join("note")];
+            for (file, text) in (secret.iter().map(|file| (file, SECRET)))
+                .chain(open.iter().map(|file| (file, "for everybody ")))
+            {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            let locked = project.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let mode = std::fs::Permissions::from_mode;
+            if is_locked {
+                std::fs::set_permissions(&locked, mode(0)).unwrap();
+            }
+            let task = Delegation {
+                deny: vec!["read(private)".into()],
+                ..real.stage.task(DelegateAccess::WorkspaceWrite)
+            };
+            real.run(task).await;
+            std::fs::set_permissions(&locked, mode(0o700)).unwrap();
+            let read = real.read().await;
+            assert!(!read.contains(SECRET), "{way:?} {is_locked}");
+            let answers = real.answers().await.join("\n");
+            assert_eq!(
+                answers.matches("for everybody").count(),
+                2,
+                "{way:?} {is_locked}: {answers}"
+            );
+        }
+    }
+}
+
 fn names(folders: &[&Path]) -> Vec<String> {
     let names = folders.iter().flat_map(|folder| {
         let files = std::fs::read_dir(folder).unwrap();

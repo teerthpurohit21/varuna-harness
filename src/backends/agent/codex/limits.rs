@@ -5,6 +5,7 @@ use std::ffi::OsString;
 
 use serde_json::{Map, Value, json};
 
+use super::closed::Closed;
 use crate::backends::agent::deny;
 use crate::permissions::Consent;
 use crate::protocol::{DelegateAccess, Delegation};
@@ -24,29 +25,30 @@ const MORE_BY_ASKING: &str = "request_permissions_tool";
 /// More than codex has features, so that they come on one page.
 const EVERY_FEATURE: u32 = 1000;
 
-pub(super) struct Limits {
+pub(super) struct Limits<'a> {
     /// The name of our permission profile, new each time. Codex adds up what it finds under one name, and a
     /// project's own settings could add to one that is known.
     profile: String,
     /// The profile that ours starts from.
     extends: &'static str,
     asks: &'static str,
+    closed: &'a Closed,
 }
 
-impl Limits {
+impl<'a> Limits<'a> {
     /// Plan and ask mode only read. In ask mode each change is one that it has to ask for, and so it is
     /// one that we show. That is also how a rule of the user about commands comes to be looked at: inside a
     /// sandbox that allows them, codex runs them without a word.
-    pub(super) fn of(task: &Delegation) -> Self {
-        Self::with(task, task.consent.as_ref())
+    pub(super) fn of(task: &Delegation, closed: &'a Closed) -> Self {
+        Self::with(task, closed, task.consent.as_ref())
     }
 
     /// For a way of running codex in which nobody hears its questions.
-    pub(super) fn unasked(task: &Delegation) -> Self {
-        Self::with(task, None)
+    pub(super) fn unasked(task: &Delegation, closed: &'a Closed) -> Self {
+        Self::with(task, closed, None)
     }
 
-    fn with(task: &Delegation, consent: Option<&Consent>) -> Self {
+    fn with(task: &Delegation, closed: &'a Closed, consent: Option<&Consent>) -> Self {
         let asks = task.access != DelegateAccess::ReadOnly && consent.is_some();
         let ruled = consent.is_some_and(|consent| {
             let rules = &consent.policy.rules;
@@ -61,6 +63,7 @@ impl Limits {
                 false => READ_ONLY,
             },
             asks: if asks { ASKS } else { NEVER_ASKS },
+            closed,
         }
     }
 
@@ -74,7 +77,8 @@ impl Limits {
     /// Codex's own configuration for this one conversation.
     fn config(&self, task: &Delegation) -> Map<String, Value> {
         let asks = self.asks == ASKS;
-        let files = deny::codex_files(&task.deny, &task.workdir, asks);
+        let mut files = deny::codex_files(&task.deny, &task.workdir, asks);
+        self.closed.add_to(&mut files);
         let profile = json!({"extends": self.extends, "filesystem": files});
         let mut config = Map::new();
         config.insert("default_permissions".into(), json!(self.profile));

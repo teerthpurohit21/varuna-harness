@@ -34,7 +34,7 @@ fn secrets() -> impl Iterator<Item = &'static str> {
 
 /// The user's own folder, when `workdir` is an agent's copy of it. A rule means the files there too: the
 /// agent can reach them by their whole path.
-fn copied_from(workdir: &Path) -> Option<&Path> {
+pub(super) fn copied_from(workdir: &Path) -> Option<&Path> {
     // Below it come the state folder, the copies, the run and the task.
     git::copy_of(workdir)?.ancestors().nth(4)
 }
@@ -352,7 +352,7 @@ fn drive(path: &str) -> String {
 }
 
 /// The path of a folder, none of it read as a pattern.
-fn literal(path: &str) -> String {
+pub(super) fn literal(path: &str) -> String {
     let mut out = String::new();
     for c in path.chars() {
         if ['*', '?', '[', ']', '\\'].contains(&c) {

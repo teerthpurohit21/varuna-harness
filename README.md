@@ -248,6 +248,19 @@ Antigravity cannot be given any. Varuna names the rules an agent may not follow.
 an agent changes a file that a rule protects, Varuna puts it back and keeps the
 agent's version for you.
 
+Codex runs its commands in a sandbox that can read the whole disk. So at the start
+of each task Varuna looks for files that hold credentials, in the project and in your
+home folder, and tells Codex to keep them closed. These stay readable for its
+commands:
+
+- files outside your home folder, and those behind a link to a folder elsewhere
+- files made or renamed after the task began, outside the project
+- what the search does not reach in 10 seconds or 32 folders down, and all above 500
+  names; Varuna then says how many it knows of
+- on Windows, everything outside the project
+
+A `git push` by Codex that needs a key from `~/.ssh` only works with an ssh agent.
+
 On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
 your project while Codex runs a command. Its sandbox makes them so that no command
 can. They go when the command ends, and Varuna removes them if Codex was stopped

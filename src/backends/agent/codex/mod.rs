@@ -3,6 +3,7 @@
 
 mod apart;
 mod ask;
+mod closed;
 mod limits;
 mod news;
 
@@ -27,6 +28,7 @@ use crate::protocol::{Delegation, Inbox, LiveSink, Running};
 pub(crate) use apart::clear_leftovers;
 pub(super) use apart::set_apart;
 use ask::{Question, Reply};
+pub(super) use closed::Closed;
 use limits::Limits;
 use news::News;
 
@@ -72,12 +74,12 @@ fn about_us() -> Value {
 }
 
 /// The arguments for `codex exec`.
-pub(super) fn exec_args(task: &Delegation) -> Vec<OsString> {
+pub(super) fn exec_args(task: &Delegation, closed: &Closed) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["exec", "--json", "--skip-git-repo-check", "-C"]
         .map(OsString::from)
         .into();
     args.push(task.workdir.clone().into());
-    args.extend(Limits::unasked(task).as_flags(task));
+    args.extend(Limits::unasked(task, closed).as_flags(task));
     let (model, effort) = effort::of_agent(task.model.as_deref());
     args.extend(model.map(|m| format!("--model={m}").into()));
     if let Some(effort) = effort {
@@ -92,23 +94,30 @@ pub(super) fn exec_args(task: &Delegation) -> Vec<OsString> {
     args
 }
 
+/// What codex gets to do.
+pub(super) struct Order<'a> {
+    pub task: &'a Delegation,
+    pub prompt: String,
+    pub closed: &'a Closed,
+}
+
 /// Does the task with the codex at the other end of `peer`, up to the end of the turn or to a stop.
 /// `waiting` counts what codex waits for, because it is silent meanwhile. `left` is what `set_apart` gave.
 /// The caller closes `peer`.
 pub(super) async fn talk(
     peer: &mut Peer,
-    task: &Delegation,
-    prompt: String,
+    order: Order<'_>,
     live: &LiveSink,
     waiting: &AtomicUsize,
     left: &mut Placeholders,
     cancel: &CancellationToken,
 ) -> Parsed {
+    let task = order.task;
     let started = tokio::select! {
         biased;
         // Codex stops by itself when nobody talks to it any more.
         () = cancel.cancelled() => return Parsed { cancelled: true, ..Parsed::default() },
-        started = start(peer, task, prompt, live) => started,
+        started = start(peer, order, live) => started,
     };
     let mut news = match started {
         Ok(news) => news,
@@ -132,10 +141,14 @@ pub(super) async fn talk(
 /// From the first word to a turn that runs, with the limits that we asked for or not at all.
 async fn start<'a>(
     peer: &mut Peer,
-    task: &Delegation,
-    prompt: String,
+    order: Order<'_>,
     live: &'a LiveSink,
 ) -> Result<News<'a>, Box<Parsed>> {
+    let Order {
+        task,
+        prompt,
+        closed,
+    } = order;
     peer.ask("initialize", about_us(), ANSWER_LIMIT)
         .await
         .map_err(|fault| not_started(fault, "It did not answer the first message."))?;
@@ -151,7 +164,7 @@ async fn start<'a>(
         }));
     }
 
-    let limits = Limits::of(task);
+    let limits = Limits::of(task, closed);
     let mut params = limits.of_thread(task);
     let opened = if let Some(id) = &task.resume {
         params["threadId"] = json!(id);

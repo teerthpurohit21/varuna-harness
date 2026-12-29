@@ -26,6 +26,7 @@ use crate::protocol::{
 };
 use crate::{Error, Result};
 pub use approve::Approve;
+use codex::Closed;
 pub(crate) use codex::clear_leftovers;
 use parse::Parsed;
 use rpc::Peer;
@@ -84,7 +85,8 @@ struct Cli {
     login: &'static str,
     /// How it asks, when its version can.
     asks: Asks,
-    args: fn(&Delegation) -> Vec<OsString>,
+    /// `Closed` is for the one that has to be told by name.
+    args: fn(&Delegation, &Closed) -> Vec<OsString>,
     /// Otherwise the prompt is the last argument.
     stdin_prompt: bool,
     parse: fn(&Value, &mut Parsed, &LiveSink),
@@ -96,7 +98,7 @@ static CLIS: [Cli; 3] = [
         family: "anthropic",
         login: "`claude auth login`",
         asks: Asks::Tool,
-        args: claude_args,
+        args: |task, _| claude_args(task),
         stdin_prompt: true,
         parse: parse::claude,
     },
@@ -114,7 +116,7 @@ static CLIS: [Cli; 3] = [
         family: "google",
         login: "`agy login`",
         asks: Asks::No,
-        args: agy_args,
+        args: |task, _| agy_args(task),
         stdin_prompt: false,
         parse: parse::agy,
     },
@@ -225,6 +227,8 @@ struct CliAgent {
     idle: Duration,
     /// The user signs codex in with `CODEX_KEY`.
     by_key: bool,
+    /// The user's own folder.
+    home: Option<PathBuf>,
 }
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
@@ -235,6 +239,7 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
                 program: cli.id.into(),
                 idle: IDLE_LIMIT,
                 by_key: cli.id == "codex" && std::env::var_os(CODEX_KEY).is_some(),
+                home: dirs::home_dir(),
             }) as Arc<dyn AgentBackend>
         })
         .collect()
@@ -507,6 +512,13 @@ impl AgentBackend for CliAgent {
         }
         let converses = self.asks().await == Asks::Itself;
         let untold = deny::untold(id, &task.deny, &task.workdir);
+        let closed = match id {
+            "codex" => tokio::select! {
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+                closed = Closed::of(self.home.clone(), &task) => closed,
+            },
+            _ => Closed::default(),
+        };
         // A conversation that goes on has been through this.
         if task.resume.is_none() {
             if !untold.is_empty() {
@@ -520,12 +532,16 @@ impl AgentBackend for CliAgent {
             if self.cli.asks == Asks::Itself && !converses {
                 live.notice(self.why_silent());
             }
+            if let Some(open) = &closed.open {
+                live.notice(open.clone());
+            }
         }
 
         let (trace_path, trace) = Trace::open(&task.workdir, id).await;
         let run = Run {
             agent: self,
             task: &task,
+            closed: &closed,
             live: &live,
             cancel: &cancel,
         };
@@ -610,6 +626,7 @@ struct Ended {
 struct Run<'a> {
     agent: &'a CliAgent,
     task: &'a Delegation,
+    closed: &'a Closed,
     live: &'a LiveSink,
     cancel: &'a CancellationToken,
 }
@@ -620,7 +637,7 @@ impl Run<'_> {
         let Self { agent, task, .. } = self;
         let mut command = vendor(agent.cli.id, &agent.program);
         command
-            .args((agent.cli.args)(task))
+            .args((agent.cli.args)(task, self.closed))
             .current_dir(&task.workdir);
         // Dropped after the program has ended, also when this is given up.
         let _left = match agent.cli.id {
@@ -668,8 +685,12 @@ impl Run<'_> {
         let waiting = self.waiting();
         let busy = || waiting.load(Relaxed) > 0;
         let turn = async |peer: &mut Peer| {
-            let live = self.live;
-            codex::talk(peer, task, prompt, live, &waiting, &mut left, self.cancel).await
+            let order = codex::Order {
+                task,
+                prompt,
+                closed: self.closed,
+            };
+            codex::talk(peer, order, self.live, &waiting, &mut left, self.cancel).await
         };
         let limits = self.limits(&busy);
         let talked = rpc::converse(command, limits, |line| trace.add(line), turn).await;
