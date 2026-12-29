@@ -13,6 +13,7 @@ use super::tests::{
 use super::undo::Undone;
 use super::*;
 use crate::pending::{Pending, When};
+use crate::permissions::checkpoint::tests::with_secrets;
 use crate::permissions::{Approval, Wish};
 use crate::protocol::{AgentBackend, Delegation, DelegationResult};
 
@@ -202,6 +203,8 @@ async fn what_only_a_command_changed_is_named_at_the_end_and_by_undo() {
         (vec![("set.local", "1\n")], "rm set.local", "set.local"),
         (vec![], "echo new > made.local", "made.local"),
         (vec![(".env", "KEY=1\n")], "echo x >> $(echo .e)nv", ".env"),
+        // Git ignores this one only where letters do not matter.
+        (vec![(".ENV", "KEY=1\n")], "echo x >> $(echo .E)NV", ".ENV"),
     ] {
         let mut b = chat(commands(), &files).await;
         let (sender, mut events) = unbounded_channel();
@@ -217,6 +220,19 @@ async fn what_only_a_command_changed_is_named_at_the_end_and_by_undo() {
         assert_eq!(read(&b, name), is, "{command}");
         assert!(!is_kept(&b, "KEY=1").await);
     }
+}
+
+#[tokio::test]
+async fn a_secret_in_an_older_checkpoint_stays_as_it_is_now_and_is_named() {
+    let mut b = chat(test_config(), &[("a", "1\n"), (".ENV", "KEY=1\n")]).await;
+    let old = with_secrets(&b.engine.workspace, "old", &[".ENV"]).await;
+    put(&b, "a", "2\n");
+    put(&b, ".ENV", "KEY=2\n");
+    let told = b.engine.undo(Some(&old.id)).await.unwrap().told("/undo");
+    assert!(told.contains("Not put back"), "{told}");
+    assert!(told.ends_with(": .ENV"), "{told}");
+    assert_eq!(read(&b, "a").unwrap(), "1\n");
+    assert_eq!(read(&b, ".ENV").unwrap(), "KEY=2\n");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::checkpoint::{self, GITLINK, git, one};
+use super::secrets::is_secret;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -81,6 +82,11 @@ pub async fn take_back(
             if !meant || left.contains_key(&path) {
                 continue;
             }
+            // Only older checkpoints have it, and those do not say how it is now.
+            if is_secret(Path::new(&path)) {
+                left.insert(path, Why::NoCopy);
+                continue;
+            }
             // That git ignores it was found out later, so that it is not in one of the two says nothing.
             if held.contains(&path) && new.is_none() && !known_after.contains(&path) {
                 continue;
@@ -146,7 +152,9 @@ pub async fn take_back(
             }
         }
     }
-    for path in checkpoint::uncovered(workspace, &first.before).await? {
+    let uncovered = checkpoint::uncovered(workspace, &first.before).await?;
+    // Of a secret it is known by now whether one of the changes was to it.
+    for path in uncovered.into_iter().filter(|path| !is_secret(path)) {
         left.entry(path.to_string_lossy().into_owned())
             .or_insert(Why::NotSaved);
     }
@@ -230,6 +238,7 @@ async fn edits(
 mod tests {
     use std::fs;
 
+    use super::super::checkpoint::tests::with_secrets;
     use super::*;
 
     struct Folder {
@@ -373,6 +382,26 @@ mod tests {
         assert_eq!(folder.get("a").unwrap(), "a0");
         assert_eq!(folder.get("big").unwrap().len(), large.len());
         assert_eq!(left(&taken), [("big", &Why::NotSaved)]);
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_older_checkpoints_have_stays_and_is_named_when_it_was_changed() {
+        let folder = Folder::new();
+        let point = async || {
+            let point = with_secrets(&folder.workspace, "old", &[".ENV", "Same.PEM"]);
+            point.await.id
+        };
+        folder.put("a", "a0");
+        folder.put(".ENV", "KEY=0");
+        folder.put("Same.PEM", "KEY=0");
+        let before = point().await;
+        folder.put("a", "a1");
+        folder.put(".ENV", "KEY=1");
+        let after = Some(point().await);
+        let taken = folder.back(&[Change { before, after }]).await;
+        assert_eq!(folder.get("a").unwrap(), "a0");
+        assert_eq!(folder.get(".ENV").unwrap(), "KEY=1");
+        assert_eq!(left(&taken), [(".ENV", &Why::NoCopy)]);
     }
 
     #[cfg(unix)]
