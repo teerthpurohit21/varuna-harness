@@ -393,7 +393,10 @@ async fn without_a_keyring_the_browser_is_never_opened() {
     let store = crate::auth::store::tests::store(dir.path(), &memory, &[]);
     let announce = |_: &str| panic!("a login that cannot be kept must not start");
     let error = login(&store, SITE, LONG, &announce).await.unwrap_err();
-    assert!(error.to_string().contains("OPENAI_API_KEY"), "{error}");
+    let text = error.to_string();
+    let (helps, key) = (text.find("then try again"), text.find("OPENAI_API_KEY"));
+    assert!(helps.is_some() && helps < key, "{text}");
+    assert!(text.contains("not part of your plan"), "{text}");
 }
 
 #[tokio::test]

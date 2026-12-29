@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
+use crate::media::Media;
 use crate::permissions::{Decision, Request};
-use crate::picture::Picture;
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
@@ -35,10 +35,10 @@ pub(super) struct Answer {
     pub wrote: Vec<PathBuf>,
 }
 
-/// What a tool has left, before the session has its pictures.
+/// What a tool has left, before the session has its pictures and PDFs.
 struct Done {
     answer: Answer,
-    pictures: Vec<Picture>,
+    media: Vec<Media>,
 }
 
 impl Done {
@@ -48,7 +48,7 @@ impl Done {
                 result,
                 wrote: Vec::new(),
             },
-            pictures: Vec::new(),
+            media: Vec::new(),
         }
     }
 }
@@ -85,12 +85,8 @@ impl Engine {
                 }
             });
             let finished = self.meanwhile(join_all(work)).await?;
-            for Done {
-                mut answer,
-                pictures,
-            } in finished
-            {
-                self.keep(&pictures, &mut answer.result);
+            for Done { mut answer, media } in finished {
+                self.keep(&media, &mut answer.result);
                 self.wrote.extend(answer.wrote.iter().cloned());
                 self.session.record_result(&answer.result)?;
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
@@ -110,6 +106,9 @@ impl Engine {
                 self.live.send(LiveEvent::ToolEnd {
                     result: answer.result.clone(),
                 });
+                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
+                    self.add_instructions(call, &mut answer, &answers)?;
+                }
                 answers.push(answer);
             }
             self.hooks
@@ -141,12 +140,12 @@ impl Engine {
     }
 
     /// Puts what a tool returned to look at beside the session.
-    fn keep(&self, pictures: &[Picture], result: &mut ToolResult) {
-        let kept = pictures.iter().map(|p| self.session.put_picture(p));
+    fn keep(&self, media: &[Media], result: &mut ToolResult) {
+        let kept = media.iter().map(|one| self.session.put_media(one));
         match kept.collect::<Result<_>>() {
             Ok(kept) => result.attachments = kept,
             Err(error) => {
-                let note = format!("\n[The picture could not be stored: {error}]");
+                let note = format!("\n[It could not be stored, so you cannot see it: {error}]");
                 result.content.push_str(&note);
             }
         }
@@ -356,10 +355,10 @@ async fn execute(ready: Ready) -> Done {
             None
         }
     };
-    let mut pictures = Vec::new();
+    let mut media = Vec::new();
     let result = match joined {
         Some(Ok(Ok(mut output))) => {
-            pictures = std::mem::take(&mut output.pictures);
+            media = std::mem::take(&mut output.media);
             finished(&call.id, output)
         }
         Some(Ok(Err(Error::Cancelled))) | None => {
@@ -383,7 +382,7 @@ async fn execute(ready: Ready) -> Done {
     };
     Done {
         answer: Answer { result, wrote },
-        pictures,
+        media,
     }
 }
 

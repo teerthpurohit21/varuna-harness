@@ -531,6 +531,8 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
         wants 72 "make more"
         hear
         item completed '{"type":"commandExecution","id":"call71","command":"make","status":"declined"}'
+        item started '{"type":"commandExecution","id":"call73","command":"sleep 9"}'
+        item completed '{"type":"commandExecution","id":"call73","command":"sleep 9","status":"failed","exitCode":130}'
         ends interrupted
         hear"#;
     let stage = Stage::working(script, &[]);
@@ -550,7 +552,8 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     };
     let turn = json!({"threadId": "thread-1", "turnId": "turn-1"});
     assert_eq!(interrupt["params"], turn);
-    assert_eq!(ends(&events), [("call71", Outcome::Denied)]);
+    let stopped = ["call71", "call73"].map(|id| (id, Outcome::Cancelled));
+    assert_eq!(ends(&events), stopped);
     assert_eq!(stage.asked().len(), 1);
 }
 
@@ -1211,7 +1214,15 @@ fn a_question_about_files_shows_all_of_them() {
     );
     assert_eq!(
         show(json!([changed])),
-        "edit {\"path\":\"a.txt\",\"old\":\"@@ -1,2 +1,2 @@\\none\\ntwo\\n\",\"new\":\"@@ -1,2 +1,2 @@\\none\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n|"
+        "edit {\"path\":\"a.txt\",\"old\":\"one\\ntwo\\n\",\"new\":\"one\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n|"
+    );
+    let far = "@@ -1 +1 @@\n-one\n+ONE\n@@ -40,2 +40,3 @@ fn far()\n four\n+more\n@@ what\n";
+    let places = show(json!([file("a.txt", json!({"type": "update"}), far)]));
+    let before = r#""old":"line 1:\none\nline 40:\nfour\n@@ what\n""#;
+    let after = r#""new":"line 1:\nONE\nline 40:\nfour\nmore\n@@ what\n""#;
+    assert!(
+        places.contains(before) && places.contains(after),
+        "{places}"
     );
     let gone = file("old.txt", json!({"type": "delete"}), "last\n");
     let moved = json!({"type": "update", "move_path": format!("{root}/b/c.txt")});

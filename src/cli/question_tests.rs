@@ -357,7 +357,7 @@ fn a_yes_does_not_count_for_what_came_while_it_was_asked() {
     folder.nothing_is_allowed();
     let shown = seen(&mut again);
     assert!(
-        shown.contains("settings changed since") && shown.contains("It brings .mcp.json"),
+        shown.contains("changed since you trusted it") && shown.contains("It brings .mcp.json"),
         "{shown}"
     );
     done(again.answered(Reply::Picked(0), Paint::none()));

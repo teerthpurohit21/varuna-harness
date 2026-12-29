@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::tests::{Script, assert_ledger_closed, bench, call, fails, say, test_config};
+use super::tests::{Script, assert_ledger_closed, bench, call, fails, order, say, test_config};
 use super::*;
 use crate::BackendErrorKind;
 use crate::pending::{Pending, When};
@@ -111,7 +111,8 @@ async fn a_message_reaches_the_model_right_after_the_results_of_the_running_call
     ];
     let turn = turn(test_config(), script, vec![]).await;
     assert_eq!(turn.outcome.unwrap().text, "Then b.txt.");
-    let [.., Message::Tool { results }, Message::User { text }] = &turn.seen[1].messages[..] else {
+    let [.., Message::Tool { results }, Message::User { text, .. }] = &turn.seen[1].messages[..]
+    else {
         panic!("{:?}", turn.seen[1].messages)
     };
     assert_eq!((results.len(), text.as_str()), (1, "no, b.txt"));
@@ -337,7 +338,9 @@ async fn agent_in(prepare: fn(&Path), reads: bool) -> (Engine, String, tempfile:
     let pending = b.engine.pending.clone();
     let agent = Arc::new(Agent { reads, pending });
     let never = CancellationToken::new();
-    let work = b.engine.work_of(agent, "codex", "look at a.txt", &never);
+    let work = b
+        .engine
+        .work_of(agent, order("codex", "look at a.txt"), &never);
     let text = work.await.unwrap().text;
     (b.engine, text, b.dir)
 }

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::shown::{Shown, shown};
-use super::tests::{Bench, bench, say, test_config};
+use super::tests::{Bench, bench, order, say, test_config};
 use super::*;
 
 /// Until the session of this project has these words on the disk.
@@ -128,7 +128,7 @@ async fn work(agent: impl AgentBackend + 'static) -> (Bench, UnboundedReceiver<L
     // How it ends is up to the test.
     let _ = bench
         .engine
-        .work_of(Arc::new(agent), "claude", "go", &never)
+        .work_of(Arc::new(agent), order("claude", "go"), &never)
         .await;
     bench
         .engine

@@ -347,6 +347,34 @@ async fn a_question_from_the_chat_itself_also_waits_for_a_pause() {
     assert!(answered.is_err());
 }
 
+/// At the start somebody types at once, and the question about the folder stands in the place of the box.
+#[tokio::test]
+async fn a_message_typed_into_a_question_of_the_chat_waits_in_the_box() {
+    for hasty in [true, false] {
+        let (mut chat, keys) = chat();
+        chat.seat = Seat::Asked(Box::new(Asked::by_chat(sure())));
+        catch_up(&mut chat).await;
+        if !hasty {
+            wait(&mut chat);
+        }
+        write(&keys, "fix  the testz");
+        press(&keys, KeyCode::Backspace);
+        write(&keys, "s");
+        assert_eq!(catch_up(&mut chat).await, None);
+        assert!(seen(&mut chat).contains("waits in the box"));
+        // It is meant to send the message, and is no answer to a question that nobody has looked at.
+        wait(&mut chat);
+        press(&keys, Enter);
+        press(&keys, Enter);
+        assert_eq!(catch_up(&mut chat).await, None);
+        wait(&mut chat);
+        press(&keys, Enter);
+        let no = Did::Told(Some(Reply::Picked(1)));
+        assert_eq!(catch_up(&mut chat).await, Some(no));
+        assert_eq!(chat.input.text(), "fix  the tests");
+    }
+}
+
 /// Hand over a question as an agent does, and wait until it is open.
 async fn asks(chat: &mut Chat, name: &str, arguments: serde_json::Value, reason: &str) -> Waits {
     let call = ToolCall {

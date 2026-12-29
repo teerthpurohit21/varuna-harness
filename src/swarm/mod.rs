@@ -11,16 +11,18 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::protocol::{DelegateStatus, DelegationResult, LiveSink, Usage};
+use crate::protocol::{AgentBackend, DelegateStatus, DelegationResult, LiveSink, Usage};
 use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
+pub(crate) use exec::check_repo;
 pub use team::{Audience, Job, TeamReport, names, team};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,25 +248,17 @@ pub async fn plan(
 
 /// Run every task in its own worktree and merge verified work into a new `varuna/swarm-*` branch.
 ///
-/// The caller must have checked project trust for the workspace.
+/// The caller must have checked project trust for the workspace, and says whom the agents ask.
 pub async fn run(
     plan: Plan,
     workspace: &Workspace,
     config: &Config,
+    agents: Vec<Arc<dyn AgentBackend>>,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
     let ladder = exec::project_ladder(config.verify.clone());
-    exec::run(
-        plan,
-        workspace,
-        config,
-        backends::agents(),
-        ladder,
-        live,
-        cancel,
-    )
-    .await
+    exec::run(plan, workspace, config, agents, ladder, live, cancel).await
 }
 
 /// A swarm that did not finish. Holds its lock, so no other process can resume it meanwhile.
@@ -295,15 +289,15 @@ pub fn interrupted(id: &str, workspace: &Workspace) -> Result<Interrupted> {
 /// Carry on where the swarm stopped. Merged tasks are kept as they are; the others continue
 /// in their worktree and vendor session.
 ///
-/// The caller must have checked project trust for the workspace.
+/// The caller must have checked project trust for the workspace, and says whom the agents ask.
 pub async fn resume(
     swarm: Interrupted,
     workspace: &Workspace,
     config: &Config,
+    agents: Vec<Arc<dyn AgentBackend>>,
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
     let ladder = exec::project_ladder(config.verify.clone());
-    let agents = backends::agents();
     exec::resume(swarm.0, workspace, config, agents, ladder, live, cancel).await
 }

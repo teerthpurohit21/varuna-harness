@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::chat::Chat;
-use super::commands::{blocking, probe};
+use super::commands::{blocking, exposed, probe};
 use super::install;
 use super::line::Line;
 use super::menu::{Item, Menu};
@@ -767,7 +767,11 @@ async fn key(chat: &mut Chat, config: &Config, provider: &str) -> Result<Option<
     let owned = provider.to_owned();
     // The keyring can wait for the user to unlock it.
     let save = blocking(move || auth::save(&owned, "default", Secret::Key(secret)));
-    let id = chat.wait(save).await?.id;
+    let saved = chat.wait(save).await?;
+    if let Some(warning) = exposed(&saved, config) {
+        chat.say(&paint.yellow(&format!("  {warning}")));
+    }
+    let id = saved.id;
     let work = async {
         let mut all = auth::resolve(provider, None).await?.into_iter();
         match all.find(|c| c.summary.id == id) {

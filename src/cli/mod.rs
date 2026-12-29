@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::agent::{self, account};
@@ -13,7 +15,7 @@ use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
-use crate::permissions::{Approver, DenyAll, Saved, trust};
+use crate::permissions::{Approver, Consent, DenyAll, Policy, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
@@ -117,7 +119,12 @@ impl Global {
 #[derive(Subcommand)]
 enum Command {
     /// Do one task and exit. Reads stdin when the prompt is "-"
-    Run { prompt: Vec<String> },
+    Run {
+        prompt: Vec<String>,
+        /// Show a picture or a PDF to the model. Repeat it for more
+        #[arg(short, long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+    },
     /// Pick a way to begin: an agent, an account, a key, or a model on this computer
     Login { way: Option<String> },
     /// Split a goal across several agents, each in its own worktree. `swarm --resume` continues one that stopped
@@ -253,7 +260,7 @@ enum McpCommand {
     Connect { socket: PathBuf },
 }
 
-const OUTDATED: &str = "This project's hooks, MCP servers or settings changed since you trusted it";
+const OUTDATED: &str = "This project's hooks, MCP servers, settings or a script they start changed since you trusted it";
 
 /// Everything a command needs to know about where it runs.
 #[derive(Clone)]
@@ -332,6 +339,20 @@ impl Context {
             engine.router.set_main(Target::parse(&spec)?);
         }
         Ok(engine)
+    }
+
+    /// For agents that work outside a chat, and where the answers they get arrive.
+    fn consent(
+        &self,
+        live: LiveSink,
+        approver: Arc<dyn Approver>,
+    ) -> (Consent, UnboundedReceiver<Value>) {
+        let policy = Policy::new(self.config.mode, self.config.permissions.clone(), false);
+        let saved = Some(Saved::of(&self.workspace));
+        let (consent, answers) =
+            Consent::new(policy, self.workspace.clone(), approver, saved, live);
+        consent.load_saved();
+        (consent, answers)
     }
 
     fn prepare_state(&self) -> Result<()> {

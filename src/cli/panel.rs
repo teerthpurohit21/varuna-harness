@@ -52,6 +52,12 @@ pub struct Panel {
     /// Something was typed that is no answer. From then on letters select nothing: a sentence such as
     /// "no, any other day" has a yes in it somewhere.
     astray: bool,
+    /// What is typed belongs into the box, until the user turns to the question.
+    elsewhere: bool,
+    /// The beginning of that, for as long as the chat has not taken it.
+    stray: String,
+    /// Letters that came before the question could have been read.
+    early: String,
     line: Option<Entry>,
     /// The choice that Escape stands for. Without one it goes back.
     escape: Option<usize>,
@@ -149,6 +155,9 @@ impl Panel {
             listed: false,
             typed: String::new(),
             astray: false,
+            elsewhere: false,
+            stray: String::new(),
+            early: String::new(),
             line: None,
             escape: None,
             hint: None,
@@ -213,6 +222,7 @@ impl Panel {
         if self.line.is_some() {
             return self.writing(key);
         }
+        self.early.clear();
         let held = std::mem::take(&mut self.held);
         let control = key
             .modifiers
@@ -238,12 +248,12 @@ impl Panel {
 
     /// Something else that was typed or pasted is words of the user's own, if they are wanted.
     pub fn paste(&mut self, text: &str) {
-        if self.line.is_none() {
-            let typed = std::mem::take(&mut self.typed);
-            self.words(&typed);
-        }
-        if let Some(line) = &mut self.line {
-            line.input.paste(text);
+        match &mut self.line {
+            Some(line) => line.input.paste(text),
+            None => {
+                let typed = std::mem::take(&mut self.typed);
+                self.words(&(typed + text));
+            }
         }
     }
 
@@ -307,8 +317,7 @@ impl Panel {
     }
 
     fn step(&mut self, on: bool) {
-        self.typed.clear();
-        self.astray = false;
+        self.attend();
         let count = self.choices.len();
         self.select(match self.at {
             None => Some(0),
@@ -367,6 +376,20 @@ impl Panel {
         }
         self.select(refusal);
         self.astray = true;
+        if self.is_message(text) {
+            self.elsewhere = true;
+            self.stray.push_str(text);
+        }
+    }
+
+    /// Somebody who begins like this does not mean the question. "no, any other day" is about it, and a key
+    /// that is held down is about nothing.
+    fn is_message(&self, text: &str) -> bool {
+        let first = text.split(|c: char| !c.is_alphanumeric()).next();
+        let first = first.unwrap_or_default().to_lowercase();
+        let answers = self.choices.iter().flat_map(|choice| &choice.words);
+        let held = first.chars().count() > 1 && first.chars().all(|c| first.starts_with(c));
+        !held && !answers.into_iter().any(|word| *word == first)
     }
 
     fn writing(&mut self, key: &KeyEvent) -> Option<Reply> {
@@ -401,6 +424,39 @@ impl Panel {
             KeyCode::End if arrows => Some(isize::MAX),
             _ => None,
         }
+    }
+
+    /// What was typed for the box and has not been put there yet.
+    pub fn stray(&mut self) -> String {
+        std::mem::take(&mut self.stray)
+    }
+
+    /// The user is writing a message, although this question is open.
+    pub fn hears_a_message(&self) -> bool {
+        self.elsewhere
+    }
+
+    /// From now on the keys are for the question again. What it has selected stays.
+    pub fn attend(&mut self) {
+        self.typed.clear();
+        self.astray = false;
+        self.elsewhere = false;
+    }
+
+    /// A letter that came before the question could have been read answers nothing. Returns the words for the
+    /// box once it is clear that they are no hasty answer.
+    pub fn too_early(&mut self, letter: char) -> Option<String> {
+        if self.line.is_some() {
+            return None;
+        }
+        self.early.push(letter);
+        let begins = self.named(&self.early.to_lowercase()).is_some();
+        if begins || !self.is_message(&self.early) {
+            return None;
+        }
+        self.elsewhere = true;
+        self.select(self.refusal());
+        Some(std::mem::take(&mut self.early))
     }
 
     /// Go back and forth in what the question is about, as it was drawn last.
@@ -589,6 +645,14 @@ impl Panel {
         let keys = format!("{keys}{more}");
         let astray = self.astray.then(|| "that is not an answer".to_owned());
         let first = place.or(astray).map(|text| paint.yellow(&text));
+        if self.elsewhere {
+            let waits = paint.yellow("your message waits in the box");
+            let back = paint.keys("enter goes back to the question");
+            return Edge {
+                left: [waits, back].into_iter().chain(first).collect(),
+                ..Edge::default()
+            };
+        }
         let parts = keys.split("   ").map(|key| paint.keys(key));
         Edge {
             left: first.into_iter().chain(parts).collect(),

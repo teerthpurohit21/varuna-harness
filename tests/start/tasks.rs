@@ -227,6 +227,29 @@ fn result(out: &std::process::Output) -> Value {
     serde_json::from_str(last).unwrap_or_else(|_| panic!("{last:?}: {}", said(&out.stderr)))
 }
 
+/// It said "0", as if the model were free. One on this computer is.
+#[test]
+fn a_model_whose_price_nobody_knows_has_no_known_cost() {
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "Done."})]);
+    place.config(&format!(
+        "[providers.lan]\nbase_url = \"{}/v1\"\n",
+        model.address()
+    ));
+    for (spec, cost, at_least) in [
+        ("lan/m", Value::Null, json!("0")),
+        ("ollama/x", json!("0"), Value::Null),
+    ] {
+        let mut command = place.varuna(&["run", "x", "--model", spec]);
+        command.args(["--output-format", "json"]);
+        let out = command.env("OLLAMA_HOST", model.address()).output();
+        let result = result(&out.unwrap());
+        assert_eq!(result["stop"], "done", "{result}");
+        assert_eq!(result["cost_usd"], cost);
+        assert_eq!(result["cost_usd_at_least"], at_least);
+    }
+}
+
 #[test]
 fn a_run_that_failed_has_a_result_too() {
     let place = Place::new();

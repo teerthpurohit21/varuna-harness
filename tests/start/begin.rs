@@ -132,25 +132,40 @@ fn a_folder_that_brings_settings_is_asked_about_first_and_a_no_leaves_them_off()
 
 #[test]
 fn a_sentence_does_not_trust_a_folder() {
-    for sentence in [
-        "please look at the currency",
-        "\u{1b}[200~yes or any\u{1b}[201~",
-    ] {
-        let place = Place::new();
-        place.write(".mcp.json", r#"{"mcpServers": {}}"#);
-        let model = Model::saying(vec![json!({"content": "Good morning."})]);
-        let mut terminal = model.start(&place);
-        terminal.press_until("", QUESTION);
-        settle();
-        terminal.press(sentence);
-        let shown = terminal.press_until("", "not an answer");
-        assert!(shown.contains("[No, go on without]"), "{shown}");
-        terminal.press("\r");
-        terminal.press_until("", "what shall we make?");
-        assert!(!place.is_trusted(), "{sentence}");
-        terminal.press("\u{4}");
-        assert!(terminal.end().0.success());
-    }
+    let place = Place::new();
+    place.write(".mcp.json", r#"{"mcpServers": {}}"#);
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.start(&place);
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("\u{1b}[200~yes or any\u{1b}[201~");
+    let shown = terminal.press_until("", "not an answer");
+    assert!(shown.contains("[No, go on without]"), "{shown}");
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    assert!(!place.is_trusted());
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn a_message_typed_into_the_question_at_the_start_is_sent_after_the_answer() {
+    let place = Place::new();
+    place.write(".mcp.json", r#"{"mcpServers": {}}"#);
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.start(&place);
+    terminal.press_until("", QUESTION);
+    settle();
+    terminal.press("please look at the currency\r");
+    let shown = terminal.press_until("", "now you can answer");
+    assert!(shown.contains("[No, go on without]"), "{shown}");
+    terminal.press("\r");
+    terminal.press_until("", "❯ please look at the currency");
+    assert!(!place.is_trusted());
+    terminal.press("\r");
+    terminal.press_until("", "Good morning.");
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
 }
 
 /// The window goes, and what it said would go with it.
@@ -206,6 +221,22 @@ fn a_message_for_an_agent_waits_for_trust_and_goes_on_after_a_yes() {
     }
     terminal.press_until("\u{4}", "varuna --resume ");
     terminal.end();
+}
+
+#[test]
+fn several_agents_without_git_are_refused_before_the_question_about_trust() {
+    let place = Place::new();
+    place.program("bin/codex", "#!/bin/sh\n");
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.chat(&place);
+    terminal.press("@codex look @codex look again\r");
+    let shown = terminal.press_until("", "need a git repository");
+    assert!(!shown.contains(QUESTION), "{shown}");
+    // To be sent again.
+    assert!(shown.contains("held: @codex look"), "{shown}");
+    terminal.press("\u{4}");
+    terminal.end();
+    assert!(!place.is_trusted());
 }
 
 #[test]

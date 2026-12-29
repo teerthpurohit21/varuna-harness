@@ -33,6 +33,7 @@ impl Engine {
         if self.purse.is_empty() || self.old.is_open() || cancel.is_cancelled() {
             return Ok(());
         }
+        self.tell_instructions()?;
         while let Some(text) = reader.next() {
             self.said(&text).await?;
             append(task, &text);
@@ -72,7 +73,7 @@ impl Engine {
             Ok(now)
         });
         let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
-        push_user(&mut self.messages, text);
+        push_user(&mut self.messages, text, Vec::new());
         append(&mut self.goal, text);
         self.unanswered.push(text.into());
         match now {
@@ -93,7 +94,7 @@ impl Engine {
             return outcome;
         }
         unanswered.reverse();
-        unanswered.retain(|text| take_back(&mut self.messages, text));
+        unanswered.retain(|text| take_back(&mut self.messages, text, 0));
         unanswered
             .iter()
             .for_each(|text| self.pending.put_back(text));

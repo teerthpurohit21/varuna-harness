@@ -556,7 +556,7 @@ impl AgentBackend for CliAgent {
             agent: self,
             task: &task,
             files: &files,
-            live: &live,
+            live: &live.stopped_by(&cancel),
             cancel: &cancel,
         };
         let work = async {
