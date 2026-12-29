@@ -1,0 +1,51 @@
+# Temporary: why the tests fail on a Mac, and whether the static Linux program is well. Goes before the merge.
+name: probe
+on:
+  push:
+    branches: [fix/release-0.4.0]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15, macos-26, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: How long the Mac takes for its list of processes
+        shell: bash
+        run: |
+          uname -m; sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu; ps -axo pid | wc -l
+          TIMEFORMAT='%R s'
+          list() { ps -axo pid,ppid,lstart,command > /dev/null; }
+          one() { ps -o pid,ppid,lstart,command -p $$ > /dev/null; }
+          echo "all, alone"; for i in 1 2 3 4 5; do time list; done
+          echo "one, alone"; for i in 1 2 3; do time one; done
+          echo "all, four at once"; for i in 1 2 3 4; do (for j in 1 2 3; do time list; done) & done; wait
+          echo "all without lstart"; time ps -axo pid,ppid,command > /dev/null
+          echo "all without command"; time ps -axo pid,ppid,lstart > /dev/null
+          echo "a script for the first time, and again"
+          for i in 1 2 3; do printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/s$i"; chmod +x "$RUNNER_TEMP/s$i"; time "$RUNNER_TEMP/s$i"; time "$RUNNER_TEMP/s$i"; done
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: "cargo test --locked --no-fail-fast --lib -- process:: backends::agent:: cli::attach cli::question"
+      - if: "!cancelled()"
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- auth acp agents mcp config session workspace graph pending files protocol eval"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- tools:: permissions::"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- vcs:: verify::"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- extend:: research::"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- cli::"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- engine::"
+      - if: "!cancelled()"
+        run: "cargo test --locked --no-fail-fast --lib -- swarm::"
+      - if: "!cancelled()"
+        run: cargo test --locked --no-fail-fast --test start
