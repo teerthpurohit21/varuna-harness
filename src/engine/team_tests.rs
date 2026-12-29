@@ -232,7 +232,8 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
     // The user makes the same file while the agent works, so its work does not fit.
     let users = dir.path().join("one.txt");
     let cancel = CancellationToken::new();
-    let turn = engine.turn("@local/one write the code", &cancel);
+    let message = "@local/one write the code, then @local/two write the tests";
+    let turn = engine.turn(message, &cancel);
     let meanwhile = async {
         while server.received_requests().await.unwrap().is_empty() {
             tokio::task::yield_now().await;
@@ -243,10 +244,10 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
     let done = done.unwrap();
     assert_eq!(done.stop, Stop::AgentFailed);
     let said = said(&mut events);
-    let [_, answer, last] = &said[..] else {
+    let [.., answer, last] = &said[..] else {
         panic!("{said:?}")
     };
-    assert_eq!(answer, "local/one = one is finished");
+    assert_eq!(answer, "local/two = two is finished");
     assert!(
         last.starts_with("The work does not fit your files"),
         "{last}"
@@ -282,7 +283,8 @@ async fn undo_after_a_teams_work_leaves_what_the_user_changed_meanwhile() {
     let mut engine = chat(dir.path(), config(&server), vec![]).await;
     let users = dir.path().join("mine.txt");
     std::fs::write(&users, "before").unwrap();
-    let done = meanwhile(&mut engine, &server, "@local/one write the code", || {
+    let message = "@local/one write the code @local/one write it too";
+    let done = meanwhile(&mut engine, &server, message, || {
         std::fs::write(&users, "mine").unwrap();
     });
     let done = done.await;
@@ -1276,12 +1278,13 @@ async fn a_worker_that_ends_in_an_error_is_still_paid_for() {
     let (dir, server) = (repo().await, turned_down().await);
     let mut engine = chat(dir.path(), config(&server), vec![]).await;
     let never = CancellationToken::new();
-    engine.turn("@local/one look", &never).await.unwrap();
+    let message = "@local/one look @local/two look";
+    engine.turn(message, &never).await.unwrap();
     let costs = engine.session.events().iter();
     let tokens = costs
         .filter(|e| e.kind == "cost_recorded")
         .filter_map(|e| e.payload["usage"]["input_tokens"].as_u64());
-    assert_eq!(tokens.sum::<u64>(), 900);
+    assert_eq!(tokens.sum::<u64>(), 1800);
 }
 
 /// Stands for a hook or a server that changed after the user had trusted the project.
@@ -1295,8 +1298,10 @@ async fn no_agent_starts_once_the_project_changed_what_it_runs() {
     let mut engine = chat(dir.path(), config(&server), vec![]).await;
     lose_trust(&engine);
     let never = CancellationToken::new();
-    let team = engine.turn("@local/one write it", &never).await;
-    assert!(matches!(team, Err(Error::Trust(_))), "{team:?}");
+    for message in ["@local/one write it @local/two too", "@claude write it"] {
+        let named = engine.turn(message, &never).await;
+        assert!(matches!(named, Err(Error::Trust(_))), "{named:?}");
+    }
     assert!(server.received_requests().await.unwrap().is_empty());
 
     // Not a real one, so that nothing starts here if this goes wrong.
@@ -1456,10 +1461,11 @@ async fn agents_of_a_team_are_refused_when_nobody_can_answer() {
     let (dir, server) = (repo().await, makers().await);
     let mut engine = chat(dir.path(), config(&server), vec![]).await;
     let never = CancellationToken::new();
-    engine.turn("@local/one make it", &never).await.unwrap();
+    let message = "@local/one make it @local/two make it";
+    engine.turn(message, &never).await.unwrap();
     assert!(!dir.path().join("one.txt").exists());
-    let no = ("local/one".to_owned(), "denied_by_user".to_owned());
-    assert_eq!(decided(&engine), [no]);
+    let no = |who: &str| (who.to_owned(), "denied_by_user".to_owned());
+    assert_eq!(decided(&engine), [no("local/one"), no("local/two")]);
 }
 
 #[tokio::test]
@@ -1720,7 +1726,8 @@ async fn what_failed_before_a_teams_work_is_blamed_on_nobody() {
     config.verify.test = Some("echo old trouble; exit 1".into());
     let mut engine = chat(dir.path(), config, vec![]).await;
     let never = CancellationToken::new();
-    let done = engine.turn("@local/one write it", &never).await.unwrap();
+    let message = "@local/one write it @local/two write it";
+    let done = engine.turn(message, &never).await.unwrap();
     assert_eq!(
         (done.stop, done.checks),
         (Stop::Done, crate::verify::Status::FailedBefore)
@@ -1738,6 +1745,186 @@ async fn what_a_team_broke_is_blamed_on_it() {
     config.verify.test = Some("test ! -e one.txt".into());
     let mut engine = chat(dir.path(), config, vec![]).await;
     let never = CancellationToken::new();
-    let done = engine.turn("@local/one write it", &never).await.unwrap();
+    let message = "@local/one write it @local/two write it";
+    let done = engine.turn(message, &never).await.unwrap();
     assert_eq!(done.stop, Stop::VerifyFailed, "{done:?}");
+}
+
+/// Everything that was said about who does the work of a turn, and why.
+fn routed(engine: &Engine) -> Vec<(String, String)> {
+    let events = engine.session.events().iter();
+    let events = events.filter(|e| e.kind == "routing");
+    let field = |e: &Event, key| text(&e.payload, key).unwrap_or_default();
+    events
+        .map(|e| (field(e, "backend"), field(e, "trigger")))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_model_named_alone_leads_that_turn_and_no_other() {
+    // Neither git nor trust: it works like the chat's own model, and asks like it.
+    let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    let script = vec![say("Good morning."), say("It is there.")];
+    let mut config = config(&server);
+    config.roles = [(Role::Edit, "fake/main".into())].into();
+    let mut engine = chat(dir.path(), config, script).await;
+    engine.trusted = false;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let never = CancellationToken::new();
+    engine.turn("hello", &never).await.unwrap();
+
+    let done = engine.turn("@local/one write the code", &never).await;
+    assert_eq!(done.unwrap().text, "one is finished");
+    assert_eq!(read(dir.path(), "one.txt"), "one");
+    assert_eq!(asked.lock().unwrap().len(), 1, "about the file: {asked:?}");
+    let requests = server.received_requests().await.unwrap();
+    let first: Value = requests[0].body_json().unwrap();
+    let told = first["messages"].to_string();
+    assert!(told.contains("Good morning."), "{told}");
+
+    let done = engine.turn("is it there?", &never).await.unwrap();
+    assert_eq!(done.text, "It is there.");
+    let pair = |who: &str, why: &str| (who.to_owned(), why.to_owned());
+    assert_eq!(
+        routed(&engine),
+        [
+            pair("fake/main", "default"),
+            pair("local/one", "named_for_this_turn"),
+            pair("fake/main", "default"),
+        ]
+    );
+    let events = engine.session.events();
+    assert_eq!(last_model(events).as_deref(), Some("fake/main"));
+    assert_ledger_closed(&engine);
+    // The last message, which changed nothing, and then the one before.
+    engine.undo(None).await.unwrap();
+    engine.undo(None).await.unwrap();
+    assert!(!dir.path().join("one.txt").exists());
+}
+
+#[tokio::test]
+async fn nobody_stronger_takes_over_from_a_model_that_was_named() {
+    let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    let mut config = config(&server);
+    config.verify.test = Some("test ! -e one.txt".into());
+    config.escalate_after = 1;
+    config.roles = [(Role::Escalate, "fake/strong".into())].into();
+    let mut engine = chat(dir.path(), config, vec![]).await;
+    let never = CancellationToken::new();
+    let done = engine.turn("@local/one write it", &never).await.unwrap();
+    assert_eq!(done.stop, Stop::VerifyFailed);
+    assert_eq!(routed(&engine).len(), 1, "{:?}", routed(&engine));
+}
+
+#[tokio::test]
+async fn rules_and_plan_mode_hold_for_a_model_that_is_named_alone() {
+    let rule = || vec!["agent(local/one)".to_owned()];
+    let (yes, no) = (Approval::Once, Approval::Deny("no".into()));
+    let (free, plan) = (Mode::AcceptEdits, Mode::Plan);
+    // Its rules and the mode, what the user answers, and then: how many questions, and what is in the file.
+    for (deny, ask, mode, answer, questions, written) in [
+        (rule(), vec![], free, yes.clone(), 0, ""),
+        (vec![], rule(), free, no, 1, ""),
+        (vec![], rule(), free, yes.clone(), 1, "one"),
+        (vec![], vec![], plan, yes, 0, ""),
+    ] {
+        let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+        let mut engine = chat(dir.path(), config(&server), vec![]).await;
+        engine.set_mode(mode);
+        engine.policy.rules.deny = deny;
+        engine.policy.rules.ask = ask;
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        engine.consent.approver = Arc::new(Answer(answer, asked.clone()));
+        let never = CancellationToken::new();
+        let done = engine.turn("@local/one write the code", &never).await;
+        assert_eq!(asked.lock().unwrap().len(), questions, "{asked:?}");
+        assert_eq!(read(dir.path(), "one.txt"), written);
+        let began = !server.received_requests().await.unwrap().is_empty();
+        assert_eq!(began, done.is_ok(), "{done:?}");
+        assert_eq!(began, written == "one" || mode == plan);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_named_alone_works_in_the_folder_unless_it_cannot_ask_and_git_can_copy() {
+    let (git, plain) = (repo().await, tempfile::tempdir().unwrap());
+    let agent = |asks| Asking {
+        id: "claude",
+        asks,
+        wants: vec![],
+    };
+    let mut leads = Vec::new();
+    for dir in [git.path(), plain.path()] {
+        let engine = chat(dir, test_config(), vec![]).await;
+        for asks in [Asks::Tool, Asks::Itself, Asks::No] {
+            leads.push(engine.leads(&agent(asks)).await);
+        }
+    }
+    assert_eq!(leads, [true, true, false, true, true, true]);
+}
+
+#[tokio::test]
+async fn several_agents_without_git_are_refused_before_any_question() {
+    let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    let tasks = json!([{"agent": "local/one", "task": "go"}]);
+    let script = vec![call("agent", json!({"tasks": tasks.clone()})), say("ok")];
+    let mut engine = chat(dir.path(), config(&server), script).await;
+    engine.set_mode(Mode::Ask);
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let never = CancellationToken::new();
+    // Started by the model of the chat, and by an agent that leads it.
+    engine.turn("let others do it", &never).await.unwrap();
+    let results = engine.session.events().iter();
+    let mut results = results.filter(|e| e.kind == "tool_result_recorded");
+    let result = results.next().unwrap().payload.to_string();
+    assert!(result.contains("need a git repository"), "{result}");
+    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
+    let answer = ask_lead(&lead, tasks).await.to_string();
+    assert!(answer.contains("need a git repository"), "{answer}");
+    lead.close().await;
+
+    engine.trusted = false;
+    let message = "@local/one write the code @local/two write the tests";
+    assert_eq!(engine.starts(message).await, Starts::Nobody);
+    let error = engine.turn(message, &never).await.unwrap_err().to_string();
+    assert!(error.contains("several agents at once need"), "{error}");
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn who_starts_with_a_message_is_known_before_it_is_sent() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let one = |name: &str| Starts::One(name.into());
+    assert_eq!(engine.starts("look around").await, Starts::Nobody);
+    assert_eq!(engine.starts("@ollama/x look").await, Starts::Nobody);
+    assert_eq!(engine.starts("@claude:opus look").await, one("claude:opus"));
+    let two = engine.starts("@codex look @ollama/x look").await;
+    assert_eq!(two, Starts::Several);
+
+    let codex = router::Target::Agent("codex".into());
+    engine.router.set_main(codex);
+    assert_eq!(engine.starts("look around").await, one("codex"));
+    assert_eq!(engine.starts("@ollama/x look").await, Starts::Nobody);
+}
+
+#[tokio::test]
+async fn a_team_works_in_a_repository_without_a_commit() {
+    let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    crate::vcs::git::run(dir.path(), &["init", "-q"])
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let message = "@local/one write the code @local/two write the tests";
+    let done = engine.turn(message, &CancellationToken::new()).await;
+    assert_eq!(done.unwrap().stop, Stop::Done);
+    let made = read(dir.path(), "one.txt") + &read(dir.path(), "two.txt");
+    assert_eq!(made, "onetwo");
+    let refs = crate::vcs::git::run(dir.path(), &["for-each-ref"]).await;
+    assert_eq!(refs.unwrap(), "", "the first commit is the user's");
 }

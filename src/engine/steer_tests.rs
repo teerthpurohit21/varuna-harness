@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::tests::{Script, assert_ledger_closed, bench, call, fails, say, test_config};
+use super::tests::{Script, assert_ledger_closed, bench, call, fails, order, say, test_config};
 use super::*;
 use crate::BackendErrorKind;
 use crate::pending::{Pending, When};
@@ -337,7 +337,9 @@ async fn agent_in(prepare: fn(&Path), reads: bool) -> (Engine, String, tempfile:
     let pending = b.engine.pending.clone();
     let agent = Arc::new(Agent { reads, pending });
     let never = CancellationToken::new();
-    let work = b.engine.work_of(agent, "codex", "look at a.txt", &never);
+    let work = b
+        .engine
+        .work_of(agent, order("codex", "look at a.txt"), &never);
     let text = work.await.unwrap().text;
     (b.engine, text, b.dir)
 }
