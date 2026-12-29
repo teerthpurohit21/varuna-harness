@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::permissions::{Consent, Request};
+use crate::permissions::{Consent, NO_RULE, Request};
 use crate::protocol::{Running, ToolCall, ToolSpec};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
 use crate::workspace::Workspace;
@@ -146,7 +146,7 @@ fn ours(
     let matters = |shown| !unshown(input, &[shown, HARMLESS].concat()).is_empty();
     // A rule for a command, or an earlier yes to it, says nothing of such a field.
     if shown.is_some_and(matters) {
-        subjects.push(Subject::External("more than a rule can allow".into()));
+        subjects.push(Subject::External(NO_RULE.into()));
     }
     let call = ToolCall {
         id: String::new(),

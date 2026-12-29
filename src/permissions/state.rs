@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::checkpoint::{ATTRIBUTES, GITLINK, git, one, run_in, shadow};
+use super::checkpoint::{ATTRIBUTES, GITLINK, git, one, run, run_in, shadow};
 use crate::vcs;
 use crate::workspace::{Workspace, real_path, slashed};
 use crate::{Error, Result};
@@ -143,13 +143,9 @@ impl State {
         place: &Place,
         files: &[&str],
     ) -> Result<HashMap<String, String>> {
-        let (dir, inside) = match self {
-            Self::Checkpoint(_) => (shadow(workspace), Path::new("")),
-            Self::Commit(_) => {
-                let args = ["rev-parse", "--absolute-git-dir"];
-                let dir = vcs::git::run(workspace.root(), &args).await?;
-                (PathBuf::from(dir.trim_end()), &*place.inside)
-            }
+        let inside = match self {
+            Self::Checkpoint(_) => Path::new(""),
+            Self::Commit(_) => &place.inside,
         };
         // Git takes one name on each line.
         let files = files.iter().filter(|file| !file.contains('\n'));
@@ -157,7 +153,15 @@ impl State {
         let name = |file: &&str| format!("{}:{}\n", self.id(), slashed(&inside.join(file)));
         let asked: String = files.iter().map(name).collect();
         let args = ["cat-file", "--batch"];
-        let said = run_in(&dir, workspace.root(), &args, Some(asked.as_bytes())).await?;
+        let asked = Some(asked.as_bytes());
+        let said = match self {
+            Self::Checkpoint(_) => run(workspace, &args, asked).await?,
+            Self::Commit(_) => {
+                let dir = ["rev-parse", "--absolute-git-dir"];
+                let dir = vcs::git::run(workspace.root(), &dir).await?;
+                run_in(Path::new(dir.trim_end()), workspace.root(), &args, asked).await?
+            }
+        };
         Ok(texts(&files, &said.stdout))
     }
 

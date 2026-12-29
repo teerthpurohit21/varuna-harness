@@ -55,14 +55,42 @@ pub(super) fn own_session(command: &mut Command) {
     }
 }
 
+/// One running process. Numbers are given away again, so it is only the same one when it also started then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Process {
+    pub pid: i32,
+    pub parent: i32,
+    /// Compared, never read.
+    pub started: String,
+}
+
 /// A child started after `detach`. Dropping it kills everything the child left running.
-// shortcut: a process that left the session and whose own parent has exited cannot be traced;
-// mark children through their environment if that ever happens in practice.
-pub(crate) struct Group(Option<u32>);
+// shortcut: a process that left the session and whose own parent has exited is known only if `look` saw it
+// before; make Varuna the parent of orphans (PR_SET_CHILD_SUBREAPER) if one is ever missed.
+pub(crate) struct Group {
+    id: Option<u32>,
+    /// What was found below the child so far.
+    seen: Vec<Process>,
+}
 
 impl Group {
     pub(crate) fn of(child: &Child) -> Self {
-        Self(child.id())
+        Self {
+            id: child.id(),
+            seen: Vec::new(),
+        }
+    }
+
+    /// Remembers what the child has started. Once its parent has ended a process cannot be traced any more.
+    pub(super) fn look(&mut self) {
+        let Some(pid) = self.pid() else {
+            return;
+        };
+        let table = processes();
+        let mut now = left_of(&self.seen, &table);
+        now.extend(below(pid, &table));
+        self.seen = table;
+        self.seen.retain(|process| now.contains(&process.pid));
     }
 
     pub(super) fn kin(&self) -> Option<Kin> {
@@ -70,7 +98,7 @@ impl Group {
     }
 
     fn pid(&self) -> Option<i32> {
-        self.0
+        self.id
             .and_then(|id| i32::try_from(id).ok())
             .filter(|pid| *pid > 1)
     }
@@ -84,9 +112,13 @@ impl Group {
 
     /// Collected before a kill: once the parent dies its detached children cannot be traced.
     fn strays(&self) -> Vec<i32> {
-        self.pid()
-            .map(|pid| below(pid, &processes()))
-            .unwrap_or_default()
+        let Some(pid) = self.pid() else {
+            return Vec::new();
+        };
+        let table = processes();
+        let mut strays = left_of(&self.seen, &table);
+        strays.extend(below(pid, &table));
+        strays
     }
 
     /// The group, and descendants that left it.
@@ -96,11 +128,14 @@ impl Group {
         kill_each(&strays);
     }
 
-    /// The child has ended, and what it left behind in its group goes too.
+    /// The child has ended, and what it left behind goes too.
     pub(super) fn finish(mut self) {
         self.signal(libc::SIGKILL);
+        if !self.seen.is_empty() {
+            kill_each(&left_of(&self.seen, &processes()));
+        }
         // The number may soon be another process's.
-        self.0 = None;
+        self.id = None;
     }
 
     /// TERM, a grace period so the child can stop its own helpers, then KILL.
@@ -111,7 +146,7 @@ impl Group {
         self.signal(libc::SIGKILL);
         kill_each(&strays);
         let _ = child.kill().await;
-        self.0 = None;
+        self.id = None;
     }
 }
 
@@ -207,34 +242,58 @@ fn printed_by(program: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// `(pid, parent)` of every process.
-fn processes() -> Vec<(i32, i32)> {
+fn processes() -> Vec<Process> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         // macOS has no /proc.
-        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid"]));
+        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid,lstart"]));
     };
     entries
         .flatten()
         .filter_map(|entry| {
-            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let pid = entry.file_name().to_str()?.parse().ok()?;
             let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-            Some((pid, parent.parse().ok()?))
+            // See proc_pid_stat(5): `ppid` is the second field after the name, `starttime` the twentieth.
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            Some(Process {
+                pid,
+                parent: fields.nth(1)?.parse().ok()?,
+                started: fields.nth(17)?.to_owned(),
+            })
         })
         .collect()
 }
 
-pub(super) fn parse_ps(text: &str) -> Vec<(i32, i32)> {
+pub(super) fn parse_ps(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
-            let mut ids = line.split_whitespace().map(str::parse);
-            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+            let mut words = line.split_whitespace();
+            Some(Process {
+                pid: words.next()?.parse().ok()?,
+                parent: words.next()?.parse().ok()?,
+                started: words.collect::<Vec<_>>().join(" "),
+            })
         })
         .collect()
+}
+
+/// Those of `seen` that still run, and everything below them.
+pub(super) fn left_of(seen: &[Process], table: &[Process]) -> Vec<i32> {
+    let same = |now: &&Process| {
+        let mut seen = seen.iter();
+        seen.any(|then| then.pid == now.pid && then.started == now.started)
+    };
+    let mut left = Vec::new();
+    for process in table.iter().filter(same) {
+        left.push(process.pid);
+        left.extend(below(process.pid, table));
+    }
+    left.sort_unstable();
+    left.dedup();
+    left
 }
 
 /// Every process below `root`, including those that started their own group.
-pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
+pub(super) fn below(root: i32, table: &[Process]) -> Vec<i32> {
     let mut found = vec![root];
     let mut next = 0;
     while next < found.len() {
@@ -242,8 +301,8 @@ pub(super) fn below(root: i32, table: &[(i32, i32)]) -> Vec<i32> {
         found.extend(
             table
                 .iter()
-                .filter(|(_, p)| *p == parent)
-                .map(|(pid, _)| *pid),
+                .filter(|process| process.parent == parent)
+                .map(|process| process.pid),
         );
         next += 1;
     }

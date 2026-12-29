@@ -1,13 +1,11 @@
 //! One task or one command, without a chat.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::harness::{Model, Place, Terminal, call, echoes, read, said};
+use crate::harness::{Model, Place, Terminal, call, echoes, over_mcp, read, said};
 
 const PLAN: &str = "[[task]]\nid = \"a\"\nobjective = \"x\"\nagent = \"codex\"\n";
 
@@ -222,6 +220,67 @@ fn testing_a_key_fails_when_no_key_works() {
     assert_eq!(out.status.code(), Some(1), "{}", said(&out.stderr));
 }
 
+/// The last line of the output, which a script reads.
+fn result(out: &std::process::Output) -> Value {
+    let lines = said(&out.stdout);
+    let last = lines.lines().last().unwrap_or_default();
+    serde_json::from_str(last).unwrap_or_else(|_| panic!("{last:?}: {}", said(&out.stderr)))
+}
+
+#[test]
+fn a_run_that_failed_has_a_result_too() {
+    let place = Place::new();
+    let json = ["--output-format", "json"];
+    let refuses = Model::with(|_: &wiremock::Request| {
+        wiremock::ResponseTemplate::new(400).set_body_string("too many cats")
+    });
+    let out = refuses.run(&place, &json).output().unwrap();
+    let result_of_a_model = result(&out);
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(result_of_a_model["type"], "result");
+    assert_eq!(result_of_a_model["stop"], "error");
+    let error = result_of_a_model["error"].as_str().unwrap();
+    assert!(error.contains("too many cats"), "{error}");
+    assert!(result_of_a_model["session_id"].is_string());
+
+    // It fails before there is a session.
+    for args in [["--resume", "missing"], ["--set", "x=1"]] {
+        let mut command = place.varuna(&["run", "x"]);
+        let out = command.args(json).args(args).output().unwrap();
+        let result = result(&out);
+        assert_eq!(
+            (&result["type"], &result["stop"]),
+            (&json!("result"), &json!("error"))
+        );
+        assert!(
+            result["error"].is_string() && !out.status.success(),
+            "{result}"
+        );
+        assert_eq!(result["session_id"], Value::Null);
+    }
+}
+
+#[test]
+fn a_run_without_a_task_says_what_is_missing() {
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "hi"})]);
+    for args in [&["run", ""][..], &["run"], &["run", "-"], &["run", "  "]] {
+        let mut command = place.varuna(args);
+        let out = command
+            .env("OLLAMA_HOST", model.address())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            said(&out.stdout)
+        );
+        assert!(said(&out.stderr).contains("say what to do"), "{args:?}");
+    }
+    assert!(model.requests().is_empty());
+}
+
 #[test]
 fn the_result_says_how_many_steps_were_refused() {
     let place = Place::new();
@@ -247,30 +306,13 @@ fn the_result_says_how_many_steps_were_refused() {
 
 /// What another agent hears when it writes `made.txt` through `varuna mcp serve --write`.
 fn write_through_mcp(place: &Place, args: &[&str]) -> (bool, String) {
-    let args = [&["mcp", "serve", "--write"], args].concat();
-    let mut command = place.varuna(&args);
-    let mut server = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
     let arguments = json!({"path": "made.txt", "content": "x"});
-    let params = json!({"name": "write", "arguments": arguments});
-    let request = json!({"id": 1, "method": "tools/call", "params": params});
-    let mut input = server.stdin.take().unwrap();
-    writeln!(input, "{request}").unwrap();
-    let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    drop(input);
-    server.wait().unwrap();
-    let reply: Value = serde_json::from_str(&line).unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let result = over_mcp(place, &[&["--write"], args].concat(), "write", arguments);
+    let text = result["content"][0]["text"].as_str().unwrap();
     let made = place.project().join("made.txt");
-    assert_eq!(made.exists(), reply["result"]["isError"] == false);
+    assert_eq!(made.exists(), result["isError"] == false);
     let _ = std::fs::remove_file(&made);
-    (reply["result"]["isError"] == false, text.into())
+    (result["isError"] == false, text.into())
 }
 
 #[test]

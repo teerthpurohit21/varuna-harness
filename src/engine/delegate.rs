@@ -8,7 +8,8 @@ use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
-use super::team::{LeadServer, Note};
+use super::spoken::Spoken;
+use super::team::{LeadServer, Note, with_access};
 use super::{Engine, Stop, TurnOutcome, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
@@ -21,7 +22,8 @@ use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-/// What claude says when it is to go on with a conversation it does not have.
+/// What claude says when it is to go on with a conversation it does not have. Codex's driver says it by
+/// `DelegationResult::lost`.
 const LOST: &str = "No conversation found";
 
 /// Without it an agent takes its missing write access for a fault and looks for a way around it.
@@ -65,10 +67,11 @@ impl Engine {
         // For when the vendor has lost its side of the conversation.
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
         self.push_user(input, "user")?;
+        let asks = agent.asks().await;
         let reader = agent.takes_messages().then(|| self.reader());
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
-        let access = gate.lead_access(name, agent.asks(), cancel).await;
+        let access = gate.lead_access(name, asks != Asks::No, cancel).await;
         self.record_decided()?;
         let mut access = access?;
 
@@ -77,13 +80,13 @@ impl Engine {
         loop {
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
-                .serve_lead(access, agent.asks())
+                .serve_lead(access, asks == Asks::Tool)
                 .inspect_err(|e| {
                     self.live
                         .notice(format!("{id} cannot ask you or start other agents: {e}"))
                 })
                 .ok();
-            if access == DelegateAccess::Ask && lead.is_none() {
+            if access == DelegateAccess::Ask && asks == Asks::Tool && lead.is_none() {
                 access = DelegateAccess::ReadOnly;
             }
             if access != DelegateAccess::ReadOnly {
@@ -113,10 +116,12 @@ impl Engine {
                 resume: self.agent_sessions.get(id).cloned(),
                 started: Some(sender),
                 tools: lead.as_ref().map(|lead| lead.offered.clone()),
+                consent: (asks == Asks::Itself).then(|| with_access(self.consent(), access)),
                 messages: inbox,
             };
             let started = std::time::Instant::now();
-            let mut run = agent.run(task, self.live.clone(), cancel.clone());
+            let mut spoken = Spoken::default();
+            let mut run = agent.run(task, spoken.listen(&self.live), cancel.clone());
             let result = loop {
                 tokio::select! {
                     // The agent goes on only when all it has said so far is recorded: what it changes after
@@ -126,7 +131,7 @@ impl Engine {
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
-                    Some(message) = messages.recv() => self.said(&message).await?,
+                    Some(message) = messages.recv() => self.interrupted(&mut spoken, &message).await?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
@@ -136,8 +141,9 @@ impl Engine {
             };
             drop(run);
             while let Ok(message) = messages.try_recv() {
-                self.said(&message).await?;
+                self.interrupted(&mut spoken, &message).await?;
             }
+            self.credit(spoken.edited());
             if let Some(lead) = lead {
                 for note in lead.close().await {
                     self.note(note)?;
@@ -167,7 +173,7 @@ impl Engine {
             ))?;
             // Another account, or cleaned up by the vendor. Everything is told again, once.
             if result.status == DelegateStatus::Failed
-                && result.summary.contains(LOST)
+                && (result.lost || result.summary.contains(LOST))
                 && self.agent_sessions.remove(id).is_some()
             {
                 inputs.clone_from(&whole);
@@ -183,7 +189,9 @@ impl Engine {
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
             }
-            self.push_answer(&result.summary)?;
+            if let Some(answer) = spoken.rest(&result.summary) {
+                self.push_answer(&answer)?;
+            }
             self.agents_seen.insert(id.into(), self.messages.len());
             if let Some(undone) = undone {
                 // The agent believes that its change is there. So does everyone who reads its answer.

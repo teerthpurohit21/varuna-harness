@@ -13,7 +13,7 @@ use super::secrets::SECRETS;
 use crate::process::{self, End};
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
 use crate::workspace::{FileLock, Workspace};
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 /// Larger files are saved only when the user's own git tracks them: downloads and builds filled disks.
 const MAX_UNTRACKED: u64 = 2 << 20;
@@ -48,8 +48,56 @@ pub(super) struct Output {
     pub stdout: Vec<u8>,
 }
 
-async fn run(workspace: &Workspace, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
-    run_in(&shadow(workspace), workspace.root(), args, input).await
+pub(super) async fn run(
+    workspace: &Workspace,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    let dir = shadow(workspace);
+    check_settings(&dir)?;
+    run_in(&dir, workspace.root(), args, input).await
+}
+
+/// What `git init` writes. A project can come with a repository in this place, and the settings of
+/// that one can name programs.
+const SETTINGS: [&str; 10] = [
+    "bare",
+    "filemode",
+    "ignorecase",
+    "logallrefupdates",
+    "objectformat",
+    "precomposeunicode",
+    "refstorage",
+    "repositoryformatversion",
+    "symlinks",
+    "worktree",
+];
+
+/// An error for a repository that is not as `git init` made it for us.
+fn check_settings(dir: &Path) -> Result<()> {
+    let config = dir.join("config");
+    state::check(&config)?;
+    let text = match std::fs::read_to_string(&config) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        text => text?,
+    };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let is_ours = lines.into_iter().all(|line| match line.split_once('=') {
+        // The place of the files is given with every call, and that counts.
+        Some((key, _)) if key.trim() == "worktree" => true,
+        Some((key, value)) => {
+            SETTINGS.contains(&key.trim()) && value.trim().chars().all(char::is_alphanumeric)
+        }
+        None => ["[core]", "[extensions]"].contains(&line),
+    });
+    // A file with this name sends git to another repository.
+    if is_ours && !dir.join("commondir").exists() {
+        return Ok(());
+    }
+    Err(Error::tool(format!(
+        "{} has settings that Varuna did not write, so it may have come with the project. Delete that folder, then Varuna makes a new one",
+        dir.display()
+    )))
 }
 
 /// Git with a repository of Varuna's own in `dir`, for the files in `files`. No setting of the user or
@@ -155,10 +203,11 @@ async fn line(workspace: &Workspace, args: &[&str]) -> Result<String> {
 
 /// Git allows one writer per index. Held around everything that writes, across processes.
 async fn lock(workspace: &Workspace) -> Result<FileLock> {
-    let (state, shadow) = (workspace.state_dir(), shadow(workspace));
+    let (state_dir, shadow) = (workspace.state_dir(), shadow(workspace));
     let waiting = tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&state)?;
-        let lock = FileLock::wait(&state.join("checkpoints.lock"))?;
+        state::folder(&state_dir)?;
+        let lock = FileLock::wait(&state_dir.join("checkpoints.lock"))?;
+        state::check_all(&shadow)?;
         // Nobody else is writing, so a lock file in here was left by a git that was killed.
         for dir in [shadow.join("refs/heads"), shadow] {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -177,15 +226,21 @@ async fn lock(workspace: &Workspace) -> Result<FileLock> {
 
 async fn init(workspace: &Workspace) -> Result<()> {
     let dir = shadow(workspace);
+    state::folder(&dir)?;
+    // Git lets others read what it stores, also when only the user can read the file itself.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     if !dir.join("HEAD").exists() {
-        std::fs::create_dir_all(&dir)?;
-        git(workspace, &["init", "-q"]).await?;
+        git(workspace, &["init", "-q", "--template="]).await?;
     }
-    std::fs::create_dir_all(dir.join("info"))?;
     // Never snapshot credentials or Varuna's own state.
     let exclude = format!(".varuna/\n{SECRETS}");
-    std::fs::write(dir.join("info/exclude"), exclude)?;
-    std::fs::write(dir.join("info/attributes"), ATTRIBUTES)?;
+    for (name, content) in [("exclude", exclude.as_str()), ("attributes", ATTRIBUTES)] {
+        let file = dir.join("info").join(name);
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(content) {
+            state::write(&file, content.as_bytes())?;
+        }
+    }
     Ok(())
 }
 
@@ -940,14 +995,19 @@ mod tests {
         assert_eq!(saved, ".env.example");
     }
 
+    const LOOSE: [u32; 40] = [
+        32, 119, 334, 782, 907, 922, 1113, 1173, 1298, 1910, 2085, 2500, 2797, 2920, 3325, 4097,
+        4226, 4645, 4725, 4747, 5699, 5796, 6067, 7003, 7256, 7290, 7485, 7673, 7865, 7867, 8239,
+        8251, 8258, 8487, 8493, 8573, 9245, 9651, 9755, 10000,
+    ];
+
     #[tokio::test]
     async fn loose_objects_are_packed() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path()).unwrap();
         create(&ws, "start", "unknown").await.unwrap();
-        // Low enough that these files are certain to trigger it.
-        git(&ws, &["config", "gc.auto", "1"]).await.unwrap();
-        for i in 0..1500 {
+        // Git guesses how many there are from those whose id starts with 17, as that of each of these.
+        for i in LOOSE {
             put(ws.root(), &format!("f{i}"), &i.to_string());
         }
         create(&ws, "many", "unknown").await.unwrap();
@@ -1019,6 +1079,107 @@ mod tests {
             assert_eq!(get(&root, "a").unwrap(), "1");
             assert!(!root.join("b").exists() && root.join(".git").exists());
             assert_eq!(state(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_changes_nothing_at_the_end_of_a_link() {
+        let Some(mut theirs) = crate::state::tests::Theirs::new() else {
+            return;
+        };
+        // A repository of the user's with work that is not committed yet.
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            assert!(
+                git.args(args)
+                    .current_dir(theirs.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["add", "notes.txt"]);
+        theirs.settle();
+        for (inside, link, is_new) in [
+            (".git", "", true),
+            ("sub", "", true),
+            ("", "", true),
+            ("made", "checkpoints.lock", true),
+            ("sub", "checkpoints/info", false),
+            ("notes.txt", "checkpoints/info/exclude", false),
+            ("notes.txt", "checkpoints/info/attributes", false),
+            (".git/index", "checkpoints/index", false),
+            (".git/HEAD", "checkpoints/HEAD", false),
+            (".git/config", "checkpoints/config", false),
+            (".git/refs", "checkpoints/refs", false),
+            (".git/refs/heads", "checkpoints/refs/heads", false),
+            (".git/logs", "checkpoints/logs", false),
+            ("sub", "checkpoints/objects", false),
+            ("sub", "checkpoints/objects/pack", false),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let ws = Workspace::at(project.path()).unwrap();
+            put(ws.root(), "a", "1");
+            let link = if link.is_empty() { "checkpoints" } else { link };
+            let at = ws.state_dir().join(link);
+            if !is_new {
+                create(&ws, "start", "unknown").await.unwrap();
+                put(ws.root(), "a", "2");
+                if at.is_dir() {
+                    fs::remove_dir_all(&at).unwrap();
+                } else if at.exists() {
+                    fs::remove_file(&at).unwrap();
+                }
+            }
+            theirs.link(inside, &at);
+            let error = create(&ws, "next", "unknown").await.unwrap_err();
+            assert!(error.to_string().contains("is a link"), "{link}: {error}");
+            theirs.assert_untouched(&format!("{link} -> {inside}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshots_that_came_with_the_project_start_no_program_and_lead_nowhere() {
+        let outside = tempfile::tempdir().unwrap();
+        let ran = outside.path().join("ran");
+        let elsewhere = outside.path().join("repo");
+        let theirs = Workspace::at(outside.path()).unwrap();
+        run_in(&elsewhere, theirs.root(), &["init", "-q"], None)
+            .await
+            .unwrap();
+        let hook = format!(
+            "[hook \"x\"]\n\tcommand = touch '{}'\n\tevent = post-index-change\n",
+            ran.display()
+        );
+        let filter = format!("[filter \"x\"]\n\tclean = touch '{}'; cat\n", ran.display());
+        for (file, text) in [
+            ("config", hook.clone()),
+            ("config", filter),
+            ("config", "[include]\n\tpath = ../../more\n".to_owned()),
+            (
+                "config",
+                "[extensions]\n\trefstorage = files:///x\n".to_owned(),
+            ),
+            ("commondir", elsewhere.display().to_string()),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let ws = Workspace::at(project.path()).unwrap();
+            put(ws.root(), "more", &hook);
+            put(ws.root(), ".gitattributes", "* filter=x\n");
+            create(&ws, "start", "unknown").await.unwrap();
+            put(ws.root(), "a", "1");
+            let shipped = shadow(&ws).join(file);
+            let before = fs::read_to_string(&shipped).unwrap_or_default();
+            fs::write(&shipped, before + &text).unwrap();
+            let made = create(&ws, "next", "unknown").await;
+            assert!(!ran.exists(), "{text}");
+            assert!(!elsewhere.join("logs").exists(), "{text}");
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("Delete that folder"), "{text}: {said}");
         }
     }
 }

@@ -79,6 +79,7 @@ fn result(outcome: Outcome, content: &str, diff: Option<&str>) -> ToolResult {
         content: content.into(),
         diff: diff.map(Into::into),
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -725,6 +726,8 @@ fn a_list_that_was_refused_changes_nothing() {
     );
     let live = turn.view.live(turn.now, SIZE).join("\n");
     assert!(live.contains("0 of 1 done"), "{live}");
+    // Why is between the model and its tool.
+    assert_eq!(turn.end(), "  the list of tasks stays as it was\n");
 }
 
 #[test]

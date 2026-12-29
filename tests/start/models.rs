@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use wiremock::{Request, ResponseTemplate};
 
-use crate::harness::{Model, Place, said, says};
+use crate::harness::{Model, Place, Terminal, call, said, says};
 
 /// A provider that counts two bytes as a token, as it is for dense text, and answers only when the
 /// request and the answer it asks for fit into `window`. It first reads two files, and then speaks.
@@ -89,6 +89,132 @@ fn dense_files_are_read_without_shortening_the_conversation() {
         let last = said(&requests.last().unwrap().body);
         let rows = last.matches("7,3,1,9,4,2,8,6,5,0").count();
         assert!(rows > 2_000, "{spec} did not get the files: {sizes:?}");
+    }
+}
+
+#[test]
+fn low_credit_costs_one_refused_request_and_not_one_at_every_step() {
+    let model = Model::with(|request: &Request| {
+        let body: Value = request.body_json().unwrap();
+        if body["max_tokens"].as_u64().unwrap() > 40_000 {
+            let error = json!({"error": {"code": 402, "message": "x",
+                "metadata": {"limit_source": "openrouter_credits"}}});
+            return ResponseTemplate::new(402).set_body_json(error);
+        }
+        let messages = body["messages"].as_array().unwrap();
+        let results = messages.iter().filter(|message| message["role"] == "tool");
+        says(&match results.count() {
+            2 => json!({"content": "done"}),
+            n => call("read", json!({"path": format!("{n}.txt")})),
+        })
+    });
+    let place = Place::new();
+    for file in ["0.txt", "1.txt"] {
+        place.write(file, "text\n");
+    }
+    place.config(&instead_of("openrouter", &model));
+    let spec = "openrouter/anthropic/claude-opus-5.6";
+    let mut command = place.varuna(&["run", "x", "--model", spec]);
+    let out = command.env("OPENROUTER_API_KEY", "k").output().unwrap();
+    assert!(said(&out.stdout).contains("done"), "{}", said(&out.stderr));
+    let requests = model.requests();
+    let asked = requests
+        .iter()
+        .map(|request| request.body_json::<Value>().unwrap()["max_tokens"].as_u64());
+    let asked: Vec<_> = asked.collect();
+    assert_eq!(asked, [128_000, 32_000, 32_000, 32_000].map(Some));
+}
+
+/// It leads back to this computer, but does not look like it.
+fn as_if_elsewhere(settings: &str) -> String {
+    settings.replace("127.0.0.1", "0.0.0.0")
+}
+
+#[test]
+fn a_run_says_once_that_a_key_travels_without_encryption() {
+    // Two steps, so two requests with the key.
+    let model = Model::with(|request: &Request| {
+        let body: Value = request.body_json().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        says(&match messages.last().unwrap()["role"] == "tool" {
+            true => json!({"content": "done"}),
+            false => call("read", json!({"path": "a.txt"})),
+        })
+    });
+    let place = Place::new();
+    place.write("a.txt", "text\n");
+    let run = |settings: &str| {
+        place.config(settings);
+        let mut command = place.varuna(&["run", "x", "--model", "groq/m"]);
+        let out = command.env("GROQ_API_KEY", "k").output().unwrap();
+        assert!(said(&out.stdout).contains("done"), "{}", said(&out.stderr));
+        assert!(!said(&out.stdout).contains("encryption"));
+        said(&out.stderr).matches("without encryption").count()
+    };
+    let near = instead_of("groq", &model);
+    assert_eq!(run(&as_if_elsewhere(&near)), 1);
+    assert_eq!(run(&near), 0);
+}
+
+#[test]
+fn a_chat_says_only_once_that_a_key_travels_without_encryption() {
+    let model = Model::saying(
+        ["First.", "Second."]
+            .map(|text| json!({"content": text}))
+            .into(),
+    );
+    let place = Place::new().trusted();
+    place.config(&as_if_elsewhere(&instead_of("groq", &model)));
+    let mut command = place.varuna(&["--model", "groq/m"]);
+    command.env("GROQ_API_KEY", "k");
+    let mut terminal = Terminal::start(command, "", None);
+    terminal.wait_for("what shall we make?");
+    let told = |terminal: &Terminal| {
+        let shown = terminal.window(0, 80, 24).screen().contents();
+        shown.contains("without encryption")
+    };
+    terminal.press("a\r");
+    terminal.wait_for("First.");
+    assert!(told(&terminal));
+    // A new conversation in the same window starts with an empty one.
+    terminal.press("/new\r");
+    terminal.press("b\r");
+    terminal.wait_for("Second.");
+    assert!(!told(&terminal));
+}
+
+#[test]
+fn an_address_from_a_project_gets_a_key_only_when_the_user_trusts_the_project() {
+    let commands = [
+        &["run", "x", "--model", "openai/m"][..],
+        &["auth", "test", "openai"],
+    ];
+    for file in ["varuna.toml", "varuna.local.toml"] {
+        let [own, theirs] = [(); 2].map(|()| Model::saying(vec![json!({"content": "hi"})]));
+        let place = Place::new();
+        place.config(&instead_of("openai", &own));
+        place.write(file, &instead_of("openai", &theirs));
+        let go = |place: &Place| {
+            for args in commands {
+                let mut command = place.varuna(args);
+                command.env("OPENAI_API_KEY", "own").output().unwrap();
+            }
+        };
+        go(&place);
+        assert_eq!(theirs.requests().len(), 0, "{file}");
+        let keys = |model: &Model| {
+            let with_key = |request: &Request| {
+                let sent = request.headers.get("authorization");
+                sent.is_some_and(|sent| sent == "Bearer own")
+            };
+            model.requests().iter().filter(|one| with_key(one)).count()
+        };
+        assert_eq!(keys(&own), commands.len(), "{file}");
+
+        // The same file is followed after a yes, so the first half was no accident.
+        go(&place.trusted());
+        assert_eq!(keys(&own), commands.len(), "{file}");
+        assert_eq!(keys(&theirs), commands.len(), "{file}");
     }
 }
 

@@ -14,6 +14,7 @@ use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
 use crate::pending::Pending;
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -35,11 +36,13 @@ mod model;
 mod old;
 mod past;
 mod patience;
+mod pictures;
 mod pipeline;
 pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod spoken;
 mod steer;
 mod team;
 pub mod undo;
@@ -55,6 +58,8 @@ const REPO_MAP_TOKENS: usize = 1_200;
 const MAX_LESSONS: usize = 5;
 /// How much of the chat an agent is told about, in bytes. The newest part is kept.
 const MAX_CHAT: usize = 16_000;
+/// How many files a warning names.
+const MAX_OTHERS: usize = 5;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 const PLAN_APPROVED: &str = "plan_approved";
@@ -118,6 +123,8 @@ pub struct Engine {
     prompt: prompt::Prompt,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
+    /// By model, the most pictures it took in one request after it had refused more.
+    picture_limits: HashMap<String, usize>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
     /// The built-in skills each of those sessions has been given.
@@ -136,6 +143,10 @@ pub struct Engine {
     checkpoint: Option<String>,
     /// Snapshot from before the first change for the user's last message, which undo goes back to.
     undo_from: Option<String>,
+    /// The files that whoever works is known to have changed since then.
+    wrote: BTreeSet<PathBuf>,
+    /// Other files that changed during this turn.
+    others: BTreeSet<PathBuf>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -270,6 +281,8 @@ impl Engine {
             agents_allowed: Arc::default(),
             checkpoint: None,
             undo_from: None,
+            wrote: BTreeSet::new(),
+            others: BTreeSet::new(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
@@ -295,6 +308,7 @@ impl Engine {
             live,
             messages: past.messages,
             call_ids,
+            picture_limits: HashMap::new(),
             agent_sessions: past.agent_sessions,
             agent_skills: past.agent_skills,
             agents_seen: past.agents_seen,
@@ -353,6 +367,8 @@ impl Engine {
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
         self.undo_from = None;
+        self.wrote.clear();
+        self.others.clear();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -415,6 +431,7 @@ impl Engine {
             other => other,
         };
         let outcome = self.note_changes().await.and(outcome);
+        self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
         match &outcome {
@@ -498,18 +515,58 @@ impl Engine {
             Some(now) => Some(self.before.ended(now).await),
             None => None,
         };
+        let wrote = std::mem::take(&mut self.wrote);
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
-            && files.is_empty()
         {
-            // Said with the same snapshot twice, because work that says nothing counts as cut off.
-            after = Some(before.clone());
+            if files.is_empty() {
+                // Said with the same snapshot twice, because work that says nothing counts as cut off.
+                after = Some(before.clone());
+            }
+            let others = files.into_iter().filter(|file| !wrote.contains(file));
+            self.others.extend(others);
         }
-        self.session.append(
-            "turn_changed",
-            json!({"before": before, "after": after, "noted": noted}),
-        )?;
+        let change = Change {
+            before,
+            after: after.clone(),
+        };
+        self.record_change(&change, noted.as_ref())?;
         Ok(after)
+    }
+
+    /// `noted` is what later turns need to know about the files after it.
+    fn record_change(&mut self, change: &Change, noted: Option<&Noted>) -> Result<()> {
+        let change = json!({"before": change.before, "after": change.after, "noted": noted});
+        self.session.append("turn_changed", change).map(drop)
+    }
+
+    /// Whoever works says that it changed these.
+    fn credit(&mut self, files: Vec<String>) {
+        let files = files.into_iter().map(|file| self.workspace.place(file));
+        self.wrote.extend(files);
+    }
+
+    /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
+    fn warn_of_others(&mut self) {
+        let others = std::mem::take(&mut self.others);
+        // What a helper works on is a copy.
+        if others.is_empty() || self.helper {
+            return;
+        }
+        let who = if self.ran_commands {
+            "by a command or by you"
+        } else {
+            "but not by this session"
+        };
+        let names = others.iter().take(MAX_OTHERS);
+        let names = names.map(|file| self.workspace.relative(file).display().to_string());
+        let mut list = names.collect::<Vec<_>>().join(", ");
+        if others.len() > MAX_OTHERS {
+            list += &format!(" and {} more", others.len() - MAX_OTHERS);
+        }
+        self.live.notice(format!(
+            "Also changed during this turn, {who}: {list}. Undo would put them back too."
+        ));
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
@@ -992,10 +1049,10 @@ fn agents_seen(events: &[&Event]) -> HashMap<String, usize> {
         if event.kind == "delegation"
             && let Some(agent) = text(&event.payload, "agent")
         {
-            let answer = events[at..]
-                .iter()
-                .position(|e| e.kind == "assistant_message");
-            ends.insert(agent, answer.map_or(at, |n| at + n + 1));
+            // Without an answer, the next one is somebody else's.
+            let its = events[at..].iter().take_while(|e| e.kind != "user_message");
+            let answer = its.enumerate().find(|(_, e)| e.kind == "assistant_message");
+            ends.insert(agent, answer.map_or(at, |(n, _)| at + n + 1));
         }
     }
     ends.into_iter()
@@ -1057,6 +1114,7 @@ fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResu
         content: content.into(),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -1081,6 +1139,8 @@ mod blame_tests;
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod picture_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

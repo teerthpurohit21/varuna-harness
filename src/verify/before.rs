@@ -16,7 +16,7 @@ use super::history::{By, CHAT, Check, History, Noted, OTHERS, Own, Point, Said, 
 use super::moved::Moved;
 use super::run::{Job, Ran, trim};
 use super::trial::Trial;
-use super::untracked::Untracked;
+use super::untracked::{Beside, Untracked};
 use super::{Evidence, Rung, Status, shelf};
 use crate::Result;
 use crate::permissions::{Place, State, checkpoint};
@@ -164,19 +164,31 @@ impl Before {
     /// A turn is about to change files, which are as in this checkpoint. `None` when no snapshot of
     /// them could be taken. `history` is what became of them in this chat before. Returns what the next
     /// turns have to know about this state.
-    pub async fn start(&mut self, checkpoint: Option<&str>, mut history: History) -> Noted {
+    pub async fn start(&mut self, checkpoint: Option<&str>, history: History) -> Noted {
+        let beside = match checkpoint {
+            Some(id) => Beside::now(&self.workspace, id).await,
+            None => Beside::default(),
+        };
+        let noted = beside.noted();
+        self.start_with(checkpoint, beside, history).await;
+        noted
+    }
+
+    /// The same for a change that has been made already, with what was beside the checkpoint before it.
+    pub async fn start_with(
+        &mut self,
+        checkpoint: Option<&str>,
+        beside: Beside,
+        mut history: History,
+    ) {
         self.passed.clear();
         (self.said, self.checked) = (None, None);
         // Said when a copy is needed and cannot be made. Nothing depends on it here.
         let _ = tokio::task::spawn_blocking(shelf::tidy).await;
-        let (untracked, noted) = match checkpoint {
-            Some(id) => self.note(id).await,
-            None => Default::default(),
-        };
         // Without the list nothing is known about the start of this turn.
-        let by = match (checkpoint, &untracked) {
+        let by = match (checkpoint, &beside.0) {
             (Some(id), Some(_)) => {
-                history.began(id, noted.clone());
+                history.began(id, beside.noted());
                 By::Chat
             }
             _ => By::Unknown("no snapshot could be taken before the change"),
@@ -186,15 +198,20 @@ impl Before {
         self.start = Some(Start {
             past: Past::Chat(history),
             by,
-            untracked,
+            untracked: beside.0,
         });
-        noted
+    }
+
+    /// What the next turns have to know about the start when nobody has worked on the files since.
+    pub fn untouched(&self) -> Noted {
+        let start = self.start.as_ref();
+        Beside(start.and_then(|start| start.untracked.clone())).noted()
     }
 
     /// The files are as in this checkpoint, and the change is over for now. Returns what the next
     /// turns have to know about that.
     pub async fn ended(&mut self, checkpoint: &str) -> Noted {
-        let (_, noted) = self.note(checkpoint).await;
+        let noted = Beside::now(&self.workspace, checkpoint).await.noted();
         let mut said = Vec::new();
         if let (Some(checked), Some(all)) = (self.checked.take(), self.said.take()) {
             let moved = checkpoint::changed(&self.workspace, &checked, checkpoint).await;
@@ -204,14 +221,6 @@ impl Before {
             }
         }
         noted.with(self.passed.iter().cloned().collect(), said)
-    }
-
-    /// What no snapshot holds, as it is now.
-    async fn note(&self, checkpoint: &str) -> (Option<Arc<Untracked>>, Noted) {
-        let state = State::Checkpoint(checkpoint.into());
-        let untracked = Untracked::note(&self.workspace, &state).await.ok();
-        let short = untracked.as_ref().and_then(Untracked::short);
-        (untracked.map(Arc::new), Noted::of(short))
     }
 
     /// The next checks are the ones on finished work.

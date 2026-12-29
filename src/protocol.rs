@@ -4,15 +4,17 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
 pub use crate::pending::Inbox;
+use crate::permissions::Consent;
 use crate::process::Family;
 use crate::verify::Evidence;
 
@@ -21,6 +23,37 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+}
+
+impl ToolCall {
+    /// The name without the server that offers it.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit("__").next().unwrap_or(&self.name)
+    }
+
+    /// Whether it changes a file, whoever's tool it is.
+    pub fn is_edit(&self) -> bool {
+        let edits = [
+            "edit",
+            "write",
+            "write_file",
+            "multiedit",
+            "notebookedit",
+            "apply_patch",
+            "file_change",
+            "write_to_file",
+            "replace_file_content",
+        ];
+        edits.contains(&self.short_name().to_lowercase().as_str())
+    }
+
+    /// The file it changes.
+    fn edited(&self) -> Option<&str> {
+        let mut names = ["path", "file_path", "notebook_path"].into_iter();
+        names
+            .find_map(|name| self.arguments[name].as_str())
+            .filter(|_| self.is_edit())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +78,22 @@ pub struct ToolResult {
     /// Structured facts (exit code, signal, match counts).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
+    /// What the model sees besides the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A picture in the conversation. Its content is in the session store, never in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Its name in the store: the SHA-256 of the content and an ending.
+    pub file: String,
+    /// What the user and the model know it by, such as a path.
+    pub name: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +134,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// The content of the attachments in `messages`, by `file`.
+    pub pictures: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,12 +212,17 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
+    /// How much of pictures one request may carry, in bytes of base64. None at all for a model that
+    /// cannot see. The usual limit is opencode's, from `packages/core/src/session/model-request.ts`.
+    fn pictures(&self) -> usize {
+        25 * 1024 * 1024
+    }
     /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
     /// another credential takes over.
     fn on_plan(&self) -> bool {
         false
     }
-    /// What the user has to know about how the last answer was paid for. Given once.
+    /// What the user has to know about the credential in use, such as that a key pays now. Given once.
     fn notice(&self) -> Option<String> {
         None
     }
@@ -211,6 +267,9 @@ pub struct Delegation {
     /// Varuna's own tools, for an agent that can take them.
     #[serde(skip)]
     pub tools: Option<OfferedTools>,
+    /// Who decides about what the agent asks, for one whose questions come to us with its other news.
+    #[serde(skip)]
+    pub consent: Option<Consent>,
     /// What the user says while it works. Only for an agent that `takes_messages`.
     #[serde(skip)]
     pub messages: Option<Inbox>,
@@ -269,6 +328,9 @@ pub struct DelegationResult {
     pub exit_code: Option<i32>,
     /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
     pub trace_path: Option<PathBuf>,
+    /// The vendor no longer has the conversation that was to go on.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl DelegationResult {
@@ -276,6 +338,17 @@ impl DelegationResult {
     pub fn reason(&self) -> &str {
         self.summary.split("\n\n").next().unwrap_or_default()
     }
+}
+
+/// How an agent gets an answer before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// Not at all. What it may do is settled before it starts.
+    No,
+    /// It calls a tool that we offer.
+    Tool,
+    /// It asks in its own way, and we answer by `Delegation::consent`.
+    Itself,
 }
 
 /// A task-level vendor agent that owns its own loop. Never used for a single step.
@@ -291,10 +364,11 @@ pub trait AgentBackend: Send + Sync {
         usize::MAX
     }
     /// Whether it can stop before a change and wait for the answer.
-    fn asks(&self) -> bool {
-        false
+    async fn asks(&self) -> Asks {
+        Asks::No
     }
     /// Whether it can be told something in the middle of its work. It reads `Delegation::messages` then.
+    /// Where that depends on the version of a program, it is known once `asks` has been called.
     fn takes_messages(&self) -> bool {
         false
     }
@@ -389,13 +463,49 @@ pub enum LiveEvent {
     TurnEnd,
 }
 
+/// What came through a sink so far.
+#[derive(Debug, Default)]
+pub struct Noted {
+    /// Everything that was said.
+    pub text: String,
+    /// The files that were changed, by the names they were given.
+    pub edited: Vec<String>,
+    /// The same for changes that have not ended, by the id of their call.
+    editing: HashMap<String, String>,
+}
+
+impl Noted {
+    fn note(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::Text { text } => self.text.push_str(text),
+            LiveEvent::ToolStart { call } => {
+                let file = call.edited().map(|file| (call.id.clone(), file.to_owned()));
+                self.editing.extend(file);
+            }
+            LiveEvent::ToolEnd { result } => {
+                let file = self.editing.remove(&result.call_id);
+                let is_done = result.outcome == Outcome::Success;
+                self.edited.extend(file.filter(|_| is_done));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Cheap cloneable sender. Sending never fails and never blocks.
 #[derive(Debug, Clone, Default)]
-pub struct LiveSink(Option<UnboundedSender<LiveEvent>>, Option<String>);
+pub struct LiveSink {
+    events: Option<UnboundedSender<LiveEvent>>,
+    agent: Option<String>,
+    noted: Option<Arc<Mutex<Noted>>>,
+}
 
 impl LiveSink {
     pub fn new(sender: UnboundedSender<LiveEvent>) -> Self {
-        Self(Some(sender), None)
+        Self {
+            events: Some(sender),
+            ..Self::default()
+        }
     }
 
     /// Drops everything. For tests and quiet runs.
@@ -405,17 +515,33 @@ impl LiveSink {
 
     /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
     pub fn for_agent(&self, agent: impl Into<String>) -> Self {
-        Self(self.0.clone(), Some(agent.into()))
+        Self {
+            events: self.events.clone(),
+            agent: Some(agent.into()),
+            noted: None,
+        }
+    }
+
+    /// The same sink, for somebody whose words and changes are also written down.
+    pub fn noted_in(&self, noted: &Arc<Mutex<Noted>>) -> Self {
+        Self {
+            noted: Some(noted.clone()),
+            ..self.clone()
+        }
     }
 
     /// Whose events these are. `None` for the one that leads.
     pub fn agent(&self) -> Option<&str> {
-        self.1.as_deref()
+        self.agent.as_deref()
     }
 
     pub fn send(&self, event: LiveEvent) {
-        let Some(sender) = &self.0 else { return };
-        let event = match &self.1 {
+        if let Some(noted) = &self.noted {
+            let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+            noted.note(&event);
+        }
+        let Some(sender) = &self.events else { return };
+        let event = match &self.agent {
             Some(agent) => LiveEvent::Agent {
                 agent: agent.clone(),
                 event: Box::new(event),

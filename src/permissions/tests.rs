@@ -1,6 +1,8 @@
 use super::*;
 use crate::workspace::slashed;
 
+mod git_config;
+
 struct Fixture {
     _dir: tempfile::TempDir,
     ws: Workspace,
@@ -1619,6 +1621,33 @@ fn reading_outside_the_project_is_asked_also_through_a_link() {
         let outside = tempfile::tempdir().unwrap();
         crate::workspace::symlink(outside.path(), f.ws.root().join("out")).unwrap();
         assert!(asks(&read(f.ws.root().join("out/notes.txt"))));
+    }
+}
+
+#[test]
+fn a_script_is_taken_out_of_its_shell_only_when_there_is_nothing_else() {
+    let quoted = r#"/usr/bin/bash -lc 'echo "a b" > x && '"'"'c'"'"''"#;
+    assert_eq!(
+        script_of(quoted).as_deref(),
+        Some(r#"echo "a b" > x && 'c'"#)
+    );
+    assert_eq!(script_of("sh -c ls").as_deref(), Some("ls"));
+    for whole in [
+        "ls",
+        // Programs of the project with a well-known name.
+        "./bash -lc ls",
+        "/work/bin/bash -lc ls",
+        "/usr/bin/bash -lc ls; rm -r x",
+        "/usr/bin/bash -lc ls x",
+        "/usr/bin/bash --rcfile x -lc ls",
+        "/usr/bin/bash -lc ls > x",
+        "/usr/bin/bash -lc \"$X\"",
+        "/usr/bin/bash -lc *",
+        "X=1 /usr/bin/bash -lc ls",
+        "sudo bash -c ls",
+        "/usr/bin/bash -lc 'ls",
+    ] {
+        assert_eq!(script_of(whole), None, "{whole}");
     }
 }
 

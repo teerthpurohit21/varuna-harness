@@ -1,7 +1,7 @@
 //! What each wire format says and hears, through the whole adapter.
 
 use super::*;
-use crate::protocol::{Outcome, ToolResult, ToolSpec};
+use crate::protocol::{Attachment, Outcome, ToolResult, ToolSpec};
 use serde_json::Value;
 
 /// `spec` as its own provider would be asked, and as a gateway would.
@@ -99,6 +99,7 @@ fn results(message: &Message, outcome: Outcome) -> Message {
         content: "out".into(),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     };
     Message::Tool {
         results: calls.iter().map(result).collect(),
@@ -799,6 +800,7 @@ async fn builds_a_cacheable_request() {
         ],
         tools: vec![tool("a"), tool("b")],
         max_tokens: 9,
+        ..Request::default()
     };
     let marked = |blocks: &Value| -> Vec<bool> {
         let blocks = blocks.as_array().unwrap().iter();
@@ -1438,4 +1440,129 @@ async fn an_answer_is_asked_for_twice_only_when_gemini_wants_that() {
     let (answer, asked) = answering([words(0, "one"), vec![token]].concat()).await;
     assert_eq!(failure(answer).0, BackendErrorKind::Transport);
     assert_eq!(asked, 1);
+}
+
+/// A request in which a tool has returned a picture.
+fn with_a_picture() -> Request {
+    let answer = Message::Assistant {
+        text: String::new(),
+        calls: vec![ToolCall {
+            id: "a".into(),
+            name: "read".into(),
+            arguments: json!({}),
+        }],
+        native: None,
+    };
+    let mut request = after(&answer);
+    let Some(Message::Tool { results }) = request.messages.last_mut() else {
+        unreachable!()
+    };
+    results[0].attachments.push(Attachment {
+        file: "f.png".into(),
+        name: "a.png".into(),
+        mime: "image/png".into(),
+        bytes: 3,
+        width: 1,
+        height: 1,
+    });
+    request
+        .pictures
+        .insert("f.png".into(), b"\x01\x02\x03".into());
+    request
+}
+
+#[tokio::test]
+async fn a_picture_from_a_tool_is_said_in_every_format() {
+    let url = json!({"url": "data:image/png;base64,AQID"});
+    let apart = json!({"type": "image_url", "image_url": url});
+    let cases: [(To, &str, &str, Value); 7] = [
+        (
+            own,
+            OPUS,
+            "/messages/2/content/0/content/1",
+            json!({"type": "image", "source":
+            {"type": "base64", "media_type": "image/png", "data": "AQID"}}),
+        ),
+        (
+            own,
+            "openai/gpt-6-luna",
+            "/input/3/output/1",
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AQID"}),
+        ),
+        (
+            own,
+            "gemini/gemini-3.5-flash",
+            "/input/2/result/1",
+            json!({"type": "image", "mime_type": "image/png", "data": "AQID"}),
+        ),
+        (gateway, "lan/m", "/messages/4/content/0", apart.clone()),
+        (
+            own,
+            "groq/qwen/qwen3.8-27b",
+            "/messages/4/content/0",
+            apart.clone(),
+        ),
+        (
+            own,
+            "mistral/mistral-medium-latest",
+            "/messages/3/content/1",
+            json!({"type": "image_url", "image_url": "data:image/png;base64,AQID"}),
+        ),
+        (
+            own,
+            "cohere/command-a-plus-05-2026",
+            "/messages/4/content/0",
+            apart,
+        ),
+    ];
+    for (to, spec, at, picture) in cases {
+        let body = said(to, spec, with_a_picture()).await;
+        assert_eq!(body.pointer(at), Some(&picture), "{spec}: {body:#}");
+        assert!(body.to_string().contains("out"), "{spec}: the text is gone");
+    }
+}
+
+/// Mistral's models refuse a user message straight after a tool result, also behind a gateway.
+#[tokio::test]
+async fn an_answer_stands_between_a_tool_and_its_picture_for_mistral() {
+    let spec = "openrouter/mistralai/mistral-large-2512";
+    let body = said(own, spec, with_a_picture()).await;
+    let roles = body["messages"].as_array().unwrap().iter();
+    let roles: Vec<_> = roles.map(|one| one["role"].as_str().unwrap()).collect();
+    assert_eq!(roles[2..], ["assistant", "tool", "assistant", "user"]);
+    assert_eq!(body["messages"][5]["content"][0]["type"], "image_url");
+}
+
+#[tokio::test]
+async fn a_picture_that_was_left_out_leaves_only_the_text() {
+    let mut request = with_a_picture();
+    request.pictures.clear();
+    let body = said(own, OPUS, request).await;
+    assert_eq!(body["messages"][2]["content"][0]["content"], "out");
+}
+
+#[tokio::test]
+async fn a_failure_with_a_picture_still_says_that_it_failed() {
+    let mut request = with_a_picture();
+    let Some(Message::Tool { results }) = request.messages.last_mut() else {
+        unreachable!()
+    };
+    results[0].outcome = Outcome::Error;
+    let body = said(own, OPUS, request).await;
+    let content = &body["messages"][2]["content"][0]["content"];
+    assert_eq!(content[0]["text"], "This failed:\nout");
+    assert_eq!(content[1]["type"], "image");
+}
+
+#[test]
+fn a_model_that_cannot_see_has_no_room_for_pictures() {
+    let room = |spec: &str| {
+        let settings = ProviderConfig::default();
+        let made = adapter(spec, &settings, vec![key("k")], None, "").unwrap();
+        ModelBackend::pictures(&made)
+    };
+    assert_eq!(room("deepseek/deepseek-v4-pro"), 0);
+    assert!(room(OPUS) > 0);
+    assert!(room("openai/brand-new") > 0, "nobody knows that it cannot");
+    assert!(room("gemini/gemini-3.5-flash") < room(OPUS));
 }

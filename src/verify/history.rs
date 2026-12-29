@@ -196,7 +196,8 @@ impl History {
                 let unsaved = &point.noted.unsaved;
                 one.is_some() && one == other && unsaved.is_some() && *unsaved == last.noted.unsaved
             };
-            if point.by == By::Chat || !points.last().is_some_and(is_same) {
+            let has_checks = !point.noted.passed.is_empty() || !point.noted.said.is_empty();
+            if has_checks || !points.last().is_some_and(is_same) {
                 points.push(point.clone());
             }
         }

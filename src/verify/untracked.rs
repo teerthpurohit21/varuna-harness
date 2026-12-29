@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::history::Noted;
 use crate::permissions::{Place, State};
 use crate::workspace::{CACHES, Workspace, slashed};
 use crate::{Error, Result};
@@ -27,6 +29,24 @@ pub(super) struct Untracked {
     groups: Vec<PathBuf>,
     /// Those that were there and of which nobody knows whether they were like this.
     unsure: Vec<PathBuf>,
+}
+
+/// What no snapshot holds, at one moment. Nothing when that could not be found out.
+#[derive(Debug, Clone, Default)]
+pub struct Beside(pub(super) Option<Arc<Untracked>>);
+
+impl Beside {
+    /// As it is now, when the files are as in this checkpoint.
+    pub async fn now(workspace: &Workspace, checkpoint: &str) -> Self {
+        let state = State::Checkpoint(checkpoint.into());
+        // Whatever depends on it is unclear then, and that is said there.
+        Self(Untracked::note(workspace, &state).await.ok().map(Arc::new))
+    }
+
+    /// For later turns.
+    pub fn noted(&self) -> Noted {
+        Noted::of(self.0.as_ref().and_then(|untracked| untracked.short()))
+    }
 }
 
 /// The same in short, for the events of a session: each of the groups with a number that is another

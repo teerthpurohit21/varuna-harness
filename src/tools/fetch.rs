@@ -92,9 +92,9 @@ impl Fetch {
         let shown = wrap(&cut_middle(page.text.clone(), max));
         ToolOutput {
             content: format!("HTTP {}\n{shown}{note}", page.status),
-            diff: None,
             data: page.data(),
             is_error: page.ending() != Ending::Ok,
+            ..ToolOutput::default()
         }
     }
 
@@ -110,9 +110,9 @@ impl Fetch {
         });
         ToolOutput {
             content: failure.to_string() + &hint.unwrap_or_default(),
-            diff: None,
             data: json!({"outcome": ending.as_str(), "url": url.as_str()}),
             is_error: true,
+            ..ToolOutput::default()
         }
     }
 }
@@ -133,14 +133,13 @@ fn handed_back(status: u16, from: &Url, to: &Url) -> ToolOutput {
             "HTTP {status}\nThis leads to another host, so nothing was fetched. To go there, call `fetch` with this address:\n{}",
             envelope(from, &target)
         ),
-        diff: None,
         data: json!({
             "outcome": Ending::Redirected.as_str(),
             "status": status,
             "url": from.as_str(),
             "to": to.as_str(),
         }),
-        is_error: false,
+        ..ToolOutput::default()
     }
 }
 

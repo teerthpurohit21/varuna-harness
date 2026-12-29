@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Approval, Approver, Decision, Lasts, Policy, Saved, Wish};
+use super::{Approval, Approver, Decision, Lasts, Policy, Replaced, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -42,6 +42,13 @@ pub struct Consent {
     pub live: LiveSink,
 }
 
+impl std::fmt::Debug for Consent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Consent");
+        shown.field("who", &self.who).finish_non_exhaustive()
+    }
+}
+
 impl Consent {
     /// For somebody who works beside others, on a copy of these files.
     pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
@@ -65,16 +72,24 @@ impl Consent {
         };
         let call = request.call;
         let reason = self.named(call, &reason) + request.more;
-        let rule = self
-            .policy
-            .useful_rule(&call.name, request.subjects, &self.workspace)
-            .unwrap_or_default();
+        let (name, subjects) = (&call.name, request.subjects);
+        // What a run that nobody watches says is how to allow it before the next one.
+        let rule = match self.approver.attended() {
+            true => self.policy.useful_rule(name, subjects, &self.workspace),
+            false => self.policy.useful_setting(name, subjects, &self.workspace),
+        };
+        let rule = rule.unwrap_or_default();
+        let replaces = match (name.as_str(), subjects) {
+            ("write", [Subject::Write(path), ..]) => Replaced::at(path).await,
+            _ => None,
+        };
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
             lasts: self.lasts(self.is_for_later(&rule, call, request.subjects)),
             rule,
+            replaces,
         };
         let approval = self.approver.approve(wish).await;
         let for_later = matches!(approval, Approval::Always(_));

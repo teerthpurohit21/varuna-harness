@@ -127,21 +127,14 @@ pub enum Kind {
 
 impl Kind {
     pub fn of(call: &ToolCall) -> Self {
-        let name = call.name.rsplit("__").next().unwrap_or(&call.name);
+        let name = call.short_name();
         match name.to_lowercase().as_str() {
             "read" | "view" | "view_file" | "read_file" | "notebookread" => Self::Read,
             "grep" | "glob" | "list" | "ls" | "search" | "graph" | "find" | "websearch"
             | "web_search" | "webfetch" | "fetch" | "toolsearch" | "grep_search" | "list_dir" => {
                 Self::Search
             }
-            "edit"
-            | "write"
-            | "write_file"
-            | "multiedit"
-            | "apply_patch"
-            | "file_change"
-            | "write_to_file"
-            | "replace_file_content" => Self::Change,
+            _ if call.is_edit() => Self::Change,
             "bash" | "command_execution" | "run_command" | "shell" => Self::Run,
             "agent" => Self::Team,
             // The same name on a server may be a list of something else.

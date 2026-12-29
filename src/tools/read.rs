@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{hash, int_arg, lock, spec, str_arg};
+use crate::picture;
 use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -42,7 +43,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         spec(
             "read",
-            "Read a text file with line numbers. Read a file before editing or replacing it. For long files pass offset and limit.",
+            "Read a text file with line numbers, or look at a picture (PNG, JPEG, GIF, WebP). Read a file before editing or replacing it. For long files pass offset and limit.",
             json!({
                 "path": {"type": "string", "description": "File path, relative to the workspace root"},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to return (1-based)"},
@@ -68,6 +69,19 @@ impl Tool for Read {
         let limit = int_arg(&args, "limit", 2000, 1, 2000)? as usize;
         let shown = &ctx.workspace.relative(&path);
         let bytes = load(&path, shown)?;
+        if picture::is_picture(&bytes) {
+            let name = shown.display().to_string();
+            let picture = picture::prepare(&name, bytes).await;
+            let picture = picture.map_err(|why| {
+                Error::tool(format!("{name} cannot be shown as a picture: {why}."))
+            })?;
+            return Ok(ToolOutput {
+                content: picture.label(),
+                data: json!({"width": picture.original.0, "height": picture.original.1}),
+                pictures: vec![picture],
+                ..ToolOutput::default()
+            });
+        }
         let text = match std::str::from_utf8(&bytes) {
             Ok(text) if !bytes.contains(&0) => text.strip_prefix('\u{feff}').unwrap_or(text),
             _ => {
@@ -160,5 +174,23 @@ mod tests {
             Read.subjects(&json!({"path": "../x"}), &ctx.workspace)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_told_by_its_content_and_not_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = crate::picture::tests::png(40, 30);
+        std::fs::write(dir.path().join("a.txt"), png).unwrap();
+        std::fs::write(dir.path().join("b.png"), "only text\n").unwrap();
+        std::fs::write(dir.path().join("c.png"), b"\x89PNG\r\n\x1a\nbroken").unwrap();
+        let ctx = test_ctx(dir.path());
+        let seen = Read.run(json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert_eq!(seen.content, "[Picture a.txt, 40x30]");
+        assert_eq!(seen.pictures.len(), 1);
+        let text = Read.run(json!({"path": "b.png"}), &ctx).await.unwrap();
+        assert!(text.content.contains("only text") && text.pictures.is_empty());
+        let broken = Read.run(json!({"path": "c.png"}), &ctx).await;
+        let why = broken.unwrap_err().to_string();
+        assert!(why.contains("c.png cannot be shown as a picture"), "{why}");
     }
 }

@@ -63,11 +63,7 @@ pub(super) async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Eng
         Err(Error::Cancelled) => return Ok(None),
         agents => agents?,
     };
-    let fact = agents_fact(chat.paint, &agents);
-    let last = chat.opening.as_mut().and_then(|o| o.words.facts.last_mut());
-    if let Some(last) = last {
-        *last = fact;
-    }
+    tell_agents(chat, &agents);
     if is_due && let Some(trusted) = consent::ask(chat, cx, &Why::Files).await? {
         *cx = trusted;
     }
@@ -170,7 +166,7 @@ async fn sign_in(
         let line = "\n  claude's sign-in is gone or ran out, but you have more than one account.";
         chat.say(&chat.paint.yellow(line));
         match login::claude_account(chat).await {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(_)) => return show_agents(chat).await,
             Ok(None) if chat.leaving => return Ok(()),
             Ok(None) => {}
             Err(error) => chat.say(&chat.paint.red(&format!("  {}", plain(&error.to_string())))),
@@ -209,6 +205,26 @@ fn agents_fact(paint: Paint, agents: &[(String, bool)]) -> String {
         false => paint.dim(&format!("○ {id} signed out")),
     });
     names.collect::<Vec<_>>().join("  ")
+}
+
+/// Ask the agents again, because somebody has signed in. Only the opening names them.
+pub(super) async fn show_agents(chat: &mut Chat) -> Result<()> {
+    if chat.opening.is_some() {
+        let agents = chat.wait(async { Ok(signed_in().await) }).await?;
+        tell_agents(chat, &agents);
+    }
+    Ok(())
+}
+
+fn tell_agents(chat: &mut Chat, agents: &[(String, bool)]) {
+    let fact = agents_fact(chat.paint, agents);
+    let facts = chat
+        .opening
+        .as_mut()
+        .map(|opening| &mut opening.words.facts);
+    if let Some(last) = facts.and_then(|facts| facts.last_mut()) {
+        *last = fact;
+    }
 }
 
 /// The last fact is written again once the agents have answered.

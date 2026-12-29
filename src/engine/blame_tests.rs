@@ -7,6 +7,7 @@ use super::tests::{Bench, Script, bench, call, fails, say, says, start, test_con
 use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::{Approval, Wish};
+use crate::vcs::git::tests::repo;
 
 /// Fails while `b.txt` is bad, in the words of a test runner.
 const TEST: &str = "! grep -q bad b.txt || \
@@ -272,4 +273,136 @@ async fn what_the_chat_or_the_user_may_have_broken_is_unclear() {
     put(&b, "mine.txt", "my own\n");
     let mut b = reopened(b).await;
     assert_eq!(note(&mut b).await, Status::Inconclusive);
+}
+
+/// Fails for a file of the team, for one of the user, and for one of the user that git ignores.
+const TEAM_TEST: &str = "bad=0; \
+    if [ -e one.txt ]; then echo 'not ok 1 - one'; echo '  error: one is there'; bad=1; fi; \
+    if grep -q bad b.txt; then echo 'not ok 2 - b'; echo '  error: b is bad'; bad=1; fi; \
+    if grep -q bad c.log; then echo 'not ok 3 - c'; echo '  error: c is bad'; bad=1; fi; \
+    exit $bad";
+
+/// A chat in a repository, in which `@local/one` makes `one.txt`.
+async fn with_team(test: Option<&str>) -> (Bench, wiremock::MockServer) {
+    let (dir, server) = (repo().await, team_tests::workers().await);
+    std::fs::write(dir.path().join(".gitignore"), "*.log\n.varuna/\n").unwrap();
+    let b = chat_with(dir, &server, test, None).await;
+    put(&b, "b.txt", "good\n");
+    put(&b, "c.log", "good\n");
+    (b, server)
+}
+
+async fn chat_with(
+    dir: tempfile::TempDir,
+    server: &wiremock::MockServer,
+    test: Option<&str>,
+    id: Option<String>,
+) -> Bench {
+    let mut config = team_tests::config(server);
+    config.verify.test = test.map(Into::into);
+    let seen = Arc::default();
+    let engine = start(dir.path(), config, vec![], vec![], &seen, id, 100_000).await;
+    Bench { dir, engine, seen }
+}
+
+/// The team makes `one.txt` while the user writes these. How the checks on it ended.
+async fn team_works(
+    b: &mut Bench,
+    server: &wiremock::MockServer,
+    users: &[(&str, &str)],
+) -> Status {
+    let dir = b.dir.path().to_owned();
+    let edit = || {
+        for (name, text) in users {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    };
+    let work = team_tests::meanwhile(&mut b.engine, server, "@local/one write it", edit);
+    let done = work.await;
+    assert_eq!(done.changed, [dir.canonicalize().unwrap().join("one.txt")]);
+    done.checks
+}
+
+fn last_checks(b: &Bench) -> String {
+    let mut events = b.engine.session.events().iter().rev();
+    let last = events.find(|event| event.kind == "verification").unwrap();
+    let evidence = last.payload["evidence"].as_array().unwrap().iter();
+    evidence.filter_map(|e| e["output"].as_str()).collect()
+}
+
+/// The same chat, opened again with this test.
+async fn with_team_reopened(b: Bench, server: &wiremock::MockServer, test: &str) -> Bench {
+    let Bench { dir, engine, .. } = b;
+    let id = Some(engine.session.id().to_owned());
+    drop(engine);
+    chat_with(dir, server, Some(test), id).await
+}
+
+#[tokio::test]
+async fn what_a_team_broke_is_the_chats_in_the_next_turns_as_well() {
+    let (mut b, server) = with_team(Some(TEAM_TEST)).await;
+    assert_eq!(team_works(&mut b, &server, &[]).await, Status::Failed);
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.before = Before::new(b.engine.workspace.clone(), LiveSink::new(sender));
+    assert_eq!(note(&mut b).await, Status::Failed);
+    // What the checks said is known, so nothing runs on the earlier files again.
+    assert!(events.try_recv().is_err());
+
+    put(&b, "mine.txt", "my own\n");
+    let mut b = with_team_reopened(b, &server, TEAM_TEST).await;
+    assert_eq!(note(&mut b).await, Status::Failed);
+}
+
+#[tokio::test]
+async fn what_a_team_broke_is_the_chats_also_when_nothing_was_checked_after_it() {
+    let (mut b, server) = with_team(None).await;
+    team_works(&mut b, &server, &[]).await;
+    put(&b, "mine.txt", "my own\n");
+    let mut b = with_team_reopened(b, &server, TEAM_TEST).await;
+    assert_eq!(note(&mut b).await, Status::Failed);
+}
+
+#[tokio::test]
+async fn a_file_of_a_team_that_git_ignores_by_now_was_not_there_before() {
+    let (mut b, server) = with_team(Some(TEAM_TEST)).await;
+    let users = [(".gitignore", "*.log\n.varuna/\none.txt\n")];
+    assert_eq!(team_works(&mut b, &server, &users).await, Status::Failed);
+    let mut b = with_team_reopened(b, &server, TEAM_TEST).await;
+    assert_eq!(note(&mut b).await, Status::Failed);
+}
+
+#[tokio::test]
+async fn what_the_user_broke_while_a_team_worked_is_the_users() {
+    let of_users = TEAM_TEST.replace("one.txt", "never.txt");
+    for file in ["b.txt", "c.log"] {
+        let (mut b, server) = with_team(Some(&of_users)).await;
+        let done = team_works(&mut b, &server, &[(file, "bad\n")]).await;
+        assert_eq!(done, Status::FailedBefore, "{file}");
+        assert_eq!(note(&mut b).await, Status::FailedBefore, "{file}");
+        let mut b = with_team_reopened(b, &server, &of_users).await;
+        assert_eq!(note(&mut b).await, Status::FailedBefore, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_team_and_the_user_broke_at_the_same_time_is_told_apart() {
+    let (mut b, server) = with_team(Some(TEAM_TEST)).await;
+    let users = [("b.txt", "bad\n"), ("c.log", "bad\n")];
+    assert_eq!(team_works(&mut b, &server, &users).await, Status::Failed);
+    for _ in 0..2 {
+        let said = last_checks(&b);
+        let (own, old) = said.split_once("Not new, 2:").expect(&said);
+        assert!(own.contains("one is there"), "{said}");
+        assert!(old.contains("- b") && old.contains("- c"), "{said}");
+        assert_eq!(note(&mut b).await, Status::Failed);
+    }
+
+    // After undo the same from the user's hand is the user's.
+    for _ in 0..3 {
+        b.engine.undo(None).await.unwrap();
+    }
+    assert!(!b.dir.path().join("one.txt").exists());
+    assert_eq!(note(&mut b).await, Status::FailedBefore);
+    put(&b, "one.txt", "mine");
+    assert_eq!(note(&mut b).await, Status::FailedBefore);
 }

@@ -4,6 +4,7 @@
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::spoken::Spoken;
 use super::{Engine, TurnOutcome, mention, take_back};
 use crate::pending::Reader;
 use crate::protocol::LiveEvent;
@@ -38,6 +39,15 @@ impl Engine {
             append(task, &text);
         }
         Ok(())
+    }
+
+    /// An agent has read this in the middle of what it says.
+    pub(super) async fn interrupted(&mut self, spoken: &mut Spoken, text: &str) -> Result<()> {
+        self.credit(spoken.edited());
+        let part = spoken.part();
+        let saved = part.map_or(Ok(()), |part| self.push_answer(&part));
+        saved.inspect_err(|_| self.pending.put_back(text))?;
+        self.said(text).await
     }
 
     /// Whoever works has read this. It goes into the conversation here, and what is done from now on can
