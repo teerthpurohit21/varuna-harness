@@ -1076,6 +1076,7 @@ impl Engine {
                 changed,
                 checks: Status::Inconclusive,
                 unclear: false,
+                uncovered: Vec::new(),
             });
         }
         let mut stop = if complete {
@@ -1090,6 +1091,7 @@ impl Engine {
                 changed,
                 checks: Status::Skipped,
                 unclear: false,
+                uncovered: Vec::new(),
             });
         }
         // To see whether a file moves during the checks.
@@ -1121,7 +1123,7 @@ impl Engine {
             before: after.clone(),
             after: Some(after),
         };
-        self.record_change(&nothing, Some(&noted))
+        self.record_change(&nothing, Some(&noted), None)
     }
 
     /// Only what came from the team belongs to the message. What the user did to the files while it
@@ -1146,13 +1148,13 @@ impl Engine {
                 before: start.clone(),
                 after: nothing.then_some(start),
             };
-            self.record_change(&change, noted.as_ref())?;
+            self.record_change(&change, noted.as_ref(), None)?;
         }
         if let Some(change) = change {
             let history = history::of(self.session.events());
             let begun = json!({"id": change.before, "noted": beside.noted()});
             self.session.append("checkpoint", begun)?;
-            self.record_change(&change, after.as_ref())?;
+            self.record_change(&change, after.as_ref(), None)?;
             let before = Some(&*change.before);
             self.before.start_with(before, beside, history).await;
             self.checkpoint = Some(change.before);

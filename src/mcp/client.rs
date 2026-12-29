@@ -20,7 +20,8 @@ use tokio::sync::oneshot;
 
 use crate::config::{Config, McpServerConfig};
 use crate::extend::{KillGroup, child_command, clip, read_small};
-use crate::picture::{self, Picture};
+use crate::media::{self, Media};
+use crate::pdf;
 use crate::protocol::ToolSpec;
 use crate::tools::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use crate::vcs::forge::untrusted;
@@ -763,22 +764,23 @@ impl Conn {
             );
         }
         let mut parts: Vec<String> = Vec::new();
-        let mut pictures = Vec::new();
+        let mut media: Vec<Media> = Vec::new();
         for block in result["content"].as_array().into_iter().flatten() {
             let text = block["text"]
                 .as_str()
                 .or_else(|| block["resource"]["text"].as_str());
             let kind = block["type"].as_str().unwrap_or("unknown");
-            parts.push(match (text, picture_in(block)) {
+            parts.push(match (text, media_in(block)) {
                 (Some(text), _) => text.into(),
                 (None, Some(data)) => {
-                    let name = format!("{} of {}", pictures.len() + 1, tool.name);
+                    let name = format!("{} of {}", media.len() + 1, tool.name);
                     match decoded(&name, data).await {
-                        Ok(picture) => {
-                            pictures.push(picture);
-                            pictures.last().map(Picture::label).unwrap_or_default()
+                        Ok(made) => {
+                            let label = made.label();
+                            media.push(made);
+                            label
                         }
-                        Err(why) => format!("[image content omitted: {why}]"),
+                        Err(why) => format!("[{kind} content omitted: {why}]"),
                     }
                 }
                 (None, None) => format!("[{kind} content omitted]"),
@@ -793,27 +795,29 @@ impl Conn {
         Ok(ToolOutput {
             content: parts.join("\n"),
             is_error: result["isError"] == true,
-            pictures,
+            media,
             ..ToolOutput::default()
         })
     }
 }
 
-/// The base64 of a picture, sent as one or as an embedded file.
-fn picture_in(block: &Value) -> Option<&str> {
+/// The base64 of a picture or a PDF, sent as one or as an embedded file.
+fn media_in(block: &Value) -> Option<&str> {
     let resource = &block["resource"];
-    let is_picture = |kind: &Value| kind.as_str().is_some_and(|kind| kind.starts_with("image/"));
+    let is_media = |kind: &str| kind.starts_with("image/") || kind == pdf::MIME;
     match block["type"].as_str()? {
         "image" => block["data"].as_str(),
-        "resource" if is_picture(&resource["mimeType"]) => resource["blob"].as_str(),
+        "resource" if resource["mimeType"].as_str().is_some_and(is_media) => {
+            resource["blob"].as_str()
+        }
         _ => None,
     }
 }
 
-async fn decoded(name: &str, data: &str) -> std::result::Result<Picture, String> {
+async fn decoded(name: &str, data: &str) -> std::result::Result<Media, String> {
     let bytes = STANDARD.decode(data);
     let bytes = bytes.map_err(|_| String::from("it is no valid base64"))?;
-    picture::prepare(name, bytes).await
+    media::prepare(name, bytes).await
 }
 
 fn client_info() -> Value {
@@ -1112,6 +1116,7 @@ for line in sys.stdin:
         reply(i, {"content": [{"type": "text", "text": "done"},
             {"type": "image", "data": data, "mimeType": "image/webp"},
             {"type": "resource", "resource": {"uri": "x", "mimeType": "image/png", "blob": data}},
+            {"type": "resource", "resource": {"uri": "x", "mimeType": "application/pdf", "blob": open("report").read()}},
             {"type": "image", "data": "AAAA", "mimeType": "image/png"},
             {"type": "audio", "data": data, "mimeType": "audio/wav"}]})
     elif method == "tools/call":
@@ -1159,16 +1164,18 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn pictures_from_a_server_are_kept_and_broken_ones_named() {
+    async fn pictures_and_pdfs_from_a_server_are_kept_and_broken_ones_named() {
         let dir = tempfile::tempdir().unwrap();
         let shot = STANDARD.encode(crate::picture::tests::png(40, 30));
         std::fs::write(dir.path().join("shot"), shot).unwrap();
+        let report = STANDARD.encode(include_bytes!("../../tests/pdf/plain.pdf"));
+        std::fs::write(dir.path().join("report"), report).unwrap();
         let call = CallTool(hub(dir.path(), REQUEST_TIMEOUT));
         let args = json!({"server": "fake", "tool": "look"});
         let out = call.run(args, &ctx(dir.path())).await.unwrap();
-        assert_eq!(out.pictures.len(), 2, "{}", out.content);
+        assert_eq!(out.media.len(), 3, "{}", out.content);
         for part in [
-            "done\n[Picture 1 of look, 40x30]\n[Picture 2 of look, 40x30]\n",
+            "done\n[Picture 1 of look, 40x30]\n[Picture 2 of look, 40x30]\n[PDF 3 of look]\n",
             "[image content omitted: it is no PNG, JPEG, GIF or WebP picture]",
             "[audio content omitted]",
         ] {

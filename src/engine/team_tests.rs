@@ -1750,6 +1750,40 @@ async fn what_a_team_broke_is_blamed_on_it() {
     assert_eq!(done.stop, Stop::VerifyFailed, "{done:?}");
 }
 
+/// Slice 7 of the pictures gives them to agents and helpers too. Until then they open our copy.
+#[tokio::test]
+async fn several_that_are_named_hear_where_an_attached_file_is() {
+    let (dir, server) = (repo().await, turned_down().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let picture = dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let never = CancellationToken::new();
+    engine.attach_files(&[picture], &never).await.unwrap();
+    let message = "@local/one look @local/two look too";
+    engine.turn(message, &never).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4, "two for each");
+    for request in requests {
+        let asked = String::from_utf8(request.body).unwrap();
+        assert!(asked.contains("It is this file: "), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_named_alone_sees_an_attached_picture_itself() {
+    let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let picture = dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let never = CancellationToken::new();
+    engine.attach_files(&[picture], &never).await.unwrap();
+    engine.turn("@local/one look", &never).await.unwrap();
+    let request = server.received_requests().await.unwrap().remove(0);
+    let asked = String::from_utf8(request.body).unwrap();
+    assert!(asked.contains("data:image/png;base64,"), "{asked}");
+    assert!(!asked.contains("It is this file: "), "{asked}");
+}
+
 /// Everything that was said about who does the work of a turn, and why.
 fn routed(engine: &Engine) -> Vec<(String, String)> {
     let events = engine.session.events().iter();

@@ -1,7 +1,7 @@
 //! What the checks said about the files before a change, so that the change answers only for what it
 //! broke. Nothing is run twice while all checks pass, nor for what is known from the turns before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,13 +12,14 @@ use tokio_util::sync::CancellationToken;
 use super::copy::Setting;
 use super::detect::Kind;
 use super::findings::{Difference, Findings};
-use super::history::{By, CHAT, Check, History, Noted, OTHERS, Own, Point, Said, Trail, UNCLEAR};
+use super::history::{By, CHAT, Check, History, Noted, OTHERS, Point, Said, Trail};
 use super::moved::Moved;
 use super::run::{Job, Ran, trim};
 use super::trial::Trial;
-use super::untracked::{Beside, Untracked};
-use super::{Evidence, Rung, Status, shelf};
+use super::untracked::{Beside, Untracked, Was};
+use super::{Evidence, Rung, Status, history, shelf};
 use crate::Result;
+use crate::permissions::held::Earlier;
 use crate::permissions::{Place, State, checkpoint};
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::{Workspace, slashed};
@@ -41,6 +42,8 @@ pub struct Before {
     taken: HashMap<Check, Findings>,
     /// Folders with earlier files that Python imports from, although a test runs in the copy.
     imports: Vec<PathBuf>,
+    /// What no snapshot holds, when somebody looked last.
+    beside: Beside,
 }
 
 /// How the files were at the start of the change, and in this chat before that.
@@ -61,6 +64,28 @@ enum Past {
     Chat(History),
     /// The same, without the states in which nothing had changed.
     States(Arc<Vec<Point>>),
+}
+
+impl Past {
+    fn has(&self, id: &str) -> bool {
+        match self {
+            Self::Commit(_) => false,
+            Self::Chat(history) => history.ids().any(|one| one == id),
+            Self::States(points) => points.iter().any(|point| point.id == id),
+        }
+    }
+
+    fn replace(&mut self, old: &str, new: &str, noted: &Noted) {
+        match self {
+            Self::Commit(_) => {}
+            Self::Chat(history) => history.became(old, new, noted),
+            Self::States(points) => {
+                let mut all = points.to_vec();
+                history::became(&mut all, old, new, noted);
+                *points = Arc::new(all);
+            }
+        }
+    }
 }
 
 struct Left {
@@ -90,34 +115,37 @@ pub(super) enum Reading {
 enum Blame {
     /// The change's, all of it.
     Change,
-    /// The problems at these places are the change's. The others are old, unless there is a reason
-    /// why nobody knows.
-    Partly(Vec<usize>, Option<String>),
+    /// The problems at these places are the change's.
+    Partly(Vec<usize>, Unclear),
     Before,
-    Unknown(String),
+    Unknown(Unclear),
 }
+
+/// The places of those of which nobody knows whose they are, and why. The others are old.
+type Unclear = BTreeMap<usize, String>;
 
 impl Blame {
     fn of(trail: &Trail, now: &Findings) -> Self {
-        match (trail.own.len(), &trail.doubt) {
-            (0, None) => Self::Before,
-            (0, Some(why)) => Self::Unknown(why.clone()),
-            (all, _) if all == now.places().len() => Self::Change,
-            (_, doubt) => {
+        let unclear = trail.unclear.clone();
+        match trail.own.len() {
+            0 if unclear.is_empty() => Self::Before,
+            0 => Self::Unknown(unclear),
+            all if all == now.places().len() => Self::Change,
+            _ => {
                 let mut own = trail.own.clone();
                 own.sort_unstable();
-                Self::Partly(own, doubt.clone())
+                Self::Partly(own, unclear)
             }
         }
     }
 
     /// The same with those in `taken` blamed on the change as well.
     fn with(self, taken: &Findings, now: &Findings, moved: &Moved) -> Self {
-        let (mut own, doubt) = match &self {
+        let (mut own, mut unclear) = match &self {
             Self::Change => return self,
-            Self::Partly(some, doubt) => (some.clone(), doubt.clone()),
-            Self::Before => (Vec::new(), None),
-            Self::Unknown(why) => (Vec::new(), Some(why.clone())),
+            Self::Partly(some, unclear) => (some.clone(), unclear.clone()),
+            Self::Before => Default::default(),
+            Self::Unknown(unclear) => (Vec::new(), unclear.clone()),
         };
         own.extend(now.also_in(taken, moved));
         own.sort_unstable();
@@ -127,7 +155,10 @@ impl Blame {
             _ if taken.count() == 0 => Self::Change,
             all if all == now.count() => Self::Change,
             0 => self,
-            _ => Self::Partly(own, doubt),
+            _ => {
+                unclear.retain(|at, _| !own.contains(at));
+                Self::Partly(own, unclear)
+            }
         }
     }
 }
@@ -145,6 +176,7 @@ impl Before {
             left: Vec::new(),
             taken: HashMap::new(),
             imports: Vec::new(),
+            beside: Beside::default(),
         }
     }
 
@@ -193,6 +225,7 @@ impl Before {
             }
             _ => By::Unknown("no snapshot could be taken before the change"),
         };
+        self.beside = beside.clone();
         let ids: HashSet<&str> = history.ids().collect();
         self.known.retain(|(id, _), _| ids.contains(&**id));
         self.start = Some(Start {
@@ -211,7 +244,8 @@ impl Before {
     /// The files are as in this checkpoint, and the change is over for now. Returns what the next
     /// turns have to know about that.
     pub async fn ended(&mut self, checkpoint: &str) -> Noted {
-        let noted = Beside::now(&self.workspace, checkpoint).await.noted();
+        self.beside = Beside::now(&self.workspace, checkpoint).await;
+        let noted = self.beside.noted();
         let mut said = Vec::new();
         if let (Some(checked), Some(all)) = (self.checked.take(), self.said.take()) {
             let moved = checkpoint::changed(&self.workspace, &checked, checkpoint).await;
@@ -221,6 +255,91 @@ impl Before {
             }
         }
         noted.with(self.passed.iter().cloned().collect(), said)
+    }
+
+    /// What no snapshot holds, as it was when somebody looked last.
+    pub fn beside(&self) -> Beside {
+        self.beside.clone()
+    }
+
+    /// What changed since then of all that no snapshot holds, relative to the project. `None` when
+    /// nobody knows.
+    pub async fn changed_beside(&self, then: &Beside) -> Option<Vec<PathBuf>> {
+        let (now, then) = (self.beside.clone(), then.clone());
+        let place = Place::of(&self.workspace).await;
+        // Nobody knows either when that breaks off.
+        let looked = tokio::task::spawn_blocking(move || now.changed_since(&then, &place)).await;
+        looked.unwrap_or_default()
+    }
+
+    /// The files are as in this checkpoint, and work on them goes on.
+    pub async fn look_beside(&mut self, checkpoint: &str) {
+        self.beside = Beside::now(&self.workspace, checkpoint).await;
+    }
+
+    /// How this file, relative to the project, was when the turn began, or with `for_message` when the
+    /// work for the last message did.
+    pub async fn was(&self, file: &Path, for_message: bool) -> Was {
+        let start = self
+            .start
+            .as_ref()
+            .and_then(|start| start.untracked.as_ref());
+        let then = match for_message {
+            true => self.beside.0.as_ref(),
+            false => start,
+        };
+        let Some((start, then)) = start.zip(then) else {
+            return Was::Unknown;
+        };
+        let place = Place::of(&self.workspace).await;
+        then.was(&place.top, &place.inside.join(file), start)
+    }
+
+    /// Those files that no snapshot has and that are as they were when the turn began: the one with
+    /// this name, relative to the project, or as many as fit.
+    pub async fn copies(&self, only: Option<&Path>) -> Vec<Earlier> {
+        let Some(then) = self
+            .start
+            .as_ref()
+            .and_then(|start| start.untracked.clone())
+        else {
+            return Vec::new();
+        };
+        let place = Place::of(&self.workspace).await;
+        let only = only.map(Path::to_owned);
+        let copying = tokio::task::spawn_blocking(move || then.copies(&place, only));
+        // Without a copy undo says that it has none.
+        copying.await.unwrap_or_default()
+    }
+
+    /// The snapshot `old` is `new` from here on, which holds these files as well, relative to the
+    /// project. `for_message` when it is the one from before the last message. Returns what the next
+    /// turns have to know about it.
+    pub async fn held(
+        &mut self,
+        old: &str,
+        new: &str,
+        files: &[PathBuf],
+        for_message: bool,
+    ) -> Noted {
+        let place = Place::of(&self.workspace).await;
+        let files: Vec<PathBuf> = files.iter().map(|file| place.inside.join(file)).collect();
+        let without = |then: &Arc<Untracked>| Arc::new(then.without(&files));
+        let mut noted = Noted::default();
+        if for_message {
+            self.beside = Beside(self.beside.0.as_ref().map(without));
+            noted = self.beside.noted();
+        }
+        if let Some(start) = &mut self.start
+            && start.past.has(old)
+        {
+            start.untracked = start.untracked.as_ref().map(without);
+            noted = Beside(start.untracked.clone()).noted();
+            start.past.replace(old, new, &noted);
+        }
+        // They were made without these files.
+        self.known.retain(|(id, _), _| id != old);
+        noted
     }
 
     /// The next checks are the ones on finished work.
@@ -274,8 +393,8 @@ impl Before {
                     check,
                     status: Status::Passed,
                     reading: Reading::Passed,
-                    own: Own::All,
-                    doubt: None,
+                    own: Vec::new(),
+                    unclear: Unclear::new(),
                 });
             }
             return ran.evidence;
@@ -310,17 +429,13 @@ impl Before {
         }
         let mut evidence = ran.evidence;
         evidence.duration_ms += started.elapsed().as_millis() as u64;
-        let is_earlier = trail.earlier > 0 && taken.is_none();
-        let title = match (taken, is_earlier) {
-            (Some(_), _) => "Still to repair",
-            (None, false) => "New since this change",
-            (None, true) if trail.earlier == trail.own.len() => {
-                "From an earlier change in this chat"
-            }
-            (None, true) => "From this change and an earlier one in this chat",
+        let is_new = trail.earlier + trail.undated == 0;
+        let title = match taken {
+            Some(_) => "Still to repair",
+            None => trail.when(),
         };
         let mut told = told(&evidence, &now, &blame, &missing, title);
-        if is_earlier && matches!(blame, Blame::Change) {
+        if !is_new && taken.is_none() && matches!(blame, Blame::Change) {
             told.output = format!("{title}:\n{}", told.output);
         }
         if matches!(blame, Blame::Before | Blame::Unknown(_)) {
@@ -405,99 +520,218 @@ impl Before {
     /// The same with what is known already. Also returns the state that has to be looked at next, if
     /// whose they are depends on one.
     async fn follow(&self, asked: &Asked<'_>, points: &[Point]) -> (Trail, Option<usize>) {
-        let mut trail = Trail::new(asked.now.places());
-        let mut next = None;
-        let mut only_chat = true;
-        if self.passed.iter().any(|passed| passed.covers(asked.check)) {
-            trail.went(By::Chat);
-            trail.end();
-            return (trail, None);
-        }
         let by = self.start.as_ref().map(|start| start.by);
-        // Without a start nobody has said that something changes.
-        let mut by = by.unwrap_or(By::Unknown("no snapshot could be taken before the change"));
+        let end = End {
+            // Without a start nobody has said that something changes.
+            by: by.unwrap_or(By::Unknown("no snapshot could be taken before the change")),
+            has_passed: self.passed.iter().any(|passed| passed.covers(asked.check)),
+            failures: asked.now.places(),
+        };
+        self.walk(asked, points, end).await
+    }
+
+    /// Goes back from a state in which these failures are there, through `points` before it.
+    async fn walk(&self, asked: &Asked<'_>, points: &[Point], end: End) -> (Trail, Option<usize>) {
+        let mut trail = Trail::new(end.failures);
+        let (mut next, mut only_chat) = (None, true);
+        let (mut by, mut has_passed) = (end.by, end.has_passed);
         for (at, point) in points.iter().enumerate().rev() {
+            if has_passed || trail.open().is_empty() {
+                break;
+            }
             trail.went(by);
             only_chat &= by == By::Chat;
-            by = point.by;
-            if let Some(said) = point.said(asked.check) {
-                self.recall(asked, point, said, &mut trail).await;
+            (by, has_passed) = (point.by, point.passed(asked.check));
+            let returned = if let Some(said) = point.said(asked.check) {
+                self.recall(asked, point, said, &mut trail).await
             } else if let Some(reading) = self.reading(asked, point) {
                 let moved = self.moved(asked, point, reading).await;
                 let (fine, unsure) = self.compare(asked, point, reading, &moved).await;
-                trail.is_not_there(&fine);
-                match unsure {
-                    Some(why) => trail.is_unsure(&why),
-                    None => trail.is_there(),
+                let returned = fine.into_iter().filter(|one| trail.is_not_there(*one));
+                let returned = returned.collect();
+                for one in trail.open() {
+                    match unsure.get(&one) {
+                        Some(why) => trail.is_unsure(one, why),
+                        None => trail.is_there(one),
+                    }
                 }
+                returned
             } else {
                 if next.is_none() && trail.is_hopeless() {
                     break;
                 }
-                trail.is_unsure("nobody has looked");
+                for one in trail.open() {
+                    trail.is_unsure(one, "nobody has looked");
+                }
                 // Where only the chat changed files, one look at how that began can say enough.
                 if only_chat || next.is_none() {
                     next = Some(at);
                 }
-            }
-            if point.passed(asked.check) {
-                trail.went(By::Chat);
-                trail.end();
-            }
-            if trail.open.is_empty() {
-                break;
+                Vec::new()
+            };
+            if let ([.., without, with], false) =
+                (points.get(..at + 2).unwrap_or(&[]), returned.is_empty())
+            {
+                let gap = Gap {
+                    before: &points[..at],
+                    without,
+                    with,
+                };
+                let look = self.brought_back(asked, gap, returned, &mut trail).await;
+                next = next.or(look);
             }
         }
-        trail.went(by);
+        // When it passed at some moment since the last of them, only the chat was at work after that.
+        trail.went(if has_passed { By::Chat } else { by });
         trail.end();
-        let next = next.filter(|_| trail.doubt.is_some());
+        let next = next.filter(|_| !trail.unclear.is_empty());
         (trail, next)
     }
 
-    /// Takes over what the check said when a turn was over.
-    async fn recall(&self, asked: &Asked<'_>, point: &Point, said: &Said, trail: &mut Trail) {
-        let now = asked.now;
-        let moved = self.moved(asked, point, &said.reading).await;
-        let own = match &said.own {
-            // It hangs or crashes still.
-            Own::All if said.status == asked.ran.evidence.status && !said.names_it() => {
-                now.places()
+    /// Others brought these failures over a gap in which they were not there. They are the chat's all
+    /// the same when that only put back what the chat had left once. Returns the state that has to be
+    /// looked at to know it.
+    async fn brought_back(
+        &self,
+        asked: &Asked<'_>,
+        gap: Gap<'_>,
+        mut some: Vec<usize>,
+        trail: &mut Trail,
+    ) -> Option<usize> {
+        for (at, point) in gap.before.iter().enumerate().rev() {
+            // What others leave there is in the state that the chat makes of it too.
+            if some.is_empty() || point.by == By::Others {
+                continue;
             }
-            Own::All => match &said.reading {
-                Reading::Failed { findings, .. } => now.still(findings, &moved),
-                _ => Vec::new(),
-            },
-            Own::These(findings) => now.still(findings, &moved),
-            Own::Nothing => Vec::new(),
-        };
-        trail.is_known(&own, CHAT);
-        let (fine, unsure) = self.compare(asked, point, &said.reading, &moved).await;
-        trail.is_not_there(&fine);
-        let open = trail.open.clone();
-        match (unsure, &said.doubt) {
-            (Some(why), _) => trail.is_unsure(&why),
-            (None, Some(why)) => {
-                trail.is_unsure(why);
-                trail.is_known(&open, UNCLEAR);
+            let said = point.said(asked.check);
+            let reading = said.map(|said| &said.reading);
+            let Some(reading) = reading.or_else(|| self.reading(asked, point)) else {
+                for one in some {
+                    trail.is_unclear(one, "nobody has looked at all that this chat left before");
+                }
+                return Some(at);
+            };
+            let moved = self.moved(asked, point, reading).await;
+            let (fine, unsure) = self.compare(asked, point, reading, &moved).await;
+            let (rest, there) = some.into_iter().partition(|one| fine.contains(one));
+            some = rest;
+            let (doubtful, there): (Vec<_>, Vec<_>) =
+                Vec::into_iter(there).partition(|one| unsure.contains_key(one));
+            for one in doubtful {
+                trail.is_unclear(one, &unsure[&one]);
             }
-            (None, None) => trail.is_known(&open, OTHERS),
+            if there.is_empty() {
+                continue;
+            }
+            let (then, look) = match said {
+                Some(said) => (said.whose(asked, &moved, there), None),
+                None => {
+                    let end = End {
+                        by: point.by,
+                        has_passed: point.passed(asked.check),
+                        failures: there,
+                    };
+                    Box::pin(self.walk(asked, &gap.before[..at], end)).await
+                }
+            };
+            for (one, why) in &then.unclear {
+                trail.is_unclear(*one, why);
+            }
+            if look.is_some() {
+                return look;
+            }
+            if then.own.is_empty() {
+                continue;
+            }
+            let is_put_back = self.is_put_back(point, &gap).await;
+            for one in then.own {
+                match is_put_back {
+                    true => trail.is_back(one),
+                    false => trail.is_unclear(
+                        one,
+                        "this chat broke it before, and now it is back with other changes",
+                    ),
+                }
+            }
         }
+        None
     }
 
-    /// Which of the failures were not there by this reading, and why nobody knows about the others.
+    /// Whether files that had been changed since `point` were made as they were in it again, and none of
+    /// those was changed in another way.
+    async fn is_put_back(&self, point: &Point, gap: &Gap<'_>) -> bool {
+        let changed = |from: &Point, to: &Point| {
+            let (from, to) = (from.id.clone(), to.id.clone());
+            async move { checkpoint::changed(&self.workspace, &from, &to).await }
+        };
+        let taken = changed(point, gap.without).await;
+        let brought = changed(gap.without, gap.with).await;
+        let other = changed(point, gap.with).await;
+        // What cannot be compared is not known to be the same.
+        let (Ok(taken), Ok(brought), Ok(other)) = (taken, brought, other) else {
+            return false;
+        };
+        let both: Vec<_> = taken.iter().filter(|file| brought.contains(file)).collect();
+        !both.is_empty() && !both.into_iter().any(|file| other.contains(file))
+    }
+
+    /// Takes over what the check said when a turn was over. Returns the failures that others alone have
+    /// brought since.
+    async fn recall(
+        &self,
+        asked: &Asked<'_>,
+        point: &Point,
+        said: &Said,
+        trail: &mut Trail,
+    ) -> Vec<usize> {
+        let moved = self.moved(asked, point, &said.reading).await;
+        for one in said.still(&said.own, asked, &moved) {
+            trail.is_known(one, CHAT);
+        }
+        let (fine, unsure) = self.compare(asked, point, &said.reading, &moved).await;
+        let returned = fine.into_iter().filter(|one| trail.is_not_there(*one));
+        let returned = returned.collect();
+        for (one, why) in &unsure {
+            trail.is_unsure(*one, why);
+        }
+        // Nobody asked whose these were.
+        let beside = said.still(&said.no_failures(), asked, &moved);
+        for one in &beside {
+            trail.is_there(*one);
+        }
+        let mut rest = trail.open();
+        rest.retain(|one| !unsure.contains_key(one) && !beside.contains(one));
+        let then = said.whose(asked, &moved, rest);
+        for (one, why) in &then.unclear {
+            trail.is_unclear(*one, why);
+        }
+        for one in then.open() {
+            trail.is_known(one, OTHERS);
+        }
+        returned
+    }
+
+    /// Which of the failures were not there by this reading, and of which nobody knows it, and why.
     async fn compare(
         &self,
         asked: &Asked<'_>,
         point: &Point,
         reading: &Reading,
         moved: &Moved,
-    ) -> (Vec<usize>, Option<String>) {
+    ) -> (Vec<usize>, Unclear) {
         let now = asked.now;
+        let all = |why: &str| -> Unclear {
+            let all = now.places().into_iter();
+            all.map(|one| (one, why.to_owned())).collect()
+        };
         let (then, exit_code, doubt) = match reading {
-            Reading::Passed => return (now.places(), None),
+            Reading::Passed => return (now.places(), Unclear::new()),
             // Whatever is wrong in a file that came later came with it.
             Reading::Unknown(why) => {
-                return (self.made_since(asked, point).await, Some(why.clone()));
+                let new = self.made_since(asked, point).await;
+                let mut unsure = all(why);
+                unsure.retain(|one, _| !new.contains(one));
+                return (new, unsure);
             }
             Reading::Failed {
                 findings,
@@ -507,25 +741,28 @@ impl Before {
         };
         let evidence = &asked.ran.evidence;
         if evidence.status != Status::Failed {
-            // It came to an end then.
-            return (now.places(), None);
+            // It came to an end then, unless that was before it could hang or crash.
+            return match then.is_complete() {
+                true => (now.places(), Unclear::new()),
+                false => (Vec::new(), all("it ended earlier then")),
+            };
         }
-        match now.since(then, moved) {
-            Difference::New(some) => {
-                let unsure = || now.unsure_besides(then, &some, moved).map(str::to_owned);
-                let doubt = doubt.clone().or_else(unsure);
-                (some, doubt)
+        let Difference { new, unsure } = now.since(then, moved);
+        // Some runners end with the number of failed tests.
+        let ends_alike = *exit_code == evidence.exit_code || then.count() != now.count();
+        let unsure = match (doubt, new.is_empty() && unsure.is_empty() && !ends_alike) {
+            (_, true) => all("it failed then too, but ended in another way"),
+            (Some(why), _) => {
+                let mut unsure = all(why);
+                unsure.retain(|one, _| !new.contains(one));
+                unsure
             }
-            Difference::Unclear(why) => (Vec::new(), Some(why.into())),
-            // Some runners end with the number of failed tests.
-            Difference::Nothing
-                if *exit_code != evidence.exit_code && then.count() == now.count() =>
-            {
-                let why = "it failed then too, but ended in another way";
-                (Vec::new(), Some(why.into()))
-            }
-            Difference::Nothing => (Vec::new(), doubt.clone()),
-        }
+            (None, _) => unsure
+                .into_iter()
+                .map(|(one, why)| (one, why.into()))
+                .collect(),
+        };
+        (new, unsure)
     }
 
     /// Where the lines of code that this reading names are now.
@@ -649,6 +886,69 @@ struct Asked<'a> {
     cancel: &'a CancellationToken,
 }
 
+/// A state in which failures are there.
+struct End {
+    /// Who changed files since the state before it.
+    by: By,
+    /// The check passed at some moment since then.
+    has_passed: bool,
+    failures: Vec<usize>,
+}
+
+/// Failures were not there in one state, and are in the next one.
+struct Gap<'a> {
+    before: &'a [Point],
+    without: &'a Point,
+    with: &'a Point,
+}
+
+impl Said {
+    /// Which of the present failures were at these places then.
+    fn still(&self, some: &[usize], asked: &Asked<'_>, moved: &Moved) -> Vec<usize> {
+        let now = asked.now;
+        match &self.reading {
+            _ if some.is_empty() => Vec::new(),
+            Reading::Failed { findings, .. } => now.still(&findings.only(some), moved),
+            // It hangs or crashes still.
+            _ if self.status == asked.ran.evidence.status => now.places(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The places of what it said beside failures.
+    fn no_failures(&self) -> Vec<usize> {
+        match &self.reading {
+            Reading::Failed { findings, .. } => findings.no_failures(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whose these failures were then. Those that stay open were old.
+    fn whose(&self, asked: &Asked<'_>, moved: &Moved, failures: Vec<usize>) -> Trail {
+        let mut trail = Trail::new(failures);
+        for one in self.still(&self.own, asked, moved) {
+            trail.is_known(one, CHAT);
+        }
+        for (why, some) in by_reason(&self.unclear) {
+            let open = trail.open();
+            let mut some = self.still(&some, asked, moved);
+            some.retain(|one| open.contains(one));
+            for one in some {
+                trail.is_unclear(one, why);
+            }
+        }
+        trail
+    }
+}
+
+fn by_reason(unclear: &Unclear) -> BTreeMap<&str, Vec<usize>> {
+    let mut reasons: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (one, why) in unclear {
+        reasons.entry(why).or_default().push(*one);
+    }
+    reasons
+}
+
 impl Asked<'_> {
     /// For the next turns. `before` is what it had said about the start of this one.
     fn said(&self, trail: &Trail, before: Option<&Findings>) -> Said {
@@ -658,14 +958,18 @@ impl Asked<'_> {
             None => self.now.clone(),
         };
         let findings = findings.kept();
-        let own = match trail.own.len() {
-            0 => Own::Nothing,
-            all if all == self.now.places().len() => Own::All,
-            _ => Own::These(findings.only(&trail.own)),
-        };
+        let mut own = trail.own.clone();
+        if own.len() == self.now.places().len() {
+            own.extend(self.now.no_failures());
+        } else if evidence.status != Status::Failed {
+            // The names are not kept then.
+            own.clear();
+        }
         Said {
             check: self.check.clone(),
             status: evidence.status,
+            own,
+            unclear: trail.unclear.clone(),
             reading: match evidence.status {
                 Status::Failed => Reading::Failed {
                     findings,
@@ -674,8 +978,6 @@ impl Asked<'_> {
                 },
                 status => Reading::Unknown(stopped(status).into()),
             },
-            own,
-            doubt: trail.doubt.clone(),
         }
     }
 }
@@ -729,18 +1031,19 @@ fn told(
     let (status, output) = match blame {
         Blame::Change if gone.is_empty() => (evidence.status, said.clone()),
         Blame::Change => (evidence.status, format!("{said}\n{gone}")),
-        Blame::Partly(some, doubt) => {
+        Blame::Partly(some, unclear) => {
             let own = trim(&now.about(some), evidence.status);
-            let names = now.others(some);
-            let (count, others) = (names.len(), listed(&names, "\n- "));
-            let rest = match doubt {
-                None => format!("Not new, {count}:"),
-                Some(why) => {
-                    format!("{count} more, and nobody knows whether they are new ({why}):")
-                }
-            };
-            let text = format!("{title}:\n{own}{rest}\n- {others}\n{gone}");
-            (evidence.status, text)
+            let mut text = format!("{title}:\n{own}");
+            for (why, some) in by_reason(unclear) {
+                let what = format!("more, and nobody knows whether they are new ({why})");
+                text += &format!(
+                    "{} {what}:\n- {}\n",
+                    some.len(),
+                    listed(&now.names(&some), "\n- ")
+                );
+            }
+            text += &old(now, some, unclear);
+            (evidence.status, text + &gone)
         }
         Blame::Before => {
             let what = match now.count() {
@@ -752,16 +1055,33 @@ fn told(
             let output = format!("{}\n{said}", first.trim_end());
             (Status::FailedBefore, output)
         }
-        Blame::Unknown(why) => {
-            let what =
-                format!("It fails, and nobody knows whether it did before this change: {why}.");
-            (Status::Inconclusive, format!("{what}\n{said}"))
+        Blame::Unknown(unclear) => {
+            let whys: Vec<&str> = by_reason(unclear).into_keys().collect();
+            let what = format!(
+                "It fails, and nobody knows whether it did before this change: {}.",
+                whys.join("; ")
+            );
+            let old = old(now, &[], unclear);
+            (Status::Inconclusive, format!("{what}\n{old}{said}"))
         }
     };
     Evidence {
         status,
         output,
         ..evidence.clone()
+    }
+}
+
+/// All but these.
+fn old(now: &Findings, own: &[usize], unclear: &Unclear) -> String {
+    let mut old = now.places();
+    old.retain(|one| !own.contains(one) && !unclear.contains_key(one));
+    match old.len() {
+        0 => String::new(),
+        count => format!(
+            "Not new, {count}:\n- {}\n",
+            listed(&now.names(&old), "\n- ")
+        ),
     }
 }
 

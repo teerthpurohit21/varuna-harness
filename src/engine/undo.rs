@@ -4,13 +4,14 @@
 //! What a user can do here is modelled on opencode (MIT, `licenses/opencode.txt`):
 //! `packages/core/src/session/revert.ts` and `packages/tui/src/routes/session/index.tsx`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use super::text;
-use crate::permissions::checkpoint;
 use crate::permissions::take_back::{Change, TakenBack, Why, short, take_back};
+use crate::permissions::{checkpoint, held};
 use crate::session::back::{CAME_AGAIN, WENT_BACK};
 use crate::session::{Event, Session};
 use crate::workspace::Workspace;
@@ -37,6 +38,8 @@ pub struct Undone {
     pub left: Vec<(PathBuf, Why)>,
     /// A message whose files nobody knows, because they could not be saved before it.
     unknown: bool,
+    /// The same for files that no checkpoint has.
+    unseen: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,9 @@ impl Undone {
             (Way::Again, 0) => format!("{messages} brought back."),
             (Way::Again, _) => format!("{messages} brought back, {files} changed again."),
         };
+        if self.unseen {
+            said += "\nNobody knows whether files that git ignores were changed as well. Those stay as they are.";
+        }
         if self.unknown {
             said += "\nThere was no undo point, so nobody knows which files were changed. They stay as they are.";
         }
@@ -94,6 +100,9 @@ impl Undone {
                 Why::NotSaved => format!(
                     "\nNot covered by undo, because they are unreadable, a repository of their own or too large: {list}"
                 ),
+                Why::NoCopy => format!(
+                    "\nNot put back, because there is no copy from before (git ignores them, or they may hold secrets): {list}"
+                ),
             };
         }
         said
@@ -110,8 +119,12 @@ struct Turn {
     /// It is part of the conversation. One that failed at once was dropped from it.
     counts: bool,
     changes: Vec<Change>,
+    /// What it changed that no checkpoint has.
+    uncovered: Vec<PathBuf>,
     /// It may have changed files that were not saved before.
     unknown: bool,
+    /// The same for files that no checkpoint has.
+    unseen: bool,
 }
 
 /// A message to go back to.
@@ -138,6 +151,7 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
     let mut approved = None;
     let cut_off = |turns: &mut Vec<Turn>, before: Option<String>| {
         if let (Some(turn), Some(before)) = (turns.last_mut(), before) {
+            turn.unseen = true;
             turn.changes.push(Change {
                 before,
                 after: None,
@@ -165,7 +179,9 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
                     from: yes.unwrap_or(event.sequence),
                     counts: true,
                     changes: Vec::new(),
+                    uncovered: Vec::new(),
                     unknown: false,
+                    unseen: false,
                 });
             }
             // Also written for a question of Varuna's own.
@@ -176,6 +192,12 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
                     turn.counts = false;
                 }
             }
+            // The same one, with more in it. Only an open one can still go by it.
+            "checkpoint" if get("instead_of").is_some() => {
+                if open == get("instead_of") {
+                    open = get("id");
+                }
+            }
             "checkpoint" => {
                 cut_off(&mut turns, open.take());
                 open = get("id");
@@ -183,6 +205,12 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
             "turn_changed" => {
                 open = None;
                 if let (Some(turn), Some(before)) = (turns.last_mut(), get("before")) {
+                    match serde_json::from_value(event.payload["uncovered"].clone()) {
+                        Ok(uncovered) => turn.uncovered.extend::<Vec<PathBuf>>(uncovered),
+                        // Of an older version, which did not look for them.
+                        Err(_) => turn.unseen = true,
+                    }
+                    turn.unseen |= event.payload["unseen"] == true;
                     let after = get("after");
                     // The same snapshot twice says that nothing was changed.
                     if after.as_ref() != Some(&before) {
@@ -200,7 +228,8 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
         }
     }
     cut_off(&mut turns, open);
-    turns.retain(|turn| turn.counts || !turn.changes.is_empty());
+    let has_changed = |turn: &Turn| !turn.changes.is_empty() || !turn.uncovered.is_empty();
+    turns.retain(|turn| turn.counts || has_changed(turn));
     for turn in &mut turns {
         turn.message.changed = !turn.changes.is_empty();
     }
@@ -248,7 +277,15 @@ pub async fn back_to(
     };
     let changes = gone.iter().flat_map(|turn| turn.changes.iter().cloned());
     let changes: Vec<Change> = changes.filter(|_| with_files).collect();
-    let taken = take_back(workspace, &changes, None).await?;
+    let mut taken = take_back(workspace, &changes, None).await?;
+    if with_files {
+        let named: BTreeSet<PathBuf> = taken.left.iter().map(|(path, _)| path.clone()).collect();
+        let is_named = |path: &&PathBuf| path.ancestors().any(|path| named.contains(path));
+        let uncovered = gone.iter().flat_map(|turn| &turn.uncovered);
+        let uncovered: BTreeSet<&PathBuf> = uncovered.filter(|path| !is_named(path)).collect();
+        let uncovered = uncovered.into_iter().cloned();
+        taken.left.extend(uncovered.map(|path| (path, Why::NoCopy)));
+    }
     let mut event = files(&taken);
     event["to"] = first.from.into();
     event["message"] = first.message.at.into();
@@ -261,6 +298,7 @@ pub async fn back_to(
         changed: taken.files,
         left: taken.left,
         unknown: with_files && gone.iter().any(|turn| turn.unknown),
+        unseen: with_files && gone.iter().any(|turn| turn.unseen),
     })
 }
 
@@ -282,7 +320,8 @@ pub async fn redo(workspace: &Workspace, session: &mut Session) -> Result<Undone
     let changes: Vec<Change> = change.into_iter().collect();
     let mut taken = take_back(workspace, &changes, Some(&only)).await?;
     // Undo has named them already, and they are as they were.
-    taken.left.retain(|(_, why)| *why != Why::NotSaved);
+    let is_told = |why: &Why| matches!(why, Why::NotSaved | Why::NoCopy);
+    taken.left.retain(|(_, why)| !is_told(why));
     session.append(CAME_AGAIN, files(&taken))?;
     Ok(Undone {
         way: Way::Again,
@@ -313,6 +352,7 @@ fn files(taken: &TakenBack) -> Value {
 async fn to_checkpoint(workspace: &Workspace, session: &mut Session, id: &str) -> Result<Undone> {
     let changed = checkpoint::restore(workspace, id).await?;
     let unsaved = checkpoint::uncovered(workspace, id).await?.into_iter();
+    let unheld = held::elsewhere(workspace, id).await?.into_iter();
     session.append(
         "undo",
         json!({"checkpoint": id, "files": changed, "chosen": true}),
@@ -321,7 +361,10 @@ async fn to_checkpoint(workspace: &Workspace, session: &mut Session, id: &str) -
     Ok(Undone {
         way: Way::Files,
         changed,
-        left: unsaved.map(|path| (path, Why::NotSaved)).collect(),
+        left: unsaved
+            .map(|path| (path, Why::NotSaved))
+            .chain(unheld.map(|path| (path, Why::NoCopy)))
+            .collect(),
         ..Undone::default()
     })
 }

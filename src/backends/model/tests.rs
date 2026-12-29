@@ -59,7 +59,7 @@ fn at(spec: &str, base_url: &str, keys: &[&str], stall: Duration) -> Adapter {
 
 fn hello() -> Request {
     Request {
-        messages: vec![Message::User { text: "hi".into() }],
+        messages: vec![Message::user("hi")],
         ..Request::default()
     }
 }

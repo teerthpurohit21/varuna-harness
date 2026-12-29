@@ -29,7 +29,7 @@ async fn turn(b: &mut Bench, message: &str) -> TurnOutcome {
 fn told(b: &Bench, request: usize) -> String {
     let seen = b.seen.lock().unwrap();
     match seen[request].messages.last() {
-        Some(Message::User { text }) => text.clone(),
+        Some(Message::User { text, .. }) => text.clone(),
         other => panic!("{other:?}"),
     }
 }

@@ -1,6 +1,7 @@
 //! What agents say and do while they work, and what the user is told meanwhile, as events of the session. It
 //! is the agents' own account, and only `shown` reads it, to draw the chat again: no check, permission, cost
-//! or undo may rest on it. The files in it only decide which others the user is warned about.
+//! or undo may rest on it. The files in it only say where to look: which others the user is warned about, and
+//! which that git ignores are worth a place in a snapshot, with what Varuna itself saw of them.
 
 use std::collections::{BTreeMap, HashMap};
 

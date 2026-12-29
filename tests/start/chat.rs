@@ -249,3 +249,64 @@ fn a_chat_that_is_opened_again_shows_all_that_was_done_in_it() {
     let (after, _) = leave(open(&["--resume", &id]), "The sea is green.");
     assert_eq!(after, before);
 }
+
+/// Changes two files that git ignores, one of them secret, and names both.
+const CHANGES_IGNORED: &str = r#"#!/bin/sh
+case "$*" in
+--version*) echo "2.0.0 (Claude Code)"; exit ;;
+auth*) echo '{"loggedIn": true}'; exit ;;
+esac
+read -r _
+echo its > notes.local
+echo its > .env
+while read -r line; do echo "$line"; done <<'END'
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"notes.local"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Write","input":{"file_path":".env"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"It is written.","session_id":"s1","usage":{"input_tokens":1}}
+END
+"#;
+
+#[test]
+fn undo_puts_back_an_ignored_file_that_an_agent_named_alone_changed() {
+    let place = Place::new();
+    place.has_git();
+    let place = place.trusted();
+    place.program("bin/claude", CHANGES_IGNORED);
+    place.config("[permissions]\nallow = [\"agent\"]\n");
+    place.write(".gitignore", "*.local\n.env\n");
+    place.write("notes.local", "mine\n");
+    place.write(".env", "mine\n");
+    let model = Model::saying(vec![json!({"content": "unused"})]);
+    let mut command = model.command(&place);
+    command.args(["--mode", "accept-edits"]);
+    let mut terminal = Terminal::start(command, "", None);
+    terminal.resize(100, 60);
+    terminal.wait_for("what shall we make?");
+    terminal.press("@claude write my notes\r");
+    let done = conversation(&terminal, "It is written.");
+    assert!(done.contains("not covered by undo: .env"), "{done}");
+    let file = |name: &str| read(&place.project().join(name));
+    assert_eq!(
+        file("notes.local"),
+        "its\n",
+        "it leads in the user's own folder"
+    );
+    terminal.press("/undo\r");
+    let undone = conversation(&terminal, "message taken back");
+    assert_eq!(file("notes.local"), "mine\n", "{undone}");
+    assert_eq!(file(".env"), "its\n");
+    assert!(
+        undone.contains("Not put back") && undone.contains(".env"),
+        "{undone}"
+    );
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|asked| !asked.url.path().ends_with("completions"))
+    );
+}

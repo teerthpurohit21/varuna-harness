@@ -83,8 +83,8 @@ pub struct ToolResult {
     pub attachments: Vec<Attachment>,
 }
 
-/// A picture in the conversation. Its content is in the session store, never in the history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A picture or a PDF in the conversation. Its content is in the session store, never in the history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     /// Its name in the store: the SHA-256 of the content and an ending.
     pub file: String,
@@ -92,8 +92,46 @@ pub struct Attachment {
     pub name: String,
     pub mime: String,
     pub bytes: usize,
+    /// Of a picture.
     pub width: u32,
     pub height: u32,
+    /// Of a PDF. 0 when they could not be counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pages: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde wants it so.
+fn is_zero(number: &u32) -> bool {
+    *number == 0
+}
+
+/// Which files a model takes besides text.
+#[derive(Debug, Clone, Copy)]
+pub struct Takes {
+    pub pictures: bool,
+    pub pdfs: bool,
+    /// For all in one request together, in bytes of base64.
+    pub room: usize,
+}
+
+impl Takes {
+    pub fn takes(self, file: &Attachment) -> bool {
+        match file.mime.as_str() {
+            crate::pdf::MIME => self.pdfs,
+            _ => self.pictures,
+        }
+    }
+}
+
+impl Default for Takes {
+    /// The room is opencode's, from `packages/core/src/session/model-request.ts`.
+    fn default() -> Self {
+        Self {
+            pictures: true,
+            pdfs: true,
+            room: 25 * 1024 * 1024,
+        }
+    }
 }
 
 impl ToolResult {
@@ -130,6 +168,8 @@ pub struct Native {
 pub enum Message {
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     Assistant {
         text: String,
@@ -141,6 +181,15 @@ pub enum Message {
     },
 }
 
+impl Message {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Request {
     /// System blocks, most stable first, so the provider's prefix cache survives.
@@ -149,7 +198,7 @@ pub struct Request {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     /// The content of the attachments in `messages`, by `file`.
-    pub pictures: HashMap<String, Vec<u8>>,
+    pub media: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,10 +275,8 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
-    /// How much of pictures one request may carry, in bytes of base64. None at all for a model that
-    /// cannot see. The usual limit is opencode's, from `packages/core/src/session/model-request.ts`.
-    fn pictures(&self) -> usize {
-        25 * 1024 * 1024
+    fn takes(&self) -> Takes {
+        Takes::default()
     }
     /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
     /// another credential takes over.

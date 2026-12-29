@@ -24,6 +24,7 @@ mod old;
 mod reason;
 mod run;
 mod shelf;
+mod stops;
 mod trial;
 mod untracked;
 
@@ -31,7 +32,7 @@ pub use before::Before;
 pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};
-pub use untracked::Beside;
+pub use untracked::{Beside, Was};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most syntax errors that are shown.
@@ -110,6 +111,7 @@ pub fn failed_tests(output: &str) -> Vec<String> {
         text: output,
         errors: 0,
         cut: false,
+        is_chain: false,
     };
     let findings = findings::Findings::read(&output, Rung::Test, &[], false);
     findings.tests().into_iter().map(Into::into).collect()

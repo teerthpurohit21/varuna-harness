@@ -56,7 +56,7 @@ deny = []
 
 pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
     match command {
-        Command::Run { prompt } => return run_task(prompt, cx).await,
+        Command::Run { prompt, file } => return run_task(prompt, &file, cx).await,
         Command::Swarm {
             goal,
             tasks,
@@ -456,7 +456,7 @@ fn approver(cx: &Context, ui: &Ui) -> Arc<dyn Approver> {
     }
 }
 
-async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
+async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result<ExitCode> {
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let mut engine = cx
@@ -464,6 +464,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         .await?;
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
+    engine.attach_files(files, &cancel).await?;
     let outcome = engine.turn(&prompt, &cancel).await;
     let Settled { spoke, unchecked } = ui.settle().await;
     let outcome = match outcome {
@@ -484,14 +485,16 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
             let decision = e.payload["decision"].as_str().unwrap_or_default();
             decision.to_lowercase().starts_with("den")
         });
-        println!(
-            "{}",
-            json!({
-                "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
-                "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
-                "refused": refused.count(), "ended_commands": engine.ended_with_turn,
-            })
-        );
+        let cost = engine.session.whole_cost_usd();
+        let mut result = json!({
+            "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
+            "changed": outcome.changed, "uncovered": outcome.uncovered, "checks": outcome.checks, "cost_usd": cost,
+            "refused": refused.count(), "ended_commands": engine.ended_with_turn,
+        });
+        if cost.is_none() {
+            result["cost_usd_at_least"] = engine.session.total_cost_usd().into();
+        }
+        println!("{result}");
     } else {
         // Why an agent failed is on screen already.
         if !spoke && outcome.stop != Stop::AgentFailed {
@@ -532,14 +535,17 @@ pub(super) fn ending(
     let in_chat = undo.is_some();
     let mut parts = Vec::new();
     let changed = &outcome.changed;
-    if !changed.is_empty() {
-        let names = changed.iter().take(4);
+    let names = |files: &[PathBuf]| {
+        let names = files.iter().take(4);
         let names = names.map(|p| workspace.relative(p).display().to_string());
         let mut names = names.collect::<Vec<_>>().join(", ");
-        if changed.len() > 4 {
-            names += &format!(" and {} more", changed.len() - 4);
+        if files.len() > 4 {
+            names += &format!(" and {} more", files.len() - 4);
         }
-        parts.push(plain(&names));
+        plain(&names)
+    };
+    if !changed.is_empty() {
+        parts.push(names(changed));
         parts.push(match outcome.checks {
             _ if outcome.stop == Stop::VerifyFailed => String::new(),
             Status::Passed => paint.green("checks passed"),
@@ -584,7 +590,13 @@ pub(super) fn ending(
             _ => paint.yellow(&line),
         });
     }
-    if let Some(undo) = undo.filter(|_| !changed.is_empty()) {
+    let uncovered = &outcome.uncovered;
+    if !uncovered.is_empty() {
+        let line = format!("not covered by undo: {}", names(uncovered));
+        parts.push(paint.yellow(&line));
+    }
+    let is_covered = |file: &PathBuf| !uncovered.iter().any(|left| file.starts_with(left));
+    if let Some(undo) = undo.filter(|_| changed.iter().any(is_covered)) {
         parts.push(paint.dim(undo));
     }
     parts.retain(|part| !part.is_empty());
@@ -971,6 +983,9 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
                 "Saved {}. Check it with `varuna auth test {provider}`.",
                 saved.id
             );
+            if let Some(warning) = exposed(&saved, config) {
+                eprintln!("{warning}");
+            }
         }
         AuthCommand::Login { provider } => {
             let saved = auth::login(&provider, &|url| {
@@ -982,6 +997,9 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
         AuthCommand::Test { provider } => {
             let (mut works, mut refused) = (false, true);
             for credential in auth::resolve(&provider, None).await? {
+                if let Some(warning) = exposed(&credential.summary, config) {
+                    eprintln!("{warning}");
+                }
                 match probe(&credential, config).await {
                     Ok(()) => {
                         works = true;
@@ -1009,6 +1027,20 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
         }
     }
     Ok(())
+}
+
+/// What to say before a key goes to the address in the config, if others can read it on the way.
+pub(super) fn exposed(
+    credential: &auth::CredentialSummary,
+    config: &config::Config,
+) -> Option<String> {
+    let provider = config.providers.get(&credential.provider)?;
+    // A login goes to its own provider only.
+    let base = provider
+        .base_url
+        .as_ref()
+        .filter(|_| !credential.is_login())?;
+    backends::model::exposed(&credential.id, base)
 }
 
 /// Try a credential where it will be used: at the provider, or a key at the address the config gives.
@@ -1158,7 +1190,7 @@ async fn doctor(cx: &Context) -> Result<()> {
     println!("{} skills {skills}", mark(skills > 0));
     let stored = cx.store().stored().div_ceil(1_000_000);
     println!(
-        "{} pictures and long texts of old chats: {stored} MB",
+        "{} pictures, PDFs and long texts of old chats: {stored} MB",
         mark(true)
     );
     println!(
@@ -1303,6 +1335,38 @@ mod tests {
             unrecorded: Vec::new(),
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn what_undo_does_not_cover_is_named_and_never_said_to_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let all = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| workspace.root().join(name))
+                .collect()
+        };
+        let line = |changed: &[&str], uncovered: &[&str]| {
+            let outcome = TurnOutcome {
+                stop: Stop::Done,
+                text: String::new(),
+                changed: all(changed),
+                checks: Status::Passed,
+                unclear: false,
+                uncovered: all(uncovered),
+            };
+            ending(Paint::none(), &workspace, &outcome, Some(undoes(1)), false)
+        };
+        let undo = "/undo puts them back";
+        assert_eq!(line(&[], &[]), None);
+        let covered = format!("\n  a  checks passed  {undo}");
+        assert_eq!(line(&["a"], &[]).unwrap(), covered);
+        let both = format!("\n  a, big  checks passed  not covered by undo: big, .env  {undo}");
+        assert_eq!(line(&["a", "big"], &["big", ".env"]).unwrap(), both);
+        let none = "\n  big  checks passed  not covered by undo: big";
+        assert_eq!(line(&["big"], &["big"]).unwrap(), none);
+        assert_eq!(line(&[], &["x"]).unwrap(), "\n  not covered by undo: x");
     }
 
     #[test]

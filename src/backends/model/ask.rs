@@ -10,12 +10,13 @@ use opencode_ai::{
     SystemPart, TextPart, ToolCallPart, ToolDefinition, ToolResultContentPart, ToolResultPart,
     ToolResultValue, ToolUpdateKind, UserContentPart, providers as typed,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::answer::{Extra, Kept, Part};
 use super::providers::{self, CHAT};
 use super::{catalog, normalize};
-use crate::protocol::{Message, Native, Outcome, Request, ToolCall, ToolResult};
+use crate::pdf;
+use crate::protocol::{Attachment, Message, Native, Outcome, Request, ToolCall, ToolResult};
 
 /// OpenAI models that take tools through Chat Completions only with reasoning off. Older ones reject
 /// the setting. Only a gateway gets this: OpenAI itself is asked through Responses.
@@ -74,12 +75,13 @@ impl Target {
         if let Some(options) = self.options() {
             asked = asked.provider_options(options);
         }
+        if self.provider == "openrouter"
+            && let Some(own) = self.openrouter(request)
+        {
+            asked = asked.http(HttpOptions::default().body(own));
+        }
         match &self.effort {
-            // OpenRouter's own setting, which it translates for each vendor.
-            Some(effort) if self.provider == "openrouter" => {
-                asked = asked
-                    .http(HttpOptions::default().body(json!({"reasoning": {"effort": effort}})));
-            }
+            Some(_) if self.provider == "openrouter" => {}
             Some(effort) => asked = asked.reasoning_effort(effort.as_str()),
             None if self.reasons_only_without_tools() && !request.tools.is_empty() => {
                 asked = asked.reasoning_effort("none");
@@ -87,6 +89,21 @@ impl Target {
             None => {}
         }
         Ok(asked)
+    }
+
+    /// OpenRouter's own settings, if any are needed.
+    fn openrouter(&self, request: &Request) -> Option<Value> {
+        let mut own = json!({});
+        if let Some(effort) = &self.effort {
+            // It translates this for each vendor.
+            own["reasoning"] = json!({"effort": effort});
+        }
+        if request.media.keys().any(|file| file.ends_with(".pdf")) {
+            // Else it reads the file with a paid service before the model gets it, and only text arrives:
+            // <https://openrouter.ai/docs/features/multimodal/pdfs>
+            own["plugins"] = json!([{"id": "file-parser", "pdf": {"engine": "native"}}]);
+        }
+        (own != json!({})).then_some(own)
     }
 
     fn library(&self, base: &str) -> ai::Provider {
@@ -143,7 +160,7 @@ impl Target {
             compatibility.require_finish_reason = Some(false);
             compatibility.require_assistant_content = Some(true);
             // Mistral takes no user message straight after a tool result. For a text `messages` sees to
-            // it, but the library makes one of its own for pictures that a tool returned.
+            // it, but the library makes one of its own for files that a tool returned.
             compatibility.require_assistant_after_tool = Some(self.mistral());
             compatibility.reasoning_field = known.and_then(|model| model.reasoning.clone());
             if known.is_some_and(|model| model.max_tokens) {
@@ -210,18 +227,18 @@ impl Target {
         for message in &request.messages {
             match message {
                 // Says nothing, and some providers reject it.
-                Message::User { text } if text.trim().is_empty() => {}
-                Message::User { text } => {
+                Message::User { text, .. } if text.trim().is_empty() => {}
+                Message::User { text, attachments } => {
                     // Mistral takes no user message straight after a tool result. The library knows
                     // that only in one of the two formats Mistral's models are asked in.
                     if mistral && matches!(wire.last(), Some(ai::Message::Tool(_))) {
                         let done = AssistantContentPart::Text(TextPart::new("Done."));
                         wire.push(ai::Message::Assistant(AssistantMessage::new(vec![done])));
                     }
-                    wire.push(ai::Message::User(ai::UserMessage {
-                        content: vec![UserContentPart::Text(TextPart::new(text))],
-                        native: None,
-                    }));
+                    let said = UserContentPart::Text(TextPart::new(text));
+                    let files = files(attachments, &request.media).into_iter().map(apart);
+                    let content = [said].into_iter().chain(files).collect();
+                    wire.push(ai::Message::User(ai::UserMessage::new(content)));
                 }
                 Message::Assistant {
                     text,
@@ -239,26 +256,22 @@ impl Target {
                     }
                 }
                 Message::Tool { results } => {
-                    // Cohere's tool results are text only, so there the pictures follow in a message of
+                    // Cohere's tool results are text only, so there the files follow in a message of
                     // their own. Where that is so in Chat Completions, the library does it.
-                    let mut apart = Vec::new();
+                    let mut after = Vec::new();
                     let content = results.iter().map(|result| {
-                        let mut pictures = pictures(result, &request.pictures);
+                        let mut files = files(&result.attachments, &request.media);
                         if self.api == "cohere-chat" {
-                            apart.extend(pictures.drain(..).map(|(mime, data)| {
-                                UserContentPart::Media(MediaPart::new(MediaAsset::from_base64(
-                                    data, mime,
-                                )))
-                            }));
+                            after.extend(files.drain(..).map(apart));
                         }
                         let name = names.get(result.call_id.as_str());
                         let name = name.map_or("unknown", String::as_str);
-                        ToolResultPart::new(id(&result.call_id), name, value(result, pictures))
+                        ToolResultPart::new(id(&result.call_id), name, value(result, files))
                     });
                     let content = content.collect();
                     wire.push(ai::Message::Tool(ai::ToolMessage { content }));
-                    if !apart.is_empty() {
-                        wire.push(ai::Message::User(ai::UserMessage::new(apart)));
+                    if !after.is_empty() {
+                        wire.push(ai::Message::User(ai::UserMessage::new(after)));
                     }
                 }
             }
@@ -373,21 +386,38 @@ impl Target {
     }
 }
 
-/// Kind and base64 of what goes along with a result.
-fn pictures<'a>(
-    result: &'a ToolResult,
-    contents: &HashMap<String, Vec<u8>>,
-) -> Vec<(&'a str, String)> {
-    let known = result.attachments.iter().filter_map(|picture| {
-        let content = contents.get(&picture.file)?;
-        Some((picture.mime.as_str(), STANDARD.encode(content)))
+/// A picture or a PDF, ready to be sent.
+struct File<'a> {
+    mime: &'a str,
+    base64: String,
+    /// Of a PDF. OpenAI tells by the ending what it is.
+    name: Option<String>,
+}
+
+fn files<'a>(attached: &'a [Attachment], contents: &HashMap<String, Vec<u8>>) -> Vec<File<'a>> {
+    let known = attached.iter().filter_map(|one| {
+        Some(File {
+            mime: &one.mime,
+            base64: STANDARD.encode(contents.get(&one.file)?),
+            name: (one.mime == pdf::MIME).then(|| {
+                let name = one.name.rsplit('/').next().unwrap_or_default();
+                format!("{}.pdf", name.trim_end_matches(".pdf"))
+            }),
+        })
     });
     known.collect()
 }
 
-fn value(result: &ToolResult, pictures: Vec<(&str, String)>) -> ToolResultValue {
+/// In a message of the user.
+fn apart(file: File) -> UserContentPart {
+    let mut part = MediaPart::new(MediaAsset::from_base64(file.base64, file.mime));
+    part.filename = file.name;
+    UserContentPart::Media(part)
+}
+
+fn value(result: &ToolResult, files: Vec<File>) -> ToolResultValue {
     let failed = result.outcome != Outcome::Success;
-    if pictures.is_empty() {
+    if files.is_empty() {
         return match failed {
             true => ToolResultValue::error(&result.content),
             false => ToolResultValue::text(&result.content),
@@ -398,14 +428,12 @@ fn value(result: &ToolResult, pictures: Vec<(&str, String)>) -> ToolResultValue 
         true => format!("This failed:\n{}", result.content),
         false => result.content.clone(),
     };
-    let files = pictures
-        .into_iter()
-        .map(|(mime, data)| ToolResultContentPart::File {
-            uri: None,
-            data: Some(data),
-            mime: mime.into(),
-            filename: None,
-        });
+    let files = files.into_iter().map(|file| ToolResultContentPart::File {
+        uri: None,
+        data: Some(file.base64),
+        mime: file.mime.into(),
+        filename: file.name,
+    });
     ToolResultValue::Content {
         value: [ToolResultContentPart::Text { text }]
             .into_iter()

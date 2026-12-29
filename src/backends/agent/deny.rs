@@ -28,13 +28,13 @@ const MAX_PATTERNS: usize = 64;
 const SCAN_DEPTH: usize = 32;
 
 /// The files that hold secrets, for a program that has to be told each name.
-fn secrets() -> impl Iterator<Item = &'static str> {
+pub(super) fn secrets() -> impl Iterator<Item = &'static str> {
     secret_patterns().chain(ENV_FILES)
 }
 
 /// The user's own folder, when `workdir` is an agent's copy of it. A rule means the files there too: the
 /// agent can reach them by their whole path.
-fn copied_from(workdir: &Path) -> Option<&Path> {
+pub(super) fn copied_from(workdir: &Path) -> Option<&Path> {
     // Below it come the state folder, the copies, the run and the task.
     git::copy_of(workdir)?.ancestors().nth(4)
 }
@@ -350,7 +350,7 @@ fn drive(path: &str) -> String {
 }
 
 /// The path of a folder, none of it read as a pattern.
-fn literal(path: &str) -> String {
+pub(super) fn literal(path: &str) -> String {
     let mut out = String::new();
     for c in path.chars() {
         if ['*', '?', '[', ']', '\\'].contains(&c) {

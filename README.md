@@ -35,6 +35,7 @@ cd your-project
 varuna                     # the chat
 varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
+varuna run "why is the button cut off?" --file shot.png
 varuna swarm "add CSV export with tests and docs"
 varuna review              # a different vendor's agent reviews your changes
 varuna undo                # take the last message back, with what it did to the files
@@ -49,7 +50,7 @@ varuna undo                # take the last message back, with what it did to the
 | stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks. An agent that cannot ask runs commands without, and a line says so when it starts) |
 | continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
+| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed. `cost_usd` is `null` when the price of a model is not known, and `cost_usd_at_least` then says what the rest came to |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
 | let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |
@@ -63,6 +64,21 @@ price do not count, and Varuna says so once for such a model. Without a network,
 when a provider is busy, Varuna waits and goes on by itself: an hour at most for one
 answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
 stops it.
+
+Tell the model how you work in `AGENTS.md` (or `CLAUDE.md`, or `VARUNA.md`; the last
+of these three wins over the others in its folder). Varuna reads the one in your user
+config folder, or else that of Claude Code, then those from the top of the repository
+(without one, from your home folder) down to the folder you are in. One that lies
+deeper comes with the first file that is read next to it. When you change one, the
+model is told with its next step, and so are you. More can be listed in the settings:
+
+```toml
+instructions = ["CONTRIBUTING.md", "docs/rules/*.md", "~/my-rules.md", "https://example.com/rules.md"]
+```
+
+They are advice for the model and allow nothing. A project that you do not trust can
+list none, a link that leads out of the project is left out, and an address gets five
+seconds when the chat opens.
 
 ## The chat
 
@@ -134,16 +150,23 @@ work it is different: nobody can tell a file that you changed or made from one
 that a command did, so `/undo` puts that back too, and removes the new ones.
 Varuna names them when the work ends, before you undo anything, and `/redo`
 brings them back. If you and the agent change the same file during the work,
-undo takes both changes back, and Varuna cannot warn you of that. What the work
-cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+undo takes both changes back, and Varuna cannot warn you of that. Files that git
+ignores go back too when Varuna's own tools changed them, or an agent that says
+which files it edits. What a command changed in them stays, and so do files that
+may hold secrets, because Varuna keeps no copy of those, and new files over 2 MB.
+It names them when the work ends, as "not covered by undo", and again when you
+undo. What the work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
 same for the last one here.
 
-A model can look at pictures in the project: say "look at shot.png". It gets PNG,
-JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
-as a screenshot of a page. Varuna sends a copy that it wrote anew, at most 2000
-pixels a side and without the place where a photo was taken. The copies stay in
-`.varuna/blobs`; `varuna doctor` says how much room they take. A model that takes
-no pictures is told so, and can tell you.
+A model can look at pictures and PDFs in the project: say "look at shot.png". It
+gets PNG, JPEG, GIF (the first image) and WebP files, and what an MCP server
+returns, such as a screenshot of a page. `varuna run --file` shows it one from
+anywhere on the computer. Of a picture, Varuna sends a copy that it wrote anew, at
+most 2000 pixels a side and without the place where a photo was taken. A PDF goes
+as it is, up to 19 MB, so what it says about its author stays in it. The copies
+stay in `.varuna/blobs`; `varuna doctor` says how much room they take. When a
+model takes no pictures or no PDFs, a task with `--file` stops before anything is
+sent. One that a model opens itself is left out, and you hear it.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
@@ -283,6 +306,32 @@ before every command, and a rule about commands only counts when it does ask.
 Antigravity cannot be given any. Varuna names the rules an agent may not follow. If
 an agent changes a file that a rule protects, Varuna puts it back and keeps the
 agent's version for you.
+
+Codex runs its commands in a sandbox, and Varuna tells it what they may see: your
+project, the programs of the system and the usual folders of build tools, such as
+`~/.cargo/bin`, `~/.rustup`, `~/.nvm/versions` or `~/go`. For a command everything
+else does not exist, so neither do your other projects, `~/.ssh` or the files where
+those tools keep a login. Good to know:
+
+- Tool folders are only read. Codex is told to give a tool that has to write to its
+  cache one in a temporary folder.
+- For a folder that is not on the list Codex can ask you, and the question names it.
+  After a yes its commands can read all of that folder, files with secrets included.
+- Settings outside the project, such as `~/.gitconfig` and `~/.cargo/config.toml`,
+  are not seen either. A private package registry named there needs your yes.
+- A `git push` that needs a key from `~/.ssh` only works with an ssh agent.
+- In a git worktree Git's shared folder is open too, and in a part of a repository
+  the whole repository, without the files that hold credentials.
+- None of these paths and none of your deny rules go to OpenAI. Codex does send where
+  its skills are, which is a path in your home folder, and it keeps the list in its
+  own session files on your computer. A Codex version that cannot keep the list to
+  itself ends before it sends anything, and Varuna shows why.
+- If the sandbox cannot run anything on your computer, Varuna says so at the start.
+
+This is measured on Linux with Codex 0.170 to 0.180. Versions up to 0.160 refuse every
+command in a project with a `.env` in a subfolder. On macOS it is not measured. On
+Windows it is not measured either; from its source, the usual sandbox of Codex there
+refuses every command under such limits, and each one then needs your yes.
 
 On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
 your project while Codex runs a command. Its sandbox makes them so that no command

@@ -136,7 +136,7 @@ impl Engine {
         }
         let said = json!({"text": note, "source": SOURCE, "ended": [one.id], "shown": shown});
         self.session.append("user_message", said)?;
-        push_user(&mut self.messages, &note);
+        push_user(&mut self.messages, &note, Vec::new());
         self.live.notice(shown);
         Ok(())
     }

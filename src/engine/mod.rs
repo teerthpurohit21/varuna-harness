@@ -32,14 +32,16 @@ mod behind;
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod held;
 mod history;
+mod instructions;
 mod lead;
+mod media;
 mod mention;
 mod model;
 mod old;
 mod past;
 mod patience;
-mod pictures;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -55,6 +57,8 @@ mod worker;
 
 pub use behind::{Client, in_a_line};
 pub(crate) use delegate::installed;
+use held::Uncovered;
+use instructions::Instructions;
 pub use lead::Starts;
 use router::Router;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
@@ -97,6 +101,8 @@ pub struct TurnOutcome {
     pub checks: Status,
     /// A check fails, and nobody knows whether it did before this change.
     pub unclear: bool,
+    /// What else is not as it was, although no snapshot has it, so that undo cannot bring it back.
+    pub uncovered: Vec<PathBuf>,
 }
 
 pub struct Options {
@@ -132,10 +138,17 @@ pub struct Engine {
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
     prompt: prompt::Prompt,
+    instructions: Instructions,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
-    /// By model, the most pictures it took in one request after it had refused more.
-    picture_limits: HashMap<String, usize>,
+    /// By model, the most pictures and PDFs it took in one request after it had refused more.
+    media_limits: HashMap<String, usize>,
+    /// For the next message of the user, each with the line that stands for it in the text.
+    attached: Vec<(String, Attachment)>,
+    /// The files of the request at hand. They outlive a summary and go to a stronger model.
+    own: Vec<Attachment>,
+    /// What the user knows does not go along.
+    told: HashSet<(media::Why, String)>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
     /// The built-in skills each of those sessions has been given.
@@ -160,6 +173,7 @@ pub struct Engine {
     wrote: BTreeSet<PathBuf>,
     /// Other files that changed during this turn.
     others: BTreeSet<PathBuf>,
+    unsaved: held::Unsaved,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -282,8 +296,12 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
+        let places = instructions::Places::from_env();
         let warn = |warning| live.notice(warning);
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
+        let listed = &config.instructions;
+        let instructions = Instructions::open(&workspace, places, listed, &policy, warn).await;
+        let told = instructions.block();
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, told);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
@@ -296,6 +314,7 @@ impl Engine {
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
+            instructions,
             policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             before: Before::new(workspace.clone(), live.clone()),
@@ -309,6 +328,7 @@ impl Engine {
             undo_from: None,
             wrote: BTreeSet::new(),
             others: BTreeSet::new(),
+            unsaved: held::Unsaved::default(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
@@ -339,7 +359,10 @@ impl Engine {
             live,
             messages: past.messages,
             call_ids,
-            picture_limits: HashMap::new(),
+            media_limits: HashMap::new(),
+            attached: Vec::new(),
+            own: Vec::new(),
+            told: HashSet::new(),
             agent_sessions: past.agent_sessions,
             agent_skills: past.agent_skills,
             agents_seen: past.agents_seen,
@@ -396,6 +419,7 @@ impl Engine {
         self.wrote.clear();
         self.reports.edited.clear();
         self.others.clear();
+        self.unsaved.begin_turn();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -404,6 +428,7 @@ impl Engine {
         if !goes_on {
             self.goal = input.to_string();
         }
+        self.own.clear();
         self.old = old::Old::NotAsked;
         self.before.release();
         self.hooks
@@ -431,11 +456,22 @@ impl Engine {
         if !goes_on {
             self.typed.get_or_insert_with(|| input.to_string());
         }
+        let mut jobs = jobs;
+        let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
+        let to_agent = match &*named {
+            [] => matches!(self.router.main(), router::Target::Agent(_)),
+            // A model that is named alone leads the turn, and sees them itself.
+            [job] => !router::is_model(&job.agent),
+            _ => true,
+        };
+        let files = self.attached_lines(to_agent);
+        named.iter_mut().for_each(|job| job.task += &files);
         let with_context = |text: &str| match &context {
             Some(context) => text.to_owned() + &context_block(context),
             None => text.to_string(),
         };
-        let input = with_context(input);
+        let input = with_context(&(input.to_owned() + &files));
+        let attached = self.attached.len();
         let outcome = match jobs {
             Err(error) => Err(error),
             Ok(mut jobs) => match &mut jobs[..] {
@@ -448,8 +484,9 @@ impl Engine {
             },
         };
         let outcome = self.give_back(outcome);
-        // It belongs to a message that did not get as far as the session.
+        // They belong to a message that did not get as far as the session.
         self.typed = None;
+        self.attached.clear();
         let outcome = match outcome {
             Err(Error::Cancelled) => {
                 self.drop_question()?;
@@ -459,6 +496,7 @@ impl Engine {
                     changed: self.changed_this_turn().await,
                     checks: Status::Inconclusive,
                     unclear: false,
+                    uncovered: Vec::new(),
                 })
             }
             Err(error) if self.old.is_open() && !self.went_on().await => {
@@ -474,7 +512,12 @@ impl Engine {
             other => other,
         };
         self.leave_nothing_running().await;
-        let outcome = self.note_changes().await.and(outcome);
+        let mut outcome = self.note_changes().await.and(outcome);
+        if let Ok(done) = &mut outcome {
+            let root = self.workspace.root();
+            let uncovered = self.unsaved.changed.iter().map(|path| root.join(path));
+            done.uncovered = uncovered.collect();
+        }
         self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
@@ -490,6 +533,7 @@ impl Engine {
                 let ended = json!({
                     "stop": done.stop, "checks": done.checks, "planned": planned,
                     "changed": changed.collect::<Vec<_>>(), "unclear": done.unclear,
+                    "uncovered": self.unsaved.changed,
                 });
                 self.session.append("turn_ended", ended)?;
             }
@@ -501,9 +545,11 @@ impl Engine {
                 self.session
                     .append("error", json!({"message": error.to_string()}))?;
                 // Nobody has read it, and the user sends it again or drops it.
-                if !goes_on && take_back(&mut self.messages, &input) {
-                    self.session
-                        .append("message_dropped", json!({"text": input}))?;
+                if !goes_on && take_back(&mut self.messages, &input, attached) {
+                    self.session.append(
+                        "message_dropped",
+                        json!({"text": input, "attached": attached}),
+                    )?;
                     self.pending_context = context;
                 }
                 if is_sign_in(error) {
@@ -555,19 +601,23 @@ impl Engine {
     /// What undo needs, recorded when the work for a message is over, however it ended. Gives the
     /// snapshot of the files as they are now, if there was something to compare it with.
     async fn note_changes(&mut self) -> Result<Option<String>> {
+        if self.undo_from.is_some() {
+            self.hold_reported().await?;
+        }
         let Some(before) = self.undo_from.take() else {
             return Ok(None);
         };
+        let beside = self.before.beside();
         // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
         let mut after = after.ok().map(|point| point.id);
-        self.reports.catch_up(&mut self.session)?;
         let edited = std::mem::take(&mut self.reports.edited);
         self.credit(edited);
         let noted = match &after {
             Some(now) => Some(self.before.ended(now).await),
             None => None,
         };
+        let uncovered = self.uncovered_since(&beside, after.is_some()).await;
         let wrote = std::mem::take(&mut self.wrote);
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
@@ -583,13 +633,23 @@ impl Engine {
             before,
             after: after.clone(),
         };
-        self.record_change(&change, noted.as_ref())?;
+        self.record_change(&change, noted.as_ref(), Some(&uncovered))?;
         Ok(after)
     }
 
     /// `noted` is what later turns need to know about the files after it.
-    fn record_change(&mut self, change: &Change, noted: Option<&Noted>) -> Result<()> {
-        let change = json!({"before": change.before, "after": change.after, "noted": noted});
+    fn record_change(
+        &mut self,
+        change: &Change,
+        noted: Option<&Noted>,
+        uncovered: Option<&Uncovered>,
+    ) -> Result<()> {
+        let files = uncovered.map(|uncovered| &uncovered.files);
+        let change = json!({
+            "before": change.before, "after": change.after, "noted": noted,
+            "uncovered": files.into_iter().flatten().collect::<Vec<_>>(),
+            "unseen": uncovered.is_some_and(|uncovered| uncovered.is_part),
+        });
         self.session.append("turn_changed", change).map(drop)
     }
 
@@ -601,7 +661,12 @@ impl Engine {
 
     /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
     fn warn_of_others(&mut self) {
-        let others = std::mem::take(&mut self.others);
+        let mut others = std::mem::take(&mut self.others);
+        let uncovered = &self.unsaved.changed;
+        others.retain(|file| {
+            let path = self.workspace.relative(file);
+            !path.ancestors().any(|path| uncovered.contains(path))
+        });
         // What a helper works on is a copy.
         if others.is_empty() || self.helper {
             return;
@@ -629,8 +694,14 @@ impl Engine {
         {
             said["typed"] = typed.into();
         }
+        let mut attached = Vec::new();
+        if source == "user" && !self.attached.is_empty() {
+            attached.extend(self.attached.drain(..).map(|(_, one)| one));
+            said["attachments"] = json!(attached);
+            self.own.extend(attached.clone());
+        }
         self.session.append("user_message", said)?;
-        push_user(&mut self.messages, message);
+        push_user(&mut self.messages, message, attached);
         Ok(())
     }
 
@@ -668,7 +739,12 @@ impl Engine {
             return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => self.begin_changes(point.id).await?,
+            Ok(point) => {
+                if self.checkpoint.is_some() {
+                    self.before.look_beside(&point.id).await;
+                }
+                self.begin_changes(point.id).await?;
+            }
             Err(error) => {
                 if self.checkpoint.is_none() {
                     self.start_comparing(None).await;
@@ -707,17 +783,25 @@ impl Engine {
         self.before.start(snapshot, history).await
     }
 
-    /// Every file changed since this turn's checkpoint, including by shell commands and agents.
+    /// Every file changed since this turn's checkpoint, including by shell commands and agents. Of those
+    /// that no snapshot shows only what a tool or an agent named.
     async fn changed_this_turn(&mut self) -> Vec<PathBuf> {
+        if let Err(error) = self.hold_reported().await {
+            self.live
+                .notice(format!("Could not save what the agent did: {error}"));
+        }
         let Some(before) = &self.checkpoint else {
             return Vec::new();
         };
         let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
             return Vec::new();
         };
-        let changed = checkpoint::changed(&self.workspace, before, &after.id)
+        let mut changed = checkpoint::changed(&self.workspace, before, &after.id)
             .await
             .unwrap_or_default();
+        let mut unseen = self.unsaved.known(self.workspace.root());
+        unseen.retain(|file| !changed.contains(file));
+        changed.extend(unseen);
         self.tested = Some(after.id);
         changed
     }
@@ -761,6 +845,7 @@ impl Engine {
             changed,
             checks,
             unclear,
+            uncovered: Vec::new(),
         })
     }
 
@@ -934,21 +1019,23 @@ impl Engine {
 }
 
 /// Consecutive user messages are merged: some providers reject them, and it is the same speaker.
-fn push_user(messages: &mut Vec<Message>, message: &str) {
+fn push_user(messages: &mut Vec<Message>, message: &str, attached: Vec<Attachment>) {
     match messages.last_mut() {
-        Some(Message::User { text }) => {
+        Some(Message::User { text, attachments }) => {
             text.push_str("\n\n");
             text.push_str(message);
+            attachments.extend(attached);
         }
         _ => messages.push(Message::User {
             text: message.into(),
+            attachments: attached,
         }),
     }
 }
 
-/// Undo `push_user`, when no answer has followed.
-fn take_back(messages: &mut Vec<Message>, message: &str) -> bool {
-    let Some(Message::User { text }) = messages.last_mut() else {
+/// Undo `push_user`, when no answer has followed. `attached` is how many files came with the message.
+fn take_back(messages: &mut Vec<Message>, message: &str, attached: usize) -> bool {
+    let Some(Message::User { text, attachments }) = messages.last_mut() else {
         return false;
     };
     if text == message {
@@ -959,6 +1046,7 @@ fn take_back(messages: &mut Vec<Message>, message: &str) -> bool {
         return false;
     };
     *text = before.trim_end().to_owned();
+    attachments.truncate(attachments.len().saturating_sub(attached));
     true
 }
 
@@ -1021,15 +1109,26 @@ fn context_block(context: &str) -> String {
     format!("\n\n<context>\n{context}\n</context>")
 }
 
+fn attachments(payload: &Value) -> Vec<Attachment> {
+    let known = payload.get("attachments").cloned();
+    let known = known.and_then(|all| serde_json::from_value(all).ok());
+    known.unwrap_or_default()
+}
+
 /// Conversation state from durable events only.
 fn rebuild(events: &[&Event]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     for event in events {
         let payload = &event.payload;
         match event.kind.as_str() {
-            "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
+            "user_message" => {
+                let said = text(payload, "text").unwrap_or_default();
+                push_user(&mut messages, &said, attachments(payload));
+            }
             "message_dropped" => {
-                take_back(&mut messages, &text(payload, "text").unwrap_or_default());
+                let attached = payload["attached"].as_u64().unwrap_or(0);
+                let said = text(payload, "text").unwrap_or_default();
+                take_back(&mut messages, &said, usize::try_from(attached).unwrap_or(0));
             }
             "assistant_message" => {
                 let calls = payload
@@ -1076,6 +1175,7 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
             "context_reset" => {
                 messages = vec![Message::User {
                     text: text(payload, "packet").unwrap_or_default(),
+                    attachments: attachments(payload),
                 }];
             }
             _ => {}
@@ -1194,13 +1294,15 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod behind_tests;
 #[cfg(test)]
+mod beside_tests;
+#[cfg(test)]
 mod blame_tests;
+#[cfg(test)]
+mod media_tests;
 #[cfg(test)]
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
-#[cfg(test)]
-mod picture_tests;
 #[cfg(test)]
 mod reports_tests;
 #[cfg(test)]

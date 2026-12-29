@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{PermissionConfig, ResearchConfig};
-use crate::picture::Picture;
+use crate::media::Media;
 use crate::protocol::{LiveSink, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -53,7 +53,7 @@ pub struct ToolOutput {
     pub diff: Option<String>,
     pub data: Value,
     /// For the model to look at. The engine stores them.
-    pub pictures: Vec<Picture>,
+    pub media: Vec<Media>,
     /// The tool ran but reports failure (non-zero exit). Not the same as `Err`.
     pub is_error: bool,
 }

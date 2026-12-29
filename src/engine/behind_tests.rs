@@ -41,7 +41,7 @@ fn read(b: &Bench) -> String {
     let seen = b.seen.lock().unwrap();
     let users = seen.last().unwrap().messages.iter();
     let texts = users.filter_map(|message| match message {
-        Message::User { text } => Some(text.as_str()),
+        Message::User { text, .. } => Some(text.as_str()),
         _ => None,
     });
     texts.collect::<Vec<_>>().join("\n---\n")

@@ -28,6 +28,8 @@ pub enum Why {
     CutOff(String),
     /// It is too large, unreadable, or in a repository of its own.
     NotSaved,
+    /// Nobody has it from before: git ignores it, or it may hold secrets.
+    NoCopy,
 }
 
 #[derive(Debug, Default)]
@@ -61,10 +63,15 @@ pub async fn take_back(
     let mut left: BTreeMap<String, Why> = BTreeMap::new();
     // Where each file goes: its state, and the change it had that state before.
     let mut goals: BTreeMap<String, (State, usize)> = BTreeMap::new();
+    let held = &now.held.here;
     let mut next = now.id.clone();
     for (at, change) in changes.iter().enumerate().rev() {
         let until = change.after.as_ref().unwrap_or(&next);
         let (edits, mut unsaved) = edits(workspace, &change.before, until).await?;
+        let [known_before, known_after] = [
+            one(workspace, &change.before).await?.held.here,
+            one(workspace, until).await?.held.here,
+        ];
         for id in [&change.before, until, &now.id] {
             unsaved.extend(one(workspace, id).await?.skipped);
         }
@@ -72,6 +79,14 @@ pub async fn take_back(
         for Edit { path, old, new } in edits {
             let meant = only.is_none_or(|only| only.iter().any(|file| *file == Path::new(&path)));
             if !meant || left.contains_key(&path) {
+                continue;
+            }
+            // That git ignores it was found out later, so that it is not in one of the two says nothing.
+            if held.contains(&path) && new.is_none() && !known_after.contains(&path) {
+                continue;
+            }
+            if held.contains(&path) && old.is_none() && !known_before.contains(&path) {
+                left.insert(path, Why::NoCopy);
                 continue;
             }
             let is_unsaved = unsaved.iter().any(|l| Path::new(&path).starts_with(l));
@@ -110,7 +125,13 @@ pub async fn take_back(
             .map_or(&first.before, |change| &change.before);
         touched.extend(paths.iter().cloned());
         match checkpoint::restore_only(workspace, before, &paths).await {
-            Ok(changed) => files.extend(changed),
+            Ok(changed) => {
+                let root = workspace.root();
+                let stays = paths.iter().filter_map(|path| path.strip_prefix(root).ok());
+                let stays = stays.filter(|path| !changed.iter().any(|back| back == path));
+                left.extend(stays.map(|path| (path.to_string_lossy().into_owned(), Why::NoCopy)));
+                files.extend(changed);
+            }
             Err(error) => {
                 // Half of it would be neither how it was nor how it is wanted.
                 return Err(

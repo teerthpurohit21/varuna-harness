@@ -73,6 +73,23 @@ pub(super) fn is_loopback(url: &str) -> bool {
         .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
 }
 
+/// What the user hears, once for each address, before a key goes to one where others can read it.
+pub(crate) fn exposed(key: &str, base: &str) -> Option<String> {
+    let url = Url::parse(base).ok()?;
+    if url.scheme() != "http" || is_loopback(base) {
+        return None;
+    }
+    // Without a name and a password that the address may hold.
+    let port = url.port().map(|port| format!(":{port}"));
+    let place = format!("{}{}", url.host_str()?, port.unwrap_or_default());
+    lock(&EXPOSED).insert(place.clone()).then(|| {
+        format!(
+            "Your key {key} goes to {place} without encryption, so others on the way can read it. If that \
+             server also has an https:// address, use that one as its base_url."
+        )
+    })
+}
+
 fn self_hosted(url: &str) -> bool {
     let Ok(url) = Url::parse(url) else {
         return false;
@@ -160,26 +177,8 @@ impl Endpoint {
     }
 
     pub(super) fn notice(&self) -> Option<String> {
-        self.exposed().or_else(|| self.pays())
-    }
-
-    /// The key is about to travel in a form that others can read.
-    fn exposed(&self) -> Option<String> {
-        let url = Url::parse(&self.base).ok()?;
-        if url.scheme() != "http" || is_loopback(&self.base) {
-            return None;
-        }
-        let key = self.used()?;
-        // Without a name and a password that the address may hold.
-        let port = url.port().map(|port| format!(":{port}"));
-        let place = format!("{}{}", url.host_str()?, port.unwrap_or_default());
-        lock(&EXPOSED).insert(place.clone()).then(|| {
-            format!(
-                "Your key {} goes to {place} without encryption, so others on the way can read it. If that \
-                 server also has an https:// address, use that one as its base_url.",
-                key.id
-            )
-        })
+        let exposed = self.used().and_then(|key| exposed(&key.id, &self.base));
+        exposed.or_else(|| self.pays())
     }
 
     /// A key took over from a login, so from now on the user pays.
