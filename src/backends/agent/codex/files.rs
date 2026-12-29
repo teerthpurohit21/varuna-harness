@@ -46,6 +46,8 @@ pub(in super::super) struct Files {
     elsewhere: Map<String, Value>,
     /// What codex could read in the project against the rules, in words for the user.
     pub(in super::super) left_open: Option<String>,
+    /// Why git's own folder stays closed, in words for the user.
+    pub(in super::super) without_git: Option<String>,
 }
 
 impl Files {
@@ -99,6 +101,7 @@ impl Files {
             here: taken_out(&self.here),
             elsewhere: taken_out(&self.elsewhere),
             left_open: None,
+            without_git: None,
         }
     }
 
@@ -118,19 +121,16 @@ struct Around {
     whole: Option<PathBuf>,
     /// Git's own folder, when the project is one of several work folders.
     git: Option<PathBuf>,
+    without_git: Option<String>,
 }
 
 async fn around(workdir: &Path, home: Option<&Path>) -> Around {
-    let asked = [
-        "rev-parse",
-        "--path-format=absolute",
-        "--show-toplevel",
-        "--git-common-dir",
-    ];
-    // Without a repository there is nothing more.
-    let said = git::run(workdir, &asked).await.unwrap_or_default();
-    let mut lines = said.lines().map(real);
-    let (top, git) = (lines.next(), lines.next());
+    // A folder that came with a `.git` of its own must not open any other to codex.
+    let (found, without_git) = match git::Checkout::of(workdir).await {
+        Ok(found) => (found, None),
+        Err(why) => (None, Some(format!("codex cannot use git here: {why}"))),
+    };
+    let (top, git) = found.map(|found| (found.top, found.common)).unzip();
     let whole = deny::copied_from(workdir).map(real).or(top);
     let (workdir, home) = (real(workdir), home.map(real));
     // Some keep their whole home folder in git.
@@ -144,7 +144,11 @@ async fn around(workdir: &Path, home: Option<&Path>) -> Around {
     };
     let of_home = |git: &PathBuf| git.parent().is_none_or(|top| is_wide(&top.to_owned()));
     let git = git.filter(|git| !is_open(git) && !of_home(git));
-    Around { whole, git }
+    Around {
+        whole,
+        git,
+        without_git,
+    }
 }
 
 /// What closes something in codex's profile already.
@@ -216,7 +220,10 @@ impl Search {
         around: &Around,
     ) -> Files {
         let user = home.user.as_deref().map(real);
-        let mut files = Files::default();
+        let mut files = Files {
+            without_git: around.without_git.clone(),
+            ..Files::default()
+        };
         let mut named = deny::codex_files(deny, workdir, false);
 
         let whole = around.whole.as_deref().filter(|top| is_told(top));

@@ -18,6 +18,11 @@ fn made_up_home() -> (tempfile::TempDir, PathBuf) {
 
 /// The `filesystem` that codex gets for a task in `project`, and what the user hears about the rest.
 async fn files(home: &Path, project: &Path, deny: &[&str]) -> (Value, Option<String>) {
+    let (files, found) = look(home, project, deny).await;
+    (files, found.left_open)
+}
+
+async fn look(home: &Path, project: &Path, deny: &[&str]) -> (Value, Files) {
     std::fs::create_dir_all(project).unwrap();
     let user = Home {
         user: Some(home.to_owned()),
@@ -30,7 +35,7 @@ async fn files(home: &Path, project: &Path, deny: &[&str]) -> (Value, Option<Str
     let found = Files::of(user, home.join("codex"), &task).await;
     let mut files = deny::codex_files(&task.deny, project, false);
     found.add_to(&mut files);
-    (files, found.left_open)
+    (files, found)
 }
 
 fn names(files: &Value, home: &Path, may: &str) -> Vec<String> {
@@ -277,6 +282,62 @@ async fn what_belongs_to_the_project_outside_its_folder_is_open() {
     let (copy, _) = files(&home, &copy, &[]).await;
     assert!(is_open(&copy, &home, "main/node_modules/x/index.js"));
     assert_eq!(copy[env.as_str()], "deny");
+}
+
+#[tokio::test]
+async fn a_submodule_has_its_git_folder_and_not_the_project_around_it() {
+    let (_kept, home) = made_up_home();
+    for project in ["lib", "main"] {
+        put(&home.join(project), &["a.txt", "notes.txt"]);
+        git(&home.join(project), &["init", "-q"]);
+        git(&home.join(project), &["add", "-A"]);
+        git(&home.join(project), &["commit", "-qm", "x"]);
+    }
+    let local = ["-c", "protocol.file.allow=always"];
+    let add = [&local[..], &["submodule", "add", "-q", "../lib", "sub"]].concat();
+    git(&home.join("main"), &add);
+    let (files, found) = look(&home, &home.join("main/sub"), &[]).await;
+    assert!(is_open(&files, &home, "main/.git/modules/sub/HEAD"));
+    assert!(!is_open(&files, &home, "main/.git/HEAD"));
+    assert!(!is_open(&files, &home, "main/notes.txt"));
+    assert_eq!(found.without_git, None);
+}
+
+/// A clone brings neither, but a folder does that somebody packed or copied.
+#[tokio::test]
+async fn a_folder_opens_nothing_else_by_its_own_git_files() {
+    let (_kept, home) = made_up_home();
+    put(&home, &[".ssh/deploy", ".config/tool/token.db"]);
+    let other = home.join("work/other");
+    put(&other, &["draft.txt"]);
+    git(&other, &["init", "-q"]);
+    let private = [
+        ".ssh/deploy",
+        ".config/tool/token.db",
+        "work/other/draft.txt",
+        "work/other/.git/HEAD",
+    ];
+    let here = home.join("work/here");
+    let closed = async |how: &str| {
+        for folder in [here.clone(), here.join("part")] {
+            let (files, found) = look(&home, &folder, &[]).await;
+            for file in private {
+                assert!(!is_open(&files, &home, file), "{how}: {file}");
+            }
+            let why = found.without_git.expect(how);
+            assert!(why.starts_with("codex cannot use git here: "), "{why}");
+            assert!(!why.contains("work/other"), "{why}");
+        }
+    };
+    std::fs::create_dir_all(&here).unwrap();
+    git(&here, &["init", "-q"]);
+    for place in ["../../../.ssh", "../../../.config", "../../other"] {
+        git(&here, &["config", "core.worktree", place]);
+        closed(place).await;
+    }
+    std::fs::remove_dir_all(here.join(".git")).unwrap();
+    std::fs::write(here.join(".git"), "gitdir: ../other/.git\n").unwrap();
+    closed("a file").await;
 }
 
 #[tokio::test]

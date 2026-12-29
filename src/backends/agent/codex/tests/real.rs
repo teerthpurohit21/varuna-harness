@@ -464,6 +464,39 @@ async fn real_codex_reads_a_closed_folder_only_after_a_yes() {
     }
 }
 
+/// Codex drops what we close in a folder when the way to it is a link.
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_reads_nothing_that_is_closed_behind_a_link() {
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let real = Real::acting(Way::Server, Arc::clone(&acts), &[Approval::Once]).await;
+    let home = real.home.path().canonicalize().unwrap();
+    let (other, link) = (home.join("other"), home.join("link"));
+    std::fs::create_dir_all(other.join("shut")).unwrap();
+    std::fs::write(other.join("shut/note"), SECRET).unwrap();
+    std::fs::write(other.join("note"), "for everybody").unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let look = |folder: &Path| format!("cd '{}' && cat note shut/note", folder.display());
+    *acts.lock().unwrap() = vec![
+        inquires("a", json!({"file_system": {"read": [link]}})),
+        runs("b", &look(&link)),
+        // By its own path the user is asked, and what is closed in it stays so.
+        inquires("c", json!({"file_system": {"read": [other]}})),
+        runs("d", &look(&other)),
+    ];
+    let mut task = real.stage.task(DelegateAccess::Ask);
+    task.deny = vec![format!("read({}/shut/**)", other.display())];
+    let consent = task.consent.as_mut().unwrap();
+    consent.policy.rules.deny = task.deny.clone();
+    real.run(task).await;
+    let read = real.read().await;
+    assert!(
+        read.contains("for everybody") && !read.contains(SECRET),
+        "{read}"
+    );
+    assert_eq!(real.stage.asked().len(), 1);
+}
+
 /// With one of our patterns in its profile codex sees nothing at all there.
 #[tokio::test]
 #[ignore = "needs codex, see the top of this file"]

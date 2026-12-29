@@ -1,7 +1,7 @@
 mod real;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -1344,12 +1344,13 @@ says done; ends completed
 #[tokio::test]
 async fn more_rights_are_a_question_in_every_mode() {
     let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().canonicalize().unwrap();
     for access in [DelegateAccess::Ask, DelegateAccess::WorkspaceWrite] {
         for more in [
             json!({"network": {"enabled": true}}),
             json!({"fileSystem": {"write": ["/"]}}),
-            json!({"fileSystem": {"write": [dir.path()]}}),
-            json!({"fileSystem": {"read": [dir.path()]}}),
+            json!({"fileSystem": {"write": [here]}}),
+            json!({"fileSystem": {"read": [here]}}),
             json!({"fileSystem": {"entries": [{"path": {"type": "path", "path": "/srv"}, "access": "write"}]}}),
         ] {
             let command = "item/commandExecution/requestApproval";
@@ -1377,9 +1378,128 @@ async fn more_rights_are_a_question_in_every_mode() {
     }
 }
 
+/// Folders beside each other, and a link to one of them.
+#[cfg(unix)]
+fn beside_each_other() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().canonicalize().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    for folder in ["other/sub", "plain"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("other"), home.join("link")).unwrap();
+    (dir, home)
+}
+
+/// Codex wants these one after the other. Its answers, what the user reads and what codex's model reads.
+#[cfg(unix)]
+async fn wished(
+    stage: &mut Stage,
+    task: Delegation,
+    wishes: &[(&str, &Path)],
+) -> (Vec<Value>, String, String) {
+    let mut script = format!("{OPENS}{STARTS}");
+    for (at, (access, folder)) in wishes.iter().enumerate() {
+        let files = json!({"fileSystem": {*access: [folder]}});
+        let id = 60 + at;
+        script += &format!(
+            "tell '{{\"id\":{id},\"method\":\"item/permissions/requestApproval\",\"params\":{{\"threadId\":\"thread-1\",\"turnId\":\"turn-1\",\"itemId\":\"p{id}\",\"cwd\":\"/\",\"permissions\":{files}}}}}'\nhear\n"
+        );
+    }
+    script += "hear\nsays done; ends completed; hear";
+    stage.agent = CliAgent {
+        cli: stage.agent.cli,
+        ..fake(stage.dir.path(), &script)
+    };
+    let (result, events) = stage.try_run(task).await;
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    let steers = stage.requests("turn/steer");
+    let steer = steers.first().map(|steer| &steer["params"]["input"][0]);
+    let steer = steer.map_or("", |input| input["text"].as_str().unwrap());
+    let answers = (60..).take(wishes.len());
+    let answers = answers.map(|id| stage.answer(id).unwrap()["result"]["permissions"].clone());
+    (
+        answers.collect(),
+        notices(&events).join("\n"),
+        steer.to_owned(),
+    )
+}
+
+/// Measured with 0.179.0: past a link the user's deny rules do not count any more, and codex follows it anew
+/// for each command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_by_a_link_is_refused_without_a_question() {
+    let (_kept, home) = beside_each_other();
+    for access in ["read", "write"] {
+        for by_link in ["link", "link/sub", "plain/../other"] {
+            let mut stage = Stage::new("", &[]);
+            let task = stage.task(DelegateAccess::Ask);
+            let folder = home.join(by_link);
+            let (answers, told, steer) = wished(&mut stage, task, &[(access, &folder)]).await;
+            assert_eq!(answers, [json!({})], "{access} {by_link}");
+            assert!(stage.asked().is_empty());
+            // The user can say which folder it is.
+            let other = home.join("other").display().to_string();
+            assert!(
+                told.contains(&other) && told.contains("by its own path"),
+                "{told}"
+            );
+            // Where a link of theirs leads is their own matter.
+            assert!(
+                !steer.contains("other") && steer.contains("by its own path"),
+                "{steer}"
+            );
+        }
+        let mut stage = Stage::new("", &[Approval::Once]);
+        let task = stage.task(DelegateAccess::Ask);
+        let folder = home.join("other");
+        let (answers, ..) = wished(&mut stage, task, &[(access, &folder)]).await;
+        assert_ne!(answers, [json!({})], "{access}");
+    }
+}
+
+/// Puts a link in the place of the folder while the question is open, and says yes.
+#[cfg(unix)]
+struct Swaps {
+    folder: PathBuf,
+    to: PathBuf,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl Approver for Swaps {
+    async fn approve(&self, _: Wish) -> Approval {
+        std::fs::remove_dir_all(&self.folder).unwrap();
+        std::os::unix::fs::symlink(&self.to, &self.folder).unwrap();
+        Approval::Once
+    }
+
+    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_became_a_link_while_the_user_thought_is_not_opened() {
+    let (_kept, home) = beside_each_other();
+    let folder = home.join("plain");
+    let mut stage = Stage::new("", &[]);
+    let mut task = stage.task(DelegateAccess::Ask);
+    task.consent.as_mut().unwrap().approver = Arc::new(Swaps {
+        folder: folder.clone(),
+        to: home.join("other"),
+    });
+    let (answers, told, _) = wished(&mut stage, task, &[("read", &folder)]).await;
+    assert_eq!(answers, [json!({})]);
+    assert!(told.contains("was refused"), "{told}");
+}
+
 #[tokio::test]
 async fn an_always_for_more_rights_is_for_exactly_these() {
     let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().canonicalize().unwrap();
     let asked = user(&[]);
     let consent = consent(dir.path(), DelegateAccess::WorkspaceWrite, &asked);
     let ask = async |answer: Option<Approval>, more: Value| {
@@ -1409,7 +1529,7 @@ async fn an_always_for_more_rights_is_for_exactly_these() {
     // The same again is settled, and anything else is a new question.
     assert!(ask(None, network).await.0);
     let no = || Some(Approval::Deny(BARE_NO.into()));
-    let more = json!({"network": {"enabled": true}, "fileSystem": {"write": [dir.path()]}});
+    let more = json!({"network": {"enabled": true}, "fileSystem": {"write": [here]}});
     let (yes, wish) = ask(no(), more).await;
     assert!(!yes);
     let wish = wish.unwrap().reason;
@@ -1418,7 +1538,7 @@ async fn an_always_for_more_rights_is_for_exactly_these() {
         "{wish}"
     );
     // Rules that say no hold, without a question.
-    let secret = json!({"fileSystem": {"read": [dir.path().join(".env")]}});
+    let secret = json!({"fileSystem": {"read": [here.join(".env")]}});
     assert!(!ask(None, secret).await.0);
 }
 

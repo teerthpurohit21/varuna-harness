@@ -352,9 +352,10 @@ pub async fn signed_in(id: &str) -> bool {
 
 /// `.varuna/traces/` under the git common dir, so a trace never shows up as a change.
 async fn trace_dir(workdir: &Path) -> PathBuf {
-    let base = match crate::vcs::git::run(workdir, &["rev-parse", "--git-common-dir"]).await {
-        Ok(dir) => workdir.join(dir),
-        Err(_) => workdir.to_path_buf(),
+    let base = match crate::vcs::git::Checkout::of(workdir).await {
+        Ok(Some(found)) => found.common,
+        // A trace never goes to another project.
+        Ok(None) | Err(_) => workdir.to_path_buf(),
     };
     base.join(crate::workspace::STATE_DIR).join("traces")
 }
@@ -546,8 +547,8 @@ impl AgentBackend for CliAgent {
             if self.cli.asks == Asks::Itself && !converses {
                 live.notice(self.why_silent());
             }
-            if let Some(open) = &files.left_open {
-                live.notice(open.clone());
+            for why in [&files.left_open, &files.without_git].into_iter().flatten() {
+                live.notice(why.clone());
             }
         }
 

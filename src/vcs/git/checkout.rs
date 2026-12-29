@@ -65,11 +65,27 @@ impl Checkout {
         } else {
             kind.is_file() && is_worktree(&entry, &git_dir, &common)
         };
-        if !is_own || has_link(&git_dir)? || has_link(&common)? {
+        if !is_own {
+            // A folder can also have such a file because its owner keeps the rest apart.
+            let way_out = match kind.is_file() {
+                true => format!(
+                    ". Only if you made it so yourself, for example with `git init --separate-git-dir`, say it there: git config core.worktree \"{}\"",
+                    top.display()
+                ),
+                false => String::new(),
+            };
             let top = top.display();
             return Err(Error::Other(format!(
-                "the `.git` in {top} leads git to another place, and nothing there says that it belongs to this folder"
+                "the `.git` in {top} leads git to another place, and nothing there says that it belongs to this folder{way_out}"
             )));
+        }
+        for folder in [&git_dir, &common] {
+            if let Some(link) = link_in(folder)? {
+                let link = link.display();
+                return Err(Error::Other(format!(
+                    "{link} is a link, so git would take that part of the repository from another place"
+                )));
+            }
         }
         Ok(Some(Self {
             top: top.into(),
@@ -118,15 +134,15 @@ fn names(setting: &str, git_dir: &Path, top: &Path) -> bool {
     ["local", "worktree"].contains(&scope) && place.is_ok_and(|place| place == top)
 }
 
-fn has_link(git_dir: &Path) -> Result<bool> {
+fn link_in(git_dir: &Path) -> Result<Option<PathBuf>> {
     for inside in std::fs::read_dir(git_dir)? {
         let inside = inside?;
         // People share the folder for hooks. Who starts git looks at those apart from this.
         if inside.file_type()?.is_symlink() && inside.file_name() != "hooks" {
-            return Ok(true);
+            return Ok(Some(inside.path()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -302,7 +318,14 @@ mod tests {
         std::fs::remove_dir_all(here.join(".git")).unwrap();
         // Nothing in there says whose it is, so it could be that of another project.
         git(&here, &["init", "-q", "--separate-git-dir", "../apart"]).await;
-        refused(&here).await;
+        let why = refused(&here).await;
+        // The way out that the user reads.
+        let way_out = format!("git config core.worktree \"{}\"", here.display());
+        assert!(why.ends_with(&way_out), "{why}");
+        let top = here.to_str().unwrap();
+        git(&here, &["config", "core.worktree", top]).await;
+        let found = Checkout::of(&here).await.unwrap().unwrap();
+        assert_eq!((found.top, found.common), (here, home.join("apart")));
     }
 
     #[cfg(unix)]
@@ -318,7 +341,8 @@ mod tests {
         git(&here, &["init", "-q", "-b", "main"]).await;
         std::fs::remove_dir_all(here.join(".git/refs")).unwrap();
         symlink("../../other/.git/refs", here.join(".git/refs")).unwrap();
-        refused(&here).await;
+        let link = here.join(".git/refs").display().to_string();
+        assert!(refused(&here).await.starts_with(&link));
         // The way to the folder itself may be one.
         symlink("other", home.join("link")).unwrap();
         let found = Checkout::of(&home.join("link")).await.unwrap().unwrap();
