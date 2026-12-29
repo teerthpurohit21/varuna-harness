@@ -257,7 +257,8 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        let warn = |warning| live.notice(warning);
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
