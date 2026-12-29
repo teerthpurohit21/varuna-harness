@@ -260,6 +260,10 @@ async fn exec_as(
     envs: &[(&str, &OsStr)],
     input: Option<Vec<u8>>,
 ) -> Result<Output> {
+    // An agent's copy is told where it belongs, and looked at there.
+    if copy_of(dir).is_none() {
+        Checkout::of(dir).await?;
+    }
     let mut command = command(dir, args)?;
     let programs = if trusted {
         Vec::new()
@@ -824,6 +828,45 @@ pub(crate) mod tests {
 
     fn write(dir: &Path, name: &str, content: &str) {
         std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    /// A folder that somebody packed or copied can bring any git folder.
+    #[tokio::test]
+    async fn git_is_not_run_where_it_would_work_on_another_project() {
+        let projects = repo().await;
+        let projects = projects.path();
+        commit(projects, "private.txt", "canary\n").await;
+        write(projects, "draft.txt", "canary\n");
+        let elsewhere = projects.display();
+
+        let by_file = tempfile::tempdir().unwrap();
+        let leads = format!("gitdir: {elsewhere}/.git\n");
+        write(by_file.path(), ".git", &leads);
+
+        let by_setting = repo().await;
+        let setting = ["config", "core.worktree", projects.to_str().unwrap()];
+        run(by_setting.path(), &setting).await.unwrap();
+
+        let posing = projects.join("unpacked");
+        for folder in ["objects", "refs"] {
+            std::fs::create_dir_all(posing.join(folder)).unwrap();
+        }
+        write(&posing, "HEAD", "ref: refs/heads/main\n");
+        let config = "[core]\n\trepositoryformatversion = 0\n";
+        let config = format!("{config}\tworktree = {elsewhere}\n");
+        write(&posing, "config", &config);
+
+        for (dir, reason) in [
+            (by_file.path(), "leads git to another place"),
+            (by_setting.path(), "the files of another folder"),
+            (&posing, "looks like a git folder itself"),
+        ] {
+            for answer in [diff(dir).await, run(dir, &["log", "-p"]).await] {
+                let why = answer.unwrap_err().to_string();
+                assert!(why.contains(reason), "{why}");
+            }
+            assert!(!is_repo(dir).await, "{reason}");
+        }
     }
 
     #[tokio::test]
