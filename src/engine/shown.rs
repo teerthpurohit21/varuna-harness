@@ -181,5 +181,6 @@ fn outcome(payload: &Value) -> Option<TurnOutcome> {
         text: String::new(),
         changed: changed.unwrap_or_default(),
         checks: serde_json::from_value(payload["checks"].clone()).ok()?,
+        unclear: payload["unclear"] == true,
     })
 }
