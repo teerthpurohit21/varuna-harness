@@ -290,6 +290,36 @@ async fn a_link_is_followed_only_to_other_instructions() {
     }
 }
 
+/// Windows signs in there for only a look, and these are looked for before the user has said anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_another_computer_is_not_looked_at() {
+    let mut case = Case::new(&[]);
+    case.listed = vec!["docs/*.md".into()];
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("AGENTS.md"), "private").unwrap();
+    // To Windows the first folder of this is another computer.
+    let there = format!("/{}", other.path().display());
+    std::fs::create_dir_all(case.at("code/app/lib")).unwrap();
+    symlink(&there, case.at("code/app/docs")).unwrap();
+    for link in ["code/app/CLAUDE.md", "code/app/lib/AGENTS.md"] {
+        symlink(format!("{there}/AGENTS.md"), case.at(link)).unwrap();
+    }
+    crate::workspace::AS_ON_WINDOWS.set(true);
+    let open = case.open().await;
+    assert_eq!(order(&open), [""; 0]);
+    assert!(case.below(&open, "code/app/lib", &[]).is_empty());
+    let warnings = case.warnings.borrow();
+    let why = "were left out: it is on another computer, or a link to one";
+    for (warning, name) in warnings.iter().zip(["CLAUDE.md", "docs", "AGENTS.md"]) {
+        assert!(
+            warning.contains(name) && warning.contains(why),
+            "{warnings:?}"
+        );
+    }
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+}
+
 #[tokio::test]
 async fn the_nearest_one_is_never_cut_for_the_others() {
     let long = "a rule\n".repeat(MAX_BYTES / 7);

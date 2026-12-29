@@ -27,7 +27,7 @@ use crate::permissions::{Decision, Policy};
 use crate::protocol::{Message, Outcome, ToolCall};
 use crate::session::Event;
 use crate::tools::Subject;
-use crate::workspace::{STATE_DIR, Workspace, is_repository, real_path};
+use crate::workspace::{STATE_DIR, Workspace, elsewhere, is_repository, real_path};
 use crate::{Result, graph};
 
 /// AGENTS.md usually points at CLAUDE.md or repeats it, so the first one present in a folder wins.
@@ -285,6 +285,11 @@ impl Instructions {
         warn: &impl Fn(String),
     ) -> Option<File> {
         let path = dir.join(name);
+        // Nobody was asked whether to go there.
+        if elsewhere(&path, self.workspace.root()).is_some() {
+            self.warn_once(&path, "it is on another computer, or a link to one", warn);
+            return None;
+        }
         if !path.is_file() {
             return None;
         }
@@ -449,7 +454,8 @@ fn split_pattern(path: &Path) -> (PathBuf, PathBuf) {
     (fixed.iter().collect(), rest.iter().collect())
 }
 
-/// The files below `dir` that `pattern` names, in order. What git ignores needs its full name.
+/// The files below `dir` that `pattern` names, in order. What git ignores needs its full name. Of a folder that
+/// is on another computer, only that folder.
 fn expand(dir: &Path, pattern: &Path) -> Vec<PathBuf> {
     let text = pattern.to_string_lossy();
     if !is_pattern(&text) {
@@ -460,7 +466,10 @@ fn expand(dir: &Path, pattern: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let (fixed, _) = split_pattern(pattern);
-    let folder = dir.join(fixed);
+    let folder = dir.join(&fixed);
+    if elsewhere(&folder, dir).is_some() {
+        return vec![fixed];
+    }
     let files = graph::walk(&folder);
     let names = files.filter_map(|file| Some(file.path().strip_prefix(dir).ok()?.to_path_buf()));
     let mut names: Vec<PathBuf> = names.filter(|name| glob.is_match(name)).collect();
