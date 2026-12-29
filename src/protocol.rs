@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -45,6 +46,22 @@ pub struct ToolResult {
     /// Structured facts (exit code, signal, match counts).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
+    /// What the model sees besides the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A picture in the conversation. Its content is in the session store, never in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Its name in the store: the SHA-256 of the content and an ending.
+    pub file: String,
+    /// What the user and the model know it by, such as a path.
+    pub name: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +102,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// The content of the attachments in `messages`, by `file`.
+    pub pictures: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +180,11 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
+    /// How much of pictures one request may carry, in bytes of base64. None at all for a model that
+    /// cannot see. The usual limit is opencode's, from `packages/core/src/session/model-request.ts`.
+    fn pictures(&self) -> usize {
+        25 * 1024 * 1024
+    }
     /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
     /// another credential takes over.
     fn on_plan(&self) -> bool {

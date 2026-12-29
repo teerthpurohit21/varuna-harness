@@ -1573,6 +1573,7 @@ mod tests {
                 "--- a/{file}\n+++ b/{file}\n@@ -7,1 +7,1 @@\n-hi\n+hello"
             )),
             data: Value::Null,
+            attachments: Vec::new(),
         };
         let card = view.show(LiveEvent::ToolEnd { result }).unwrap();
         assert_eq!(card["content"][0]["path"], place);

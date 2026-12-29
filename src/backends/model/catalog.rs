@@ -46,6 +46,9 @@ pub(super) struct Model {
     /// Takes the older name of the output limit, `max_tokens`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) max_tokens: bool,
+    /// Takes no pictures.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) blind: bool,
 }
 
 /// The provider's default model first.
@@ -513,6 +516,9 @@ mod tests {
             efforts,
             reasoning: compatibility["reasoningField"].as_str().map(Into::into),
             max_tokens: compatibility["maxTokensField"] == "max_tokens",
+            blind: !list(&entry["modalities"]["input"])
+                .filter_map(Value::as_str)
+                .any(|kind| kind == "image" || kind.starts_with("image/")),
         }
     }
 

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
 use crate::permissions::Request;
-use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
+use crate::protocol::{Attachment, LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
 
@@ -265,7 +265,15 @@ impl Engine {
             }
         };
         let result = match joined {
-            Some(Ok(Ok(output))) => finished(&call.id, output),
+            Some(Ok(Ok(mut output))) => {
+                let kept = output.pictures.iter().map(|p| self.session.put_picture(p));
+                let kept = kept.collect::<Result<_>>().unwrap_or_else(|error| {
+                    let note = format!("\n[The picture could not be stored: {error}]");
+                    output.content.push_str(&note);
+                    Vec::new()
+                });
+                finished(&call.id, output, kept)
+            }
             Some(Ok(Err(Error::Cancelled))) | None => {
                 synthetic(&call.id, Outcome::Cancelled, "Cancelled.")
             }
@@ -305,12 +313,13 @@ impl Engine {
     }
 }
 
-fn finished(id: &str, output: ToolOutput) -> ToolResult {
+fn finished(id: &str, output: ToolOutput, attachments: Vec<Attachment>) -> ToolResult {
     let ToolOutput {
         content,
         diff,
         data,
         is_error,
+        ..
     } = output;
     let outcome = if is_error {
         Outcome::Error
@@ -328,5 +337,6 @@ fn finished(id: &str, output: ToolOutput) -> ToolResult {
         content,
         diff,
         data,
+        attachments,
     }
 }

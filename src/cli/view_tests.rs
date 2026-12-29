@@ -79,6 +79,7 @@ fn result(outcome: Outcome, content: &str, diff: Option<&str>) -> ToolResult {
         content: content.into(),
         diff: diff.map(Into::into),
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
