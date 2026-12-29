@@ -499,7 +499,8 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     Ok(if outcome.stop == Stop::Cancelled {
         ExitCode::from(130)
     } else {
-        code(outcome.stop == Stop::Done)
+        // What failed before is told, and is no failure of this task.
+        code(outcome.stop == Stop::Done && !outcome.unclear)
     })
 }
 
@@ -530,6 +531,9 @@ pub(super) fn ending(
                 let hint = ". Say \"repair them\" if you want that";
                 let hint = if in_chat { hint } else { "" };
                 paint.yellow(&format!("some checks failed before this change too{hint}"))
+            }
+            _ if outcome.unclear => {
+                paint.yellow("checks fail, unclear whether before this change too")
             }
             _ => paint.yellow("not fully checked"),
         });

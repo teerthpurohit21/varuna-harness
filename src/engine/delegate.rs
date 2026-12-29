@@ -229,6 +229,7 @@ impl Engine {
                     text,
                     changed,
                     checks: Status::Skipped,
+                    unclear: false,
                 });
             }
             let evidence = self.check_all(&changed, cancel).await?;

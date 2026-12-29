@@ -49,7 +49,7 @@ varuna undo                # take the last message back, with what it did to the
 | stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
 | continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done. `refused` counts the steps that were not allowed |
+| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
 | let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |
@@ -143,6 +143,9 @@ What you will see that other harnesses do not show:
   edit brought it, so nobody is blamed for it. What the chat broke stays its own
   until it was repaired once, also after Esc, an error or `--resume`. Say "repair
   them" and an agent works on the old ones; from then on they count as its own.
+  A failure is the same one when it is on the same line of code, wherever that
+  line is now. When nobody can tell whose it is, that is what you read, and
+  `varuna run` ends with an error code.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
