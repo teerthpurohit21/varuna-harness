@@ -317,6 +317,20 @@ pub enum DelegateStatus {
     Unreachable,
 }
 
+impl DelegateStatus {
+    /// What the agent did, after its name.
+    pub fn told(self) -> &'static str {
+        match self {
+            Self::Completed => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "was stopped",
+            Self::TimedOut => "ran out of time",
+            Self::OverBudget => "reached its spending limit",
+            Self::Unreachable => "could not be reached",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegationResult {
     pub agent: String,

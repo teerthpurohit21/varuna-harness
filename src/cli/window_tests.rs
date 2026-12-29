@@ -359,6 +359,8 @@ async fn what_a_stopped_agent_wrote_stays_above_the_reason() {
     );
     let twice = shown.matches("Another half.").count();
     assert_eq!(twice, 1, "its answer has it already: {shown}");
+    let reasons = shown.matches("It was stopped before").count();
+    assert_eq!(reasons, 1, "{shown}");
 }
 
 /// One that only reports whole messages is not made to look as if it wrote.

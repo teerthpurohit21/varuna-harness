@@ -655,11 +655,11 @@ pub(super) fn swarm_text(report: &SwarmReport) -> String {
     let paint = Paint::detect();
     let mut out = String::from("\n");
     for task in &report.tasks {
-        let state = format!("{:?}", task.state);
+        let state = task.state.told();
         let state = match task.state {
-            TaskState::Merged => paint.green(&state),
-            TaskState::NoChange => paint.yellow(&state),
-            _ => paint.red(&state),
+            TaskState::Merged => paint.green(state),
+            TaskState::NoChange => paint.yellow(state),
+            _ => paint.red(state),
         };
         out += &format!(
             "  {:<18} {:<7} {state}  {}\n",

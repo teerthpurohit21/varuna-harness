@@ -14,6 +14,8 @@ mod before;
 mod copy;
 mod detect;
 mod findings;
+// Other systems offer no way to do it, so nobody reads its rules there.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod guard;
 mod leads;
 mod old;

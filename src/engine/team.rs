@@ -249,7 +249,16 @@ impl Gate {
         let wanted = each(names, work);
         Ok(match self.ask(&wanted, By::Name, cancel).await? {
             Some(No { who, .. }) => {
-                live.notice(format!("{who} will only read this time."));
+                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode) {
+                    (true, _) => " this time.",
+                    (false, Mode::Ask) => {
+                        ", because nobody can be asked here. `--mode accept-edits` lets them change files."
+                    }
+                    (false, _) => {
+                        ", because one of your rules says to ask first and nobody can be asked here."
+                    }
+                };
+                live.notice(format!("{who} will only read{and_why}"));
                 DelegateAccess::ReadOnly
             }
             None => DelegateAccess::WorkspaceWrite,
@@ -361,7 +370,22 @@ impl Gate {
         }
         let ids: Vec<&str> = unsure.iter().map(|(id, _)| id.as_str()).collect();
         let rules: Vec<String> = ids.iter().map(|id| format!("{NAME}({id})")).collect();
-        let rule = rules.join(" ");
+        let rule = match self.consent.approver.attended() {
+            true => rules.join(" "),
+            // It stands in a list for the settings, and only when it would help there.
+            false => {
+                let helps = |rule: &String| {
+                    let subject = [Subject::External(rule.clone())];
+                    let rules = self.rules_for(Work::InCopies, by);
+                    let workspace = &self.consent.workspace;
+                    rules.useful_setting(NAME, &subject, workspace).is_some()
+                };
+                match rules.iter().all(helps) {
+                    true => rules.join("\", \""),
+                    false => String::new(),
+                }
+            }
+        };
         let call = match by {
             By::Call(call) => call.clone(),
             By::Name => ToolCall {

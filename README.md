@@ -115,11 +115,14 @@ step, until you send something new. What you wrote in the middle of the work goe
 back alone, with what followed it, and the next `/undo` takes the message before
 it. `/back` lists all your messages, to go back to an earlier one, with its files
 or only in the conversation. What you or another program changed afterwards is
-never overwritten: such a file stays as it is, and Varuna names it. Nobody can
-tell a file that you changed during the work from one that a command changed, so
-these go back too. Varuna names them when the work ends, before you undo
-anything. What the work cost stays counted. Outside the chat, `varuna undo` and
-`varuna redo` do the same for the last one here.
+never overwritten: such a file stays as it is, and Varuna names it. During the
+work it is different: nobody can tell a file that you changed or made from one
+that a command did, so `/undo` puts that back too, and removes the new ones.
+Varuna names them when the work ends, before you undo anything, and `/redo`
+brings them back. If you and the agent change the same file during the work,
+undo takes both changes back, and Varuna cannot warn you of that. What the work
+cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+same for the last one here.
 
 A model can look at pictures in the project: say "look at shot.png". It gets PNG,
 JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such

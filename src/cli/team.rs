@@ -45,6 +45,8 @@ pub struct Member {
     pub named: bool,
     /// Its answer stands under its name, and has all that is worth keeping of what it wrote.
     answered: bool,
+    /// How many lines at the end of its page say why it did not finish.
+    reason: usize,
     message: Message,
 }
 
@@ -110,6 +112,7 @@ impl Team {
                 failed: false,
                 named: false,
                 answered: false,
+                reason: 0,
                 message: Message::default(),
             });
             self.members.len() - 1
@@ -237,6 +240,7 @@ impl Member {
                 self.page.replace(self.message.from..self.message.to, lines);
             } else {
                 let lines = self.view.reply(text);
+                self.reason = if lost { lines.len() } else { 0 };
                 self.add(lines);
             }
         }
@@ -354,7 +358,7 @@ impl Member {
         let open = self.open();
         let bar = paint.agent(&self.name, BAR);
         let none = |_| Vec::new();
-        let sight = self.page.sight(&Pane {
+        let pane = Pane {
             paint,
             fit: Fit {
                 room: room.saturating_sub(BAR.chars().count()),
@@ -363,8 +367,10 @@ impl Member {
             height: tail,
             open: &open,
             agent: &none,
-        });
-        let lines = self.page.len() + open.len();
+        };
+        // The conversation has the reason below this.
+        let lines = (self.page.len() + open.len()).saturating_sub(self.reason);
+        let sight = self.page.up_to(lines, &pane);
         let note = match (lines, lines.saturating_sub(sight.rows.len())) {
             (0, _) if self.stopped => String::new(),
             (0, _) if !self.started && !self.begun => "  waiting for its turn".into(),

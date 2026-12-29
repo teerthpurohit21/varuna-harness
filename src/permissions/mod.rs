@@ -295,7 +295,7 @@ impl Policy {
             }
             if self.mode == Mode::Plan {
                 return Decision::Deny(format!(
-                    "{what} is refused in plan mode, which is read-only. Describe the change instead"
+                    "{what} is refused, because only reading is allowed now. Describe the change instead"
                 ));
             }
         }
