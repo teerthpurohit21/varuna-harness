@@ -2004,3 +2004,18 @@ files get the same fingerprint however they were named (`src/verify/untracked.rs
   `slashed` for whatever goes into a command or a rule.
 - A check that nothing on another computer is touched has to come before the first look at the path (`workspace::elsewhere`).
 - `AS_ON_WINDOWS` lets a test on Linux take the rules of Windows. It changes the rules, not the separators of `Path`.
+
+## 2026-12-29 - Merged teams without git, media slices (4/6/7), `/compact`, and `agy acp`
+
+**Did:** Merged four feature branches onto local `main` one by one:
+1. `feature/teams-without-git` (`2efefc6`): teams work in folders without `.git` via `permissions/lent.rs` and `swarm/source.rs`. Preserved `Checkout::of` in `backends/agent::trace_dir`, fixed `Result<_>` annotation in `swarm/team.rs`, and updated `several_agents_work_in_a_folder_without_git` + `tests/start/begin.rs` for missing `git` on `PATH`.
+2. `wip/models-slices` (`03d6b4d..12cea52`, `e7de41c`): clipboard image paste (`cli/copied.rs`), ACP/MCP media, and agent enclosures (`Delegation::enclosed`). Added `Workspace::allow_read` / `resolve_read` (used only by `Read`, still gated by `Policy::decide` and `elsewhere`) and `ModelWorker` enclosure allow-rules so helpers can read user-attached blobs outside their copy directory.
+3. `feature/undo-and-compact` (`3d9caf7`): `/compact`, background summary pre-writing (`engine/ahead.rs`), structured handoff (`summary.rs`, `facts.rs`, `size.rs`, `shorten.rs`). Unified `Engine::settle` to settle both background summaries (`settle_ahead`) and `/btw` side questions (`settle_aside`), preserved `Message::User { text, attachments }`, `own` attachments on `context_reset`, and `renew_instructions()`.
+4. `wip/agy-acp` (`e76c864`): `agy acp` protocol support (`backends/agent/agy/`, `question.rs`, `stage.rs`, `process/scrap.rs`). Kept Codex's hardened `codex/ask.rs` (`close_secrets`, `holds`, `says`, `Barred`) intact while sharing `Field`/`Form`/`unshown` from `question.rs`, and kept `DelegateAccess::Ask` bound to the live shared chat mode in `backends::agent::with_access`.
+**Why:** Requested by the owner to integrate all four remaining feature branches onto `main`.
+**Gotchas:**
+- `backends::agent::with_access` must return `consent.policy` unchanged for `DelegateAccess::Ask` (do not call `.in_mode(...)`, which detaches from the live chat mode so mid-turn `Mode::Plan` stops propagating).
+- `Engine::settle` settles both `ahead` (summaries) and `aside` (`/btw`); both modules had originally claimed the name `settle`.
+- `Workspace::resolve_read` only relaxes the workspace jail for exact canonical paths explicitly added via `Workspace::allow_read` (user-attached blobs for helpers), never for writes or network paths.
+- Pre-existing unfinished failures from `3eefc71` (`Merge formatting after an edit, the reasons of undo and a half-typed message at a question`) still remain untouched on `main`: `cli::chat::tests::enter_answers_nothing_when_the_question_came_in_the_middle_of_a_message` (hangs), `cli::question::tests::every_kind_of_rule_is_spelled_out`, `engine::beside_tests::each_file_that_stays_has_its_own_reason`, `engine::tests::undo_names_the_files_it_could_not_save`, and `tests/start/format::a_formatter_runs_after_an_edit_and_only_in_a_folder_that_is_trusted`.
+**Checked:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (clean), full `cargo test --lib` (1,887 passed including `plan_only_holds_an_agent_that_asks_and_names_one_that_was_told_before`; only the 3 pre-existing `3eefc71` failures + 1 skipped hang remain), and `cargo test --test start` (94 passed; only the 1 pre-existing `3eefc71` `format.rs` failure remains). Nothing pushed.

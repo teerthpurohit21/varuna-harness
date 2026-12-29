@@ -96,15 +96,20 @@ pub fn builds() -> impl Iterator<Item = String> {
 
 /// For the questions of an agent that was given this access.
 pub fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
-    let mode = mode_for(access, consent.policy.mode());
-    consent.policy = consent.policy.in_mode(mode);
-    if access == DelegateAccess::WorkspaceWrite {
-        consent.policy.rules.allow.extend(builds());
-    }
+    consent.policy = match access {
+        DelegateAccess::ReadOnly => consent.policy.in_mode(Mode::Plan),
+        // It asks each time, so it goes by the mode of that moment.
+        DelegateAccess::Ask => consent.policy,
+        DelegateAccess::WorkspaceWrite => {
+            consent.policy.rules.allow.extend(builds());
+            consent.policy.in_mode(Mode::AcceptEdits)
+        }
+    };
     consent
 }
 
 /// How the rules look at an agent that was given this access.
+#[cfg(test)]
 fn mode_for(access: DelegateAccess, chat: Mode) -> Mode {
     match access {
         DelegateAccess::ReadOnly => Mode::Plan,

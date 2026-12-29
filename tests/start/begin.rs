@@ -227,11 +227,12 @@ fn a_message_for_an_agent_waits_for_trust_and_goes_on_after_a_yes() {
 #[test]
 fn several_agents_without_git_are_refused_before_the_question_about_trust() {
     let place = Place::new();
+    std::fs::remove_file(place.0.path().join("bin/git")).unwrap();
     place.program("bin/codex", "#!/bin/sh\n");
     let model = Model::saying(vec![json!({"content": "Good morning."})]);
     let mut terminal = model.chat(&place);
     terminal.press("@codex look @codex look again\r");
-    let shown = terminal.press_until("", "need a git repository");
+    let shown = terminal.press_until("", "Install git");
     assert!(!shown.contains(QUESTION), "{shown}");
     // To be sent again.
     assert!(shown.contains("held: @codex look"), "{shown}");
