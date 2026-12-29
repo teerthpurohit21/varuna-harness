@@ -67,6 +67,39 @@ async fn the_box_stays_at_the_bottom_whatever_is_above_it() {
 }
 
 #[tokio::test]
+async fn a_long_message_says_how_much_of_it_is_out_of_sight() {
+    let (mut chat, keys) = chat();
+    keys.send(Event::Paste(numbered("my", 1..=12).trim_end().into()))
+        .unwrap();
+    catch_up(&mut chat).await;
+    let shown = seen(&mut chat);
+    assert!(shown.contains("… 5 more lines above"), "{shown}");
+    assert!(
+        shown.contains("my line 6\n") || shown.contains("my line 6 "),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("my line 5") && !shown.contains("below"),
+        "{shown}"
+    );
+
+    // The one with the cursor is never the one that is replaced.
+    for up in 1..12 {
+        let shown = key(&mut chat, &keys, Up).await;
+        let line = format!("my line {} ", 12 - up);
+        assert!(shown.contains(&line), "{line}: {shown}");
+        let rows = rows(&mut chat).len();
+        assert_eq!(rows, 30);
+    }
+    let shown = seen(&mut chat);
+    assert!(shown.contains("… 5 more lines below"), "{shown}");
+    assert!(
+        !shown.contains("above") && !shown.contains("my line 8"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn it_opens_with_the_logo_and_the_first_message_takes_its_place() {
     let (mut chat, _keys) = chat();
     chat.opening = Some(Opening::new(Words {

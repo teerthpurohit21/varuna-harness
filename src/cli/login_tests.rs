@@ -30,7 +30,7 @@ fn called(here: &Here, way: &str) -> Vec<Way> {
 #[test]
 fn with_nothing_installed_a_way_that_works_is_selected_and_the_missing_ones_come_last() {
     let shown = shown(&nothing());
-    assert_eq!(shown[0], NOW);
+    assert_eq!(shown[0], OPEN);
     assert!(shown[1].starts_with("› ChatGPT plan"), "{shown:#?}");
     let later = shown.iter().position(|row| row == LATER).unwrap();
     let missing: Vec<&str> = shown[later + 1..].iter().map(|row| row.trim()).collect();
@@ -46,9 +46,12 @@ fn whoever_is_signed_in_stands_first() {
     let mut here = nothing();
     here.agents[0].1 = Standing::Open;
     here.agents[1].1 = Standing::Ready;
+    here.saved = vec!["deepseek".into()];
     let shown = shown(&here);
-    assert!(shown[1].starts_with("› Codex"), "{shown:#?}");
-    assert!(shown[2].starts_with("  Claude Code"), "{shown:#?}");
+    let starts = [NOW, "› Codex", "  API key", OPEN, "  Claude Code"];
+    for (row, start) in shown.iter().zip(starts) {
+        assert!(row.starts_with(start), "{shown:#?}");
+    }
 }
 
 #[test]

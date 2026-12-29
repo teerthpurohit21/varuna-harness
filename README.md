@@ -47,9 +47,9 @@ varuna undo                # take the last message back, with what it did to the
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
 | stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
-| continue yesterday's session | `varuna --resume` |
+| continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, exit code 0 only when done. `refused` counts the steps that were not allowed |
+| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done. `refused` counts the steps that were not allowed |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
 | let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |

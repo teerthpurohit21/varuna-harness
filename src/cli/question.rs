@@ -497,7 +497,7 @@ fn wish(question: &Question) -> String {
 fn subject(question: &Question, paint: Paint) -> Lines {
     let change = matches!(question.wish.call.name.as_str(), "edit" | "write");
     let wish = wish(question);
-    let preview = preview(&question.wish.call).unwrap_or_default();
+    let preview = preview(&question.wish).unwrap_or_default();
     let mut lines = preview
         .lines()
         .map(|line| line.strip_prefix("  ").unwrap_or(line))
@@ -511,6 +511,7 @@ fn subject(question: &Question, paint: Paint) -> Lines {
         Line::code(match line.get(..2) {
             Some("- ") if change => paint.red(&line),
             Some("+ ") if change => paint.green(&line),
+            None if change => paint.dim(&line),
             _ => line,
         })
     });

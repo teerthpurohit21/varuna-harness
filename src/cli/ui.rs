@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use similar::{ChangeTag, TextDiff};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
+use super::change::{changes, marked};
 use super::line::{Line, Lines};
 use super::live::Live;
 use super::logo::Colours;
@@ -18,7 +18,7 @@ use super::question::{about, from_now_on};
 use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
-use crate::permissions::{Approval, Approver, Lasts, Wish};
+use crate::permissions::{Approval, Approver, Lasts, Replaced, Wish};
 use crate::protocol::{LiveEvent, LiveSink, ToolCall};
 use crate::{Error, Result};
 
@@ -61,14 +61,14 @@ impl Ui {
                     Some(question) = asked.recv() => {
                         painter.pause();
                         let (who, call) = match &question {
-                            Asking::Approval(Question { wish, .. }) => {
-                                (wish.who.clone(), wish.call.id.clone())
+                            Asking::Approval(question) => {
+                                (question.wish.who.clone(), question.wish.call.id.clone())
                             }
                             Asking::Open { who, .. } => (who.clone(), String::new()),
                         };
                         let name = painter.view.asker(who.as_deref()).to_owned();
                         let allowed = tokio::task::spawn_blocking(move || match question {
-                            Asking::Approval(question) => ask(question, &name),
+                            Asking::Approval(question) => ask(*question, &name),
                             Asking::Open { text, options, answer, .. } => {
                                 ask_open(&name, &text, &options, answer);
                                 true
@@ -117,7 +117,7 @@ pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
 
 /// What the painter stops for.
 pub enum Asking {
-    Approval(Question),
+    Approval(Box<Question>),
     Open {
         who: Option<String>,
         text: String,
@@ -135,7 +135,7 @@ impl Approver for Prompter {
     async fn approve(&self, wish: Wish) -> Approval {
         let (answer, wait) = oneshot::channel();
         let question = Question { wish, answer };
-        if self.0.send(Asking::Approval(question)).is_err() {
+        if self.0.send(Asking::Approval(Box::new(question))).is_err() {
             return Approval::Deny("No terminal to ask on.".into());
         }
         // A dropped sender means nobody answered: fail closed.
@@ -394,7 +394,8 @@ pub fn why_asked(call: &ToolCall, reason: &str) -> String {
 }
 
 /// What the user is really approving: the whole command, or the change itself.
-pub fn preview(call: &ToolCall) -> Option<String> {
+pub fn preview(wish: &Wish) -> Option<String> {
+    let call = &wish.call;
     let get = |key: &str| call.arguments.get(key).and_then(Value::as_str);
     let path = || get("path").map(one_line);
     // Not `lines`, which leaves out a "\r" before the end of one.
@@ -418,7 +419,18 @@ pub fn preview(call: &ToolCall) -> Option<String> {
             },
             changes(get("old")?, get("new")?)
         ),
-        "write" => format!("  {}\n{}", path()?, mark("+", get("content")?)),
+        "write" => {
+            let content = get("content")?;
+            let change = match &wish.replaces {
+                Some(Replaced::Text(now)) if now == content => {
+                    "  The file has exactly this in it already.\n".into()
+                }
+                Some(Replaced::Text(now)) => changes(now, content),
+                Some(Replaced::Unseen(what)) => marked("-", what) + &mark("+", content),
+                None => mark("+", content),
+            };
+            format!("  {}\n{change}", path()?)
+        }
         // Varuna's own question, which names them. A model's call has tasks, and all of it is shown.
         "agent" if call.arguments["agents"].is_array() && call.arguments.get("tasks").is_none() => {
             return None;
@@ -426,24 +438,6 @@ pub fn preview(call: &ToolCall) -> Option<String> {
         _ => format!("  {}", call.arguments),
     };
     Some(visible(&text).trim_end().into())
-}
-
-/// Every line of both texts, and those that stay only once.
-fn changes(old: &str, new: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let lines = diff.iter_all_changes().map(|change| {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "-",
-            ChangeTag::Insert => "+",
-            ChangeTag::Equal => " ",
-        };
-        marked(sign, change.value())
-    });
-    lines.collect()
-}
-
-fn marked(sign: &str, line: &str) -> String {
-    format!("  {sign} {}\n", line.strip_suffix('\n').unwrap_or(line))
 }
 
 /// `visible`, for what stands inside a line. A line end in it could draw a question of its own.
@@ -771,7 +765,8 @@ mod tests {
             name: "bash".into(),
             arguments: json!({"command": "rm x\u{1b}[2K\rls"}),
         };
-        assert_eq!(preview(&call).unwrap(), "  $ rm x\\u{1b}[2K\\u{d}ls");
+        let wish = Wish::new(&call, "", "");
+        assert_eq!(preview(&wish).unwrap(), "  $ rm x\\u{1b}[2K\\u{d}ls");
     }
 
     #[test]
@@ -818,7 +813,7 @@ mod tests {
             name: name.into(),
             arguments,
         };
-        preview(&call).unwrap()
+        preview(&Wish::new(&call, "", "")).unwrap()
     }
 
     /// What was asked, and what the typed lines lead to.
@@ -945,7 +940,7 @@ mod tests {
             arguments: json!({"path": "a.rs", "old": "one\ntwo\nthree\n", "new": "one\n2\nthree\nfour\n"}),
         };
         assert_eq!(
-            preview(&call).unwrap(),
+            preview(&Wish::new(&call, "", "")).unwrap(),
             "  a.rs\n    one\n  - two\n  + 2\n    three\n  + four"
         );
     }

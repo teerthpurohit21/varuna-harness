@@ -102,7 +102,10 @@ async fn the_window_shows_the_conversation_as_it_is_after_going_back() {
         now.contains("work for first") && !now.contains("work for second"),
         "{now}"
     );
-    assert!(now.contains("/redo brings back"), "{now}");
+    assert!(
+        now.contains("/redo again brings back the next message"),
+        "{now}"
+    );
     chat.echo("/redo");
     redo(&mut chat, &mut engine).await.unwrap();
     let now = seen(&mut chat);
