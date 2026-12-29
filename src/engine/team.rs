@@ -365,6 +365,7 @@ impl Gate {
             reason: reason.clone(),
             rule: rule.clone(),
             lasts: self.consent.lasts(rules.iter().all(for_later)),
+            replaces: None,
         };
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),

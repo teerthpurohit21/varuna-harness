@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Approval, Approver, Decision, Lasts, Policy, Saved, Wish};
+use super::{Approval, Approver, Decision, Lasts, Policy, Replaced, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -69,12 +69,17 @@ impl Consent {
             .policy
             .useful_rule(&call.name, request.subjects, &self.workspace)
             .unwrap_or_default();
+        let replaces = match (call.name.as_str(), request.subjects) {
+            ("write", [Subject::Write(path), ..]) => Replaced::at(path).await,
+            _ => None,
+        };
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
             lasts: self.lasts(self.is_for_later(&rule, call, request.subjects)),
             rule,
+            replaces,
         };
         let approval = self.approver.approve(wish).await;
         let for_later = matches!(approval, Approval::Always(_));

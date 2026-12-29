@@ -12,6 +12,7 @@ use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
 pub use consent::{Consent, Request};
+pub use replaced::Replaced;
 pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
 use shell::{Segment, program, unwrap};
@@ -21,6 +22,7 @@ pub mod checkpoint;
 mod consent;
 mod git_files;
 mod reads;
+mod replaced;
 mod saved;
 mod secrets;
 mod shell;
@@ -68,6 +70,8 @@ pub struct Wish {
     /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
     pub lasts: Lasts,
+    /// What a call that writes a whole file would write over.
+    pub replaces: Option<Replaced>,
 }
 
 impl Wish {
@@ -91,6 +95,7 @@ impl Wish {
             reason: reason.into(),
             rule: rule.into(),
             lasts: Lasts::ForGood,
+            replaces: None,
         }
     }
 }

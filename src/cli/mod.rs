@@ -20,6 +20,7 @@ use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval};
 
 mod back;
+mod change;
 mod chat;
 mod choose;
 mod clipboard;

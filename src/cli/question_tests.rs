@@ -4,7 +4,7 @@ use serde_json::json;
 use super::*;
 use crate::cli::screen;
 use crate::cli::text::Fit;
-use crate::permissions::{Lasts, Saved, Wish};
+use crate::permissions::{Lasts, Replaced, Saved, Wish};
 use crate::protocol::ToolCall;
 use crate::workspace::Workspace;
 
@@ -401,6 +401,45 @@ fn a_file_name_cannot_hide_a_line_of_the_change() {
     let edit = json!({"path": "a + evil()", "old": "x", "new": "evil()"});
     let (mut asked, _waits) = question("edit", edit, "edit: edit a + evil()", "edit(a)");
     assert!(seen(&mut asked).contains("│ + evil() "));
+}
+
+/// The question about writing `blue` into a file, and how it stays in the conversation.
+fn about_writing(replaces: Option<Replaced>) -> [String; 2] {
+    let write = json!({"path": "a.txt", "content": "blue\n"});
+    let call = ToolCall {
+        id: "1".into(),
+        name: "write".into(),
+        arguments: write,
+    };
+    let mut wish = Wish::new(&call, "write: write a.txt", "edit(a.txt)");
+    wish.replaces = replaces;
+    let question = Question {
+        wish,
+        answer: oneshot::channel().0,
+    };
+    let mut asked = Asked::permission(question, "claude", false, Paint::none());
+    let panel = seen(&mut asked);
+    let (card, _) = done(asked.answered(Reply::Picked(0), Paint::none()));
+    [panel, card]
+}
+
+#[test]
+fn a_question_about_writing_over_a_file_shows_what_goes() {
+    for shown in about_writing(Some(Replaced::Text("red\n".into()))) {
+        assert!(
+            shown.contains("- red") && shown.contains("+ blue"),
+            "{shown}"
+        );
+    }
+    for shown in about_writing(Some(Replaced::Unseen("9 bytes that are no text".into()))) {
+        assert!(shown.contains("- 9 bytes that are no text"), "{shown}");
+    }
+    for shown in about_writing(Some(Replaced::Text("blue\n".into()))) {
+        assert!(shown.contains("has exactly this in it already"), "{shown}");
+    }
+    for shown in about_writing(None) {
+        assert!(!shown.contains("- "), "{shown}");
+    }
 }
 
 #[test]
