@@ -55,7 +55,8 @@ impl Project {
 
     async fn start(&mut self) {
         let point = checkpoint::create(self.ladder.workspace(), "now", "unknown").await;
-        self.before.start(Some(&point.unwrap().id)).await;
+        let id = point.unwrap().id;
+        self.before.start(Some(&id), History::default()).await;
     }
 
     async fn test(&mut self) -> Evidence {

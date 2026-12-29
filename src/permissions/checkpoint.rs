@@ -2,7 +2,7 @@
 //!
 //! shortcut: nested repositories are recorded as links, so their files are not restored.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -399,6 +399,20 @@ async fn verify_id(workspace: &Workspace, id: &str) -> Result<()> {
             "Unknown checkpoint id. List the checkpoints and use one of those ids.",
         ))
     }
+}
+
+/// What each of these snapshots holds, as one id: the same for two that hold the same.
+pub(crate) async fn trees(workspace: &Workspace, ids: &[&str]) -> Result<HashMap<String, String>> {
+    let asked: String = ids.iter().map(|id| format!("{id}^{{tree}}\n")).collect();
+    let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+    let said = feed(workspace, &args, Some(asked.as_bytes())).await?;
+    let said = String::from_utf8_lossy(&said);
+    // One that is not there is answered with its name and `missing`.
+    let found = ids.iter().zip(said.lines()).filter_map(|(id, line)| {
+        let tree = line.strip_suffix(" tree")?;
+        Some(((*id).to_owned(), tree.to_owned()))
+    });
+    Ok(found.collect())
 }
 
 struct Change {

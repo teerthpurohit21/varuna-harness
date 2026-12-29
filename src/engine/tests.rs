@@ -142,6 +142,17 @@ pub(super) async fn start(
     Engine::with_router(options, router).await.unwrap()
 }
 
+/// What the main model says from here on.
+pub(super) fn says(b: &mut Bench, script: Vec<Script>) {
+    let fake = Fake {
+        name: "main".into(),
+        replies: StdMutex::new(script.into()),
+        seen: b.seen.clone(),
+        window: 100_000,
+    };
+    b.engine.router.insert("fake/main", Arc::new(fake));
+}
+
 /// Every emitted call has exactly one terminal result.
 pub(super) fn assert_ledger_closed(engine: &Engine) {
     assert!(engine.session.pending_calls().is_empty());

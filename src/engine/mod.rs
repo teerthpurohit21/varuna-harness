@@ -21,7 +21,7 @@ use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
-use crate::verify::{Before, Evidence, Ladder, Rung, Status, verdict};
+use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
@@ -29,6 +29,7 @@ mod allowed;
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod history;
 mod mention;
 mod model;
 mod old;
@@ -493,6 +494,10 @@ impl Engine {
         // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
         let mut after = after.ok().map(|point| point.id);
+        let noted = match &after {
+            Some(now) => Some(self.before.ended(now).await),
+            None => None,
+        };
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
             && files.is_empty()
@@ -500,8 +505,10 @@ impl Engine {
             // Said with the same snapshot twice, because work that says nothing counts as cut off.
             after = Some(before.clone());
         }
-        self.session
-            .append("turn_changed", json!({"before": before, "after": after}))?;
+        self.session.append(
+            "turn_changed",
+            json!({"before": before, "after": after, "noted": noted}),
+        )?;
         Ok(after)
     }
 
@@ -553,7 +560,7 @@ impl Engine {
             Ok(point) => self.begin_changes(point.id).await?,
             Err(error) => {
                 if self.checkpoint.is_none() {
-                    self.before.start(None).await;
+                    self.start_comparing(None).await;
                 }
                 let why = json!({"error": error.to_string()});
                 self.session.append(undo::NO_CHECKPOINT, why)?;
@@ -569,15 +576,24 @@ impl Engine {
     /// Undo of the last message goes back to this snapshot. The first one of a turn is also what its
     /// checks compare with, whatever the user says in the middle.
     async fn begin_changes(&mut self, snapshot: String) -> Result<()> {
-        self.session.append("checkpoint", json!({"id": snapshot}))?;
+        let mut event = json!({"id": snapshot});
         if self.checkpoint.is_none() {
             // After a change that no snapshot was taken for, this is not how the files were.
             let is_start = !self.unsnapshotted;
-            self.before.start(is_start.then_some(&*snapshot)).await;
+            let noted = self.start_comparing(is_start.then_some(&*snapshot)).await;
+            event["noted"] = serde_json::to_value(noted)?;
             self.checkpoint = Some(snapshot.clone());
         }
+        self.session.append("checkpoint", event)?;
         self.undo_from = Some(snapshot);
         Ok(())
+    }
+
+    /// The checks of this turn say what is new since this snapshot. Returns what later turns need to know
+    /// about it.
+    async fn start_comparing(&mut self, snapshot: Option<&str>) -> Noted {
+        let history = history::of(self.session.events());
+        self.before.start(snapshot, history).await
     }
 
     /// Every file changed since this turn's checkpoint, including by shell commands and agents.
@@ -1059,6 +1075,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod blame_tests;
 #[cfg(test)]
 mod old_tests;
 #[cfg(test)]

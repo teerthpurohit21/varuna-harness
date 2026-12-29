@@ -15,6 +15,7 @@ mod copy;
 mod detect;
 mod findings;
 mod guard;
+mod history;
 mod leads;
 mod old;
 mod reason;
@@ -24,6 +25,7 @@ mod trial;
 mod untracked;
 
 pub use before::Before;
+pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};
 

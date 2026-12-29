@@ -5,12 +5,13 @@ use std::ops::Range;
 use std::path::Path;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use super::Rung;
 use super::reason::{self, Line, Reason};
 
 /// One complaint, without the line it is on: that moves when something above it is edited.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Finding {
     /// From the folder that the check ran in. A test has none, its name says enough.
     pub file: Option<String>,
@@ -32,7 +33,7 @@ impl Finding {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Seen {
     finding: Finding,
     warning: bool,
@@ -40,19 +41,22 @@ struct Seen {
     lines: Range<usize>,
     reason: Reason,
     /// What the runner printed about a failed test besides `lines`.
+    #[serde(skip)]
     said: String,
     /// It fails because of others that are named too, or stands for a whole file of tests.
     is_group: bool,
 }
 
 /// What one run of a check said.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Findings {
     seen: Vec<Seen>,
     /// Lines that speak of a failure and belong to none of `seen`.
     other: Reason,
     /// Everything it said, for a check that names nothing one by one.
     text: String,
+    /// The highest number of failures that it gives anywhere.
+    counted: Option<u64>,
     /// Some of what it said was too much to keep.
     cut: bool,
     varying: Varying,
@@ -60,7 +64,7 @@ pub(super) struct Findings {
 
 /// The lines in which another run on the same files says something else, each with the failure that it
 /// is about. Everywhere else another value is another failure.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Varying {
     These(BTreeSet<(String, String)>),
     /// Not known yet.
@@ -187,17 +191,42 @@ impl Findings {
             other: reason::of(other.map(|(_, line)| *line)),
             seen: reader.seen,
             cut: output.cut,
+            counted: reason::counted(&text),
             text,
             varying: Varying::default(),
         }
     }
 
     pub fn count(&self) -> usize {
-        self.counted().count()
+        self.failures().count()
+    }
+
+    /// The places of all failures. One that is named nowhere is at the first.
+    pub fn places(&self) -> Vec<usize> {
+        let named: Vec<usize> = self.failures().map(|(at, _)| at).collect();
+        if named.is_empty() { vec![0] } else { named }
+    }
+
+    /// Those at these places alone.
+    pub fn only(&self, some: &[usize]) -> Self {
+        let seen = self.seen.iter().enumerate();
+        let seen = seen.filter(|(at, _)| some.contains(at));
+        Self {
+            seen: seen.map(|(_, seen)| seen.clone()).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// What it takes to compare a later run with this one.
+    pub fn kept(mut self) -> Self {
+        if self.count() > 0 {
+            self.text.clear();
+        }
+        self
     }
 
     /// Those that make the check fail: warnings do only when there is nothing else.
-    fn counted(&self) -> impl Iterator<Item = (usize, &Seen)> {
+    fn failures(&self) -> impl Iterator<Item = (usize, &Seen)> {
         let errors = self.seen.iter().any(|seen| !seen.warning);
         let all = self.seen.iter().enumerate();
         all.filter(move |(_, seen)| !(errors && seen.warning))
@@ -211,7 +240,7 @@ impl Findings {
             let file = file.or_else(|| Some(seen.finding.message.split_once("::")?.0));
             file.is_some_and(&wanted)
         };
-        self.counted().filter(about).map(|(at, _)| at).collect()
+        self.failures().filter(about).map(|(at, _)| at).collect()
     }
 
     /// The places of those that `before` has not, and how often each one there is missing here.
@@ -226,7 +255,7 @@ impl Findings {
             *old.entry(&seen.finding).or_default() += 1;
         }
         let mut new = Vec::new();
-        for (at, seen) in self.counted() {
+        for (at, seen) in self.failures() {
             match old.get_mut(&seen.finding).filter(|left| **left > 0) {
                 Some(left) => *left -= 1,
                 None => new.push(at),
@@ -270,7 +299,7 @@ impl Findings {
             let complains = self.whole().iter().any(Line::complains);
             return (!complains).then_some("it does not say what is wrong");
         }
-        let mut rest = self.counted().filter(|(at, _)| !new.contains(at));
+        let mut rest = self.failures().filter(|(at, _)| !new.contains(at));
         let silent = rest.any(|(_, seen)| !self.explains(seen));
         silent.then_some("the same test failed then, and it does not say why")
     }
@@ -291,7 +320,7 @@ impl Findings {
             let same = old.entry(&seen.finding.message).or_default();
             same.push(&seen.reason);
         }
-        for (_, seen) in self.counted().filter(|(at, _)| !new.contains(at)) {
+        for (_, seen) in self.failures().filter(|(at, _)| !new.contains(at)) {
             let name = seen.finding.message.as_str();
             let says_so = |reason: &&Reason| {
                 let mut lines = seen.reason.iter();
@@ -328,8 +357,7 @@ impl Findings {
 
     /// What else it says about failures.
     fn unlike_beside(&self, before: &Self) -> Option<&'static str> {
-        let count = reason::counted(&self.text);
-        if count > reason::counted(&before.text) {
+        if self.counted > before.counted {
             return Some("it names the same failures, but counts more of them");
         }
         let mut lines = self.other.iter();
@@ -411,8 +439,20 @@ impl Findings {
     /// The places of those that `asked` has too.
     pub fn also_in(&self, asked: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
         let (others, _) = self.compare(asked, gone);
-        let places = self.counted().map(|(at, _)| at);
+        let places = self.failures().map(|(at, _)| at);
         places.filter(|at| !others.contains(at)).collect()
+    }
+
+    /// The places of those that `own` has too. A test that fails still is the same whatever it says.
+    pub fn still(&self, own: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
+        if self.count() == 0 || own.count() == 0 {
+            // Nothing tells it apart from another failure of the same check.
+            let is_same = self.count() == 0
+                && own.count() == 0
+                && self.since(own, gone) == Difference::Nothing;
+            return if is_same { self.places() } else { Vec::new() };
+        }
+        self.also_in(own, gone)
     }
 
     /// The names of those in `before` that are no longer here. None when some of the output was lost.
@@ -422,7 +462,7 @@ impl Findings {
         }
         let (_, mut left) = self.compare(before, gone);
         let mut names = Vec::new();
-        for (_, seen) in before.counted() {
+        for (_, seen) in before.failures() {
             if let Some(count) = left.get_mut(&seen.finding).filter(|count| **count > 0) {
                 *count -= 1;
                 names.push(seen.finding.name());
@@ -433,7 +473,7 @@ impl Findings {
 
     /// The names of all but these.
     pub fn others(&self, some: &[usize]) -> Vec<String> {
-        let others = self.counted().filter(|(at, _)| !some.contains(at));
+        let others = self.failures().filter(|(at, _)| !some.contains(at));
         others.map(|(_, seen)| seen.finding.name()).collect()
     }
 

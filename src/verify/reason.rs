@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::findings::{TEST_AGAIN, TEST_ONCE, pattern};
 use crate::workspace::{slashed, without_root};
 
 /// A line of the output.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(super) struct Line {
     /// Without what never tells two failures apart: how long it took, and on which line it is.
     pub text: String,

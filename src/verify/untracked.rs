@@ -3,14 +3,19 @@
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::permissions::{Place, State};
-use crate::workspace::{CACHES, Workspace};
+use crate::workspace::{CACHES, Workspace, slashed};
 use crate::{Error, Result};
 
 /// So that a turn in a very large folder does not begin with a long wait.
 const MAX_ENTRIES: usize = 300_000;
+/// With more of them, nothing is kept about what is in no snapshot.
+const MAX_GROUPS: usize = 1000;
 
 /// How it was at one moment. The paths begin at the top of the repository.
 #[derive(Debug, Default)]
@@ -18,9 +23,18 @@ pub(super) struct Untracked {
     found: HashMap<PathBuf, Stamp>,
     /// There was more than is looked at.
     pub is_cut: bool,
+    /// The files and folders that git names, which all the others are in.
+    groups: Vec<PathBuf>,
+    /// Those that were there and of which nobody knows whether they were like this.
+    unsure: Vec<PathBuf>,
 }
 
-#[derive(Debug, PartialEq)]
+/// The same in short, for the events of a session: each of the groups with a number that is another
+/// one when anything in there is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Unsaved(pub Vec<(String, String)>);
+
+#[derive(Debug, Clone, PartialEq)]
 enum Stamp {
     Folder,
     File {
@@ -50,6 +64,20 @@ impl Stamp {
             },
         }
     }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Folder => "folder".into(),
+            Self::File {
+                size,
+                modified,
+                changed,
+            } => {
+                let at = modified.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+                format!("{size} {:?} {changed:?}", at.map(|at| at.as_nanos()))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,7 +98,13 @@ impl Untracked {
     }
 
     fn of(top: &Path, left_out: &[String]) -> Self {
-        let mut noted = Self::default();
+        let groups = left_out
+            .iter()
+            .map(|path| path.trim_end_matches('/').into());
+        let mut noted = Self {
+            groups: groups.collect(),
+            ..Self::default()
+        };
         for (path, found) in left_out.iter().flat_map(|path| below(&top.join(path))) {
             if noted.found.len() >= MAX_ENTRIES {
                 noted.is_cut = true;
@@ -83,6 +117,65 @@ impl Untracked {
         noted
     }
 
+    /// `None` when it is too much.
+    pub fn short(&self) -> Option<Unsaved> {
+        if self.is_cut {
+            return None;
+        }
+        let mut found: Vec<(&PathBuf, &Stamp)> = self.found.iter().collect();
+        found.sort_by_key(|(path, _)| *path);
+        let groups = self.groups.iter().filter_map(|group| {
+            // The names of one group follow each other.
+            let first = found.partition_point(|(path, _)| *path < group);
+            let own = found[first..].iter();
+            let mut own = own
+                .take_while(|(path, _)| path.starts_with(group))
+                .peekable();
+            // Only what a tool fills again.
+            own.peek()?;
+            let mut hash = Sha256::new();
+            for (path, stamp) in own {
+                hash.update(format!("{}\0{}\n", path.display(), stamp.text()));
+            }
+            let hash = hash.finalize();
+            let number = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+            Some((slashed(group), number))
+        });
+        let mut groups: Vec<_> = groups.collect();
+        groups.sort();
+        (groups.len() <= MAX_GROUPS).then_some(Unsaved(groups))
+    }
+
+    /// How it was at an earlier moment, of which this is known.
+    pub fn at(&self, then: &Unsaved) -> Self {
+        let now = self.short();
+        let now: HashMap<&str, &str> = now
+            .iter()
+            .flat_map(|now| now.0.iter().map(|(name, number)| (&**name, &**number)))
+            .collect();
+        let is_same = |(name, number): &&(String, String)| now.get(&**name) == Some(&&**number);
+        let (same, unsure): (Vec<_>, Vec<_>) = then.0.iter().partition(is_same);
+        let paths = |some: Vec<&(String, String)>| -> Vec<PathBuf> {
+            some.into_iter().map(|(name, _)| name.into()).collect()
+        };
+        let groups = paths(same);
+        let is_in = |path: &Path| groups.iter().any(|group| path.starts_with(group));
+        let found = self.found.iter().filter(|(path, _)| is_in(path));
+        Self {
+            found: found
+                .map(|(path, stamp)| (path.clone(), stamp.clone()))
+                .collect(),
+            is_cut: self.is_cut,
+            unsure: paths(unsure),
+            groups,
+        }
+    }
+
+    /// Whether it says how this was.
+    pub fn knows(&self, inside: &Path) -> bool {
+        !self.unsure.iter().any(|unsure| inside.starts_with(unsure))
+    }
+
     pub fn compare(&self, inside: &Path, now: &Metadata) -> Since {
         match self.found.get(inside) {
             None => Since::New,
@@ -92,7 +185,7 @@ impl Untracked {
     }
 
     pub fn had(&self, inside: &Path) -> bool {
-        self.found.contains_key(inside)
+        self.found.contains_key(inside) || !self.knows(inside)
     }
 
     /// What is no longer there, without what is in a folder that is gone itself.
@@ -101,6 +194,7 @@ impl Untracked {
         let mut lost: Vec<PathBuf> = self
             .found
             .keys()
+            .chain(&self.unsure)
             .filter(|path| is_gone(path))
             .cloned()
             .collect();
@@ -207,5 +301,49 @@ mod tests {
         assert_eq!(noted.lost(top), [Path::new("kept/gone"), Path::new("old")]);
         assert!(noted.is_changed_in(top, Path::new("kept")));
         assert!(!noted.is_changed_in(top, Path::new("x")));
+    }
+
+    #[test]
+    fn what_was_noted_in_short_says_later_what_was_the_same_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let put = |name: &str, text: &str| {
+            let path = top.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for name in ["same/a", "same-too", "other/a", "gone/a"] {
+            put(name, "1");
+        }
+        let note = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| (*name).into()).collect();
+            Untracked::of(top, &names)
+        };
+        let then = note(&["same/", "same-too", "other/", "gone/"])
+            .short()
+            .unwrap();
+        assert_eq!(
+            note(&["gone/", "same/", "same-too", "other/"]).short(),
+            Some(then.clone())
+        );
+
+        put("other/b", "1");
+        put("later/a", "1");
+        std::fs::remove_dir_all(top.join("gone")).unwrap();
+        let now = note(&["same/", "same-too", "other/", "later/"]);
+        assert_ne!(now.short().as_ref(), Some(&then));
+        let noted = now.at(&then);
+        for (name, knows, since) in [
+            ("same/a", true, Since::Same),
+            ("same-too", true, Since::Same),
+            ("later/a", true, Since::New),
+            ("other/a", false, Since::New),
+        ] {
+            let found = top.join(name).symlink_metadata().unwrap();
+            assert_eq!(noted.knows(Path::new(name)), knows, "{name}");
+            assert_eq!(noted.compare(Path::new(name), &found), since, "{name}");
+        }
+        assert_eq!(noted.lost(top), [Path::new("gone")]);
+        assert!(noted.had(Path::new("other/a")) && !noted.had(Path::new("later/a")));
     }
 }
