@@ -400,8 +400,8 @@ fn codex_settings(task: &Delegation) -> Value {
 }
 
 /// Goes through all that codex is told about its limits, and fails on everything that is not known here to
-/// be harmless. `asks` when somebody hears its questions.
-pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, asks: bool) {
+/// be harmless. `policy` is when it may ask.
+pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, policy: &Value) {
     let keys = |value: &Value| -> Vec<String> {
         let fields = value.as_object().unwrap_or_else(|| panic!("{value}"));
         fields.keys().cloned().collect()
@@ -409,10 +409,7 @@ pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, ask
     for key in keys(settings) {
         match key.as_str() {
             "default_permissions" | "permissions" | "projects" | "mcp_servers" => {}
-            "approval_policy" => {
-                let policy = if asks { "on-request" } else { "never" };
-                assert_eq!(settings[&key], policy);
-            }
+            "approval_policy" => assert_eq!(settings[&key], *policy),
             "approvals_reviewer" => assert_eq!(settings[&key], "user"),
             "web_search" => assert_eq!(settings[&key], "disabled"),
             "model_reasoning_effort" | "suppress_unstable_features_warning" => {}
@@ -422,6 +419,7 @@ pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, ask
             }
             // The first one gives a command more without a question, when the user's own codex rules allow it.
             "features" => {
+                let asks = policy != "never";
                 let more =
                     json!({"exec_permission_approvals": false, "request_permissions_tool": asks});
                 assert_eq!(settings[&key], more);
@@ -493,7 +491,7 @@ fn flags_never_bypass_permissions() {
                 if cli.id == "codex" {
                     // The older switch, which would win over a profile.
                     assert!(!line.contains("sandbox"), "{line}");
-                    assert_codex_is_held(&codex_settings(&task), access, false);
+                    assert_codex_is_held(&codex_settings(&task), access, &json!("never"));
                 }
                 let expected = match (cli.id, access) {
                     ("claude", DelegateAccess::ReadOnly) => "--tools Read,Glob,Grep",

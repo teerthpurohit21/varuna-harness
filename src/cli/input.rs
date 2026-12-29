@@ -8,10 +8,19 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const REMEMBERED: usize = 1000;
+/// A line that begins with this is a command for the shell. Only typed into an empty box it makes one: pasted
+/// text can begin with it too, and goes out with a space before it.
+pub const SHELL: char = '!';
+/// How a command begins in the file of the history. A line that begins with `SHELL` alone is a message there: an
+/// older Varuna knew no commands.
+const SAVED_COMMAND: &str = "\\!";
 
 #[derive(Default)]
 pub struct Input {
+    /// Without `SHELL`.
     text: String,
+    /// What is in the box is for the shell and not for the model.
+    shell: bool,
     /// Where the cursor is, in bytes.
     at: usize,
     history: Vec<String>,
@@ -37,11 +46,7 @@ impl Input {
         let mut history: Vec<String> = saved
             .lines()
             .filter(|line| !line.is_empty() && *line != "#V2")
-            .map(|line| {
-                line.replace("\\\\", "\0")
-                    .replace("\\n", "\n")
-                    .replace('\0', "\\")
-            })
+            .map(read_back)
             .collect();
         history.drain(..history.len().saturating_sub(REMEMBERED));
         Self {
@@ -55,10 +60,49 @@ impl Input {
         &self.text
     }
 
-    pub fn set(&mut self, text: &str) {
+    /// Whether the user has begun nothing here, not even a command.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && !self.shell
+    }
+
+    pub fn is_for_shell(&self) -> bool {
+        self.shell
+    }
+
+    /// Back to a message, with the words that are there.
+    pub fn leave_shell(&mut self) {
+        self.shell = false;
+    }
+
+    /// A line as it was sent, or nothing.
+    pub fn set(&mut self, line: &str) {
+        let command = line.strip_prefix(SHELL);
+        self.set_message(command.unwrap_or(line));
+        self.shell = command.is_some();
+    }
+
+    /// Words for the model, whatever they begin with.
+    pub fn set_message(&mut self, text: &str) {
+        self.shell = false;
         self.text = text.into();
         self.at = self.text.len();
         self.back = None;
+    }
+
+    /// Other text for the same purpose, as it came back from an editor.
+    pub fn rewrite(&mut self, text: &str) {
+        self.text.clear();
+        self.at = 0;
+        self.back = None;
+        self.paste(text.trim_end());
+    }
+
+    /// The text as a line that says what it is for.
+    fn line(&self, text: &str) -> String {
+        match self.shell {
+            true => format!("{SHELL}{text}"),
+            false => message(text),
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -116,7 +160,9 @@ impl Input {
             KeyCode::Char('w') if control => self.delete(self.word_left(), self.at),
             KeyCode::Char('u') if control => self.delete(self.line_start(), self.at),
             KeyCode::Char('k') if control => self.delete(self.at, self.line_end()),
+            KeyCode::Backspace if self.at == 0 => self.shell = false,
             KeyCode::Backspace => self.delete(self.left(), self.at),
+            KeyCode::Char(SHELL) if self.is_empty() => self.shell = true,
             KeyCode::Delete => self.delete(self.at, self.right()),
             // AltGr arrives as Control and Alt together and types ordinary characters.
             KeyCode::Char(c) if control == alt => self.insert(c.encode_utf8(&mut [0; 4])),
@@ -159,12 +205,14 @@ impl Input {
     }
 
     fn send(&mut self) -> Typed {
-        let text = std::mem::take(&mut self.text).trim().to_string();
+        let text = std::mem::take(&mut self.text);
         self.at = 0;
         self.back = None;
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Typed::Changed;
         }
+        let text = self.line(text.trim());
+        self.shell = false;
         if self.history.last() != Some(&text) {
             self.save(&text);
             self.history.push(text.clone());
@@ -183,8 +231,12 @@ impl Input {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         if let Ok(mut file) = options.open(file) {
-            let line = text.replace('\\', "\\\\").replace('\n', "\\n");
-            let _ = writeln!(file, "{line}");
+            let (sign, words) = match text.strip_prefix(SHELL) {
+                Some(command) => (SAVED_COMMAND, command),
+                None => ("", text),
+            };
+            let words = words.replace('\\', "\\\\").replace('\n', "\\n");
+            let _ = writeln!(file, "{sign}{words}");
         }
     }
 
@@ -246,7 +298,7 @@ impl Input {
             return Typed::Changed;
         }
         if self.back.is_none() {
-            self.draft = self.text.clone();
+            self.draft = self.line(&self.text);
         }
         self.look_back(Some(next - 1));
         Typed::Changed
@@ -288,6 +340,25 @@ impl Input {
     }
 }
 
+/// A message as a line that does not begin like a command.
+fn message(text: &str) -> String {
+    match text.starts_with(SHELL) {
+        true => format!(" {text}"),
+        false => text.into(),
+    }
+}
+
+/// A line of the history from its file.
+fn read_back(saved: &str) -> String {
+    let command = saved.strip_prefix(SAVED_COMMAND);
+    let words = command.unwrap_or(saved).replace("\\\\", "\0");
+    let words = words.replace("\\n", "\n").replace('\0', "\\");
+    match command {
+        Some(_) => format!("{SHELL}{words}"),
+        None => message(&words),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +382,29 @@ mod tests {
         assert_eq!((sent, input.text()), (Typed::Send("fix it".into()), ""));
         let nothing = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(nothing, Typed::Changed);
+    }
+
+    #[test]
+    fn only_a_sign_typed_into_an_empty_box_makes_a_command() {
+        let plain = KeyModifiers::NONE;
+        let mut command = typed("!git status");
+        assert!(command.is_for_shell() && command.text() == "git status");
+        let sent = press(&mut command, KeyCode::Enter, plain);
+        assert_eq!(sent, Typed::Send("!git status".into()));
+        assert!(!command.is_for_shell());
+        press(&mut command, KeyCode::Up, plain);
+        assert!(command.is_for_shell(), "it is a command in the history too");
+        press(&mut command, KeyCode::Home, plain);
+        press(&mut command, KeyCode::Backspace, plain);
+        assert!(!command.is_for_shell() && command.text() == "git status");
+
+        let mut picture = Input::default();
+        picture.paste("![a picture](x.png)");
+        let sent = press(&mut picture, KeyCode::Enter, plain);
+        assert_eq!(sent, Typed::Send(" ![a picture](x.png)".into()));
+        press(&mut picture, KeyCode::Up, plain);
+        assert!(!picture.is_for_shell());
+        assert!(!typed("wow!").is_for_shell());
     }
 
     #[test]
@@ -404,6 +498,31 @@ mod tests {
         input.set("a\\n\nb");
         press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(Input::with_history(file).history, ["a\\n\nb"]);
+    }
+
+    #[test]
+    fn a_saved_command_stays_one_and_a_saved_message_never_becomes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.txt");
+        // The first line is from a Varuna that knew no commands.
+        std::fs::write(&file, "!important: read this\n").unwrap();
+        let plain = KeyModifiers::NONE;
+        for mut input in [typed("!ls \\n"), typed("\\!ls")] {
+            input.file = Some(file.clone());
+            press(&mut input, KeyCode::Enter, plain);
+        }
+        let mut input = Input::with_history(file);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            press(&mut input, KeyCode::Up, plain);
+            seen.push((input.is_for_shell(), input.text().to_owned()));
+        }
+        let was = [
+            (false, "\\!ls"),
+            (true, "ls \\n"),
+            (false, " !important: read this"),
+        ];
+        assert_eq!(seen, was.map(|(shell, text)| (shell, text.to_owned())));
     }
 
     #[test]

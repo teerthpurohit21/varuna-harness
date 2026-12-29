@@ -15,6 +15,7 @@ use super::team::Team;
 use super::text::{self, Fit};
 use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
+use crate::engine::is_own;
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::swarm::TaskState;
 use crate::verify::{Evidence, Rung, Status, failed_tests};
@@ -561,7 +562,8 @@ impl View {
         if let Some(line) = newest.find(|l| !l.trim().is_empty()) {
             running.last = plain(line);
         }
-        if !self.details || lines.is_empty() || running.shown > MAX_OUTPUT {
+        let wanted = self.details || is_own(&running.call);
+        if !wanted || lines.is_empty() || running.shown > MAX_OUTPUT {
             return Lines::new();
         }
         let first = running.shown == 0;
@@ -595,7 +597,9 @@ impl View {
                 // The question has shown it, and said yes.
                 Kind::Change if running.asked => Lines::new(),
                 Kind::Change => self.change(&head, result),
-                Kind::Run if self.details => self.output(running, result, &paint.dim(&time)),
+                Kind::Run if self.details || is_own(&running.call) => {
+                    self.output(running, result, &paint.dim(&time))
+                }
                 Kind::Run => self.work(&joined(&[&head, &paint.dim(&time)])),
             };
         }

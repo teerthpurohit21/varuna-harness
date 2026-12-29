@@ -1,6 +1,7 @@
 //! Three-valued permission. The model proposes; this decides.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -198,7 +199,10 @@ pub const NO_RULE: &str = "more than a rule can allow";
 
 #[derive(Debug, Clone)]
 pub struct Policy {
-    pub mode: Mode,
+    /// Copies of a policy share it: what the user changes while work runs holds from the next step on.
+    mode: Arc<Mutex<Mode>>,
+    /// Shared as well.
+    told: Arc<Told>,
     pub rules: PermissionConfig,
     /// `require_plan` is on and no plan is approved yet.
     pub plan_pending: bool,
@@ -216,14 +220,81 @@ struct Allowed {
     saved: Vec<String>,
 }
 
+/// How many agents are at work that were told at their start what they may do.
+#[derive(Debug, Default)]
+struct Told {
+    all: AtomicUsize,
+    /// Those that may change files.
+    writers: AtomicUsize,
+}
+
+/// See `Policy::bind`.
+pub struct Bound {
+    told: Arc<Told>,
+    writes: bool,
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.told.all.fetch_sub(1, Ordering::Relaxed);
+        if self.writes {
+            self.told.writers.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Policy {
     pub fn new(mode: Mode, rules: PermissionConfig, plan_pending: bool) -> Self {
         Self {
-            mode,
+            mode: Arc::new(Mutex::new(mode)),
+            told: Arc::default(),
             rules,
             plan_pending,
             allowed: Arc::default(),
         }
+    }
+
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
+    /// For an agent that was given a mode of its own. What the user changes later does not reach it.
+    pub fn in_mode(self, mode: Mode) -> Self {
+        Self {
+            mode: Arc::new(Mutex::new(mode)),
+            ..self
+        }
+    }
+
+    /// An agent begins that stays with what it was told at its start, until this is dropped.
+    pub fn bind(&self, writes: bool) -> Bound {
+        self.told.all.fetch_add(1, Ordering::Relaxed);
+        if writes {
+            self.told.writers.fetch_add(1, Ordering::Relaxed);
+        }
+        Bound {
+            told: Arc::clone(&self.told),
+            writes,
+        }
+    }
+
+    /// A new mode does not reach everybody who works now.
+    pub fn is_bound(&self) -> bool {
+        self.told.all.load(Ordering::Relaxed) > 0
+    }
+
+    /// Only reading is allowed now, but somebody still works who was allowed more before.
+    pub fn leaves_a_writer(&self) -> bool {
+        self.only_reads() && self.told.writers.load(Ordering::Relaxed) > 0
+    }
+
+    /// Nothing may be changed now, except the plan itself.
+    pub fn only_reads(&self) -> bool {
+        self.plan_pending || self.mode() == Mode::Plan
     }
 
     fn allowed(&self) -> MutexGuard<'_, Allowed> {
@@ -333,7 +404,7 @@ impl Policy {
                     "{what} is refused until a plan is approved. Present one. The user approves it in the chat, with /plan, and `varuna run --resume` goes on from there"
                 ));
             }
-            if self.mode == Mode::Plan {
+            if self.mode() == Mode::Plan {
                 return Decision::Deny(format!(
                     "{what} is refused, because only reading is allowed now. Describe the change instead"
                 ));
@@ -434,7 +505,7 @@ impl Policy {
                 return Decision::Ask(format!("{what}, which is outside the project"));
             }
             Subject::Read(_) | Subject::Search { .. } | Subject::Internal => true,
-            Subject::Write(_) => self.mode == Mode::AcceptEdits,
+            Subject::Write(_) => self.mode() == Mode::AcceptEdits,
             Subject::Exec(_) => !changes,
             Subject::Network(_) | Subject::External(_) => false,
         };

@@ -4,14 +4,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::chat::{Chat, Did};
-use super::input::Typed;
+use super::input::{SHELL, Typed};
 use super::reply::MARGIN;
 use super::text;
 use crate::backends;
 use crate::pending::When;
 
 /// Said after ctrl-x, and the next key counts as long as it is there.
-const KEEP: &str = "now enter, and it is sent when this is done";
+const KEEP: &str = "now enter, and it is sent when this is done. e opens your editor";
+const EDIT: &str = "now e, and your editor opens with what is here";
 /// So many messages are shown while they wait.
 const MAX_SHOWN: usize = 3;
 
@@ -19,14 +20,19 @@ impl Chat {
     /// Keys for messages that wait. The outer `None` means that the key was for something else.
     pub(super) fn about_waiting(&mut self, key: &KeyEvent) -> Option<Option<Did>> {
         let keeps = self.told(KEEP);
-        if keeps {
+        let begun = keeps || self.told(EDIT);
+        if begun {
             self.hint = None;
         }
         // The agents above the box get the keys first when the user is among them.
-        let alone = self.input.text().is_empty() && self.pointed.is_none();
+        let alone = self.input.is_empty() && self.pointed.is_none();
         match key.code {
-            KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL && self.busy => {
-                self.hint(KEEP);
+            KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                self.hint(if self.busy { KEEP } else { EDIT });
+            }
+            KeyCode::Char('e') if begun && key.modifiers.is_empty() => {
+                self.popup = None;
+                return Some(Some(Did::Edit(None)));
             }
             KeyCode::Enter if keeps && self.busy && key.modifiers.is_empty() => {
                 self.popup = None;
@@ -58,6 +64,7 @@ impl Chat {
         let shown = all.iter().take(MAX_SHOWN).map(|(message, when)| {
             let when = match when {
                 _ if self.held => "held",
+                _ if message.starts_with(['/', SHELL]) => "afterwards",
                 When::NextStep => "next step",
                 When::Afterwards => "afterwards",
             };
@@ -73,6 +80,9 @@ impl Chat {
 
     /// What stands in the empty box.
     pub(super) fn invitation(&self) -> String {
+        if self.input.is_for_shell() {
+            return "a command, like git status. The model reads what it prints".into();
+        }
         let text = match (self.busy, self.pending.is_empty()) {
             (false, _) if self.held => "enter sends what is held, up takes it back",
             (false, _) => "what shall we make?",

@@ -208,6 +208,24 @@ fn always_shows_what_it_allows_and_asks_once_more() {
 }
 
 #[test]
+fn an_always_for_a_folder_names_it_and_says_that_it_is_for_this_project() {
+    for (rule, words) in [
+        ("read(/srv/other)", "reading"),
+        (
+            "codex_permissions(change anything in /srv/other)",
+            "only exactly this",
+        ),
+    ] {
+        let (asked, _waits) = question("codex_permissions", json!({}), "it wants a folder", rule);
+        let mut sure = open(asked.answered(Reply::Picked(1), Paint::none()));
+        let shown = seen(&mut sure);
+        for part in ["in this project", words, "/srv/other", "[Confirm]"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
+}
+
+#[test]
 fn what_is_asked_every_time_has_no_always() {
     let ask = || {
         let edit = json!({"path": ".mcp.json", "content": "{}"});

@@ -334,6 +334,10 @@ impl SessionStore {
         Ok(name)
     }
 
+    pub(crate) fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
+        self.kept(&attachment.file, attachment.bytes)
+    }
+
     /// What is stored under a name, if it is what the name says.
     fn kept(&self, name: &str, bytes: usize) -> Option<Vec<u8>> {
         let path = self.root.join(BLOBS).join(name);
@@ -561,9 +565,14 @@ impl Session {
         })
     }
 
+    /// Where it is kept.
+    pub fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
     /// The content of a stored picture or PDF. `None` when it is gone, or is not what was stored.
     pub fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
-        self.store.kept(&attachment.file, attachment.bytes)
+        self.store.media(attachment)
     }
 
     /// Where other programs find it.

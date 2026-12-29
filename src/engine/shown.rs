@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::TurnOutcome;
+use super::own;
 use super::reports::REPORT;
 use super::undo::typed;
 use crate::protocol::{LiveEvent, ToolResult};
@@ -125,6 +126,10 @@ fn read(event: &Event, asked: &HashSet<String>) -> Vec<Shown> {
                     live(Some(LiveEvent::Message { text, events }))
                 }
                 (Some("user"), Some(text)) => vec![Shown::Asked(text)],
+                (Some(own::OWN), _) => {
+                    let steps = own::shown(payload).into_iter().flatten();
+                    steps.map(Shown::Live).collect()
+                }
                 _ => Vec::new(),
             }
         }

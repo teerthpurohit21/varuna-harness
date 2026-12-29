@@ -157,8 +157,7 @@ impl Workspace {
 
     /// Home, or anything above it: copying or indexing that would take in the user's whole life.
     pub fn is_wide(&self) -> bool {
-        let home = dirs::home_dir().map(|home| real_path(&home).unwrap_or(home));
-        is_wide(&self.root, home.as_deref())
+        holds_home(&self.root)
     }
 
     /// Whether a file belongs to the project: here, or where this is a copy of. What other agents do
@@ -463,6 +462,12 @@ impl Drop for FileLock {
         // Closing is not enough: a child forked just now shares the lock until it execs.
         let _ = self.0.unlock();
     }
+}
+
+/// Whether the user's home folder is in there, or is this one.
+pub(crate) fn holds_home(folder: &Path) -> bool {
+    let home = dirs::home_dir().map(|home| real_path(&home).unwrap_or(home));
+    is_wide(folder, home.as_deref())
 }
 
 fn is_wide(root: &Path, home: Option<&Path>) -> bool {

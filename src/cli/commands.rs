@@ -513,24 +513,26 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
     })
 }
 
-/// What one `/undo` does after a turn in which the user wrote this many messages.
-pub(super) fn undoes(messages: usize) -> &'static str {
-    match messages {
-        ..=1 => "/undo puts them back",
+/// What one `/undo` does after a turn in which the user wrote this many messages and this many files
+/// changed.
+fn undoes(messages: usize, files: usize) -> &'static str {
+    match (messages, files) {
+        (..=1, ..=1) => "/undo puts it back",
+        (..=1, _) => "/undo puts them back",
         _ => "/undo goes back one message at a time",
     }
 }
 
-/// One line on what a turn did, or nothing when it only talked. `unchecked` when the line above it says
-/// already that nothing checked it.
+/// One line on what a turn did, or nothing when it only talked. In a chat, `written` is how many messages
+/// the user wrote in this turn. `unchecked` when the line above it says already that nothing checked it.
 pub(super) fn ending(
     paint: Paint,
     workspace: &Workspace,
     outcome: &TurnOutcome,
-    undo: Option<&str>,
+    written: Option<usize>,
     unchecked: bool,
 ) -> Option<String> {
-    let in_chat = undo.is_some();
+    let in_chat = written.is_some();
     let mut parts = Vec::new();
     let changed = &outcome.changed;
     let names = |files: &[PathBuf]| {
@@ -593,9 +595,10 @@ pub(super) fn ending(
         let line = format!("not covered by undo: {}", names(uncovered));
         parts.push(paint.yellow(&line));
     }
-    let is_covered = |file: &PathBuf| !uncovered.iter().any(|left| file.starts_with(left));
-    if let Some(undo) = undo.filter(|_| changed.iter().any(is_covered)) {
-        parts.push(paint.dim(undo));
+    let is_covered = |file: &&PathBuf| !uncovered.iter().any(|left| file.starts_with(left));
+    let covered = changed.iter().filter(is_covered).count();
+    if let Some(messages) = written.filter(|_| covered > 0) {
+        parts.push(paint.dim(undoes(messages, covered)));
     }
     parts.retain(|part| !part.is_empty());
     (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
@@ -1280,6 +1283,13 @@ mod tests {
     use crate::swarm::AgentRun;
     use crate::workspace::Workspace;
 
+    #[test]
+    fn the_last_line_says_what_one_undo_takes_back() {
+        assert_eq!(undoes(1, 1), "/undo puts it back");
+        assert_eq!(undoes(1, 2), "/undo puts them back");
+        assert_eq!(undoes(2, 1), "/undo goes back one message at a time");
+    }
+
     #[tokio::test]
     async fn a_plan_says_which_agent_would_work_without_asking() {
         let shown = async |agent: &str, read_only: bool| {
@@ -1358,12 +1368,14 @@ mod tests {
                 unclear: false,
                 uncovered: all(uncovered),
             };
-            ending(Paint::none(), &workspace, &outcome, Some(undoes(1)), false)
+            ending(Paint::none(), &workspace, &outcome, Some(1), false)
         };
-        let undo = "/undo puts them back";
+        let undo = "/undo puts it back";
         assert_eq!(line(&[], &[]), None);
         let covered = format!("\n  a  checks passed  {undo}");
         assert_eq!(line(&["a"], &[]).unwrap(), covered);
+        let two = "\n  a, b  checks passed  /undo puts them back";
+        assert_eq!(line(&["a", "b"], &[]).unwrap(), two);
         let both = format!("\n  a, big  checks passed  not covered by undo: big, .env  {undo}");
         assert_eq!(line(&["a", "big"], &["big", ".env"]).unwrap(), both);
         let none = "\n  big  checks passed  not covered by undo: big";

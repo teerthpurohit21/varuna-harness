@@ -1,6 +1,6 @@
 //! What codex's sandbox leaves lying about on Linux, and where it may do so. Elsewhere it works differently.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
@@ -49,6 +49,16 @@ pub(super) fn watch(left: &mut Placeholders, folders: &[PathBuf]) {
     }
 }
 
+/// Whether codex's sandbox keeps this one in its place while the folder around it is open for writing.
+/// Measured with 0.179.0 on Linux: only what is there already.
+pub(super) fn is_kept(path: &Path, open: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    cfg!(target_os = "linux")
+        && path.parent() == Some(open)
+        && name.is_some_and(|name| PLACEHOLDERS.contains(&name))
+        && path.exists()
+}
+
 /// Where codex cannot write.
 fn notes() -> PathBuf {
     let dir = match cfg!(test) {
@@ -56,6 +66,12 @@ fn notes() -> PathBuf {
         false => crate::config::user_data_dir(),
     };
     dir.join("placeholders")
+}
+
+/// The user's own, as the system gives it.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn own_temp() -> std::io::Result<PathBuf> {
+    Ok(std::env::temp_dir())
 }
 
 /// One for all that codex does for this user. It keeps count there of the sandboxes that share a folder, so
