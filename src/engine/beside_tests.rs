@@ -195,17 +195,48 @@ async fn a_wrong_value_in_an_ignored_file_is_a_failure_of_the_chat() {
 
 #[tokio::test]
 async fn what_only_a_command_changed_is_named_at_the_end_and_by_undo() {
-    for (files, command, name) in [
+    let large = "x".repeat(3 << 20);
+    let (ignored, secret) = ("because git ignores them", "because they may hold secrets");
+    for (files, command, name, why) in [
         (
             vec![("set.local", "1\n")],
             "echo 22 > set.local",
             "set.local",
+            ignored,
         ),
-        (vec![("set.local", "1\n")], "rm set.local", "set.local"),
-        (vec![], "echo new > made.local", "made.local"),
-        (vec![(".env", "KEY=1\n")], "echo x >> $(echo .e)nv", ".env"),
+        (
+            vec![("set.local", "1\n")],
+            "rm set.local",
+            "set.local",
+            ignored,
+        ),
+        (vec![], "echo new > made.local", "made.local", ignored),
+        // It was small before, so its size now is not the reason.
+        (
+            vec![("set.local", "1\n")],
+            "head -c 3000000 /dev/zero > set.local",
+            "set.local",
+            ignored,
+        ),
+        (
+            vec![("big.local", &*large)],
+            "echo small > big.local",
+            "big.local",
+            "over 2 MB",
+        ),
+        (
+            vec![(".env", "KEY=1\n")],
+            "echo x >> $(echo .e)nv",
+            ".env",
+            secret,
+        ),
         // Git ignores this one only where letters do not matter.
-        (vec![(".ENV", "KEY=1\n")], "echo x >> $(echo .E)NV", ".ENV"),
+        (
+            vec![(".ENV", "KEY=1\n")],
+            "echo x >> $(echo .E)NV",
+            ".ENV",
+            secret,
+        ),
     ] {
         let mut b = chat(commands(), &files).await;
         let (sender, mut events) = unbounded_channel();
@@ -216,7 +247,8 @@ async fn what_only_a_command_changed_is_named_at_the_end_and_by_undo() {
         let is = read(&b, name);
         let mut b = reopened(b, commands()).await;
         let told = undo(&mut b).await;
-        assert!(told.contains("Not put back"), "{command}: {told}");
+        assert_eq!(told.matches("Not put back").count(), 1, "{command}: {told}");
+        assert!(told.contains(why), "{command}: {told}");
         assert!(told.ends_with(&format!(": {name}")), "{command}: {told}");
         assert_eq!(read(&b, name), is, "{command}");
         assert!(!is_kept(&b, "KEY=1").await);
@@ -249,6 +281,46 @@ async fn a_file_that_was_too_large_is_never_said_to_go_back() {
     assert!(told.starts_with("1 message taken back.\nNot "), "{told}");
     assert_eq!(told.matches("big.bin").count(), 1, "{told}");
     assert_eq!(read(&b, "big.bin").unwrap(), "small\n");
+}
+
+#[tokio::test]
+async fn each_file_that_stays_has_its_own_reason() {
+    let large = "x".repeat(3 << 20);
+    let files = [
+        ("big.local", &*large),
+        // Git does not ignore these two, and one has been small.
+        ("big.bin", &*large),
+        ("grows.bin", "1\n"),
+        ("set.local", "1\n"),
+        (".env", "KEY=1\n"),
+        ("inner/a", "1\n"),
+    ];
+    let mut b = chat(commands(), &files).await;
+    let inner = b.dir.path().join("inner");
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&inner)
+        .status();
+    assert!(made.unwrap().success());
+    let first = "echo 2 > set.local; echo x >> $(echo .e)nv; echo 2 > inner/a";
+    turn(&mut b, vec![look("set.local"), sh(first)]).await;
+    let second =
+        "echo small > big.local; echo small > big.bin; head -c 3000000 /dev/zero > grows.bin";
+    turn(&mut b, vec![sh(second)]).await;
+    let all = b.engine.earlier();
+    let back = b.engine.back_to(all[0].at, true).await.unwrap();
+    let told = back.told("/undo");
+    for (reason, names) in [
+        ("git ignores them", "set.local"),
+        ("over 2 MB", "big.bin, big.local, grows.bin"),
+        ("a repository of their own", "inner/a"),
+        ("may hold secrets", ".env"),
+    ] {
+        let mut lines = told.lines().filter(|line| line.contains(reason));
+        let line = lines.next().unwrap_or_default();
+        assert!(line.ends_with(&format!(": {names}")), "{reason}: {told}");
+    }
+    assert_eq!(told.lines().count(), 5, "{told}");
 }
 
 #[tokio::test]
@@ -390,7 +462,8 @@ async fn an_ignored_file_that_an_agent_says_it_changed_goes_back_too() {
         told.starts_with("1 message taken back, 3 files put back.\nNot put back"),
         "{told}"
     );
-    assert!(told.ends_with(": .env, other.local"), "{told}");
+    assert!(told.contains("git ignores them") && told.contains(": other.local"));
+    assert!(told.ends_with(": .env"), "{told}");
     assert_eq!(read(&b, "set.local").unwrap(), "1\n");
     assert_eq!(read(&b, "out/a.js").unwrap(), "built\n");
     assert!(read(&b, "out/new.js").is_none());

@@ -60,6 +60,8 @@ pub(crate) fn context(workspace: Workspace, live: LiveSink, stop: CancellationTo
         workspace,
         state: Default::default(),
         live,
+        // It runs programs of the project, and nobody can say here that it is trusted.
+        format: Default::default(),
         cancel: stop,
         call_id: String::new(),
     }

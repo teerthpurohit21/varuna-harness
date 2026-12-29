@@ -48,6 +48,14 @@ impl Beside {
         Self(Untracked::note(workspace, &state).await.ok().map(Arc::new))
     }
 
+    /// Of a file that no snapshot had, relative to the project.
+    pub(super) fn size(&self, place: &Place, file: &Path) -> Option<u64> {
+        match self.0.as_ref()?.found.get(&place.inside.join(file))? {
+            Stamp::File { size, .. } => Some(*size),
+            Stamp::Folder => None,
+        }
+    }
+
     /// For later turns.
     pub fn noted(&self) -> Noted {
         Noted::of(self.0.as_ref().and_then(|untracked| untracked.short()))

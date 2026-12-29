@@ -337,7 +337,10 @@ impl Chat {
                 };
                 (drawn.rows, drawn.cursor)
             }
-            Seat::Picking(title, menu) => (list(title, menu, paint, wide, high), None),
+            Seat::Picking(title, menu) => {
+                let hint = self.hint.as_ref().map(|(hint, _)| hint.as_str());
+                (list(title, menu, hint, paint, wide, high), None)
+            }
         }
     }
 
@@ -467,11 +470,19 @@ fn in_view(rows: usize, cursor: usize, most: usize) -> Range<usize> {
 /// The name of an agent and the line below it, above its page.
 const HEAD: usize = 2;
 
-fn list(title: &str, menu: &Menu, paint: Paint, wide: usize, high: usize) -> Vec<Row> {
+fn list(
+    title: &str,
+    menu: &Menu,
+    hint: Option<&str>,
+    paint: Paint,
+    wide: usize,
+    high: usize,
+) -> Vec<Row> {
     let (title, hints) = title.split_once("   ").unwrap_or((title, ""));
-    let beside = match menu.filter() {
-        "" => paint.keys(hints),
-        typed => format!(
+    let beside = match (menu.filter(), hint) {
+        ("", Some(hint)) => paint.yellow(hint),
+        ("", None) => paint.keys(hints),
+        (typed, _) => format!(
             "{} {typed}   {}",
             paint.dim("search:"),
             paint.keys("esc clears it")

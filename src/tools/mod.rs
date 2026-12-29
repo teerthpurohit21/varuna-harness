@@ -20,10 +20,16 @@ pub mod background;
 pub(crate) mod bash;
 mod edit;
 mod fetch;
+mod format;
 mod read;
 mod search;
 mod todo;
 mod web_search;
+
+#[cfg(all(test, unix))]
+mod format_tests;
+
+pub use format::Format;
 
 /// Longest text a tool returns to the model. Longer output is cut in the middle with a note.
 pub const MAX_OUTPUT_BYTES: usize = 30_000;
@@ -82,6 +88,8 @@ pub struct Todo {
 pub struct SharedState {
     /// SHA-256 of each file as the model last saw it. An edit to a changed file is refused.
     pub seen: HashMap<PathBuf, String>,
+    /// The formatter of each file that was changed.
+    pub(crate) formatters: HashMap<PathBuf, String>,
     pub todos: Vec<Todo>,
 }
 
@@ -90,6 +98,7 @@ pub struct ToolCtx {
     pub workspace: Workspace,
     pub state: Arc<Mutex<SharedState>>,
     pub live: LiveSink,
+    pub format: Format,
     pub cancel: CancellationToken,
     pub call_id: String,
 }
@@ -336,6 +345,7 @@ pub(crate) fn test_ctx(dir: &std::path::Path) -> ToolCtx {
         workspace: Workspace::at(dir).unwrap(),
         state: Arc::default(),
         live: LiveSink::null(),
+        format: Format::default(),
         cancel: CancellationToken::new(),
         call_id: "c1".into(),
     }

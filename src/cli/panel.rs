@@ -220,6 +220,7 @@ impl Panel {
 
     pub fn key(&mut self, key: &KeyEvent) -> Option<Reply> {
         if self.line.is_some() {
+            self.elsewhere = false;
             return self.writing(key);
         }
         self.early.clear();
@@ -258,6 +259,7 @@ impl Panel {
     }
 
     pub fn pick(&mut self, at: usize) -> Option<Reply> {
+        self.elsewhere = false;
         let choice = self.choices.get(at)?;
         let Some(ask) = choice.asks else {
             if self.is_early(at) {
@@ -436,6 +438,11 @@ impl Panel {
         self.elsewhere
     }
 
+    /// The user was in the middle of a message as this question came, and may go on with it.
+    pub fn let_write(&mut self) {
+        self.elsewhere = true;
+    }
+
     /// From now on the keys are for the question again. What it has selected stays.
     pub fn attend(&mut self) {
         self.typed.clear();
@@ -551,7 +558,10 @@ impl Panel {
         }
         Drawn {
             rows,
-            cursor: foot.cursor.map(|(row, column)| (down + row, LEFT + column)),
+            cursor: foot
+                .cursor
+                .filter(|_| !self.elsewhere)
+                .map(|(row, column)| (down + row, LEFT + column)),
             buttons: foot
                 .buttons
                 .into_iter()
@@ -647,7 +657,7 @@ impl Panel {
         let first = place.or(astray).map(|text| paint.yellow(&text));
         if self.elsewhere {
             let waits = paint.yellow("your message waits in the box");
-            let back = paint.keys("enter goes back to the question");
+            let back = paint.keys("enter goes to the question");
             return Edge {
                 left: [waits, back].into_iter().chain(first).collect(),
                 ..Edge::default()

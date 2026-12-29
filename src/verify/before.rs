@@ -1,7 +1,7 @@
 //! What the checks said about the files before a change, so that the change answers only for what it
 //! broke. Nothing is run twice while all checks pass, nor for what is known from the turns before.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use super::trial::Trial;
 use super::untracked::{Beside, Untracked, Was};
 use super::{Evidence, Rung, Status, history, shelf};
 use crate::Result;
+use crate::permissions::checkpoint::MAX_UNTRACKED;
 use crate::permissions::held::Earlier;
 use crate::permissions::{Place, State, checkpoint};
 use crate::protocol::{LiveEvent, LiveSink};
@@ -270,6 +271,19 @@ impl Before {
         // Nobody knows either when that breaks off.
         let looked = tokio::task::spawn_blocking(move || now.changed_since(&then, &place)).await;
         looked.unwrap_or_default()
+    }
+
+    /// Those of these files, relative to the project, that were too large for a snapshot then.
+    pub async fn too_large(&self, files: &BTreeSet<PathBuf>, then: &Beside) -> BTreeSet<PathBuf> {
+        if files.is_empty() {
+            return BTreeSet::new();
+        }
+        let place = Place::of(&self.workspace).await;
+        let is_large = |file: &&PathBuf| {
+            let size = then.size(&place, file);
+            size.is_some_and(|size| size > MAX_UNTRACKED)
+        };
+        files.iter().filter(is_large).cloned().collect()
     }
 
     /// The files are as in this checkpoint, and work on them goes on.

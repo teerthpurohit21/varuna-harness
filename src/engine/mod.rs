@@ -22,7 +22,7 @@ use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::background::Commands;
-use crate::tools::{Registry, SharedState, Todo};
+use crate::tools::{Format, Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
 use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
@@ -144,6 +144,7 @@ pub struct Engine {
     before: Before,
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
+    format: Format,
     prompt: prompt::Prompt,
     instructions: Instructions,
     messages: Vec<Message>,
@@ -321,6 +322,7 @@ impl Engine {
             .map(|s| s.description.len() + s.input_schema.to_string().len())
             .sum();
         Ok(Self {
+            format: Format::new(&config.format, trusted)?,
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
             instructions,
@@ -669,9 +671,11 @@ impl Engine {
         uncovered: Option<&Uncovered>,
     ) -> Result<()> {
         let files = uncovered.map(|uncovered| &uncovered.files);
+        let large = uncovered.map(|uncovered| &uncovered.too_large);
         let change = json!({
             "before": change.before, "after": change.after, "noted": noted,
             "uncovered": files.into_iter().flatten().collect::<Vec<_>>(),
+            "too_large": large.into_iter().flatten().collect::<Vec<_>>(),
             "unseen": uncovered.is_some_and(|uncovered| uncovered.is_part),
         });
         self.session.append("turn_changed", change).map(drop)

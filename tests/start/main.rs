@@ -10,6 +10,8 @@ mod brought;
 #[cfg(unix)]
 mod chat;
 #[cfg(unix)]
+mod format;
+#[cfg(unix)]
 mod harness;
 #[cfg(unix)]
 mod models;
