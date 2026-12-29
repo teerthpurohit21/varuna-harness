@@ -399,7 +399,7 @@ fn changed(old: &File, new: &File) -> String {
 fn holds(message: &Message, words: &str) -> bool {
     match message {
         Message::Tool { results } => results.iter().any(|result| result.content.contains(words)),
-        Message::User { text } => text.contains(words),
+        Message::User { text, .. } => text.contains(words),
         Message::Assistant { .. } => false,
     }
 }
@@ -489,7 +489,7 @@ impl Engine {
         for News { text, .. } in &news {
             let event = json!({"text": text, "source": NEWS});
             self.session.append("user_message", event)?;
-            push_user(&mut self.messages, text);
+            push_user(&mut self.messages, text, Vec::new());
         }
         let names: Vec<&str> = news.iter().map(|news| news.name.as_str()).collect();
         let names = names.join(", ");
