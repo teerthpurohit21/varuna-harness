@@ -267,8 +267,13 @@ impl Page {
                 return sight;
             }
         }
+        self.up_to(self.total(pane), pane)
+    }
+
+    /// The same for the rows above this entry, wherever the reader is.
+    pub fn up_to(&self, end: usize, pane: &Pane) -> Sight {
         let mut rows = Vec::new();
-        for entry in (0..self.total(pane)).rev() {
+        for entry in (0..end).rev() {
             let own = self.rows(entry, pane).into_iter().enumerate().rev();
             rows.extend(own.map(|(row, text)| (Place { entry, row }, text)));
             if rows.len() >= pane.height {

@@ -1,6 +1,7 @@
 //! Several agents inside one chat: named by the user with `@`, or started by the agent that leads it.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,6 +25,7 @@ use crate::backends::{
 };
 use crate::config::{Config, Mode};
 use crate::mcp::{local, server};
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approval, Consent, Decision, Policy, Wish};
 use crate::process::Family;
 use crate::protocol::*;
@@ -247,7 +249,16 @@ impl Gate {
         let wanted = each(names, work);
         Ok(match self.ask(&wanted, By::Name, cancel).await? {
             Some(No { who, .. }) => {
-                live.notice(format!("{who} will only read this time."));
+                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode) {
+                    (true, _) => " this time.",
+                    (false, Mode::Ask) => {
+                        ", because nobody can be asked here. `--mode accept-edits` lets them change files."
+                    }
+                    (false, _) => {
+                        ", because one of your rules says to ask first and nobody can be asked here."
+                    }
+                };
+                live.notice(format!("{who} will only read{and_why}"));
                 DelegateAccess::ReadOnly
             }
             None => DelegateAccess::WorkspaceWrite,
@@ -359,7 +370,22 @@ impl Gate {
         }
         let ids: Vec<&str> = unsure.iter().map(|(id, _)| id.as_str()).collect();
         let rules: Vec<String> = ids.iter().map(|id| format!("{NAME}({id})")).collect();
-        let rule = rules.join(" ");
+        let rule = match self.consent.approver.attended() {
+            true => rules.join(" "),
+            // It stands in a list for the settings, and only when it would help there.
+            false => {
+                let helps = |rule: &String| {
+                    let subject = [Subject::External(rule.clone())];
+                    let rules = self.rules_for(Work::InCopies, by);
+                    let workspace = &self.consent.workspace;
+                    rules.useful_setting(NAME, &subject, workspace).is_some()
+                };
+                match rules.iter().all(helps) {
+                    true => rules.join("\", \""),
+                    false => String::new(),
+                }
+            }
+        };
         let call = match by {
             By::Call(call) => call.clone(),
             By::Name => ToolCall {
@@ -878,10 +904,14 @@ impl Engine {
         self.record_decided()?;
         self.session.emit_call(&note.call)?;
         self.session.record_result(&note.result)?;
-        self.bill_runs(&note.result.data)
+        self.record_team(&note.result.data)
     }
 
-    pub(super) fn bill_runs(&mut self, data: &Value) -> Result<()> {
+    /// What a team changed and what it used.
+    pub(super) fn record_team(&mut self, data: &Value) -> Result<()> {
+        let changed = data["changed"].as_array().into_iter().flatten();
+        let changed = changed.filter_map(|file| Some(self.workspace.root().join(file.as_str()?)));
+        self.wrote.extend(changed.collect::<Vec<_>>());
         // What models used is known request by request, also when their run failed.
         self.record_owed()?;
         for run in data["runs"].as_array().into_iter().flatten() {
@@ -959,17 +989,19 @@ impl Engine {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
+                self.landed(None, &[]).await?;
                 let result = synthetic(&call.id, Outcome::Error, error.to_string());
                 self.session.record_result(&result)?;
                 return Err(error);
             }
         };
+        let changed = self.landed(report.change.clone(), &report.landed).await?;
         let (text, data, complete) = (report.text(), data(&report), report.complete());
         self.session.record_result(&ToolResult {
             data: data.clone(),
             ..synthetic(&call.id, outcome(!complete), text.clone())
         })?;
-        self.bill_runs(&data)?;
+        self.record_team(&data)?;
         // The chat goes on from here, whoever answers next.
         self.push_answer(&text, report.kept.as_deref().unwrap_or_default())?;
         if let Some(text) = report.kept {
@@ -979,7 +1011,7 @@ impl Engine {
             return Ok(TurnOutcome {
                 stop: Stop::Cancelled,
                 text,
-                changed: self.changed_this_turn().await,
+                changed,
                 checks: Status::Inconclusive,
             });
         }
@@ -988,8 +1020,7 @@ impl Engine {
         } else {
             Stop::AgentFailed
         };
-        let changed = self.changed_this_turn().await;
-        if changed.is_empty() && !self.unsnapshotted {
+        if changed.is_empty() {
             return Ok(TurnOutcome {
                 stop,
                 text,
@@ -997,6 +1028,8 @@ impl Engine {
                 checks: Status::Skipped,
             });
         }
+        // To see whether a file moves during the checks.
+        self.changed_this_turn().await;
         let evidence = self.check_all(&changed, cancel).await?;
         let checks = verdict(&evidence);
         let failed =
@@ -1008,6 +1041,30 @@ impl Engine {
         if checks == Status::Failed {
             stop = Stop::VerifyFailed;
         }
-        self.finish(stop, text, checks).await
+        let done = self.finish(stop, text, checks).await?;
+        Ok(TurnOutcome { changed, ..done })
+    }
+
+    /// Only what came from the team belongs to the message. What the user did to the files while it
+    /// worked is theirs, so undo leaves it. Returns the files of the project that the team changed.
+    async fn landed(&mut self, change: Option<Change>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let start = self.undo_from.take();
+        if let Some(start) = start {
+            let nothing = change.is_some() || files.is_empty();
+            self.record_change(&Change {
+                before: start.clone(),
+                after: nothing.then_some(start),
+            })?;
+        }
+        if let Some(change) = change {
+            self.checkpoint = None;
+            self.begin_changes(change.before.clone()).await?;
+            self.undo_from = None;
+            self.record_change(&change)?;
+        }
+        let inside = files.iter().filter(|file| file.is_relative());
+        Ok(inside
+            .map(|file| self.workspace.root().join(file))
+            .collect())
     }
 }

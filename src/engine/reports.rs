@@ -1,13 +1,14 @@
 //! What agents say and do while they work, and what the user is told meanwhile, as events of the session. It
-//! is the agents' own account, and only `shown` reads it, to draw the chat again: no check, permission, cost or undo may rest on it.
+//! is the agents' own account, and only `shown` reads it, to draw the chat again: no check, permission, cost
+//! or undo may rest on it. The files in it only decide which others the user is warned about.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::spoken::Spoken;
 use crate::Result;
-use crate::protocol::{LiveEvent, LiveSink};
+use crate::protocol::{LiveEvent, LiveSink, Outcome};
 use crate::session::Session;
 
 /// The payload is the event as it was sent to whoever showed the chat.
@@ -18,6 +19,10 @@ pub(super) struct Reports {
     arrived: UnboundedReceiver<LiveEvent>,
     /// What the agent says that leads the turn.
     pub lead: Spoken,
+    /// The files that the same one says it has changed, by the names it gave them.
+    pub edited: Vec<String>,
+    /// The same for changes that have not ended, by the id of their call.
+    editing: HashMap<String, String>,
     /// What each other agent has said since its last step.
     said: BTreeMap<String, String>,
 }
@@ -29,6 +34,8 @@ impl Default for Reports {
             sender,
             arrived,
             lead: Spoken::default(),
+            edited: Vec::new(),
+            editing: HashMap::new(),
             said: BTreeMap::new(),
         }
     }
@@ -51,6 +58,7 @@ impl Reports {
     }
 
     pub fn write(&mut self, event: &LiveEvent, session: &mut Session) -> Result<()> {
+        self.note_edits(event);
         match event {
             LiveEvent::Text { text } => self.lead.add(text),
             LiveEvent::Agent { agent, event } if matches!(**event, LiveEvent::Text { .. }) => {
@@ -76,6 +84,24 @@ impl Reports {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The others work in copies, and what lands from those is known without their word.
+    fn note_edits(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::ToolStart { call } => {
+                // Agents number their calls anew in each run.
+                self.editing.remove(&call.id);
+                let file = call.edited().map(|file| (call.id.clone(), file.to_owned()));
+                self.editing.extend(file);
+            }
+            LiveEvent::ToolEnd { result } => {
+                let file = self.editing.remove(&result.call_id);
+                let is_done = result.outcome == Outcome::Success;
+                self.edited.extend(file.filter(|_| is_done));
+            }
+            _ => {}
+        }
     }
 
     /// Everything that has arrived so far.

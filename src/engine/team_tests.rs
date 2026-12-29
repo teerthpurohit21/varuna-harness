@@ -9,7 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use wiremock::{Mock, MockServer, Request as HttpRequest, ResponseTemplate, matchers::method};
 
 use super::reports_tests::{again, live};
-use super::tests::{assert_ledger_closed, call, paid, say, start, test_config};
+use super::tests::{assert_ledger_closed, call, paid, say, start, test_config, warned};
 use super::*;
 use crate::config::ProviderConfig;
 use crate::permissions::{Approval, Wish};
@@ -240,7 +240,8 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
         std::fs::write(&users, "mine").unwrap();
     };
     let (done, ()) = tokio::join!(turn, meanwhile);
-    assert_eq!(done.unwrap().stop, Stop::AgentFailed);
+    let done = done.unwrap();
+    assert_eq!(done.stop, Stop::AgentFailed);
     let said = said(&mut events);
     let [_, answer, last] = &said[..] else {
         panic!("{said:?}")
@@ -250,6 +251,117 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
         last.starts_with("The work does not fit your files"),
         "{last}"
     );
+    // So there is nothing to undo, and what the user made is not offered for it.
+    assert!(done.changed.is_empty(), "{done:?}");
+    engine.undo(None).await.unwrap();
+    assert_eq!(read(dir.path(), "one.txt"), "mine");
+}
+
+/// Runs `turn` while the user changes files, and returns how it ended.
+async fn meanwhile(
+    engine: &mut Engine,
+    server: &MockServer,
+    message: &str,
+    edit: impl FnOnce(),
+) -> TurnOutcome {
+    let cancel = CancellationToken::new();
+    let users = async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        edit();
+    };
+    tokio::join!(engine.turn(message, &cancel), users)
+        .0
+        .unwrap()
+}
+
+#[tokio::test]
+async fn undo_after_a_teams_work_leaves_what_the_user_changed_meanwhile() {
+    let (dir, server) = (repo().await, workers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let users = dir.path().join("mine.txt");
+    std::fs::write(&users, "before").unwrap();
+    let done = meanwhile(&mut engine, &server, "@local/one write the code", || {
+        std::fs::write(&users, "mine").unwrap();
+    });
+    let done = done.await;
+    assert_eq!(done.stop, Stop::Done, "{done:?}");
+    // What the screen offers to put back.
+    assert_eq!(done.changed, [engine.workspace.root().join("one.txt")]);
+
+    let undone = engine.undo(None).await.unwrap().told("/undo");
+    assert_eq!(undone, "1 message taken back, 1 file put back.");
+    assert!(!dir.path().join("one.txt").exists());
+    assert_eq!(read(dir.path(), "mine.txt"), "mine");
+}
+
+#[tokio::test]
+async fn what_changed_beside_a_team_that_a_model_started_is_told() {
+    let (dir, server) = (repo().await, workers().await);
+    let tasks = json!([{"agent": "local/one", "task": "code"}]);
+    let script = vec![call("agent", json!({"tasks": tasks})), say("It is done.")];
+    let rules = crate::config::PermissionConfig {
+        allow: vec!["agent".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        permissions: rules,
+        ..config(&server)
+    };
+    let mut engine = chat(dir.path(), config, script).await;
+    let (sender, mut events) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    let users = dir.path().join("mine.txt");
+    let done = meanwhile(&mut engine, &server, "let one do it", || {
+        std::fs::write(&users, "mine").unwrap();
+    });
+    assert_eq!(done.await.changed.len(), 2);
+    assert_eq!(warned(&mut events), ["mine.txt"]);
+}
+
+/// Says yes to the first question, and leaves the second one open.
+struct OnlyOnce(std::sync::atomic::AtomicBool, tokio::sync::Notify);
+
+#[async_trait]
+impl Approver for OnlyOnce {
+    async fn approve(&self, _: Wish) -> Approval {
+        if !self.0.swap(true, Relaxed) {
+            return Approval::Once;
+        }
+        self.1.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_team_puts_nothing_into_the_users_files() {
+    let (dir, server) = (repo().await, makers().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let (sender, mut events) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    let asked = Arc::new(OnlyOnce(false.into(), Default::default()));
+    engine.consent.approver = asked.clone();
+    let stop = CancellationToken::new();
+    // The first has finished when the second one asks.
+    let message = "@local/one make it, then @local/two make it";
+    let (done, ()) = tokio::join!(engine.turn(message, &stop), async {
+        asked.1.notified().await;
+        stop.cancel();
+    });
+    let done = done.unwrap();
+    assert_eq!(done.stop, Stop::Cancelled);
+    assert!(done.changed.is_empty(), "{done:?}");
+    assert!(!dir.path().join("one.txt").exists());
+    // Where it is instead is said once.
+    let said = said(&mut events).join("\n");
+    let (_, branch) = said
+        .split_once("Stopped, so nothing was put into your files. What was finished is on branch ")
+        .unwrap_or_else(|| panic!("{said}"));
+    let branch = branch.split_whitespace().next().unwrap();
+    let file = format!("{}:one.txt", branch.trim_end_matches('.'));
+    let kept = crate::vcs::git::run(dir.path(), &["show", &file]).await;
+    assert_eq!(kept.unwrap(), "made");
 }
 
 #[tokio::test]
@@ -1283,6 +1395,67 @@ async fn agents_of_a_team_are_refused_when_nobody_can_answer() {
     assert!(!dir.path().join("one.txt").exists());
     let no = ("local/one".to_owned(), "denied_by_user".to_owned());
     assert_eq!(decided(&engine), [no]);
+}
+
+#[tokio::test]
+async fn a_run_without_anybody_to_ask_says_why_agents_only_read_and_what_to_do() {
+    let (dir, server) = (repo().await, workers().await);
+    let ask = Config {
+        mode: Mode::Ask,
+        ..config(&server)
+    };
+    let mut rule = config(&server);
+    rule.permissions.ask = vec!["agent".into()];
+    let cases = [
+        (ask, "`--mode accept-edits` lets them change files"),
+        (rule, "one of your rules says to ask first"),
+    ];
+    for (config, way_out) in cases {
+        let mut engine = chat(dir.path(), config, vec![]).await;
+        let (sender, mut events) = unbounded_channel();
+        engine.live = LiveSink::new(sender);
+        let never = CancellationToken::new();
+        let turn = engine.turn("@local/one go @local/two go", &never).await;
+        assert!(turn.unwrap().changed.is_empty());
+        let mut told = String::new();
+        while let Ok(event) = events.try_recv() {
+            told += &match event {
+                LiveEvent::Notice { text } => text + "\n",
+                LiveEvent::Agent { event, .. } => match *event {
+                    LiveEvent::ToolEnd { result } => result.content + "\n",
+                    _ => continue,
+                },
+                _ => continue,
+            };
+        }
+        assert!(told.contains("nobody can be asked here"), "{told}");
+        assert!(told.contains(way_out), "{told}");
+        // Nobody chose that mode.
+        assert!(
+            told.contains("refused") && !told.contains("plan mode"),
+            "{told}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_rule_that_would_let_several_agents_start_is_one_that_works() {
+    let (dir, server) = (repo().await, workers().await);
+    let ask = Config {
+        mode: Mode::Ask,
+        ..config(&server)
+    };
+    let engine = chat(dir.path(), ask, vec![]).await;
+    let tasks = json!([{"agent": "claude", "task": "a"}, {"agent": "codex", "task": "b"}]);
+    let call = ToolCall {
+        id: "1".into(),
+        name: "agent".into(),
+        arguments: json!({"tasks": tasks}),
+    };
+    let refused = engine.gate().call(&call, &CancellationToken::new()).await;
+    let why = refused.unwrap_err().to_string();
+    let allow = r#"permissions.allow = ["agent(claude)", "agent(codex)"]"#;
+    assert!(why.contains(allow), "{why}");
 }
 
 /// Says that it was asked, and never answers.

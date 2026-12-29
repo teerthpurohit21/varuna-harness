@@ -91,6 +91,7 @@ impl Engine {
             } in finished
             {
                 self.keep(&pictures, &mut answer.result);
+                self.wrote.extend(answer.wrote.iter().cloned());
                 self.session.record_result(&answer.result)?;
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
                     // The tool has run, so its result stays whatever the user stops now.
@@ -104,7 +105,7 @@ impl Engine {
                     }
                 }
                 if batch.iter().any(|c| c.name == team::NAME) {
-                    self.bill_runs(&answer.result.data)?;
+                    self.record_team(&answer.result.data)?;
                 }
                 self.live.send(LiveEvent::ToolEnd {
                     result: answer.result.clone(),

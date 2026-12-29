@@ -1905,3 +1905,35 @@ engine's page is never scraped.
 - Deny rules and Claude-format hooks know `web_search` as `WebSearch`.
 **Not tried:** A real SearXNG. That 403 means "JSON output is off" comes from its
 documentation as I remember it, not from a run.
+
+## 2026-12-29 - A project that came from elsewhere could start programs, write outside itself and send out private files
+
+**Did:** Four holes closed. (1) Git starts programs that a repository names in its
+settings (`core.fsmonitor`, filters, hooks, `diff.external` and more), also for
+`git status`. A read command that would do that is now a question
+(`permissions/git_config.rs`). (2) `.varuna/` could contain links to the user's own files.
+Everything that writes there goes through `src/state.rs`, which refuses them. (3) A clone
+could bring its own `.varuna/checkpoints`, whose settings started a program at the first
+accepted edit. `checkpoint.rs` accepts only settings that `git init` writes. (4) `CLAUDE.md`,
+`AGENTS.md` or `VARUNA.md` could be a link to a key of the user or to
+`/proc/self/environ`, and what it held went to the model's provider with the first
+message. `engine/prompt.rs` now asks the rules of the `read` tool first and says what it
+leaves out. A session file that is a link is listed without being read.
+**Why:** Shani's reviews. A plain `git clone` was enough for (2), (3) and (4), an unpacked
+or copied folder for (1).
+**Gotchas:**
+- `git_config.rs` is a list of harmless settings. What is not on it is a question. Never
+  turn it around into a list of dangerous ones: git gets new ones.
+- A rule in the user's settings does not answer this question, because it is older than
+  what the folder holds. Only a yes in this chat does. `Policy::rule_for` therefore names
+  no rule in a run that cannot ask.
+- Never write below `.varuna/` with `std::fs` directly. Use `state::folder`,
+  `state::write` or `state::check`.
+- Text of a project that goes into the prompt without a tool call has passed no permission
+  check. Whoever adds such a text asks `Policy::decide` for `read` first.
+- People with filters of their own in the repository (`git-crypt`, `nbstripout`) are asked
+  once in every chat. The way out is their own `~/.gitconfig`.
+**Checked:** 72 attacks with prepared repositories on the real program, in the Ask and Plan
+modes: none started anything, and an ordinary repository is still read without a question.
+Twelve projects with links to private files, with the requests recorded that the model got:
+six sent something out before, none does now.

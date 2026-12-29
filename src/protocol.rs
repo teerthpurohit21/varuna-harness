@@ -25,6 +25,37 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+impl ToolCall {
+    /// The name without the server that offers it.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit("__").next().unwrap_or(&self.name)
+    }
+
+    /// Whether it changes a file, whoever's tool it is.
+    pub fn is_edit(&self) -> bool {
+        let edits = [
+            "edit",
+            "write",
+            "write_file",
+            "multiedit",
+            "notebookedit",
+            "apply_patch",
+            "file_change",
+            "write_to_file",
+            "replace_file_content",
+        ];
+        edits.contains(&self.short_name().to_lowercase().as_str())
+    }
+
+    /// The file it changes.
+    pub fn edited(&self) -> Option<&str> {
+        let mut names = ["path", "file_path", "notebook_path"].into_iter();
+        names
+            .find_map(|name| self.arguments[name].as_str())
+            .filter(|_| self.is_edit())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -298,6 +329,20 @@ pub enum DelegateStatus {
     OverBudget,
     /// It gave up after its own waiting for its provider. Another try would wait as long again.
     Unreachable,
+}
+
+impl DelegateStatus {
+    /// What the agent did, after its name.
+    pub fn told(self) -> &'static str {
+        match self {
+            Self::Completed => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "was stopped",
+            Self::TimedOut => "ran out of time",
+            Self::OverBudget => "reached its spending limit",
+            Self::Unreachable => "could not be reached",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

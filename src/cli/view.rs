@@ -16,6 +16,7 @@ use super::text::{self, Fit};
 use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
+use crate::swarm::TaskState;
 use crate::verify::{Evidence, Rung, Status};
 use crate::workspace::without_root;
 
@@ -375,7 +376,7 @@ impl View {
                     return Lines::new();
                 }
                 let name = name.unwrap_or_else(|| plain(id));
-                let state = paint.dim(&plain(state));
+                let state = paint.dim(&plain(TaskState::told_of(state)));
                 self.work(&format!("{}  {state}", paint.agent(&name, &name)))
             }
             LiveEvent::Context { used, window } => {
