@@ -4,6 +4,8 @@
 #[cfg(unix)]
 mod begin;
 #[cfg(unix)]
+mod brought;
+#[cfg(unix)]
 mod chat;
 #[cfg(unix)]
 mod harness;

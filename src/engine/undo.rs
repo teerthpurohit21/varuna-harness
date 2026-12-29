@@ -374,21 +374,21 @@ impl super::Engine {
     pub async fn undo(&mut self, id: Option<&str>) -> Result<Undone> {
         self.close_interrupted()?;
         let undone = undo(&self.workspace, &mut self.session, id).await?;
-        self.begin_from(super::past::Past::of(self.session.events()));
+        self.begin_from(super::past::Past::of(&self.session));
         Ok(undone)
     }
 
     pub async fn back_to(&mut self, at: u64, with_files: bool) -> Result<Undone> {
         self.close_interrupted()?;
         let undone = back_to(&self.workspace, &mut self.session, at, with_files).await?;
-        self.begin_from(super::past::Past::of(self.session.events()));
+        self.begin_from(super::past::Past::of(&self.session));
         Ok(undone)
     }
 
     pub async fn redo(&mut self) -> Result<Undone> {
         self.close_interrupted()?;
         let undone = redo(&self.workspace, &mut self.session).await?;
-        self.begin_from(super::past::Past::of(self.session.events()));
+        self.begin_from(super::past::Past::of(&self.session));
         Ok(undone)
     }
 

@@ -48,7 +48,7 @@ varuna undo                # take the last message back, with what it did to the
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
 | stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks. An agent that cannot ask runs commands without, and a line says so when it starts) |
-| continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
+| continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one. A chat that came with a cloned project is only opened by its id |
 | continue a swarm that stopped | `varuna swarm --resume` |
 | use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed. `cost_usd` is `null` when the price of a model is not known, and `cost_usd_at_least` then says what the rest came to |
 | see what a delegated agent did | `varuna trace` |

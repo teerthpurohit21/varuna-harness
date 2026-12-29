@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, params};
 
-use super::SessionSummary;
+use super::{Origin, SessionSummary};
 
 /// What SQLite adds to the name of a database for the files beside it, with the database itself.
 const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
@@ -113,6 +113,7 @@ impl Projection {
             events: events.try_into().ok()?,
             cost_usd,
             unreadable: false,
+            origin: Origin::Here,
         })
     }
 

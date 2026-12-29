@@ -382,6 +382,38 @@ async fn a_plan_waits_for_its_yes_again() {
     assert_eq!(b.engine.open_plan(), None);
 }
 
+#[tokio::test]
+async fn a_yes_to_a_plan_that_came_with_the_project_is_asked_for_again() {
+    let mut config = test_config();
+    config.require_plan = true;
+    let mut b = bench(config.clone(), vec![say("1. write b")], vec![]).await;
+    turns(&mut b, &["plan it"]).await;
+    b.engine.approve_plan("1. write b").unwrap();
+    let Bench { dir, engine, seen } = b;
+    let id = engine.session.id().to_owned();
+    drop(engine);
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "--force", ".varuna/sessions"],
+    ] {
+        crate::vcs::git::run(dir.path(), args).await.unwrap();
+    }
+
+    let script = vec![say("fine")];
+    let resume = Some(id);
+    let engine = start(dir.path(), config, script, vec![], &seen, resume, 100_000).await;
+    let mut b = Bench { dir, engine, seen };
+    assert!(b.engine.policy.plan_pending);
+    assert_eq!(b.engine.open_plan().as_deref(), Some("1. write b"));
+    b.engine.approve_plan("1. write b").unwrap();
+    assert_eq!(b.engine.open_plan(), None);
+    // The user's own yes is found again when they go back and forward.
+    turns(&mut b, &["carry it out"]).await;
+    b.engine.undo(None).await.unwrap();
+    b.engine.redo().await.unwrap();
+    assert!(!b.engine.policy.plan_pending);
+}
+
 /// A user who goes on writing in a file of their own before each yes.
 struct Busy(PathBuf);
 

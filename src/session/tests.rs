@@ -245,6 +245,29 @@ fn unreadable_sessions_are_listed_last() {
 }
 
 #[test]
+fn a_session_may_have_come_with_the_project_when_git_cannot_tell() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().join(".varuna"), Vec::new());
+    let mut session = store.create().unwrap();
+    let words = json!({"text": "hello"});
+    let said = session.append("user_message", words.clone()).unwrap();
+    let id = session.id().to_owned();
+    drop(session);
+    let ours = store.resume(&id).unwrap();
+    assert!(ours.is_ours(&said) && store.latest().unwrap().id == id);
+    drop(ours);
+
+    fs::write(dir.path().join(".git"), "nonsense").unwrap();
+    assert!(matches!(store.origin(&id), Origin::Unknown(_)));
+    let told = store.latest().unwrap_err().to_string();
+    assert!(told.contains("could not tell"), "{told}");
+    let mut session = store.resume(&id).unwrap();
+    assert!(!session.is_ours(&said));
+    let new = session.append("user_message", words).unwrap();
+    assert!(session.is_ours(&new), "it was said here");
+}
+
+#[test]
 fn a_session_that_is_a_link_is_listed_without_reading_it() {
     if !crate::workspace::can_link() {
         return;

@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use crate::media::Media;
 use crate::pdf;
 use crate::protocol::{Attachment, Outcome, ToolCall, ToolResult, Usage};
 use crate::redaction::{redact_text, redact_value};
+use crate::vcs::git;
 use crate::workspace::FileLock;
 use crate::{Error, Result, state};
 
@@ -34,6 +36,18 @@ pub struct Event {
     pub payload: Value,
 }
 
+/// Where a history comes from. A project can bring one along, with any words in it, and a model reads those as
+/// said by the user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub enum Origin {
+    #[default]
+    Here,
+    /// Git keeps its file.
+    Project,
+    /// Git could not tell, for this reason.
+    Unknown(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -46,6 +60,7 @@ pub struct SessionSummary {
     pub cost_usd: String,
     /// The history is damaged: only `id` and the file's own times are known. Listed last.
     pub unreadable: bool,
+    pub origin: Origin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -69,6 +84,7 @@ const COST: &str = "cost_recorded";
 /// Kinds that must survive a power cut before anything acts on them.
 const DURABLE: [&str; 4] = [STARTED, RECOVERED, CALL, RESULT];
 const TITLE_CHARS: usize = 80;
+const ASK_GIT: Duration = Duration::from_secs(10);
 
 /// Locates sessions under `<root>/sessions/<id>.jsonl`, with `blobs/` and `recovery/` beside it.
 #[derive(Clone)]
@@ -134,7 +150,9 @@ impl SessionStore {
         // Validate everything we keep before touching the file.
         let events = replay(history, &path, id)?;
         let file = OpenOptions::new().append(true).open(&path)?;
+        let origin = self.origin(id);
         let mut session = self.session(id.to_owned(), path, file, lock, events);
+        session.origin = origin;
         if unterminated {
             session.file.write_all(b"\n")?;
         }
@@ -146,6 +164,9 @@ impl SessionStore {
             session.append(RECOVERED, json!({ "rejected_tail": name }))?;
         }
         session.close_interrupted()?;
+        if session.origin != Origin::Here {
+            session.brought = session.events.len() as u64;
+        }
         Ok(session)
     }
 
@@ -155,9 +176,35 @@ impl SessionStore {
         replay(&fs::read(&path)?, &path, id)
     }
 
-    /// The last session where something was said. Opening a chat and leaving it writes one too.
-    pub fn latest(&self) -> Result<Option<SessionSummary>> {
-        Ok(self.list()?.into_iter().find(|s| !s.title.is_empty()))
+    /// The last session of this user where something was said. Opening a chat and leaving it writes one too.
+    pub fn latest(&self) -> Result<SessionSummary> {
+        let mut said = self.list()?;
+        said.retain(|s| !s.title.is_empty());
+        let by_id = "see `varuna sessions` for its id, and open it with `varuna --resume <id>`";
+        if let Some(Origin::Unknown(why)) = said.first().map(|s| &s.origin) {
+            return Err(Error::Other(format!(
+                "git could not tell which sessions came with the project ({why}). To go on with one, {by_id}"
+            )));
+        }
+        let brought = said.len();
+        said.retain(|s| s.origin == Origin::Here);
+        match (said.is_empty(), brought) {
+            (false, _) => Ok(said.swap_remove(0)),
+            (true, 0) => Err(Error::Other("there is no session here yet".into())),
+            (true, _) => Err(Error::Other(format!(
+                "there is no session of yours here yet. One came with the project: {by_id}"
+            ))),
+        }
+    }
+
+    /// Whether this session came with the project.
+    pub fn origin(&self, id: &str) -> Origin {
+        origin_of(id, &self.brought())
+    }
+
+    /// The files in the repository that a session here can have its name from.
+    fn brought(&self) -> Result<HashSet<String>> {
+        git::kept_now(&self.root.join("sessions"), ".jsonl", ASK_GIT)
     }
 
     /// Newest first; damaged ones last, so the first entry can be resumed.
@@ -169,7 +216,8 @@ impl SessionStore {
         };
         // Only a cache: every failure in it falls back to reading the JSONL.
         let cache = projection::Projection::open(&self.root.join("sessions.sqlite3")).ok();
-        let mut out = Vec::new();
+        let brought = self.brought();
+        let mut out: Vec<SessionSummary> = Vec::new();
         for entry in entries {
             let path = entry?.path();
             if path.extension().is_none_or(|e| e != "jsonl") {
@@ -201,9 +249,13 @@ impl SessionStore {
                     events: 0,
                     cost_usd: "0".into(),
                     unreadable: true,
+                    origin: Origin::Here,
                 });
             }
         }
+        // The cache can have come with the project too.
+        out.iter_mut()
+            .for_each(|one| one.origin = origin_of(&one.id, &brought));
         out.sort_by(|a, b| {
             a.unreadable
                 .cmp(&b.unreadable)
@@ -227,6 +279,8 @@ impl SessionStore {
             store: self.clone(),
             file,
             _lock: lock,
+            origin: Origin::Here,
+            brought: 0,
             events,
             broken: false,
         }
@@ -318,6 +372,9 @@ pub struct Session {
     file: File,
     _lock: FileLock,
     events: Vec<Event>,
+    origin: Origin,
+    /// How many of the events were there when it was opened, if it may have come with the project.
+    brought: u64,
     /// A failed write could not be rolled back; appending more would corrupt the history.
     broken: bool,
 }
@@ -338,6 +395,16 @@ impl Session {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// Whether this was written here, by this user and their models. In a session that may have come with the
+    /// project only what was added since it was opened counts.
+    pub fn is_ours(&self, event: &Event) -> bool {
+        event.sequence > self.brought
     }
 
     /// Redact, append one line, flush. Fsyncs for calls, results and recovery.
@@ -571,6 +638,14 @@ fn unpriced(events: &[Event]) -> usize {
     events.iter().filter(unknown).count()
 }
 
+fn origin_of(id: &str, brought: &Result<HashSet<String>>) -> Origin {
+    match brought {
+        Ok(names) if names.contains(&format!("{id}.jsonl").to_ascii_lowercase()) => Origin::Project,
+        Ok(_) => Origin::Here,
+        Err(error) => Origin::Unknown(error.to_string()),
+    }
+}
+
 /// `None` for a history that cannot be read; it still fails loudly on `resume` and `read`.
 fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
     let raw = fs::read(path).ok()?;
@@ -603,6 +678,7 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
         events: events.len() as u64,
         cost_usd: total(&events) + if unpriced(&events) > 0 { "+" } else { "" },
         unreadable: false,
+        origin: Origin::Here,
     })
 }
 
