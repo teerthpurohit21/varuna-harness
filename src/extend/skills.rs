@@ -11,7 +11,7 @@ use crate::backends::agent::account;
 use crate::config::Config;
 use crate::protocol::ToolSpec;
 use crate::tools::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
-use crate::workspace::{Workspace, real_path};
+use crate::workspace::{Workspace, elsewhere, real_path};
 use crate::{Error, Result};
 
 use super::{builtin, floor, frontmatter, read_small};
@@ -428,8 +428,13 @@ impl SkillTool {
         };
         // Canonicalize both sides: skill directories are often symlinks.
         let root = real_path(dir).map_err(|_| missing())?;
-        let path = real_path(root.join(file)).map_err(|_| missing())?;
-        if !path.starts_with(&root) {
+        let path = root.join(file);
+        let is_here = elsewhere(&path, &root).is_none();
+        let path = match is_here {
+            true => real_path(path).map_err(|_| missing())?,
+            false => path,
+        };
+        if !(is_here && path.starts_with(&root)) {
             return Err(Error::tool(format!(
                 "{file} is outside the skill directory. Use a path inside it."
             )));
@@ -709,6 +714,14 @@ mod tests {
             assert!(tool.reference("s", bad).is_err(), "{bad}");
         }
         assert!(tool.reference("frontend", "x").is_err());
+        #[cfg(unix)]
+        {
+            // To Windows the first of these two folders is another computer, and only a look finds the file.
+            let there = format!("/{}/real/s/reference/x.md", ws.root().display());
+            assert_eq!(tool.reference("s", &there).unwrap(), "ref text");
+            crate::workspace::AS_ON_WINDOWS.set(true);
+            assert!(tool.reference("s", &there).is_err());
+        }
         assert!(tool.subjects(&json!({}), &ws).is_err());
         assert_eq!(
             tool.subjects(&json!({"name": "s"}), &ws).unwrap(),

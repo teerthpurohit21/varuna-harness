@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::shell::{self, Segment, program, unwrap};
 use super::{git_files, is_secret};
 use crate::vcs::git;
-use crate::workspace::real_path;
+use crate::workspace::{elsewhere, real_path};
 
 /// How long all the looking may take.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -399,7 +399,8 @@ fn place(value: &str, base: &Path) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("~/") {
         return Some(dirs::home_dir()?.join(rest));
     }
-    (!value.starts_with(['~', '%'])).then(|| base.join(value))
+    let place = (!value.starts_with(['~', '%'])).then(|| base.join(value))?;
+    elsewhere(&place, base).is_none().then_some(place)
 }
 
 fn is_switch(value: &str) -> bool {

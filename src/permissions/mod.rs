@@ -9,7 +9,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use crate::config::{Mode, PermissionConfig};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
-use crate::workspace::{STATE_DIR, Workspace, real_path};
+use crate::workspace::{STATE_DIR, Workspace, elsewhere};
 
 pub use consent::{Consent, Request};
 pub use replaced::Replaced;
@@ -21,6 +21,7 @@ pub(crate) use state::{Place, State};
 pub(crate) use trust::executable_config;
 pub(crate) use usual::{SCRIPTS, covers_usual};
 
+mod away;
 pub mod checkpoint;
 mod consent;
 mod git_config;
@@ -259,7 +260,39 @@ impl Policy {
             ));
         }
         let what = describe(tool, subject, ws);
+        let hit = |rules: &[String]| {
+            rules
+                .iter()
+                .find(|r| restricts(r, tool, subject, base, ws))
+                .cloned()
+        };
+        let given = self.allowed().clone();
+        let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
+        let allow = [seen.clone(), given.saved.iter().collect()].concat();
+        // On another computer nobody looks before the user has allowed it.
+        let is_agreed = || {
+            let is_open = self.mode != Mode::Plan && !self.plan_pending;
+            is_open
+                && hit(&self.rules.deny).is_none()
+                && hit(&self.rules.ask).is_none()
+                && match subject {
+                    Subject::Exec(command) => {
+                        exec_allowed(&allow, tool, command, base, ws, |_| false)
+                    }
+                    _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
+                }
+        };
+        let away = match subject {
+            Subject::Exec(command) => away::opened(command, base, ws.root()),
+            Subject::Search { folder, .. } => {
+                let there = elsewhere(folder, ws.root());
+                there.map(|there| there.display().to_string())
+            }
+            _ => None,
+        };
+        let away = away.filter(|_| !is_agreed());
         let found = match subject {
+            _ if away.is_some() => Found::default(),
             Subject::Exec(command) => {
                 let is_read = |name: &str| name == "read";
                 self.found(is_read, ws, |see| reads::find(command, base, see))
@@ -269,12 +302,6 @@ impl Policy {
                 self.found(is_read, ws, |see| reads::below(folder, only, ws, see))
             }
             _ => Found::default(),
-        };
-        let hit = |rules: &[String]| {
-            rules
-                .iter()
-                .find(|r| restricts(r, tool, subject, base, ws))
-                .cloned()
         };
         if let Some(rule) = hit(&self.rules.deny) {
             return Decision::Deny(format!("{what} is denied by the rule `{rule}`"));
@@ -295,7 +322,7 @@ impl Policy {
                 false
             }
             Subject::Write(_) | Subject::External(_) => true,
-            Subject::Exec(command) => !reads::is_read_only(command, base, ws),
+            Subject::Exec(command) => away.is_some() || !reads::is_read_only(command, base, ws),
         };
         if changes {
             // The plan itself has to be writable before it can be approved.
@@ -320,6 +347,11 @@ impl Policy {
                 "{what}, which also reads {file}, and that matches the ask rule `{rule}`"
             ));
         }
+        if let (Subject::Exec(_), Some(there)) = (subject, &away) {
+            return Decision::Ask(format!(
+                "{what}, which also opens {there}, and that is on another computer"
+            ));
+        }
         // Such config can start programs and grant permissions, so changing it is never silent.
         let config = |file: &str| format!("{what}, and {file} can start programs or allow more");
         if let Subject::Write(path) = subject
@@ -330,7 +362,6 @@ impl Policy {
         if let (Subject::Search { .. }, Some(why)) = (subject, found.unsure) {
             return Decision::Ask(format!("{what}, {why}"));
         }
-        let given = self.allowed().clone();
         // A rule from before knows nothing of what is set in this folder.
         if let Subject::Exec(command) = subject {
             let answers: Vec<&String> = given.session.iter().collect();
@@ -346,7 +377,6 @@ impl Policy {
                 return Decision::Ask(format!("{what}, {why}"));
             }
         }
-        let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
         if let Subject::Exec(command) = subject
             && !exec_patterns(&seen, tool)
                 .iter()
@@ -384,7 +414,6 @@ impl Policy {
                 return Decision::Ask(format!("{what}, {why}"));
             }
         }
-        let allow = [seen, given.saved.iter().collect()].concat();
         let allowed = match subject {
             Subject::Exec(command) => {
                 // Only git prints files from outside that its words do not name.
@@ -720,7 +749,8 @@ fn is_wide_target(target: &str, base: &Path, ws: &Workspace) -> bool {
     if dirs::home_dir().is_some_and(|home| home == Path::new(named.as_ref())) {
         return true;
     }
-    real_path(shell::place(base, t)).is_ok_and(|p| ws.root().starts_with(p))
+    ws.real(shell::place(base, t))
+        .is_some_and(|p| ws.root().starts_with(p))
 }
 
 /// A `find` that deletes what it finds in a place as wide as that. In the workspace itself it may,
@@ -749,7 +779,7 @@ fn find_deletes_widely(args: &[String], base: &Path, ws: &Workspace) -> bool {
             .any(|flag| word.starts_with(flag))
     };
     let picks = args.iter().any(looks_for);
-    let own = |place: &str| real_path(shell::place(base, place)).is_ok_and(|p| p == ws.root());
+    let own = |place: &str| ws.real(shell::place(base, place)).as_deref() == Some(ws.root());
     let named = args
         .iter()
         .skip_while(|a| ["-H", "-L", "-P"].contains(&a.as_str()))
@@ -784,7 +814,7 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
         };
         let recursive = short('r') || short('R') || args.iter().any(|a| a == "--recursive");
 
-        let secret = |place: &PathBuf| secret_word(program, segment, place);
+        let secret = |place: &PathBuf| secret_word(program, segment, place, ws);
         if let Some(secret) = places.iter().find_map(secret) {
             return Some(format!("`{secret}` holds secrets"));
         }
@@ -865,11 +895,11 @@ fn exec_deny(command: &str, base: &Path, ws: &Workspace) -> Option<String> {
     None
 }
 
-fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> {
+fn secret_word(program: &str, segment: &Segment, base: &Path, ws: &Workspace) -> Option<String> {
     let secret = |path: &str| {
         is_secret(Path::new(path))
             // A symlink with an innocent name.
-            || real_path(shell::place(base, path)).is_ok_and(|p| is_secret(&p))
+            || ws.real(shell::place(base, path)).is_some_and(|p| is_secret(&p))
     };
     let args = unwrap(&segment.words).get(1..).unwrap_or_default();
     let words = match program {
@@ -1049,8 +1079,10 @@ pub(crate) fn kept_from(
 
 /// Whether a deny or ask pattern covers this path or, for a directory, what is inside it.
 fn covers(pattern: &str, path: &Path, ws: &Workspace) -> bool {
+    // On another computer it may be one, and nobody looks.
+    let is_folder = || elsewhere(path, ws.root()).is_some() || path.is_dir();
     path_matches(pattern, path, ws, true)
-        || (path.is_dir() && path_matches(pattern, &path.join("*"), ws, true))
+        || (is_folder() && path_matches(pattern, &path.join("*"), ws, true))
 }
 
 /// The same for a path from a shell command: as written, and where its symlinks lead.

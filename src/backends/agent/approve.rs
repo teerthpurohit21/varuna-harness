@@ -12,7 +12,7 @@ use crate::Result;
 use crate::permissions::{Consent, NO_RULE, Request};
 use crate::protocol::{Running, ToolCall, ToolSpec};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, elsewhere};
 
 /// The agent's program calls it; its model never sees it.
 const NAME: &str = "approve";
@@ -39,8 +39,8 @@ fn unshown(input: &Value, shown: &[&str]) -> String {
         .collect()
 }
 
-fn searched(place: PathBuf, only: Vec<String>) -> Subject {
-    match place.is_file() {
+fn searched(place: PathBuf, only: Vec<String>, workspace: &Workspace) -> Subject {
+    match elsewhere(&place, workspace.root()).is_none() && place.is_file() {
         true => Subject::Read(place),
         false => Subject::Search {
             folder: place,
@@ -131,13 +131,13 @@ fn ours(
             let start = workspace.place(Path::new(text("path")).join(folder));
             let subject = match rest {
                 "" => Subject::Read(start),
-                rest => searched(start, vec![rest.into()]),
+                rest => searched(start, vec![rest.into()], workspace),
             };
             ("glob", input.clone(), vec![subject])
         }
         "Grep" => {
             let start = workspace.place(text("path"));
-            let subject = searched(start, separate(text("glob")));
+            let subject = searched(start, separate(text("glob")), workspace);
             ("grep", input.clone(), vec![subject])
         }
         _ => (name, input.clone(), vec![Subject::External(name.into())]),
@@ -243,6 +243,20 @@ mod tests {
         let (_, other, _) = read("/srv/diary.txt");
         let decision = policy.decide("read", &other, &ws);
         assert!(matches!(decision, Decision::Ask(_)), "{decision:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_looks_whether_a_search_on_another_computer_is_of_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        std::fs::write(ws.root().join("a.txt"), "").unwrap();
+        let there = format!("/{}/a.txt", ws.root().display());
+        let input = json!({"pattern": "x", "path": there});
+        let subjects = || ours("Grep", &input, &ws).unwrap().1;
+        assert!(matches!(subjects()[..], [Subject::Read(_)]));
+        crate::workspace::AS_ON_WINDOWS.set(true);
+        assert!(matches!(subjects()[..], [Subject::Search { .. }]));
     }
 
     #[test]

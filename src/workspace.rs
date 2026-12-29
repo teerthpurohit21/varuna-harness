@@ -112,6 +112,9 @@ impl Workspace {
             )));
         }
         let joined = self.root.join(requested);
+        if elsewhere(&joined, &self.root).is_some() {
+            return Err(outside());
+        }
         let mut existing = joined.as_path();
         let mut missing = Vec::new();
         // symlink_metadata: a dangling symlink "exists" and must not be written through.
@@ -137,9 +140,19 @@ impl Workspace {
     /// Where a path leads, also outside of here. For what is only looked at.
     pub fn place(&self, path: impl AsRef<Path>) -> PathBuf {
         let joined = self.root.join(path);
+        if let Some(there) = elsewhere(&joined, &self.root) {
+            return there;
+        }
         let real = self.resolve(&joined).or_else(|_| real_path(&joined));
         // Of a file that is not there nothing more is known.
         real.unwrap_or(joined)
+    }
+
+    /// Where a path leads, if it is there and on this computer.
+    pub(crate) fn real(&self, path: impl AsRef<Path>) -> Option<PathBuf> {
+        let path = self.root.join(path);
+        let is_here = elsewhere(&path, &self.root).is_none();
+        is_here.then(|| real_path(path).ok()).flatten()
     }
 
     /// Home, or anything above it: copying or indexing that would take in the user's whole life.
@@ -215,6 +228,108 @@ pub(crate) fn real_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
         }
     }
     Ok(real)
+}
+
+/// Whether this path leads to another computer, and not to that of `root`. Windows connects there and signs in
+/// as the user for only a look at it, so nobody may look before the user has said yes. The text alone tells.
+pub(crate) fn is_elsewhere(path: &Path, root: &Path, windows: bool) -> bool {
+    let there = host(path);
+    windows && there.is_some() && there != host(root)
+}
+
+fn host(path: &Path) -> Option<String> {
+    let path = path.to_string_lossy().replace('/', r"\").to_lowercase();
+    let (address, path) = match path.strip_prefix("file:") {
+        Some(rest) => (true, rest),
+        None => (false, &*path),
+    };
+    let path = path.strip_prefix(r"\\")?;
+    if address && path.starts_with('\\') {
+        return None;
+    }
+    let mut parts = path.split('\\').filter(|part| !part.is_empty());
+    let mut host = parts.next()?;
+    if ["?", "."].contains(&host) {
+        // The long way to write a path: `\\?\C:\a` and `\\?\UNC\host\share\a`.
+        let disk = parts.next()?;
+        let is_here = disk.ends_with(':') || disk.starts_with("volume{");
+        if is_here && !parts.clone().any(|part| part == "..") {
+            return None;
+        }
+        host = if disk == "unc" { parts.next()? } else { disk };
+    }
+    // The Linux inside of this Windows.
+    let is_here = ["wsl$", "wsl.localhost"].contains(&host) || (address && host == "localhost");
+    (!is_here).then(|| host.to_owned())
+}
+
+/// Where `path` leads if that is another computer, see `is_elsewhere`. A link on the way there is read, and
+/// not followed.
+pub(crate) fn elsewhere(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !on_windows() {
+        return None;
+    }
+    let mut path = path.to_path_buf();
+    // Windows follows no more links than that.
+    for _ in 0..64 {
+        if is_elsewhere(&path, root, true) {
+            return Some(short(&path));
+        }
+        path = behind_a_link(&root.join(path))?;
+    }
+    None
+}
+
+/// The way a rule writes it, because nobody asks the disk what it is really called: without `..`, and with
+/// `\\?\UNC\host` as `\\host`.
+fn short(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let mut parts: Vec<&str> = text.split(['/', '\\']).collect();
+    let is_device = matches!(parts.get(2), Some(&("?" | ".")));
+    let is_long = is_device && parts.get(3).is_some_and(|p| p.eq_ignore_ascii_case("unc"));
+    let has_dots = parts.iter().any(|part| [".", ".."].contains(part));
+    if is_long {
+        parts.drain(2..4);
+    } else if is_device || !has_dots {
+        return path.to_path_buf();
+    }
+    let mut plain: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "." => {}
+            // The host and the share stay.
+            ".." => plain.truncate((plain.len() - 1).max(4)),
+            part => plain.push(part),
+        }
+    }
+    plain.join("/").into()
+}
+
+/// The same place, with the first link on the way replaced by what it leads to.
+fn behind_a_link(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let mut place = PathBuf::new();
+    while let Some(part) = parts.next() {
+        place.push(part);
+        if let Ok(target) = place.read_link() {
+            return Some(place.parent()?.join(target).join(parts.as_path()));
+        }
+    }
+    None
+}
+
+fn on_windows() -> bool {
+    #[cfg(test)]
+    if AS_ON_WINDOWS.get() {
+        return true;
+    }
+    cfg!(windows)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test sets this, so that the rule for other computers can be tried without Windows.
+    pub(crate) static AS_ON_WINDOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Windows opens `.git` for `.git.` too, and a part of `a` for `a:b`.
@@ -370,6 +485,116 @@ mod tests {
         assert_eq!(project.start(), top.join("app/pkg/src"));
         let copy = project.copied_to(top.join("copy")).unwrap();
         assert_eq!(copy.start(), top.join("copy/pkg/src"));
+    }
+
+    #[test]
+    fn a_path_on_another_computer_is_told_by_its_text() {
+        let away = |path: &str, root: &str| is_elsewhere(Path::new(path), Path::new(root), true);
+        for path in [
+            r"\\host\share\a.png",
+            r"\\\host\share\a.png",
+            "//host/share/a.png",
+            "//host//share/a.png",
+            "//host",
+            r"\/host\share/a.png",
+            r"\\host@SSL@8080\share\a.png",
+            r"\\?\UNC\host\share\a.png",
+            r"\\.\unc\host\share\a.png",
+            "//?/C:/../UNC/host/share/a.png",
+            r"\\?\GLOBALROOT\Device\Mup\host\share\a.png",
+            "file://host/share/a.png",
+            "FILE://host/share/a.png",
+        ] {
+            assert!(away(path, r"C:\work"), "{path}");
+            assert!(away(path, r"\\other\work\app"), "{path}");
+        }
+        for path in [
+            "a.png",
+            "a//b/c.png",
+            r"\a\b.png",
+            r"C:\a.png",
+            r"Z:\a.png",
+            r"\\?\C:\a.png",
+            r"\\?\Volume{0a1b}\a.png",
+            r"\\wsl$\Ubuntu\a.png",
+            "//WSL.localhost/Ubuntu/a.png",
+            "file:///C:/a.png",
+            "file://localhost/C:/a.png",
+            "https://host/share/a.png",
+            "//",
+        ] {
+            assert!(!away(path, r"C:\work"), "{path}");
+        }
+    }
+
+    /// A rule that denies a folder there must not be passed by.
+    #[test]
+    fn a_path_on_another_computer_is_written_as_in_a_rule() {
+        let short = |path: &str| short(Path::new(path)).display().to_string();
+        for (path, plain) in [
+            (r"\\host\share\a.png", r"\\host\share\a.png"),
+            (r"\\?\UNC\host\share\a.png", "//host/share/a.png"),
+            ("//host/share/b/.././a.png", "//host/share/a.png"),
+            ("//host/share/../../../a.png", "//host/share/a.png"),
+            ("//?/C:/../UNC/host/a.png", "//?/C:/../UNC/host/a.png"),
+        ] {
+            assert_eq!(short(path), plain);
+        }
+    }
+
+    #[test]
+    fn a_project_on_another_computer_has_its_own_files() {
+        let away = |path: &str| is_elsewhere(Path::new(path), Path::new(r"\\Host\work"), true);
+        assert!(!away("//host/work/a.rs") && !away(r"\\?\UNC\host\work\a.rs"));
+        assert!(away("//host2/work/a.rs"));
+    }
+
+    #[test]
+    fn two_slashes_mean_nothing_where_there_is_no_windows() {
+        let root = Path::new("/work");
+        assert!(!is_elsewhere(Path::new("//host/share/a"), root, false));
+        #[cfg(unix)]
+        assert_eq!(elsewhere(Path::new("//host/share/a"), root), None);
+    }
+
+    /// As for a command: the text says where the link leads, and nobody goes there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_computer_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let link = |target: &str, name: &str| symlink(target, ws.root().join(name)).unwrap();
+        std::fs::create_dir(ws.root().join("docs")).unwrap();
+        std::fs::write(ws.root().join("docs/a.md"), "a").unwrap();
+        link("docs", "inside");
+        link("//host/share", "docs/out");
+        link("round", "round");
+        AS_ON_WINDOWS.set(true);
+        let leads = |path: &str| elsewhere(Path::new(path), ws.root());
+        assert_eq!(leads("inside/out/a.md"), Some("//host/share/a.md".into()));
+        assert_eq!(leads("inside/a.md"), None);
+        assert_eq!(leads("//host/share/b/../a.md"), leads("docs/out/a.md"));
+        assert_eq!(leads("round"), None);
+        assert_eq!(ws.place("docs/out/a.md"), Path::new("//host/share/a.md"));
+        assert!(ws.resolve("docs/out/a.md").is_err());
+        assert!(ws.resolve("inside/a.md").is_ok());
+    }
+
+    /// `/tmp/x` can be written `//tmp/x` here, and `//tmp` is another computer to Windows.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_looks_at_another_computer_for_a_path() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = Workspace::at(dir.path()).unwrap();
+        symlink("/etc", other.path().join("link")).unwrap();
+        let there = format!("/{}/link/hosts", other.path().display());
+        let inside = format!("/{}/a", ws.root().display());
+        assert_eq!(ws.place(&there), Path::new("/etc/hosts"), "as ever");
+        assert!(ws.resolve(&inside).is_ok());
+        AS_ON_WINDOWS.set(true);
+        assert_eq!(ws.place(&there), Path::new(&there), "as it was written");
+        assert_eq!(ws.real(&there), None);
+        assert!(ws.resolve(&inside).is_err() && !ws.has(Path::new(&inside)));
     }
 
     #[test]
