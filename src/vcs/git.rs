@@ -13,6 +13,9 @@ use crate::process::{self, End, Pipe};
 use crate::workspace::{STATE_DIR, is_repository, real_path, slashed};
 use crate::{Error, Result};
 
+mod checkout;
+pub(crate) use checkout::Checkout;
+
 const MAX_OUTPUT: usize = 16 << 20;
 const TIMEOUT: Duration = Duration::from_secs(300);
 /// The harness's own commits and checkouts must not execute a hook an agent may have edited, or wait on a signing prompt.
