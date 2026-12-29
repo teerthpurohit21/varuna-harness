@@ -10,6 +10,7 @@ pub mod engine;
 pub mod error;
 pub mod eval;
 pub mod extend;
+mod files;
 pub mod graph;
 pub mod mcp;
 pub mod media;

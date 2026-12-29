@@ -21,6 +21,7 @@ use crate::session::SessionStore;
 use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval, state};
 
+mod attach;
 mod back;
 mod change;
 mod chat;
@@ -28,6 +29,7 @@ mod choose;
 mod clipboard;
 mod commands;
 mod consent;
+mod dropped;
 mod edge;
 mod input;
 mod install;

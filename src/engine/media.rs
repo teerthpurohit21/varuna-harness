@@ -11,11 +11,14 @@ use tokio_util::sync::CancellationToken;
 use super::Engine;
 use super::context::tokens;
 use super::model::{Tier, window};
+use super::team::Gate;
+use crate::files::Files;
 use crate::media::{self, Media};
-use crate::permissions::Decision;
+use crate::permissions::{Decision, Policy};
 use crate::protocol::{Attachment, Message, Takes};
+use crate::session::{Session, SessionStore};
 use crate::tools::Subject;
-use crate::workspace::real_path;
+use crate::workspace::{Workspace, real_path};
 use crate::{Error, Result, pdf};
 
 /// Why a file does not go along.
@@ -79,7 +82,7 @@ pub(super) fn gather(
                 } else {
                     Why::Gone
                 };
-                let name = &one.name;
+                let name = one.title();
                 text.push_str(&match why {
                     Why::Kind => format!(
                         "\n[{name} was not sent, because this model takes no {}. Do not guess what is in \
@@ -121,7 +124,7 @@ pub(super) fn all(messages: &[Message]) -> impl Iterator<Item = &Attachment> {
 }
 
 pub(super) fn names<'a>(files: impl IntoIterator<Item = &'a Attachment>) -> String {
-    let names = files.into_iter().map(|one| &one.name[..]);
+    let names = files.into_iter().map(Attachment::title);
     names.collect::<Vec<_>>().join(", ")
 }
 
@@ -162,7 +165,122 @@ fn left_out(sizes: &[usize], room: usize, most: usize) -> usize {
     cut
 }
 
+/// The files whose labels are in this text, with what a model is told about each. They are stored first.
+pub(super) fn named_in(
+    text: &str,
+    files: &Files,
+    session: &Session,
+) -> Result<Vec<(String, Attachment)>> {
+    let held = files.named_in(text).into_iter();
+    held.map(|held| {
+        if let Some(content) = &held.content {
+            session.put_media(content)?;
+            files.is_stored(&held.file.label);
+        }
+        Ok((held.line, held.file))
+    })
+    .collect()
+}
+
+/// They end the text of the message that the files go with, or of the `task` that has their labels in it.
+/// An agent of another vendor is given the place of our copy in `session`, which it can open itself.
+pub(super) fn attached_lines(
+    attached: &[(String, Attachment)],
+    task: Option<&str>,
+    session: Option<&Session>,
+) -> String {
+    let is_its = |one: &Attachment| {
+        one.label.is_empty() || task.is_none_or(|task| task.contains(&one.mark()))
+    };
+    let its = attached.iter().filter(|(_, one)| is_its(one));
+    let lines = its.map(|(line, one)| match session {
+        Some(session) => format!(
+            "\n\n{line}\nLook at it first. It is this file: {}",
+            session.media_path(one).display()
+        ),
+        None => format!("\n\n{line}"),
+    });
+    lines.collect()
+}
+
+/// The user named the file, which is a yes for this one. A rule that denies it still holds.
+async fn open(
+    policy: Policy,
+    workspace: Workspace,
+    given: PathBuf,
+) -> std::result::Result<Media, String> {
+    let name = given.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.into_owned();
+    // A folder on another computer can take its time.
+    let read = tokio::task::spawn_blocking(move || read(&policy, &workspace, &given));
+    let bytes = read.await.map_err(|error| error.to_string())??;
+    media::prepare(&name, bytes).await
+}
+
+fn read(
+    policy: &Policy,
+    workspace: &Workspace,
+    given: &Path,
+) -> std::result::Result<Vec<u8>, String> {
+    let path = real_path(given).map_err(|error| error.to_string())?;
+    let subject = [Subject::Read(path.clone())];
+    if let Decision::Deny(why) = policy.decide("read", &subject, workspace) {
+        return Err(why.trim_start_matches("read: ").into());
+    }
+    let found = path.metadata().map_err(|error| error.to_string())?;
+    if !found.is_file() {
+        return Err("it is no file".into());
+    }
+    if found.len() > media::MAX_FILE {
+        let size = found.len().div_ceil(1_000_000);
+        let most = media::MAX_FILE / 1_000_000;
+        return Err(format!("it has {size} MB, and {most} MB is the most"));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    if !media::is_media(&bytes) {
+        return Err(
+            "it is no picture (PNG, JPEG, GIF, WebP) and no PDF. Name other files in the task: the \
+             model reads them itself"
+                .into(),
+        );
+    }
+    Ok(bytes)
+}
+
+impl Gate {
+    pub fn root(&self) -> &Path {
+        self.consent.workspace.root()
+    }
+
+    /// Our copy of a file in the chat, if it is still what it was.
+    pub fn copy_of(&self, file: &Attachment) -> Option<PathBuf> {
+        let store = SessionStore::new(self.consent.workspace.state_dir(), Vec::new());
+        store.whole_media(file)
+    }
+
+    /// A picture or a PDF that the user wants in a message. The error says why it cannot go along.
+    pub async fn open_media(&self, path: &Path) -> std::result::Result<Media, String> {
+        let consent = &self.consent;
+        let workspace = consent.workspace.clone();
+        open(consent.policy.clone(), workspace, path.to_owned()).await
+    }
+}
+
 impl Engine {
+    /// The files with a label in this chat, for one that is opened again.
+    pub fn labelled(&self) -> Vec<Attachment> {
+        let events = self.session.events().iter();
+        let messages = events.filter(|event| event.kind == "user_message");
+        let files = messages.flat_map(|event| super::attachments(&event.payload));
+        files.filter(|file| !file.label.is_empty()).collect()
+    }
+
+    /// A text for agents that are started without this engine: with the places of the files in it.
+    pub fn with_files(&self, text: &str) -> Result<String> {
+        let files = named_in(text, &self.files, &self.session)?;
+        Ok(text.to_owned() + &attached_lines(&files, None, Some(&self.session)))
+    }
+
     /// Files for the next message of the user. An error names the first one that cannot go along, and
     /// then none does.
     pub async fn attach_files(
@@ -172,62 +290,26 @@ impl Engine {
     ) -> Result<()> {
         let mut made = Vec::new();
         for path in paths {
-            let one = cancel.run_until_cancelled(self.opened(path)).await;
+            let one = open(self.policy.clone(), self.workspace.clone(), path.to_owned());
+            let one = cancel.run_until_cancelled(one).await;
             let one = one.ok_or(Error::Cancelled)?;
             made.push(one.map_err(|why| Error::Attached(format!("{}: {why}", path.display())))?);
         }
         let kept = made.iter().map(|one| {
             let stored = self.session.put_media(one)?;
-            Ok((one.label(), stored))
+            Ok((one.line(), stored))
         });
         self.attached = kept.collect::<Result<_>>()?;
         Ok(())
     }
 
-    /// The user named the file, which is a yes for this one. A rule that denies it still holds.
-    async fn opened(&self, given: &Path) -> std::result::Result<Media, String> {
-        let path = real_path(given).map_err(|error| error.to_string())?;
-        let subject = [Subject::Read(path.clone())];
-        if let Decision::Deny(why) = self.policy.decide("read", &subject, &self.workspace) {
-            return Err(why.trim_start_matches("read: ").into());
-        }
-        let found = path.metadata().map_err(|error| error.to_string())?;
-        if !found.is_file() {
-            return Err("it is no file".into());
-        }
-        let size = found.len().div_ceil(1_000_000);
-        if found.len() > media::MAX_FILE {
-            let most = media::MAX_FILE / 1_000_000;
-            return Err(format!("it has {size} MB, and {most} MB is the most"));
-        }
-        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-        if !media::is_media(&bytes) {
-            return Err(
-                "it is no picture (PNG, JPEG, GIF, WebP) and no PDF. Name other files in the task: \
-                 the model reads them itself"
-                    .into(),
-            );
-        }
-        let name = given.file_name().unwrap_or_default().to_string_lossy();
-        media::prepare(&name, bytes).await
-    }
-
-    /// Ends the text of the message that they go with. An agent of another vendor is given the place of
-    /// our copy, which it can open itself.
-    pub(super) fn attached_lines(&self, to_agent: bool) -> String {
-        let lines = self.attached.iter().map(|(label, one)| match to_agent {
-            true => format!(
-                "\n\n{label}\nLook at it first. It is this file: {}",
-                self.session.media_path(one).display()
-            ),
-            false => format!("\n\n{label}"),
-        });
-        lines.collect()
-    }
-
     /// Before anything is sent: the model must be able to take what the user attached.
     pub(super) fn check_attached(&self, tier: &Tier) -> Result<()> {
-        let (spec, takes, own) = (&tier.spec, tier.backend.takes(), &self.own);
+        self.fits(tier, &self.own)
+    }
+
+    pub(super) fn fits(&self, tier: &Tier, own: &[Attachment]) -> Result<()> {
+        let (spec, takes) = (&tier.spec, tier.backend.takes());
         if own.is_empty() {
             return Ok(());
         }
@@ -250,20 +332,9 @@ impl Engine {
         }
         let window = window(&tier.backend.capabilities());
         if self.overhead + tokens(own) >= window {
-            return Err(self.too_long(tier));
+            return Err(too_long(tier, own));
         }
         Ok(())
-    }
-
-    pub(super) fn too_long(&self, tier: &Tier) -> Error {
-        Error::Attached(format!(
-            "Too long for {}: {}, with about {} tokens. It can hold {}, and the instructions and tools \
-             need a part of that. Attach less, or pick a model with a larger context.",
-            tier.spec,
-            names(&self.own),
-            tokens(&self.own),
-            tier.backend.capabilities().context_window
-        ))
     }
 
     /// Once for each file, or for each model that takes none of its kind.
@@ -300,6 +371,17 @@ impl Engine {
             }
         }
     }
+}
+
+pub(super) fn too_long(tier: &Tier, files: &[Attachment]) -> Error {
+    Error::Attached(format!(
+        "Too long for {}: {}, with about {} tokens. It can hold {}, and the instructions and tools need a \
+         part of that. Attach less, or pick a model with a larger context.",
+        tier.spec,
+        names(files),
+        tokens(files),
+        tier.backend.capabilities().context_window
+    ))
 }
 
 fn kind(one: &Attachment) -> &'static str {

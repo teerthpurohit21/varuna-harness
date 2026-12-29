@@ -4,6 +4,7 @@
 use super::table::Table;
 use super::text::{self, Fit, Row};
 use super::ui::{Paint, plain};
+use crate::protocol::Attachment;
 
 /// Columns around the words of the user's band.
 const BAND_MARGIN: usize = 4;
@@ -18,6 +19,8 @@ pub struct Line {
     /// Before the rows after it.
     next: String,
     body: Body,
+    /// The picture or PDF it is about.
+    pub file: Option<Box<Attachment>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,7 @@ impl Line {
             first: String::new(),
             next: String::new(),
             body,
+            file: None,
         }
     }
 
@@ -82,6 +86,11 @@ impl Line {
     pub fn behind(mut self, first: &str, next: &str) -> Self {
         self.first = format!("{first}{}", self.first);
         self.next = format!("{next}{}", self.next);
+        self
+    }
+
+    pub fn of_file(mut self, file: &Attachment) -> Self {
+        self.file = Some(Box::new(file.clone()));
         self
     }
 

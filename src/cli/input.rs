@@ -7,7 +7,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::dropped;
+use crate::files::Files;
+
 const REMEMBERED: usize = 1000;
+/// What can stand right behind a name, and is no part of it.
+const AFTER: [char; 11] = ['.', ',', ':', ';', '!', '?', ')', ']', '}', '"', '\''];
 
 #[derive(Default)]
 pub struct Input {
@@ -20,6 +25,8 @@ pub struct Input {
     /// What was typed before looking back.
     draft: String,
     file: Option<PathBuf>,
+    /// Pictures and PDFs, whose labels in the text are one piece each.
+    pub files: Files,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,14 +68,65 @@ impl Input {
         self.back = None;
     }
 
-    pub fn paste(&mut self, text: &str) {
+    /// Returns what is in the box now for it.
+    pub fn paste(&mut self, text: &str) -> String {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<&str> = text.split('\n').collect();
         // The last line may go on.
         if let Some((_, whole)) = lines.split_last_mut() {
             whole.iter_mut().for_each(|line| *line = line.trim_end());
         }
-        self.insert(&super::ui::plain(&lines.join("\n")));
+        let text = super::ui::plain(&lines.join("\n")).replace('\t', "    ");
+        self.insert(&text);
+        text
+    }
+
+    /// Each `@` with the path of a picture or a PDF. The one that the user may still be typing counts only
+    /// when `all` do.
+    pub fn mentions(&self, all: bool) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut end = 0;
+        for word in self.text.split_inclusive(char::is_whitespace) {
+            end += word.len();
+            let typed_now = !all && end == self.at && !word.ends_with(char::is_whitespace);
+            let word = word.trim().trim_start_matches(['(', '[', '{', '"', '\'']);
+            let bare = word.trim_end_matches(AFTER);
+            if !typed_now && bare.starts_with('@') && dropped::is_ours(bare) {
+                words.push(bare.to_owned());
+            }
+        }
+        words
+    }
+
+    /// Put labels in the place of what named the files, with a blank behind if a word follows.
+    pub fn replace(&mut self, old: &str, new: &str) {
+        // One name can be the beginning of another.
+        let ends = |rest: &str| {
+            let rest = rest.split(char::is_whitespace).next().unwrap_or_default();
+            rest.trim_start_matches(AFTER).is_empty()
+        };
+        let mut places = self.text.match_indices(old).map(|(at, _)| at);
+        let whole = places.clone().find(|at| ends(&self.text[at + old.len()..]));
+        let Some(from) = whole.or_else(|| places.next()) else {
+            return;
+        };
+        let to = from + old.len();
+        let next = self.text[to..].chars().next();
+        let is_apart = next.is_some_and(|c| c.is_whitespace() || AFTER.contains(&c));
+        let new = format!("{new}{}", if is_apart { "" } else { " " });
+        self.text.replace_range(from..to, &new);
+        if self.at >= to {
+            self.at = self.at - old.len() + new.len();
+        } else if self.at > from {
+            self.at = from + new.len();
+        }
+    }
+
+    /// Whether this key sends what is in the box.
+    pub fn sends(&self, key: &KeyEvent) -> bool {
+        let others = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let goes_on = self.text[..self.at].ends_with('\\');
+        key.code == KeyCode::Enter && !key.modifiers.intersects(others) && !goes_on
     }
 
     /// The word the cursor is at the end of.
@@ -165,9 +223,10 @@ impl Input {
         if text.is_empty() {
             return Typed::Changed;
         }
-        if self.history.last() != Some(&text) {
-            self.save(&text);
-            self.history.push(text.clone());
+        let line = self.files.unlabelled(&text);
+        if self.history.last() != Some(&line) {
+            self.save(&line);
+            self.history.push(line);
         }
         Typed::Send(text)
     }
@@ -201,26 +260,41 @@ impl Input {
 
     fn left(&self) -> usize {
         let glyph = self.text[..self.at].graphemes(true).next_back();
-        self.at - glyph.map_or(0, str::len)
+        self.before_label(self.at - glyph.map_or(0, str::len))
+    }
+
+    /// The start of the label that this place is in, or the place itself.
+    fn before_label(&self, at: usize) -> usize {
+        self.files
+            .around(&self.text, at)
+            .map_or(at, |label| label.start)
+    }
+
+    fn after_label(&self, at: usize) -> usize {
+        self.files
+            .around(&self.text, at)
+            .map_or(at, |label| label.end)
     }
 
     fn right(&self) -> usize {
         let glyph = self.text[self.at..].graphemes(true).next();
-        self.at + glyph.map_or(0, str::len)
+        self.after_label(self.at + glyph.map_or(0, str::len))
     }
 
     fn word_left(&self) -> usize {
         let before = self.text[..self.at].trim_end();
-        before.rfind(char::is_whitespace).map_or(0, |at| {
+        let start = before.rfind(char::is_whitespace).map_or(0, |at| {
             at + before[at..].chars().next().map_or(0, char::len_utf8)
-        })
+        });
+        self.before_label(start)
     }
 
     fn word_right(&self) -> usize {
         let after = &self.text[self.at..];
         let gap = after.len() - after.trim_start().len();
         let end = after[gap..].find(char::is_whitespace);
-        end.map_or(self.text.len(), |end| self.at + gap + end)
+        let end = end.map_or(self.text.len(), |end| self.at + gap + end);
+        self.after_label(end)
     }
 
     fn line_start(&self) -> usize {
@@ -352,6 +426,85 @@ mod tests {
         press(&mut input, KeyCode::Left, KeyModifiers::NONE);
         press(&mut input, KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(input.text().starts_with('x') || input.text().contains('x'));
+    }
+
+    /// `[Image 1]` with words on both sides. The cursor is at the end.
+    fn with_a_label() -> Input {
+        let input = typed("see [Image 1] now");
+        let picture = crate::media::Media {
+            name: "a.png".into(),
+            ..Default::default()
+        };
+        assert_eq!(input.files.add(picture, "a.png"), "Image 1");
+        input
+    }
+
+    #[test]
+    fn a_label_is_one_piece_for_every_key() {
+        use KeyCode::{Backspace, Delete, Home, Left, Right};
+        let (none, control) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        for (steps, key, modifiers, left) in [
+            (vec![(Left, none); 4], Backspace, none, "see  now"),
+            (vec![(Left, none); 4], Backspace, control, "see  now"),
+            (vec![(Left, none); 5], Delete, none, "see  now"),
+            (vec![(Left, control); 2], Delete, none, "see  now"),
+            (
+                vec![(Home, none), (Right, control)],
+                Delete,
+                none,
+                "see[Image 1] now",
+            ),
+        ] {
+            let mut input = with_a_label();
+            for (step, modifiers) in &steps {
+                press(&mut input, *step, *modifiers);
+            }
+            press(&mut input, key, modifiers);
+            assert_eq!(input.text(), left, "{steps:?} {key:?}");
+        }
+        let mut input = with_a_label();
+        press(&mut input, Home, none);
+        press(&mut input, Right, control);
+        press(&mut input, Right, control);
+        press(&mut input, KeyCode::Char('x'), none);
+        assert_eq!(input.text(), "see [Image 1]x now");
+    }
+
+    /// In the next chat its label is that of another picture.
+    #[test]
+    fn looking_back_shows_the_name_of_a_file_and_not_its_label() {
+        let mut input = with_a_label();
+        let sent = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent, Typed::Send("see [Image 1] now".into()));
+        press(&mut input, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(input.text(), "see @a.png now");
+    }
+
+    #[test]
+    fn a_name_counts_when_its_word_is_finished() {
+        let input = typed("@a.png (see @b/c.pdf), @notes.txt me@x.png @a.png. and @d.jpg");
+        let done = ["@a.png", "@b/c.pdf", "@a.png"];
+        assert_eq!(input.mentions(false), done);
+        assert_eq!(input.mentions(true), [&done[..], &["@d.jpg"]].concat());
+    }
+
+    #[test]
+    fn a_label_takes_the_place_of_a_whole_name() {
+        for (text, after) in [
+            ("@a.png", "[Image 1] "),
+            (
+                "@a.png.pdf and @a.png, too",
+                "@a.png.pdf and [Image 1], too",
+            ),
+            ("(@a.png)", "([Image 1])"),
+            ("@a.pngis it", "[Image 1] is it"),
+        ] {
+            let mut input = typed(text);
+            input.replace("@a.png", "[Image 1]");
+            assert_eq!(input.text(), after);
+            press(&mut input, KeyCode::Char('!'), KeyModifiers::NONE);
+            assert_eq!(input.text(), format!("{after}!"), "the cursor stays");
+        }
     }
 
     #[test]

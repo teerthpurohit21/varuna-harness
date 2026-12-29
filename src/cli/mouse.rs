@@ -9,6 +9,7 @@ use super::chat::{Chat, Did, Seat};
 use super::page::{Page, Pane, Place};
 use super::text::{self, Row};
 use super::{clipboard, panel};
+use crate::protocol::Attachment;
 
 /// Rows for one step of the wheel.
 const WHEEL: isize = 3;
@@ -178,6 +179,10 @@ impl Chat {
             self.fold_todos();
             return None;
         }
+        if let Some(file) = self.file_under(row) {
+            self.open_file(&file);
+            return None;
+        }
         if self.areas.page.contains(&row) && self.opened.is_none() {
             let place = self.place(false, (column, row));
             let agent = place.and_then(|(place, _)| self.page.agent_at(place));
@@ -204,6 +209,15 @@ impl Chat {
                 None
             }
         }
+    }
+
+    /// The file that this row of the window is about. The empty rows below the last line are about none.
+    fn file_under(&mut self, row: usize) -> Option<Attachment> {
+        let row = row.checked_sub(self.page_top())?;
+        self.with_page(|page, pane| {
+            let place = page.sight(pane).rows.get(row)?.0;
+            page.file_at(place).cloned()
+        })
     }
 
     /// The rows that show the text a selection is in.

@@ -1017,6 +1017,7 @@ fn what_the_user_says_in_the_middle_stands_where_it_was_read() {
     turn.send(&LiveEvent::Message {
         text: "no, the shop".into(),
         events: 0,
+        files: Vec::new(),
     });
     turn.say("Then the shop.\n");
     let expected = [
@@ -1030,4 +1031,23 @@ fn what_the_user_says_in_the_middle_stands_where_it_was_read() {
         "",
     ];
     assert_eq!(turn.end().split('\n').collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_picture_that_was_looked_at_has_a_line_of_its_own() {
+    let mut turn = Turn::new();
+    turn.step("read", json!({"path": "a.rs"}), Outcome::Success, "");
+    turn.start("read", json!({"path": "docs/a.png"}));
+    let mut result = result(Outcome::Success, "[Picture a.png, 1440x900]", None);
+    result.attachments = vec![Attachment {
+        name: "a.png".into(),
+        width: 1440,
+        height: 900,
+        ..Attachment::default()
+    }];
+    turn.send(&LiveEvent::ToolEnd { result });
+    assert_eq!(
+        turn.end(),
+        "  read 1 file\n  read docs/a.png  picture 1440×900\n"
+    );
 }

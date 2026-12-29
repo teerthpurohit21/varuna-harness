@@ -11,6 +11,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use super::tests::{Script, assert_ledger_closed, bench, call, fails, order, say, test_config};
 use super::*;
 use crate::BackendErrorKind;
+use crate::media::Media;
 use crate::pending::{Pending, When};
 
 type Act = fn(&Pending, &CancellationToken);
@@ -527,4 +528,109 @@ async fn a_correction_keeps_its_own_words_when_the_turn_began_with_a_command() {
         .unwrap();
     let said: Vec<String> = b.engine.earlier().into_iter().map(|m| m.said).collect();
     assert_eq!(said, ["/look", "and b.txt"]);
+}
+
+/// Put a picture into the box, as `[Image 1]`.
+fn with_picture(engine: &Engine) {
+    let media = Media {
+        name: "a.png".into(),
+        bytes: crate::picture::tests::png(40, 30),
+        mime: "image/png",
+        original: (40, 30),
+        width: 40,
+        height: 30,
+        ..Media::default()
+    };
+    assert_eq!(engine.files.add(media, "a.png"), "Image 1");
+}
+
+#[tokio::test]
+async fn a_picture_in_a_message_of_the_middle_is_seen_with_it() {
+    let mut b = bench(test_config(), vec![read(), say("Done.")], vec![]).await;
+    with_picture(&b.engine);
+    let (live, mut events) = unbounded_channel();
+    b.engine.live = LiveSink::new(live);
+    next_step(&b.engine.pending, "no, like [Image 1]");
+    let never = CancellationToken::new();
+    b.engine.turn("look at a.txt", &never).await.unwrap();
+    let mut shown = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Message { text, files, .. } = event {
+            shown.push((text, files.len()));
+        }
+    }
+    assert_eq!(shown, [("no, like [Image 1]".to_owned(), 1)]);
+    {
+        let seen = b.seen.lock().unwrap();
+        let sent: Vec<_> = seen.iter().map(|request| request.media.len()).collect();
+        assert_eq!(sent, [1, 1]);
+        let Some(Message::User { text, .. }) = seen[0].messages.last() else {
+            panic!("{:?}", seen[0].messages)
+        };
+        assert!(
+            text.ends_with("\n\nno, like [Image 1]\n\n[Image 1 is a.png, 40x30]"),
+            "{text}"
+        );
+    }
+    let again = rebuild(&b.engine.session.now().events);
+    assert_eq!(as_json(&again), as_json(&b.engine.messages));
+}
+
+#[tokio::test]
+async fn a_file_that_the_working_model_cannot_take_waits_with_its_message() {
+    let mut b = bench(test_config(), vec![read(), say("Done.")], vec![]).await;
+    let long = Media {
+        name: "long.pdf".into(),
+        mime: crate::pdf::MIME,
+        pages: 90,
+        ..Media::default()
+    };
+    assert_eq!(b.engine.files.add(long, "long.pdf"), "PDF 1");
+    let (live, mut events) = unbounded_channel();
+    b.engine.live = LiveSink::new(live);
+    next_step(&b.engine.pending, "no, like [PDF 1]");
+    let never = CancellationToken::new();
+    let outcome = b.engine.turn("look at a.txt", &never).await.unwrap();
+    assert_eq!(outcome.stop, Stop::Done);
+    assert_eq!(waiting(&b.engine), ["no, like [PDF 1]"]);
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Notice { text } = event {
+            told.push(text);
+        }
+    }
+    let told: Vec<_> = told.iter().filter(|text| text.contains("waits")).collect();
+    assert_eq!(told.len(), 1, "once: {told:?}");
+}
+
+#[tokio::test]
+async fn words_with_a_picture_wait_again_after_an_error() {
+    let script = vec![fails(BackendErrorKind::Auth)];
+    let mut b = bench(test_config(), script, vec![]).await;
+    // Stopped, so it stays there without an answer, and the next words are added to it.
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    b.engine.turn("earlier", &stopped).await.unwrap();
+    with_picture(&b.engine);
+    next_step(&b.engine.pending, "no, like [Image 1]");
+    let never = CancellationToken::new();
+    b.engine.turn("look at a.txt", &never).await.unwrap_err();
+    assert_eq!(waiting(&b.engine), ["no, like [Image 1]"]);
+    let again = rebuild(&b.engine.session.now().events);
+    assert_eq!(as_json(&again), as_json(&b.engine.messages));
+    let earlier = json!([{"role": "user", "text": "earlier"}]);
+    assert_eq!(as_json(&again), earlier, "without its picture");
+}
+
+#[tokio::test]
+async fn an_agent_at_work_does_not_read_a_message_with_a_picture() {
+    let b = bench(test_config(), vec![], vec![]).await;
+    with_picture(&b.engine);
+    for (to_agent, reads) in [(true, false), (false, true)] {
+        next_step(&b.engine.pending, "like [Image 1]");
+        let reader = b.engine.reader(to_agent);
+        assert_eq!(reader.next().is_some(), reads);
+        drop(reader);
+        b.engine.pending.forget("like [Image 1]");
+    }
 }

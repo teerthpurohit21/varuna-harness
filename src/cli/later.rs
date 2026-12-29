@@ -4,7 +4,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::chat::{Chat, Did};
-use super::input::Typed;
 use super::reply::MARGIN;
 use super::text;
 use crate::backends;
@@ -29,11 +28,7 @@ impl Chat {
                 self.hint(KEEP);
             }
             KeyCode::Enter if keeps && self.busy && key.modifiers.is_empty() => {
-                self.popup = None;
-                let Typed::Send(message) = self.input.key(key) else {
-                    return Some(None);
-                };
-                return Some(Some(Did::Kept(message)));
+                return Some(self.send(true));
             }
             KeyCode::Enter if alone && self.busy => {
                 self.pending.hurry();

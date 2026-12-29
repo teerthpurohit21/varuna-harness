@@ -411,7 +411,7 @@ mod tests {
         let made = checked("a.pdf".into(), bytes.clone()).unwrap();
         assert_eq!((made.pages, made.mime), (2, MIME));
         assert_eq!(made.bytes, bytes);
-        assert_eq!(made.label(), "[PDF a.pdf]");
+        assert_eq!(made.line(), "[PDF a.pdf]");
     }
 
     #[test]

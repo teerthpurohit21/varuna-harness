@@ -6,6 +6,7 @@ use std::ops::Range;
 use super::line::{Line, Lines};
 use super::text::{self, Fit, Joint, Row};
 use super::ui::Paint;
+use crate::protocol::Attachment;
 
 /// Older lines are let go. The session has all of them, and `--resume` shows them again.
 const MAX_LINES: usize = 50_000;
@@ -340,6 +341,14 @@ impl Page {
     pub fn agent_at(&self, place: Place) -> Option<usize> {
         match self.entries.get(place.entry) {
             Some(Entry::Agent { at, .. }) => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// The picture or PDF that this line is about.
+    pub fn file_at(&self, place: Place) -> Option<&Attachment> {
+        match self.entries.get(place.entry)? {
+            Entry::Line(line) => line.file.as_deref(),
             _ => None,
         }
     }

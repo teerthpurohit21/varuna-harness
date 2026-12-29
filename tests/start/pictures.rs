@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use wiremock::{Request, ResponseTemplate};
 
-use crate::harness::{Model, Place, call, over_mcp, said, says};
+use crate::harness::{Model, Place, Terminal, call, over_mcp, said, says};
 
 const PLACE: &[u8] = b"48.8584N";
 
@@ -228,7 +228,7 @@ fn a_file_that_cannot_go_along_stops_the_task_before_anything_is_sent() {
     for (name, why) in [
         ("notes.txt", "Name other files in the task"),
         ("none.png", "No such file"),
-        ("broken.png", "could not be decoded"),
+        ("broken.png", "it is damaged"),
         ("locked.pdf", "it needs a password"),
         ("large.pdf", "it has 21 MB, and 20 MB is the most"),
         ("secret.png", "is denied by the rule"),
@@ -312,4 +312,41 @@ fn another_agent_gets_a_pdf_over_mcp_as_a_file() {
     assert_eq!(file["mimeType"], "application/pdf");
     let bytes = STANDARD.decode(file["blob"].as_str().unwrap()).unwrap();
     assert_eq!(bytes, REPORT);
+}
+
+#[test]
+fn a_picture_dropped_on_the_chat_goes_along_and_is_there_when_it_is_opened_again() {
+    let place = Place::new().trusted();
+    photo(&place);
+    let model = Model::with(|request: &Request| {
+        says(&json!({"content": format!("I saw {}.", sent(request).len())}))
+    });
+    place.config(&format!(
+        "[providers.lan]\nbase_url = \"{}/v1\"\n",
+        model.address()
+    ));
+    let dropped = place.project().join("photo.jpg");
+    let dropped = format!("\u{1b}[200~'{}'\u{1b}[201~", dropped.display());
+    let mut terminal = Terminal::start(place.varuna(&["--model", "lan/m"]), "", None);
+    terminal.wait_for("what shall we make?");
+    terminal.press(&format!("why is {dropped}"));
+    let shown = terminal.press_until("", "Image 1  photo.jpg  64×48");
+    assert!(shown.contains("❯ why is [Image 1]"), "{shown}");
+    terminal.press("so dark?\r");
+    terminal.press_until("", "I saw 1.");
+    terminal.press("\u{4}");
+    let (_, seen) = terminal.end();
+    let id = seen.rsplit("--resume ").next().unwrap();
+    let mut id = id.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let id = id.next().unwrap().to_owned();
+
+    // The picture itself is not needed any more.
+    std::fs::remove_file(place.project().join("photo.jpg")).unwrap();
+    let mut terminal = Terminal::start(place.varuna(&["--resume", &id]), "", None);
+    let shown = terminal.press_until("", "I saw 1.");
+    assert!(shown.contains("Image 1  photo.jpg  64×48"), "{shown}");
+    terminal.press("again, [Image 1]\r");
+    terminal.press_until("", "I saw 2.");
+    terminal.press("\u{4}");
+    terminal.end();
 }

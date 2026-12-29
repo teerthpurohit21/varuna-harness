@@ -129,13 +129,19 @@ same for the last one here.
 
 A model can look at pictures and PDFs in the project: say "look at shot.png". It
 gets PNG, JPEG, GIF (the first image) and WebP files, and what an MCP server
-returns, such as a screenshot of a page. `varuna run --file` shows it one from
-anywhere on the computer. Of a picture, Varuna sends a copy that it wrote anew, at
-most 2000 pixels a side and without the place where a photo was taken. A PDF goes
-as it is, up to 19 MB, so what it says about its author stays in it. The copies
-stay in `.varuna/blobs`; `varuna doctor` says how much room they take. When a
-model takes no pictures or no PDFs, a task with `--file` stops before anything is
-sent. One that a model opens itself is left out, and you hear it.
+returns, such as a screenshot of a page. Your own can be anywhere on the computer:
+drop them on the chat, paste a path, write `@shot.png`, or use `varuna run --file`.
+In the box each becomes a label such as `[Image 1]`, with its name and size below.
+Only files whose label is still there go along when you press enter, and a click on
+that line in the chat opens our copy.
+
+Of a picture, Varuna sends a copy that it wrote anew, at most 2000 pixels a side
+and without the place where a photo was taken. A PDF goes as it is, up to 19 MB, so
+what it says about its author stays in it. The copies stay in `.varuna/blobs`;
+`varuna doctor` says how much room they take. When a model takes no pictures or no
+PDFs, a message with one stops before anything is sent. One that a model opens
+itself is left out, and you hear it. An agent such as Claude Code gets the place of
+our copy.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and

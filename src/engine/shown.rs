@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::TurnOutcome;
 use super::reports::REPORT;
 use super::undo::typed;
-use crate::protocol::{LiveEvent, ToolResult};
+use super::{TurnOutcome, attachments};
+use crate::protocol::{Attachment, LiveEvent, ToolResult};
 use crate::session::Event;
 use crate::verify::Evidence;
 
@@ -22,8 +22,8 @@ pub struct Moment {
 }
 
 pub enum Shown {
-    /// What the user wrote to begin a turn.
-    Asked(String),
+    /// What the user wrote to begin a turn, and what came with it.
+    Asked(String, Vec<Attachment>),
     /// A question about this step got its answer. Only now did it begin, or it never did.
     Answered {
         agent: Option<String>,
@@ -51,7 +51,7 @@ pub fn shown(events: &[&Event]) -> Vec<Moment> {
         for what in read(event, &asked) {
             match &what {
                 Shown::Live(event) => follow(&mut open, None, event),
-                Shown::Asked(_) | Shown::Ended(_) => stopped(&mut open).for_each(&mut add),
+                Shown::Asked(..) | Shown::Ended(_) => stopped(&mut open).for_each(&mut add),
                 Shown::Answered { .. } => {}
             }
             add(what);
@@ -120,12 +120,17 @@ fn read(event: &Event, asked: &HashSet<String>) -> Vec<Shown> {
     match event.kind.as_str() {
         "user_message" => {
             let text = typed(event).filter(|text| !text.is_empty());
+            let files = attachments(payload);
             match (payload["source"].as_str(), text) {
                 (Some("user"), Some(text)) if payload["mid_turn"] == true => {
                     let events = event.sequence.saturating_sub(1);
-                    live(Some(LiveEvent::Message { text, events }))
+                    live(Some(LiveEvent::Message {
+                        text,
+                        events,
+                        files,
+                    }))
                 }
-                (Some("user"), Some(text)) => vec![Shown::Asked(text)],
+                (Some("user"), Some(text)) => vec![Shown::Asked(text, files)],
                 _ => Vec::new(),
             }
         }

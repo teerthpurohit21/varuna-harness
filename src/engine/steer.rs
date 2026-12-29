@@ -4,20 +4,35 @@
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::media::{attached_lines, named_in};
+use super::model::Tier;
 use super::{Engine, TurnOutcome, mention, push_user, take_back};
 use crate::pending::Reader;
-use crate::protocol::LiveEvent;
+use crate::protocol::{Attachment, LiveEvent};
 use crate::{Error, Result};
+
+/// Words that whoever works has read, until there is an answer to them.
+pub(super) struct Said {
+    /// As the user wrote them.
+    typed: String,
+    /// As they are in the conversation.
+    text: String,
+    files: usize,
+}
 
 impl Engine {
     /// Opens the user's messages to whoever works in this turn. A command is for the chat, and one that
-    /// names an agent starts that agent, so both wait for a turn of their own.
-    pub(super) fn reader(&self) -> Reader {
+    /// names an agent starts that agent, so both wait for a turn of their own. So does one with files when
+    /// an agent works, which reads only text on the way.
+    pub(super) fn reader(&self, to_agent: bool) -> Reader {
         let root = self.workspace.root().to_path_buf();
         let config = self.config.clone();
+        let files = self.files.clone();
         self.pending.read_by(move |text| {
             let named = mention::named(text, &root, &config);
-            !text.starts_with('/') && named.is_ok_and(|jobs| jobs.is_empty())
+            !text.starts_with('/')
+                && named.is_ok_and(|jobs| jobs.is_empty())
+                && !(to_agent && !files.named_in(text).is_empty())
         })
     }
 
@@ -25,6 +40,7 @@ impl Engine {
     pub(super) async fn hear(
         &mut self,
         reader: &Reader,
+        tier: &Tier,
         task: &mut String,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -34,7 +50,19 @@ impl Engine {
             return Ok(());
         }
         while let Some(text) = reader.next() {
-            self.said(&text).await?;
+            let new = self.files.named_in(&text).into_iter();
+            let mut all: Vec<Attachment> = new.map(|held| held.file).collect();
+            let has_files = !all.is_empty();
+            all.extend(self.own.iter().cloned());
+            if let Err(why) = self.fits(tier, &all)
+                && has_files
+            {
+                self.pending.put_back(&text);
+                let text = format!("Your last message waits until this is done. {why}");
+                self.live.notice(text);
+                continue;
+            }
+            let text = self.said(&text).await?;
             append(task, &text);
         }
         Ok(())
@@ -44,7 +72,7 @@ impl Engine {
     pub(super) async fn interrupted(&mut self, text: &str) -> Result<()> {
         let saved = self.save_words();
         saved.inspect_err(|_| self.pending.put_back(text))?;
-        self.said(text).await
+        self.said(text).await.map(drop)
     }
 
     /// What the agent that leads has said and done so far.
@@ -58,31 +86,46 @@ impl Engine {
     }
 
     /// Whoever works has read this. It goes into the conversation here, and what is done from now on can
-    /// be taken back without what was done before.
-    pub(super) async fn said(&mut self, text: &str) -> Result<()> {
+    /// be taken back without what was done before. Returns it as it is there.
+    pub(super) async fn said(&mut self, typed: &str) -> Result<String> {
+        let files = named_in(typed, &self.files, &self.session);
+        let attached = files.inspect_err(|_| self.pending.put_back(typed))?;
+        let text = typed.to_owned() + &attached_lines(&attached, None, None);
+        let files: Vec<Attachment> = attached.into_iter().map(|(_, file)| file).collect();
         // At once, because the snapshot below takes a moment.
         self.live.send(LiveEvent::Message {
-            text: text.into(),
+            text: typed.into(),
             events: self.session.events().len() as u64,
+            files: files.clone(),
         });
         let changes = self.note_changes().await;
-        let words = json!({"text": text, "source": "user", "mid_turn": true});
+        let mut words = json!({"text": text, "source": "user", "mid_turn": true});
+        if !files.is_empty() {
+            words["typed"] = typed.into();
+            words["attachments"] = json!(files);
+        }
         let recorded = changes.and_then(|now| {
             self.session.append("user_message", words)?;
             Ok(now)
         });
-        let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
-        push_user(&mut self.messages, text, Vec::new());
-        append(&mut self.goal, text);
-        self.unanswered.push(text.into());
+        let now = recorded.inspect_err(|_| self.pending.put_back(typed))?;
+        self.own.extend(files.iter().cloned());
+        self.unanswered.push(Said {
+            typed: typed.into(),
+            text: text.clone(),
+            files: files.len(),
+        });
+        push_user(&mut self.messages, &text, files);
+        append(&mut self.goal, &text);
         match now {
-            Some(snapshot) => self.begin_changes(snapshot).await,
+            Some(snapshot) => self.begin_changes(snapshot).await?,
             // An agent goes on changing files without asking for a snapshot again.
             None if self.checkpoint.is_some() || self.unsnapshotted => {
-                self.ensure_checkpoint(text).await
+                self.ensure_checkpoint(&text).await?;
             }
-            None => Ok(()),
+            None => {}
         }
+        Ok(text)
     }
 
     /// After an error, words that got no answer wait again, in front of all that was written later. What
@@ -93,13 +136,13 @@ impl Engine {
             return outcome;
         }
         unanswered.reverse();
-        unanswered.retain(|text| take_back(&mut self.messages, text, 0));
+        unanswered.retain(|said| take_back(&mut self.messages, &said.text, said.files));
         unanswered
             .iter()
-            .for_each(|text| self.pending.put_back(text));
-        for text in unanswered {
-            self.session
-                .append("message_dropped", json!({"text": text}))?;
+            .for_each(|said| self.pending.put_back(&said.typed));
+        for Said { text, files, .. } in unanswered {
+            let dropped = json!({"text": text, "attached": files});
+            self.session.append("message_dropped", dropped)?;
         }
         outcome
     }

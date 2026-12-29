@@ -22,16 +22,26 @@ pub struct Media {
 
 impl Media {
     /// The line that stands for it in a text.
-    pub fn label(&self) -> String {
-        let (name, (width, height)) = (&self.name, self.original);
+    pub fn line(&self) -> String {
+        let kind = if self.mime == pdf::MIME {
+            "PDF"
+        } else {
+            "Picture"
+        };
+        format!("[{kind} {}{}]", self.name, self.size())
+    }
+
+    /// What follows its name: nothing for a PDF.
+    pub fn size(&self) -> String {
+        let (width, height) = self.original;
         if self.mime == pdf::MIME {
-            return format!("[PDF {name}]");
+            return String::new();
         }
         if (width, height) == (self.width, self.height) {
-            return format!("[Picture {name}, {width}x{height}]");
+            return format!(", {width}x{height}");
         }
         let (now, high) = (self.width, self.height);
-        format!("[Picture {name}, {width}x{height}, shown as {now}x{high}]")
+        format!(", {width}x{height}, shown as {now}x{high}")
     }
 }
 

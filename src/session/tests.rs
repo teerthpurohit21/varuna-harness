@@ -490,6 +490,14 @@ fn only_what_was_stored_is_read_as_a_picture() {
     session.put_media(&picture(b"first")).unwrap();
     assert!(session.media(&kept).is_some());
 
+    // A history can come with a repository, and a click opens what it names.
+    let path = session.store.whole_media(&kept).unwrap();
+    let (hash, _) = kept.file.split_once('.').unwrap();
+    std::fs::copy(&path, path.with_extension("desktop")).unwrap();
+    let program = named(&format!("{hash}.desktop"));
+    assert!(session.media(&program).is_some());
+    assert!(session.store.whole_media(&program).is_none());
+
     #[cfg(unix)]
     {
         // As long as the picture itself, and with the right content behind it.

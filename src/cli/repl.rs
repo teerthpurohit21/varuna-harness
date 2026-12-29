@@ -82,6 +82,10 @@ const KEYS: &[(&str, &str)] = &[
     ("ctrl-t", "opens and folds the list of tasks"),
     ("alt-enter", "new line"),
     (
+        "@shot.png",
+        "sends a picture or a PDF along, and so does dropping one here. A click on it opens it",
+    ),
+    (
         "pgup pgdn",
         "back and forth in the conversation, end goes back down",
     ),
@@ -229,6 +233,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.mode = session.engine.policy.mode;
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
+        session.engine.files = chat.input.files.clone();
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
@@ -689,8 +694,9 @@ impl Session {
         );
         let (cancel, live) = (CancellationToken::new(), chat.live());
         let cx = &self.cx;
+        let goal = self.engine.with_files(goal)?;
         let work = swarm::plan(
-            goal,
+            &goal,
             &planner,
             &cx.workspace,
             &cx.config,
@@ -814,12 +820,19 @@ impl Session {
         } else {
             id.to_owned()
         };
+        if let Some(file) = chat.waiting_file() {
+            return Err(Error::Other(format!(
+                "a message that you have not sent yet has {file} with it, and in the other chat that is \
+                 another file. Send it first, or empty the box"
+            )));
+        }
         let mut global = self.cx.global.clone();
         global.resume = Some(id);
         // The session's own model, not the one this chat was started with.
         global.model = None;
         self.restart(chat, global).await?;
         chat.clear();
+        chat.input.files.clear();
         recall(chat, &self.engine);
         Ok(())
     }

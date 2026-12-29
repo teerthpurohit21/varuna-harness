@@ -88,7 +88,7 @@ pub fn rows(chat: &mut Chat) -> Vec<Row> {
 }
 
 /// A question of the chat itself.
-fn sure() -> Panel {
+pub fn sure() -> Panel {
     let choices = vec![
         Choice::new("Start them", "y yes"),
         Choice::new("No", "n no"),
