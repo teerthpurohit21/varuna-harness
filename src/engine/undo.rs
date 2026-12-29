@@ -170,7 +170,9 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
             }
             // Also written for a question of Varuna's own.
             "message_dropped" => {
-                if let Some(turn) = turns.last_mut().filter(|turn| turn.text == get("text")) {
+                // Several can go one after the other, the last one first.
+                let last = turns.iter_mut().rfind(|turn| turn.counts);
+                if let Some(turn) = last.filter(|turn| turn.text == get("text")) {
                     turn.counts = false;
                 }
             }
@@ -182,7 +184,10 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
                 open = None;
                 if let (Some(turn), Some(before)) = (turns.last_mut(), get("before")) {
                     let after = get("after");
-                    turn.changes.push(Change { before, after });
+                    // The same snapshot twice says that nothing was changed.
+                    if after.as_ref() != Some(&before) {
+                        turn.changes.push(Change { before, after });
+                    }
                 }
             }
             NO_CHECKPOINT => turns

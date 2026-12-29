@@ -492,3 +492,22 @@ async fn a_change_whose_end_could_not_be_saved_stays_and_is_named() {
     assert_eq!(read(&b, "b.txt"), "write");
     assert!(undone.contains("They stay: b.txt"), "{undone}");
 }
+
+#[tokio::test]
+async fn a_change_that_the_model_took_back_itself_is_none() {
+    let mut config = test_config();
+    config.permissions.allow.push("bash".into());
+    config.verify.test = Some("test ! -e b.txt".into());
+    let script = vec![
+        write("b.txt", "b"),
+        say("done"),
+        call("bash", json!({"command": "rm b.txt"})),
+        say("done"),
+    ];
+    let mut b = bench(config, script, vec![]).await;
+    turns(&mut b, &["try it"]).await;
+    let [message] = &b.engine.earlier()[..] else {
+        panic!("{:?}", b.engine.earlier())
+    };
+    assert!(!message.changed);
+}

@@ -19,6 +19,7 @@ pub(super) fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         started: None,
         tools: None,
         consent: None,
+        messages: None,
     }
 }
 

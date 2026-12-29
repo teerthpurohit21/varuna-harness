@@ -84,7 +84,8 @@ of them is used and nothing is kept.
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
 | `@` | names an agent, a model or a file |
-| Enter | sends; while something runs, the message waits its turn |
+| Enter | sends. While a model works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
+| Ctrl-X, then Enter | while something runs: the message is sent when that is done |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |
 | Shift-Tab | asks first, edits freely, or plan only |
@@ -110,11 +111,13 @@ rings everywhere when something is asked, and after more than 20 seconds of work
 `/undo` takes your last message back: the conversation and the files are as they
 were before it, and your words are in the box again, to change and send. It also
 works while something still runs, and after a restart. `/redo` cancels it, step by
-step, until you send something new. `/back` lists all your messages, to go back to
-an earlier one, with its files or only in the conversation. What you or another
-program changed in the meantime is never overwritten: such a file stays as it is,
-and Varuna names it. What the work cost stays counted. Outside the chat,
-`varuna undo` and `varuna redo` do the same for the last one here.
+step, until you send something new. What you wrote in the middle of the work goes
+back alone, with what followed it, and the next `/undo` takes the message before
+it. `/back` lists all your messages, to go back to an earlier one, with its files
+or only in the conversation. What you or another program changed in the meantime
+is never overwritten: such a file stays as it is, and Varuna names it. What the
+work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+same for the last one here.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and

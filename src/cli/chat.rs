@@ -1,7 +1,6 @@
 //! The terminal side of a chat: what the user does, and what agents say meanwhile. How it looks is in
 //! `window`, and what the mouse does in `mouse`.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
@@ -31,6 +30,7 @@ use super::window::{Areas, Opening};
 use super::{commands, stop_signal};
 use crate::config::Mode;
 use crate::engine::Gate;
+use crate::pending::{Pending, When};
 use crate::permissions::Approver;
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
@@ -84,8 +84,8 @@ pub struct Chat {
     /// The word whose completions were closed with Escape.
     unwanted: String,
     pub names: Vec<Item>,
-    /// Messages for after the running turn.
-    pub(super) queue: VecDeque<String>,
+    /// What the user wrote while something ran.
+    pub pending: Pending,
     /// The turn before them was stopped or failed, so they wait for the user as well.
     pub(super) held: bool,
     /// So many events the session had before the turn that runs, or that `/undo` has stopped.
@@ -132,6 +132,8 @@ pub(super) enum Seat {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Did {
     Sent(String),
+    /// The same for after what runs now.
+    Kept(String),
     Picked(Option<usize>),
     /// The answer to a question of the chat itself.
     Told(Option<Reply>),
@@ -181,7 +183,7 @@ impl Chat {
             popup: None,
             unwanted: String::new(),
             names: Vec::new(),
-            queue: VecDeque::new(),
+            pending: Pending::default(),
             held: false,
             turn: None,
             undo_next: false,
@@ -304,12 +306,12 @@ impl Chat {
         if self.held {
             return None;
         }
-        self.queue.pop_front()
+        self.pending.take_first()
     }
 
     /// Give back a message whose turn did not run. It goes again when the user says so.
     pub fn give_back(&mut self, message: &str) {
-        self.queue.push_front(message.into());
+        self.pending.put_back(message);
         self.held = true;
     }
 
@@ -320,7 +322,7 @@ impl Chat {
 
     /// Whatever is waiting was written for after a finished turn, and this one is not.
     pub fn hold(&mut self) {
-        self.held = !self.queue.is_empty();
+        self.held = !self.pending.is_empty();
     }
 
     /// `during`, for work that may be dropped half way.
@@ -358,9 +360,10 @@ impl Chat {
                     Did::Sent(message) => {
                         self.go_to_end();
                         if !self.permissions(&message) {
-                            self.queue.push_back(message);
+                            self.pending.add(&message, When::NextStep);
                         }
                     }
+                    Did::Kept(message) => self.pending.add(&message, When::Afterwards),
                     Did::Quit if cancel.is_cancelled() => self.quit(),
                     Did::Leave => {
                         self.leaving = true;
@@ -387,7 +390,8 @@ impl Chat {
         }
         self.ended = (!cancel.is_cancelled()).then_some("It is done.");
         self.clear_seat();
-        self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
+        self.pending.settle();
+        self.held = !self.pending.is_empty() && (self.held || cancel.is_cancelled());
         self.turn = self.turn.filter(|_| self.undo_next);
         result
     }
@@ -481,7 +485,7 @@ impl Chat {
         if let Some(how) = self
             .ended
             .take()
-            .filter(|_| self.queue.is_empty() || self.held)
+            .filter(|_| self.pending.is_empty() || self.held)
         {
             self.tell(how);
         }
@@ -589,7 +593,7 @@ impl Chat {
         moves.then_some(FRAME)
     }
 
-    fn take(&mut self, event: &LiveEvent) {
+    pub(super) fn take(&mut self, event: &LiveEvent) {
         let now = Instant::now();
         // The agents get their places when the first of them begins, and not when they are named: the
         // user may have to allow it first.
@@ -599,6 +603,14 @@ impl Chat {
         if let LiveEvent::Answer { agent, text } = event {
             let (at, lines) = self.view.answer(agent, text, now);
             self.page.answer(at, lines);
+            return;
+        }
+        if let LiveEvent::Message { text, events } = event {
+            let (before, said) = self.view.heard(text);
+            self.show(before);
+            // It can be taken back without what came before it.
+            self.page.mark(self.page.len(), *events);
+            self.show(said);
             return;
         }
         let lines = self.view.event(event, now);
@@ -845,7 +857,7 @@ impl Chat {
     }
 
     /// Whether this is what the user was last told, a moment ago.
-    fn told(&self, hint: &str) -> bool {
+    pub(super) fn told(&self, hint: &str) -> bool {
         self.hint.as_ref().is_some_and(|(shown, _)| shown == hint)
     }
 
@@ -862,7 +874,7 @@ impl Chat {
 
     fn typing(&mut self, key: &KeyEvent) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(did) = self.completing(key) {
+        if let Some(did) = self.about_waiting(key).or_else(|| self.completing(key)) {
             return did;
         }
         if self.among_agents(key) {
@@ -895,17 +907,6 @@ impl Chat {
                 return None;
             }
             KeyCode::BackTab => return Some(Did::NextMode),
-            KeyCode::Enter if self.input.text().is_empty() && self.held && !self.busy => {
-                self.held = false;
-                return self.queue.pop_front().map(Did::Sent);
-            }
-            // Take back the last one that is still waiting.
-            KeyCode::Up if self.input.text().is_empty() && !self.queue.is_empty() => {
-                let message = self.queue.pop_back()?;
-                self.input.set(&message);
-                self.held &= !self.queue.is_empty();
-                return None;
-            }
             _ => {}
         }
         let typed = self.input.key(key);

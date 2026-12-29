@@ -13,6 +13,7 @@ use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
+use crate::pending::Pending;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -38,6 +39,7 @@ pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod steer;
 mod team;
 pub mod undo;
 mod worker;
@@ -131,6 +133,8 @@ pub struct Engine {
     typed: Option<String>,
     /// Snapshot taken before the first change of this turn.
     checkpoint: Option<String>,
+    /// Snapshot from before the first change for the user's last message, which undo goes back to.
+    undo_from: Option<String>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -139,6 +143,10 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    /// What the user writes meanwhile. The chat puts it in.
+    pub(crate) pending: Pending,
+    /// What was read of it and has no answer yet.
+    unanswered: Vec<String>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -260,10 +268,13 @@ impl Engine {
             })),
             agents_allowed: Arc::default(),
             checkpoint: None,
+            undo_from: None,
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            pending: Pending::default(),
+            unanswered: Vec::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: None,
@@ -322,19 +333,8 @@ impl Engine {
         named || matches!(self.router.main(), Target::Agent(_))
     }
 
-    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
-        // `@openai/client.py:12` is a file when the project has it.
-        let file = |name: &str| {
-            let line = |c: char| c.is_ascii_digit() || c == '-';
-            let path = name
-                .rsplit_once(':')
-                .filter(|(_, end)| end.chars().all(line));
-            let path = path.map_or(name, |(path, _)| path);
-            name.contains('/') && self.workspace.root().join(path).exists()
-        };
-        let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        mention::jobs(input, &known)
+        mention::named(input, self.workspace.root(), &self.config)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -351,6 +351,7 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
+        self.undo_from = None;
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -387,6 +388,7 @@ impl Engine {
             (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
+        let outcome = self.give_back(outcome);
         // It belongs to a message that did not get as far as the session.
         self.typed = None;
         let outcome = match outcome {
@@ -482,23 +484,25 @@ impl Engine {
         self.typed = Some(line.into());
     }
 
-    /// What undo needs, recorded however the turn ended.
-    async fn note_changes(&mut self) -> Result<()> {
-        let Some(before) = self.checkpoint.clone() else {
-            return Ok(());
+    /// What undo needs, recorded when the work for a message is over, however it ended. Gives the
+    /// snapshot of the files as they are now, if there was something to compare it with.
+    async fn note_changes(&mut self) -> Result<Option<String>> {
+        let Some(before) = self.undo_from.take() else {
+            return Ok(None);
         };
-        // Without it nothing shows what this turn changed, and undo has to say so.
+        // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
-        let after = after.ok().map(|point| point.id);
-        let changed = match &after {
-            Some(after) => checkpoint::changed(&self.workspace, &before, after).await,
-            None => Ok(Vec::new()),
-        };
-        if after.is_none() || !changed.is_ok_and(|files| files.is_empty()) {
-            self.session
-                .append("turn_changed", json!({"before": before, "after": after}))?;
+        let mut after = after.ok().map(|point| point.id);
+        if let Some(now) = &after
+            && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
+            && files.is_empty()
+        {
+            // Said with the same snapshot twice, because work that says nothing counts as cut off.
+            after = Some(before.clone());
         }
-        Ok(())
+        self.session
+            .append("turn_changed", json!({"before": before, "after": after}))?;
+        Ok(after)
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
@@ -542,27 +546,37 @@ impl Engine {
     }
 
     async fn ensure_checkpoint(&mut self, label: &str) -> Result<()> {
-        if self.checkpoint.is_some() {
+        if self.undo_from.is_some() {
             return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => {
-                self.session.append("checkpoint", json!({"id": point.id}))?;
-                // After a change that no snapshot was taken for, this is not how the files were.
-                let is_start = !self.unsnapshotted;
-                self.before.start(is_start.then_some(&*point.id)).await;
-                self.checkpoint = Some(point.id);
-            }
+            Ok(point) => self.begin_changes(point.id).await?,
             Err(error) => {
-                self.before.start(None).await;
+                if self.checkpoint.is_none() {
+                    self.before.start(None).await;
+                }
+                let why = json!({"error": error.to_string()});
+                self.session.append(undo::NO_CHECKPOINT, why)?;
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
-                    let why = json!({"error": error.to_string()});
-                    self.session.append(undo::NO_CHECKPOINT, why)?;
                     self.live
                         .notice(format!("No undo point for this change: {error}"));
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Undo of the last message goes back to this snapshot. The first one of a turn is also what its
+    /// checks compare with, whatever the user says in the middle.
+    async fn begin_changes(&mut self, snapshot: String) -> Result<()> {
+        self.session.append("checkpoint", json!({"id": snapshot}))?;
+        if self.checkpoint.is_none() {
+            // After a change that no snapshot was taken for, this is not how the files were.
+            let is_start = !self.unsnapshotted;
+            self.before.start(is_start.then_some(&*snapshot)).await;
+            self.checkpoint = Some(snapshot.clone());
+        }
+        self.undo_from = Some(snapshot);
         Ok(())
     }
 
@@ -1049,6 +1063,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod steer_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

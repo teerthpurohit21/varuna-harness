@@ -697,6 +697,7 @@ impl Swarm {
             started: None,
             tools: None,
             consent: None,
+            messages: None,
         };
         let agent = Arc::clone(&work.agent);
         work.record.report.result = None;
@@ -973,6 +974,7 @@ impl Swarm {
             started: None,
             tools: None,
             consent: None,
+            messages: None,
         };
         let result = self
             .delegate(work, reviewer.as_ref(), |r| &mut r.reviews, task)

@@ -523,6 +523,7 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         started: None,
         tools: None,
         consent: None,
+        messages: None,
     }
 }
 

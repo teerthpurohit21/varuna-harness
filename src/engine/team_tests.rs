@@ -1097,6 +1097,7 @@ async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
         started: None,
         tools: None,
         consent: None,
+        messages: None,
     };
     let done = worker.work(inner, task, &CancellationToken::new()).await;
     let done = done.unwrap();

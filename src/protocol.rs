@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
+pub use crate::pending::Inbox;
 use crate::permissions::Consent;
 use crate::process::Family;
 use crate::verify::Evidence;
@@ -214,6 +215,9 @@ pub struct Delegation {
     /// Who decides about what the agent asks, for one whose questions come to us with its other news.
     #[serde(skip)]
     pub consent: Option<Consent>,
+    /// What the user says while it works. Only for an agent that `takes_messages`.
+    #[serde(skip)]
+    pub messages: Option<Inbox>,
 }
 
 /// An MCP server named `varuna` that an agent starts and then calls.
@@ -308,6 +312,11 @@ pub trait AgentBackend: Send + Sync {
     async fn asks(&self) -> Asks {
         Asks::No
     }
+    /// Whether it can be told something in the middle of its work. It reads `Delegation::messages` then.
+    /// Where that depends on the version of a program, it is known once `asks` has been called.
+    fn takes_messages(&self) -> bool {
+        false
+    }
     /// Cancelling kills and reaps the whole process group before returning.
     async fn run(
         &self,
@@ -381,6 +390,12 @@ pub enum LiveEvent {
     },
     Notice {
         text: String,
+    },
+    /// The user said this in the middle of the work, and whoever works has read it now.
+    Message {
+        text: String,
+        /// How many events the session had before it.
+        events: u64,
     },
     Error {
         message: String,

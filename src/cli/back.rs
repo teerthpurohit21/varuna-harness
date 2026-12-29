@@ -20,7 +20,7 @@ pub async fn undo(chat: &mut Chat, engine: &mut Engine, checkpoint: &str) -> Res
     // The turn that this stopped can have failed before its message was in the conversation.
     let is_in = |before| engine.earlier().last().is_some_and(|m| m.at > before);
     if chat.turn.take().is_some_and(|before| !is_in(before))
-        && let Some(message) = chat.queue.pop_front()
+        && let Some(message) = chat.pending.take_first()
     {
         chat.unsay();
         chat.say(
@@ -117,8 +117,8 @@ fn went_back(chat: &mut Chat, engine: &Engine, undone: Undone) {
 /// Into the box with it, above what the user has typed since.
 fn hand_back(chat: &mut Chat, message: &str) {
     // One that failed waits already to be sent again.
-    chat.queue.retain(|waiting| waiting != message);
-    chat.held &= !chat.queue.is_empty();
+    chat.pending.forget(message);
+    chat.held &= !chat.pending.is_empty();
     let draft = chat.input.text();
     let gap = if draft.is_empty() { "" } else { "\n" };
     let text = format!("{message}{gap}{draft}");

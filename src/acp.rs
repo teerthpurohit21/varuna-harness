@@ -769,6 +769,7 @@ impl View {
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
+            LiveEvent::Message { text, .. } => chunk("user_message_chunk", &text),
             LiveEvent::Task { id, state } => thought(&format!("Task {id}: {state}")),
             LiveEvent::Agent { agent, event } => match *event {
                 LiveEvent::ToolStart { call } => thought(&format!("[{agent}] {}", title(&call))),
