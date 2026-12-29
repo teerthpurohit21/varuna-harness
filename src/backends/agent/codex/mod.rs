@@ -68,12 +68,7 @@ pub(super) fn greeting_args() -> Vec<OsString> {
 /// Whether this codex takes a conversation in which our limits stay between the two of us. An older one does
 /// not know the command. Its settings can hold keys, so they are looked at here, where nothing is written down.
 pub(super) async fn greets(command: Command, limit: Duration) -> bool {
-    let limits = process::Limits {
-        total: limit,
-        idle: None,
-        busy: &|| false,
-        family: None,
-    };
+    let limits = process::Limits::total(limit);
     // It has to be waited for: codex leaves without an answer when its input ends too early.
     let greet = async |peer: &mut Peer| {
         if peer.ask("initialize", about_us(), limit).await.is_err() {

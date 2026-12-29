@@ -126,6 +126,24 @@ fn many_quiet_steps_are_one_line_and_changes_have_their_own() {
 }
 
 #[test]
+fn a_command_that_goes_on_does_not_look_finished() {
+    let mut turn = Turn::new();
+    let started = result(Outcome::Success, "[It still runs after 120s]", None);
+    let data = json!({"background": "b1"});
+    turn.send(&LiveEvent::ToolStart {
+        call: call("bash", json!({"command": "npm start"})),
+    });
+    turn.send(&LiveEvent::ToolEnd {
+        result: ToolResult { data, ..started },
+    });
+    let shown = turn.end();
+    assert!(
+        shown.contains("npm start  goes on in the background as b1"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_failed_command_shows_the_end_of_its_output() {
     let mut turn = Turn::new();
     let output: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();

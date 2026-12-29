@@ -14,6 +14,7 @@ pub(super) struct Past {
     pub todos: Vec<Todo>,
     /// The user has said yes to a plan.
     pub approved: bool,
+    pub left: behind::Left,
 }
 
 impl Past {
@@ -30,6 +31,7 @@ impl Past {
             agents_seen: agents_seen(&now.events),
             todos: todos(&now.events),
             approved: ours.iter().any(|e| e.kind == PLAN_APPROVED),
+            left: behind::Left::of(session.events(), &now.events),
         };
         // An agent keeps its own conversation, where nothing can be taken back. It starts anew with ours.
         for agent in remembering(&now) {

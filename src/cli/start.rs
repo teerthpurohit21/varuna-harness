@@ -11,8 +11,8 @@ use super::{Context, choose, login, logo};
 use crate::backends::agent::account;
 use crate::backends::{self, install as programs};
 use crate::config;
-use crate::engine::Engine;
 use crate::engine::router::Target;
+use crate::engine::{Client, Engine};
 use crate::{Error, Result};
 
 /// One of them stands under the opening.
@@ -51,7 +51,10 @@ pub(super) async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Eng
     let mut engine = None;
     if !is_due {
         let cancel = CancellationToken::new();
-        let work = or_cancelled(&cancel, cx.engine(chat.live(), chat.approver()));
+        let work = or_cancelled(
+            &cancel,
+            cx.engine(Client::Chat, chat.live(), chat.approver()),
+        );
         engine = Some(chat.during(&cancel, work).await);
         if cancel.is_cancelled() {
             chat.parting = Some("stopped before it was ready".into());
@@ -74,7 +77,7 @@ pub(super) async fn open(chat: &mut Chat, cx: &mut Context) -> Result<Option<Eng
         let result = match engine.take() {
             Some(result) => result,
             None => {
-                let work = cx.engine(chat.live(), chat.approver());
+                let work = cx.engine(Client::Chat, chat.live(), chat.approver());
                 chat.wait(work).await
             }
         };

@@ -25,7 +25,8 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use os::{Group, at_work_in, find, guard, program, shell, signal};
+pub use os::was_guard;
+pub(crate) use os::{Group, at_work_in, clear, find, guard, program, shell, signal, work_in};
 pub(crate) use placeholders::{Placeholders, clear_unowned};
 
 /// Longest stdout line kept; longer ones are dropped whole.
@@ -37,6 +38,14 @@ const DRAIN: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(250);
 /// Names, separated by commas, that children may see although they look like secrets.
 pub(crate) const PASS_ENV: &str = "VARUNA_PASS_ENV";
+
+/// What became of the programs that were still there when Varuna ended, by their names and numbers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub ended: Vec<String>,
+    /// The user may be using them.
+    pub running: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -80,6 +89,9 @@ pub(crate) struct Limits<'a> {
     pub idle: Option<Duration>,
     /// The child waits for us. It may be silent then, and the time does not count.
     pub busy: &'a (dyn Fn() -> bool + Sync),
+    /// Somebody ends just this child, so a window that it has opened goes too. In any other case the user
+    /// may be using that.
+    pub ends_windows: &'a (dyn Fn() -> bool + Sync),
     /// Learns which child this is.
     pub family: Option<&'a Family>,
 }
@@ -90,6 +102,7 @@ impl Limits<'_> {
             total,
             idle: None,
             busy: &|| false,
+            ends_windows: &|| false,
             family: None,
         }
     }
@@ -260,7 +273,8 @@ pub(crate) fn detach(command: &mut Command) {
         // Whatever runs in an agent's copy must not find the user's repository around it.
         command.env("GIT_CEILING_DIRECTORIES", above);
     }
-    os::own_session(command);
+    os::mark(command);
+    os::own_session(command.as_std_mut());
 }
 
 /// Run to completion, cancellation or a limit, and hand over the output as it comes. The child is
@@ -336,7 +350,7 @@ pub(crate) async fn stream(
     if end == End::Exited {
         group.finish();
     } else {
-        group.stop(&mut child).await;
+        group.stop(&mut child, (limits.ends_windows)()).await;
         // Its last words are still in the pipes.
         let last_words = async {
             while out.is_some() || err.is_some() {
@@ -464,7 +478,8 @@ pub(crate) async fn capture(
     })
 }
 
-fn keep_end(tail: &mut Vec<u8>, chunk: &[u8]) {
+/// Adds to the end of an output, of which only the end is kept.
+pub(crate) fn keep_end(tail: &mut Vec<u8>, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
     let excess = tail.len().saturating_sub(MAX_STDERR);
     tail.drain(..excess);
@@ -769,14 +784,63 @@ mod tests {
         }
     }
 
+    /// A program with a window, as far as anybody can tell: it is connected to a display. It prints its number.
+    #[cfg(target_os = "linux")]
+    const WINDOW: &str = r#"python3 -c 'import os, socket, time; s = socket.socket(socket.AF_UNIX); s.connect("wayland-7"); print(os.getpid(), flush=True); time.sleep(30)'"#;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_window_that_a_command_has_opened_stays_unless_just_that_command_is_ended() {
+        let script = format!("sleep 30 & echo $!; {WINDOW} & until [ -e go ]; do sleep 0.05; done");
+        for (is_over, ends_windows) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let display = std::os::unix::net::UnixListener::bind(dir.path().join("wayland-7"));
+            let mut taken = None;
+            let mut command = shell("bash", &script).unwrap();
+            command.current_dir(dir.path());
+            let limits = Limits {
+                ends_windows: &|| ends_windows,
+                ..Limits::total(Duration::from_secs(30))
+            };
+            let (stop, mut said) = (CancellationToken::new(), String::new());
+            let hear = |_, chunk: &[u8]| {
+                said += &String::from_utf8_lossy(chunk);
+                if said.lines().count() < 2 || taken.is_some() {
+                    return;
+                }
+                // A display takes whoever comes.
+                taken = Some(display.as_ref().unwrap().accept().unwrap());
+                match is_over {
+                    true => std::fs::write(dir.path().join("go"), "").unwrap(),
+                    false => stop.cancel(),
+                }
+            };
+            stream(command, None, limits, &stop, hear).await.unwrap();
+            let [other, window] = said.lines().collect::<Vec<_>>()[..] else {
+                panic!("{said}");
+            };
+            crate::extend::eventually(|| crate::extend::process_gone(other)).await;
+            let stays = !ends_windows;
+            assert_eq!(
+                !crate::extend::process_gone(window),
+                stays,
+                "over: {is_over}"
+            );
+            drop(taken);
+            // SAFETY: as in `os`. The test has started it.
+            unsafe { libc::kill(window.parse().unwrap(), libc::SIGKILL) };
+        }
+    }
+
     // Windows has jobs for this and for the next one.
     #[cfg(unix)]
     #[test]
     fn descendants_are_found_from_ps_output() {
-        let macos = "  PID  PPID STARTED\n    1     0 Mon Dec 28 09:00:00 2026\n  501     1 Tue Dec 29 01:02:03 2026\n  777   501 Tue Dec 29 01:02:04 2026\n  778   777 Tue Dec 29 01:02:05 2026\n  900     1 Tue Dec 29 01:02:06 2026\n";
+        let macos = "  PID  PPID STARTED                      COMMAND\n    1     0 Mon Dec 28 09:00:00 2026     /sbin/launchd\n  501     1 Tue Dec 29 01:02:03 2026\n  777   501 Tue Dec 29 01:02:04 2026\n  778   777 Tue Dec 29 01:02:05 2026\n  900     1 Tue Dec 29 01:02:06 2026     /bin/varuna __guard\n";
         let table = os::parse_ps(macos);
         assert_eq!(table.len(), 5, "the header is not a process");
         assert_eq!(table[4].started, "Tue Dec 29 01:02:06 2026");
+        assert_eq!(table[4].name, "/bin/varuna __guard");
         assert_eq!(os::below(501, &table), [777, 778]);
         assert!(os::below(900, &table).is_empty());
     }
@@ -788,6 +852,7 @@ mod tests {
             pid,
             parent,
             started: started.into(),
+            ..os::Process::default()
         };
         let seen = [process(777, 501, "a"), process(778, 777, "b")];
         // 777 has ended and its number was given away. 778 lost its parent, and has a child since.

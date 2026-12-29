@@ -24,7 +24,7 @@ use crate::cli::{
 };
 use crate::config::{self, McpServerConfig};
 use crate::engine::shown::{Shown, shown};
-use crate::engine::{Engine, Options, Stop};
+use crate::engine::{Client, Engine, Options, Stop};
 use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
@@ -118,7 +118,7 @@ async fn start_engine(setup: Setup, overrides: &[String]) -> Result<Engine> {
     cli::prepare_state(&workspace)?;
     let store = SessionStore::new(workspace.state_dir(), auth::known_secrets());
     let saved = Some(Saved::of(&workspace));
-    Engine::new(Options {
+    let mut engine = Engine::new(Options {
         workspace,
         config,
         trusted,
@@ -128,7 +128,9 @@ async fn start_engine(setup: Setup, overrides: &[String]) -> Result<Engine> {
         saved,
         live,
     })
-    .await
+    .await?;
+    engine.set_client(Client::Editor);
+    Ok(engine)
 }
 
 /// A JSON-RPC error.

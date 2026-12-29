@@ -447,16 +447,18 @@ pub fn preview(wish: &Wish) -> Option<String> {
     let text = match call.name.as_str() {
         "bash" => {
             let place = get("cwd").map(|dir| format!("  in {}\n", one_line(dir)));
-            place.unwrap_or_default() + &mark("$", get("command")?)
+            let how = match is_true(&call.arguments["background"]) {
+                true => "  in the background, so it goes on after the answer\n",
+                false => "",
+            };
+            place.unwrap_or_default() + how + &mark("$", get("command")?)
         }
         "edit" => format!(
             "  {}{}\n{}",
             path()?,
-            // The tool also takes the word for the value.
-            match &call.arguments["replace_all"] {
-                Value::Bool(true) => ", every place where it occurs",
-                Value::String(word) if word.trim() == "true" => ", every place where it occurs",
-                _ => "",
+            match is_true(&call.arguments["replace_all"]) {
+                true => ", every place where it occurs",
+                false => "",
             },
             changes(get("old")?, get("new")?)
         ),
@@ -481,6 +483,11 @@ pub fn preview(wish: &Wish) -> Option<String> {
         _ => format!("  {}", call.arguments),
     };
     Some(visible(&text).trim_end().into())
+}
+
+/// The tools also take the word for the value.
+fn is_true(value: &Value) -> bool {
+    matches!(value, Value::Bool(true)) || value.as_str().is_some_and(|word| word.trim() == "true")
 }
 
 /// `visible`, for what stands inside a line. A line end in it could draw a question of its own.
@@ -936,6 +943,12 @@ mod tests {
     fn a_question_shows_everything_that_changes_what_is_allowed() {
         let run = ask("bash", json!({"command": "rm -r x", "cwd": "../other"}));
         assert_eq!(run, "  in ../other\n  $ rm -r x");
+        for yes in [json!(true), json!("true")] {
+            let server = ask("bash", json!({"command": "npm start", "background": yes}));
+            let (how, command) = server.split_once('\n').unwrap();
+            assert!(how.contains("in the background"), "{how}");
+            assert_eq!(command, "  $ npm start");
+        }
         let edit = json!({"path": "a", "old": "x", "new": "y", "replace_all": true});
         assert!(ask("edit", edit).starts_with("  a, every place where it occurs\n"));
         // A model may add any field, and that must not replace what is shown.

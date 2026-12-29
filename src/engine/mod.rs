@@ -20,6 +20,7 @@ use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
+use crate::tools::background::Commands;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
 use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
@@ -29,6 +30,7 @@ use crate::{Error, Result, extend, mcp, tools};
 mod allowed;
 mod aside;
 mod attached;
+mod behind;
 pub mod context;
 mod delegate;
 mod graph_tool;
@@ -57,6 +59,7 @@ pub mod undo;
 mod worker;
 
 pub use aside::Aside;
+pub use behind::{Client, in_a_line};
 pub(crate) use delegate::installed;
 use held::Uncovered;
 use instructions::Instructions;
@@ -201,6 +204,13 @@ pub struct Engine {
     purse: purse::Purse,
     /// This engine does a task for another one, whose turn pays for it.
     helper: bool,
+    client: Client,
+    /// What runs in the background.
+    commands: Commands,
+    /// Commands that ended with an earlier process, which the model does not know yet.
+    lost: Vec<(String, String)>,
+    /// Commands that were ended because the last turn was over.
+    pub ended_with_turn: Vec<String>,
 }
 
 fn lesson_store(workspace: &Workspace) -> PathBuf {
@@ -254,7 +264,13 @@ impl Engine {
         let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
         let (graph, repo_map) =
             graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT, &rules).await;
+        crate::process::work_in(workspace.root());
         let mut registry = tools::builtin(&config.permissions, &config.research);
+        let commands = Commands::new(past.left.count);
+        commands.set_end(true);
+        for tool in tools::for_commands(&commands) {
+            registry.register(tool);
+        }
         registry.register(extend::skills::tool(skills.clone()));
         registry.register(graph);
         registry.register(Arc::new(tools::ask::Ask));
@@ -331,6 +347,10 @@ impl Engine {
             logged_model: String::new(),
             purse,
             helper: false,
+            client: Client::Once,
+            commands,
+            lost: past.left.lost,
+            ended_with_turn: Vec::new(),
             workspace,
             config,
             session,
@@ -412,7 +432,11 @@ impl Engine {
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
-        self.goal = input.to_string();
+        // A command has ended, and the work is still the same.
+        let goes_on = input.is_empty();
+        if !goes_on {
+            self.goal = input.to_string();
+        }
         // What began as work is no plan, whatever the mode is at its end.
         let planning = self.policy.only_reads();
         self.own.clear();
@@ -428,16 +452,21 @@ impl Engine {
             self.registry.register(Arc::new(self.team_tool()));
         }
         let jobs = self.close_interrupted().and(jobs);
+        let jobs = self.hear_commands().await.and(jobs);
+        self.ended_with_turn.clear();
         let model = self.router.main().label().to_string();
         if model != self.logged_model {
             self.session.append("model", json!({"spec": model}))?;
             self.logged_model = model;
         }
-        let context = self.pending_context.take();
+        // It goes with what the user says next.
+        let context = self.pending_context.take_if(|_| !goes_on);
         if context.is_some() {
             self.given_context.clone_from(&context);
         }
-        self.typed.get_or_insert_with(|| input.to_string());
+        if !goes_on {
+            self.typed.get_or_insert_with(|| input.to_string());
+        }
         let mut jobs = jobs;
         let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
         let to_agent = match &*named {
@@ -493,6 +522,7 @@ impl Engine {
             }
             other => other,
         };
+        self.leave_nothing_running().await;
         let mut outcome = self.note_changes().await.and(outcome);
         if let Ok(done) = &mut outcome {
             let root = self.workspace.root();
@@ -528,7 +558,7 @@ impl Engine {
                 self.session
                     .append("error", json!({"message": error.to_string()}))?;
                 // Nobody has read it, and the user sends it again or drops it.
-                if take_back(&mut self.messages, &input, attached) {
+                if !goes_on && take_back(&mut self.messages, &input, attached) {
                     self.session.append(
                         "message_dropped",
                         json!({"text": input, "attached": attached}),
@@ -654,7 +684,7 @@ impl Engine {
         if others.is_empty() || self.helper {
             return;
         }
-        let who = if self.ran_commands {
+        let who = if self.ran_commands || !self.commands.running().is_empty() {
             "by a command or by you"
         } else {
             "but not by this session"
@@ -1274,6 +1304,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod behind_tests;
 #[cfg(test)]
 mod beside_tests;
 #[cfg(test)]

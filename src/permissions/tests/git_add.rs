@@ -32,6 +32,7 @@ fn a_private_file_that_git_would_record_is_asked_about() {
         ("cd conf && git add .", "conf/server.pem"),
         // Without a folder it is all of them, wherever it runs.
         ("cd src && git add -A", ".env"),
+        ("git -C src add -A", ".env"),
     ] {
         let Decision::Ask(why) = exec(&always(), &f.ws, command) else {
             panic!("{command} is not asked about");

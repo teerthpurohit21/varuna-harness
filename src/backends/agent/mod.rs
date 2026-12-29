@@ -858,10 +858,10 @@ impl Run<'_> {
 
     fn limits<'b>(&'b self, busy: &'b (dyn Fn() -> bool + Sync)) -> Limits<'b> {
         Limits {
-            total: self.task.timeout,
             idle: Some(self.agent.idle),
             busy,
             family: self.task.tools.as_ref().map(|tools| &tools.family),
+            ..Limits::total(self.task.timeout)
         }
     }
 }

@@ -57,7 +57,9 @@ impl Engine {
             Role::Edit
         };
         self.tell_instructions()?;
-        self.push_user(input, "user")?;
+        if !input.is_empty() {
+            self.push_user(input, "user")?;
+        }
         let reader = self.reader();
         // Reading a key can wait for the user to unlock the keyring.
         let ready = cancel.run_until_cancelled(self.router.for_role(role));
@@ -68,7 +70,10 @@ impl Engine {
         self.check_attached(&tier)?;
 
         // With what the user adds to it on the way.
-        let mut task = input.to_owned();
+        let mut task = match input {
+            "" => self.goal.clone(),
+            _ => input.to_owned(),
+        };
         let mut wrote = BTreeSet::new();
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut escalated = false;
@@ -170,6 +175,10 @@ impl Engine {
             } else {
                 Stop::Done
             };
+            let can_hear = done == Stop::Done && !self.old.is_open() && !self.purse.is_empty();
+            if can_hear && step < self.config.max_steps && self.has_unheard(cancel).await? {
+                continue;
+            }
             if self.old.is_open() {
                 if !self.went_on().await {
                     return self.finish(done, text, Status::Skipped).await;

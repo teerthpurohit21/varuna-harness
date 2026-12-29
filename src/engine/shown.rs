@@ -126,6 +126,10 @@ fn read(event: &Event, asked: &HashSet<String>) -> Vec<Shown> {
                     live(Some(LiveEvent::Message { text, events }))
                 }
                 (Some("user"), Some(text)) => vec![Shown::Asked(text)],
+                (Some("background"), _) => {
+                    let shown = get("shown");
+                    live(shown.map(|text| LiveEvent::Notice { text }))
+                }
                 (Some(own::OWN), _) => {
                     let steps = own::shown(payload).into_iter().flatten();
                     steps.map(Shown::Live).collect()

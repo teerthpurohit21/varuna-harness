@@ -18,7 +18,7 @@ use super::{
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{self, Gate, Stop, TurnOutcome, UNASKED_IN_COPY, review, undo};
+use crate::engine::{self, Client, Gate, Stop, TurnOutcome, UNASKED_IN_COPY, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, Holds, Policy, check_agent, checkpoint, trust};
@@ -456,7 +456,9 @@ fn approver(cx: &Context, ui: &Ui) -> Arc<dyn Approver> {
 async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result<ExitCode> {
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-    let mut engine = cx.engine(ui.live.clone(), approver(&cx, &ui)).await?;
+    let mut engine = cx
+        .engine(Client::Once, ui.live.clone(), approver(&cx, &ui))
+        .await?;
     if let Some(warning) = engine.warning() {
         ui.live.notice(warning);
     }
@@ -487,7 +489,7 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
         let mut result = json!({
             "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
             "changed": outcome.changed, "uncovered": outcome.uncovered, "checks": outcome.checks, "cost_usd": cost,
-            "refused": refused.count(),
+            "refused": refused.count(), "ended_commands": engine.ended_with_turn,
         });
         if cost.is_none() {
             result["cost_usd_at_least"] = engine.session.total_cost_usd().into();

@@ -8,6 +8,8 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::process::{Child, Command};
+
+use super::Left;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -130,7 +132,11 @@ pub(crate) fn signal(_: ExitStatus) -> Option<i32> {
     None
 }
 
-pub(super) fn own_session(command: &mut Command) {
+/// The job knows what belongs to it.
+pub(super) fn mark(_: &mut Command) {}
+
+pub(super) fn own_session(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
     // No window opens, and Ctrl-C in the user's console reaches only Varuna.
     command.creation_flags(CREATE_NO_WINDOW);
 }
@@ -237,7 +243,9 @@ impl Group {
     }
 
     /// At once: a program without a window cannot be asked to end.
-    pub(super) async fn stop(self, child: &mut Child) {
+    // shortcut: a window that the child has opened ends too, a job makes no difference between them; list what
+    // is in the job first if that ever closes a browser.
+    pub(super) async fn stop(self, child: &mut Child, _: bool) {
         self.kill();
         let _ = child.kill().await;
     }
@@ -277,6 +285,19 @@ pub(crate) fn guard() {
 
 /// `guard` does it when the process ends.
 pub(crate) fn kill_all() {}
+
+/// The same.
+pub(crate) fn clear() -> Left {
+    Left::default()
+}
+
+/// A job knows its programs wherever they work.
+pub(crate) fn work_in(_: &Path) {}
+
+/// The system does here what needs a second process elsewhere.
+pub fn was_guard() -> bool {
+    false
+}
 
 /// Nothing outlives a Varuna on Windows, see `guard`.
 pub(crate) fn at_work_in(_: &Path) -> Option<u32> {
@@ -341,7 +362,7 @@ echo "C:\Users\x" @y"#;
         command
             .args(["/c", "ping -n 60 127.0.0.1"])
             .stdout(Stdio::piped());
-        own_session(&mut command);
+        own_session(command.as_std_mut());
         let mut child = command.spawn().unwrap();
         let group = Group::of(&child);
         let mut out = child.stdout.take().unwrap();
@@ -362,7 +383,7 @@ echo "C:\Users\x" @y"#;
             command
                 .args(["-n", "60", "127.0.0.1"])
                 .stdout(Stdio::null());
-            own_session(&mut command);
+            own_session(command.as_std_mut());
             command.kill_on_drop(true).spawn().unwrap()
         };
         let (one, two) = (start(), start());

@@ -2,6 +2,8 @@
 
 // Everything that needs a terminal, a shell or a fake program on the PATH.
 #[cfg(unix)]
+mod background;
+#[cfg(unix)]
 mod begin;
 #[cfg(unix)]
 mod brought;
