@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
-use crate::permissions::Request;
+use crate::permissions::{Decision, Request};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
@@ -167,6 +167,9 @@ impl Engine {
                 format!("A project hook refused this: {reason}"),
             );
         }
+        if let Err(why) = self.worth_asking(&tool, call, &subjects, cancel).await {
+            return refuse(Outcome::Error, why.to_string());
+        }
         let answer = self.may_run(call, &subjects, cancel).await;
         self.record_decided()?;
         match answer {
@@ -197,6 +200,35 @@ impl Engine {
             tool,
             subjects,
         }))
+    }
+
+    /// An error when the user would be asked about a call that comes to nothing even after a yes.
+    async fn worth_asking(
+        &self,
+        tool: &Arc<dyn Tool>,
+        call: &ToolCall,
+        subjects: &[Subject],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let decision = self.policy.decide(&call.name, subjects, &self.workspace);
+        if !matches!(decision, Decision::Ask(_)) {
+            return Ok(());
+        }
+        let (tool, args) = (Arc::clone(tool), call.arguments.clone());
+        let ctx = self.tool_ctx(call, cancel);
+        let checked = tokio::task::spawn_blocking(move || tool.check(&args, &ctx)).await;
+        // If it crashed, `run` crashes too, and that is told there.
+        checked.unwrap_or(Ok(()))
+    }
+
+    fn tool_ctx(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolCtx {
+        ToolCtx {
+            workspace: self.workspace.clone(),
+            state: self.state.clone(),
+            live: self.live.clone(),
+            cancel: cancel.clone(),
+            call_id: call.id.clone(),
+        }
     }
 
     async fn may_run(
@@ -246,13 +278,7 @@ impl Engine {
                 wrote: Vec::new(),
             };
         }
-        let ctx = ToolCtx {
-            workspace: self.workspace.clone(),
-            state: self.state.clone(),
-            live: self.live.clone(),
-            cancel: cancel.clone(),
-            call_id: call.id.clone(),
-        };
+        let ctx = self.tool_ctx(&call, cancel);
         let args = call.arguments.clone();
         // Its own task, so a panic in a tool becomes an answer instead of ending the session.
         let mut task = tokio::spawn(async move { tool.run(args, &ctx).await });

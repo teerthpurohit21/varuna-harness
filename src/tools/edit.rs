@@ -1,7 +1,7 @@
 //! Content-anchored edit and whole-file write. Both refuse to touch what the model has not seen.
 
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -61,6 +61,12 @@ fn seen_text(path: &Path, shown: &Path, ctx: &ToolCtx) -> Result<String> {
         ))),
         Some(_) => Ok(text),
     }
+}
+
+/// The text that a new one takes the place of. `None` when there is no such file yet.
+fn replaced(path: &Path, shown: &Path, ctx: &ToolCtx) -> Result<Option<String>> {
+    let exists = path.symlink_metadata().is_ok();
+    exists.then(|| seen_text(path, shown, ctx)).transpose()
 }
 
 fn commit(path: &Path, content: &str, ctx: &ToolCtx) -> Result<()> {
@@ -179,6 +185,83 @@ fn path_subject(args: &Value, workspace: &Workspace) -> Result<Vec<Subject>> {
     )])
 }
 
+/// What an edit makes of a file.
+struct Edited {
+    path: PathBuf,
+    before: String,
+    after: String,
+    replaced: usize,
+}
+
+fn edited(args: &Value, ctx: &ToolCtx) -> Result<Edited> {
+    let path = ctx.workspace.resolve(str_arg(args, "path")?)?;
+    let shown = &ctx.workspace.relative(&path);
+    let (mut old, mut new) = (
+        str_arg(args, "old")?.to_string(),
+        str_arg(args, "new")?.to_string(),
+    );
+    let replace_all = bool_arg(args, "replace_all")?;
+    let differ = |old: &str, new: &str| match old.is_empty() || old == new {
+        true => Err(Error::tool(
+            "`old` must be non-empty and differ from `new`. Line endings are kept as they are.",
+        )),
+        false => Ok(()),
+    };
+    differ(&old, &new)?;
+    let text = seen_text(&path, shown, ctx)?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let bom = &text[..text.len() - body.len()];
+
+    // Models send LF; match without the file's endings and write them back.
+    let lines = Lines::new(body);
+    if !lines.crlf.is_empty() {
+        old = old.replace("\r\n", "\n");
+        new = new.replace("\r\n", "\n");
+        differ(&old, &new)?;
+    }
+    let found = starts(&lines.text, &old);
+    if found.is_empty() {
+        let done = match lines.text.find(&new) {
+            Some(at) if !new.trim().is_empty() => format!(
+                " `new` is already there at line {}, so this edit may already be applied.",
+                line_of(&lines.text, at)
+            ),
+            _ => String::new(),
+        };
+        return Err(Error::tool(format!(
+            "`old` was not found in {}.{done} Closest lines:\n{}\nCopy the text exactly and retry.",
+            shown.display(),
+            closest(&lines.text, &old)
+        )));
+    }
+    if found.len() > 1 && !replace_all {
+        let numbers: Vec<String> = found
+            .iter()
+            .map(|at| line_of(&lines.text, *at).to_string())
+            .collect();
+        return Err(Error::tool(format!(
+            "`old` matches more than once in {} (lines {}). Add surrounding lines or set replace_all.",
+            shown.display(),
+            numbers.join(", ")
+        )));
+    }
+    let mut next = bom.to_string();
+    let (mut done, mut count) = (0, 0);
+    for (at, _) in lines.text.match_indices(&old) {
+        let end = at + old.len();
+        next.push_str(&lines.original(done, at));
+        next.push_str(&lines.adapted(&new, at, end));
+        (done, count) = (end, count + 1);
+    }
+    next.push_str(&lines.original(done, lines.text.len()));
+    Ok(Edited {
+        path,
+        before: text,
+        after: next,
+        replaced: count,
+    })
+}
+
 pub(super) struct Edit;
 
 #[async_trait]
@@ -203,71 +286,18 @@ impl Tool for Edit {
         path_subject(args, workspace)
     }
 
-    async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
-        let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
-        let shown = &ctx.workspace.relative(&path);
-        let (mut old, mut new) = (
-            str_arg(&args, "old")?.to_string(),
-            str_arg(&args, "new")?.to_string(),
-        );
-        let replace_all = bool_arg(&args, "replace_all")?;
-        let differ = |old: &str, new: &str| match old.is_empty() || old == new {
-            true => Err(Error::tool(
-                "`old` must be non-empty and differ from `new`. Line endings are kept as they are.",
-            )),
-            false => Ok(()),
-        };
-        differ(&old, &new)?;
-        let text = seen_text(&path, shown, ctx)?;
-        let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let bom = &text[..text.len() - body.len()];
+    fn check(&self, args: &Value, ctx: &ToolCtx) -> Result<()> {
+        edited(args, ctx).map(drop)
+    }
 
-        // Models send LF; match without the file's endings and write them back.
-        let lines = Lines::new(body);
-        if !lines.crlf.is_empty() {
-            old = old.replace("\r\n", "\n");
-            new = new.replace("\r\n", "\n");
-            differ(&old, &new)?;
-        }
-        let found = starts(&lines.text, &old);
-        if found.is_empty() {
-            let done = match lines.text.find(&new) {
-                Some(at) if !new.trim().is_empty() => format!(
-                    " `new` is already there at line {}, so this edit may already be applied.",
-                    line_of(&lines.text, at)
-                ),
-                _ => String::new(),
-            };
-            return Err(Error::tool(format!(
-                "`old` was not found in {}.{done} Closest lines:\n{}\nCopy the text exactly and retry.",
-                shown.display(),
-                closest(&lines.text, &old)
-            )));
-        }
-        if found.len() > 1 && !replace_all {
-            let numbers: Vec<String> = found
-                .iter()
-                .map(|at| line_of(&lines.text, *at).to_string())
-                .collect();
-            return Err(Error::tool(format!(
-                "`old` matches more than once in {} (lines {}). Add surrounding lines or set replace_all.",
-                shown.display(),
-                numbers.join(", ")
-            )));
-        }
-        let mut next = bom.to_string();
-        let (mut done, mut count) = (0, 0);
-        for (at, _) in lines.text.match_indices(&old) {
-            let end = at + old.len();
-            next.push_str(&lines.original(done, at));
-            next.push_str(&lines.adapted(&new, at, end));
-            (done, count) = (end, count + 1);
-        }
-        next.push_str(&lines.original(done, lines.text.len()));
-        commit(&path, &next, ctx)?;
+    async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
+        let change = edited(&args, ctx)?;
+        commit(&change.path, &change.after, ctx)?;
+        let (shown, count) = (&ctx.workspace.relative(&change.path), change.replaced);
+        let diff = diff(shown, &change.before, &change.after);
         Ok(ToolOutput {
             content: format!("Edited {} ({count} replacement(s)).", shown.display()),
-            diff: Some(cut_middle(diff(shown, &text, &next), MAX_OUTPUT_BYTES)),
+            diff: Some(cut_middle(diff, MAX_OUTPUT_BYTES)),
             data: json!({"replacements": count}),
             is_error: false,
         })
@@ -295,16 +325,18 @@ impl Tool for Write {
         path_subject(args, workspace)
     }
 
+    fn check(&self, args: &Value, ctx: &ToolCtx) -> Result<()> {
+        let path = ctx.workspace.resolve(str_arg(args, "path")?)?;
+        replaced(&path, &ctx.workspace.relative(&path), ctx).map(drop)
+    }
+
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
         let shown = &ctx.workspace.relative(&path);
         let mut content = str_arg(&args, "content")?.to_string();
-        let exists = path.symlink_metadata().is_ok();
-        let before = if exists {
-            seen_text(&path, shown, ctx)?
-        } else {
-            String::new()
-        };
+        let before = replaced(&path, shown, ctx)?;
+        let exists = before.is_some();
+        let before = before.unwrap_or_default();
         // `read` hides the BOM, so the model cannot know that it has to send one.
         if before.starts_with('\u{feff}') && !content.starts_with('\u{feff}') {
             content.insert(0, '\u{feff}');

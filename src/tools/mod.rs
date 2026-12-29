@@ -94,6 +94,11 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Validate arguments and name what the call touches. Runs before permission and before `run`.
     fn subjects(&self, args: &Value, workspace: &Workspace) -> Result<Vec<Subject>>;
+    /// An error when `run` would refuse this as things are now. It runs before the user is asked, who
+    /// would answer for nothing.
+    fn check(&self, _args: &Value, _ctx: &ToolCtx) -> Result<()> {
+        Ok(())
+    }
     /// May be run alongside other read-only calls.
     fn read_only(&self) -> bool {
         false
