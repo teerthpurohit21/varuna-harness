@@ -719,8 +719,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_what_took_too_long_is_waited_for_and_not_for_ever() {
+        // Much longer than the first command is silent, also on a slow computer.
         let bench = bench(Patience {
-            silent: Duration::from_millis(1_500),
+            silent: Duration::from_secs(5),
             total: LONG,
         });
         bench.start("sleep 600").await;

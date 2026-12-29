@@ -5,7 +5,7 @@
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
 use super::*;
-use crate::backends::agent::{deny, trace_dir, vendor};
+use crate::backends::agent::{deny, trace_dir};
 use crate::protocol::OfferedTools;
 
 const SECRET: &str = "not-a-real-secret";
@@ -363,7 +363,7 @@ async fn real_codex_sees_the_project_and_the_tools_and_nothing_else() {
                 ..real.stage.task(DelegateAccess::WorkspaceWrite)
             };
             let files = real.stage.agent.files(&task).await;
-            let program = vendor("codex", &real.stage.agent.program);
+            let program = crate::backends::agent::vendor("codex", &real.stage.agent.program);
             assert_eq!(stuck(program, &task, &files).await, None);
             real.run(task).await;
             std::fs::set_permissions(&locked, mode(0o700)).unwrap();
