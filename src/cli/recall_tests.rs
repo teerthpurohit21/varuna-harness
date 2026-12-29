@@ -10,7 +10,7 @@ use super::super::chat::tests::{chat, seen};
 use super::super::screen::Screen;
 use super::*;
 use crate::config::{Config, Mode};
-use crate::engine::Options;
+use crate::engine::{Compacted, Options};
 use crate::eval::tests::{Fake, Script, call, router, say};
 use crate::permissions::DenyAll;
 use crate::protocol::{LiveSink, Outcome, ToolCall, ToolResult};
@@ -154,6 +154,43 @@ async fn it_shows_the_steps_the_changes_and_the_checks_as_it_did_before() {
     ] {
         assert!(before.contains(part), "{part}\n{before}");
     }
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn a_chat_that_was_shortened_still_shows_all_of_it_and_where_that_was() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let replies = vec![
+        call("read", json!({"path": "a.txt"})),
+        say("It says one."),
+        say("## Objective\nread the file"),
+        say("You are welcome."),
+    ];
+    let mut before = window();
+    let mut old = engine(dir.path(), replies, before.live(), None).await;
+    turn(&mut before, &mut old, "what does it say?").await;
+    let cancel = CancellationToken::new();
+    let work = old.compact("the names", &cancel);
+    let done = before.during(&cancel, work).await.unwrap();
+    assert_eq!(done, Compacted::Done);
+    turn(&mut before, &mut old, "thanks").await;
+    let id = old.session.id().to_owned();
+    drop(old);
+
+    let new = engine(dir.path(), vec![], LiveSink::null(), Some(id)).await;
+    let mut after = window();
+    recall(&mut after, &new);
+    let (before, after) = (conversation(&mut before), conversation(&mut after));
+    let at = |part: &str| {
+        after
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {after}"))
+    };
+    assert!(at("❯ what does it say?") < at("● It says one."));
+    assert!(at("● It says one.") < at("conversation shortened"));
+    assert!(at("conversation shortened") < at("❯ thanks"));
+    assert!(!after.contains("Objective"), "{after}");
     assert_eq!(after, before);
 }
 

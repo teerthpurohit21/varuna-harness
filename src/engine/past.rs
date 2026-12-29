@@ -19,11 +19,9 @@ pub(super) struct Past {
 
 impl Past {
     pub fn of(session: &Session) -> Self {
-        let mut now = Now::of(session.events());
+        let now = Now::of(session.events());
         let ours = now.events.iter().copied();
         let ours: Vec<&Event> = ours.filter(|e| session.is_ours(e)).collect();
-        // Whoever goes on is told anew what is different from the beginning of the chat now.
-        now.events.retain(|event| !instructions::is_news(event));
         let (messages, measured) = replay(&now.events);
         let mut past = Self {
             messages,

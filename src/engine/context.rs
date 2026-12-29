@@ -390,6 +390,30 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_in_the_last_step_stays_and_the_text_beside_it_is_cut() {
+        let mut messages = step(700, 90_000).to_vec();
+        let picture = Attachment {
+            width: 800,
+            height: 600,
+            ..Attachment::default()
+        };
+        if let Message::Tool { results } = &mut messages[1] {
+            results[0].attachments.push(picture.clone());
+        }
+        let room = seen(std::slice::from_ref(&picture)) + 5_000;
+        let kept = newest(&messages, room);
+        assert!(kept_bytes(&messages, &kept) <= room);
+        let stays = stay(&messages, &kept);
+        let Some(Message::Tool { results }) = stays.last() else {
+            panic!("a call needs its result")
+        };
+        assert_eq!(results[0].attachments, std::slice::from_ref(&picture));
+        assert!(results[1].content.contains("[cut: "));
+        let no_room = seen(&[picture]);
+        assert!(newest(&messages, no_room).is_empty());
+    }
+
+    #[test]
     fn nothing_stays_of_what_cannot_be_cut() {
         assert!(newest(&[assistant("a"), user("x".repeat(9_000))], 5_000).is_empty());
         let mut large = step(10, 10);

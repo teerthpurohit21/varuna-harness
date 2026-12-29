@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 use super::tests::{Script, assert_ledger_closed, call, fails, say, test_config};
 use super::*;
 use crate::BackendErrorKind;
+use crate::pending::When;
 use crate::permissions::{Approval, DenyAll, Wish};
 use crate::session::CostRecord;
 
@@ -466,6 +467,183 @@ async fn what_the_user_said_and_decided_needs_no_summary() {
     }
     assert!(!packet.contains("- and on"), "it stays in the conversation");
     assert!(!packet.contains("Current request"), "nothing is asked for");
+}
+
+/// A PDF with so many pages, for the next message.
+async fn attach(b: &mut Bench, name: &str, pages: usize) {
+    let path = b.dir.path().join(name);
+    let text = format!("%PDF-1.4\n% {name}\n{}", "<</Type /Page>>\n".repeat(pages));
+    std::fs::write(&path, text).unwrap();
+    let never = CancellationToken::new();
+    b.engine.attach_files(&[path], &never).await.unwrap();
+}
+
+fn attached(messages: &[Message]) -> Vec<&str> {
+    media::all(messages).map(|one| one.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn what_the_user_attached_goes_on_as_far_as_there_is_room_and_can_be_seen_again() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    for (name, pages) in [("first.pdf", 2), ("second.pdf", 3), ("third.pdf", 3)] {
+        attach(&mut b, name, pages).await;
+        b.reads(&format!("look at {name}"), &[400]).await;
+    }
+    b.told();
+    b.reads("look further", &[22_000]).await;
+    assert_eq!(b.compact("the names").await, Compacted::Done);
+    assert_eq!(attached(&b.engine.messages), ["first.pdf", "third.pdf"]);
+    let packet = b.packet().to_owned();
+    let line = |name: &str| {
+        let line = packet
+            .lines()
+            .find(|line| line.starts_with(&format!("- {name}: ")));
+        line.unwrap_or_else(|| panic!("{name} is not in {packet}"))
+            .to_owned()
+    };
+    assert!(line("first.pdf").contains("comes with this message"));
+    let left_out = line("second.pdf");
+    let told = b.told();
+    let gone = told.iter().filter(|text| text.contains("no longer sees"));
+    assert_eq!(
+        gone.collect::<Vec<_>>(),
+        ["The model no longer sees second.pdf, to save room."]
+    );
+
+    let before = (b.engine.messages.clone(), b.engine.measured);
+    b.restart().await;
+    assert_eq!((b.engine.messages.clone(), b.engine.measured), before);
+    // The place that the model is told is open to it.
+    let (_, path) = left_out.rsplit_once(": ").unwrap();
+    b.answer(call("read", json!({"path": path})));
+    b.answer(say("seen"));
+    b.turn("the second one again").await;
+    let shown = b.requests().pop().unwrap();
+    let Some(Message::Tool { results }) = shown.messages.last() else {
+        panic!("no result")
+    };
+    assert_eq!(results[0].attachments.len(), 1, "{results:?}");
+
+    // A second summary knows them too, although the first took the place of the messages.
+    b.reads("and more", &[22_000]).await;
+    assert_eq!(b.compact("the names").await, Compacted::Done);
+    for name in ["first.pdf", "second.pdf", "third.pdf"] {
+        assert!(
+            b.packet().contains(&format!("- {name}: ")),
+            "{}",
+            b.packet()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_picture_that_the_provider_refuses_does_not_stop_the_summary() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    let picture = b.dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let never = CancellationToken::new();
+    b.engine.attach_files(&[picture], &never).await.unwrap();
+    b.reads("look at it", &[400]).await;
+    let refusal = fails(BackendErrorKind::InvalidRequest);
+    b.model.instead.lock().unwrap().push(refusal);
+    assert_eq!(b.compact("all").await, Compacted::Done);
+    let sent: Vec<usize> = b.summaries().iter().map(|r| r.media.len()).collect();
+    assert_eq!(sent, [1, 0]);
+    assert_eq!(attached(&b.engine.messages), ["1.png"]);
+}
+
+#[tokio::test]
+async fn what_the_user_added_during_the_work_is_told_once_after_a_summary() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    let added = "and keep the names";
+    b.engine.pending.add(added, When::NextStep);
+    b.reads("look around", &[22_000; 4]).await;
+    assert!(!b.of("context_reset").is_empty());
+    let all = format!("{:?}", b.engine.messages);
+    assert_eq!(all.matches(added).count(), 1, "{all}");
+}
+
+#[tokio::test]
+async fn a_file_whose_message_was_given_back_is_not_in_the_summary() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    b.reads("look around", &[400]).await;
+    attach(&mut b, "secret.pdf", 1).await;
+    b.answer(fails(BackendErrorKind::InvalidRequest));
+    b.answer(fails(BackendErrorKind::InvalidRequest));
+    let never = CancellationToken::new();
+    assert!(b.engine.turn("never answered", &never).await.is_err());
+    b.model.script.lock().unwrap().clear();
+    b.reads("look further", &[400]).await;
+    assert_eq!(b.compact("all").await, Compacted::Done);
+    assert!(attached(&b.engine.messages).is_empty());
+    let packet = b.packet();
+    assert!(packet.contains("look further"), "{packet}");
+    assert!(
+        !packet.contains("secret.pdf") && !packet.contains("never answered"),
+        "{packet}"
+    );
+}
+
+#[tokio::test]
+async fn instructions_that_were_told_in_the_chat_hold_after_a_summary() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    b.reads("look around", &[4_000]).await;
+    let rules = b.dir.path().join("AGENTS.md");
+    std::fs::write(&rules, "use tabs").unwrap();
+    b.reads("look further", &[22_000]).await;
+    assert!(
+        !b.requests()
+            .pop()
+            .unwrap()
+            .system
+            .concat()
+            .contains("use tabs")
+    );
+    assert_eq!(b.compact("the names").await, Compacted::Done);
+
+    let last = async |b: &mut Bench| {
+        b.reads("go on", &[400]).await;
+        let last = b.requests().pop().unwrap();
+        (last.system.concat(), format!("{:?}", last.messages))
+    };
+    let (system, messages) = last(&mut b).await;
+    assert_eq!(system.matches("use tabs").count(), 1);
+    assert!(!messages.contains("use tabs"), "{messages}");
+    b.restart().await;
+    let (system, messages) = last(&mut b).await;
+    assert_eq!(system.matches("use tabs").count(), 1);
+    assert!(!messages.contains("use tabs"), "{messages}");
+}
+
+#[tokio::test]
+async fn news_of_the_instructions_beside_a_summary_moves_nothing_after_a_restart() {
+    let mut b = Bench::new(SMALL, vec![]).await;
+    b.reads("look around", &[22_000]).await;
+    // They change between two steps, so the news of it stand alone between a result and an answer.
+    let rules = json!({"path": "AGENTS.md", "content": "use tabs\n"});
+    b.answer(call("write", rules));
+    b.reads("write the rules", &[4_000]).await;
+    assert_eq!(b.compact("").await, Compacted::Done);
+    let is_news = |message: &Message| matches!(message, Message::User { text, .. } if text.starts_with("Instructions from"));
+    let mut before = b.engine.messages.clone();
+    assert_eq!(
+        before.iter().filter(|m| is_news(m)).count(),
+        1,
+        "{before:?}"
+    );
+    before.retain(|message| !is_news(message));
+    b.restart().await;
+    assert_eq!(b.engine.messages, before);
+    let known = b.engine.measured.unwrap().messages;
+    assert!(known <= before.len(), "{known} of {}", before.len());
+    assert!(
+        b.engine
+            .prompt
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("use tabs")
+    );
 }
 
 #[tokio::test]

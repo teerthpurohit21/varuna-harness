@@ -1188,6 +1188,12 @@ fn replay(events: &[&Event]) -> (Vec<Message>, Option<Measured>) {
         }
         match event.kind.as_str() {
             "cost_recorded" => asked = asked_with(event),
+            // Whoever goes on is told anew what is different from the beginning of the chat. It has its
+            // place until the end, because what stayed beside a summary is counted.
+            "user_message" if instructions::is_news(event) => {
+                asked = None;
+                push_user(&mut messages, "", Vec::new());
+            }
             "user_message" => {
                 // Whatever was asked before it has no answer.
                 asked = None;
@@ -1263,6 +1269,13 @@ fn replay(events: &[&Event]) -> (Vec<Message>, Option<Measured>) {
         }
     }
     close_dangling(&mut messages);
+    let is_empty = |message: &Message| matches!(message, Message::User { text, attachments } if text.is_empty() && attachments.is_empty());
+    let measured = measured.map(|measured: Measured| {
+        let known = messages.iter().take(measured.messages);
+        let gone = known.filter(|message| is_empty(message)).count();
+        measured.earlier_by(gone)
+    });
+    messages.retain(|message| !is_empty(message));
     (messages, measured)
 }
 

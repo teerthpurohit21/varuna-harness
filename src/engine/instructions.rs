@@ -153,6 +153,12 @@ impl Instructions {
         self.forget();
     }
 
+    /// A summary has taken the place of what the model was told since the beginning, so the beginning says it
+    /// from now on. What has changed since then is told as usual, and nothing that stayed is out of date.
+    fn take_in(&mut self) {
+        self.given.clone_from(&self.told);
+    }
+
     /// Whatever was told since the beginning is not in the conversation any more.
     pub(super) fn forget(&mut self) {
         self.told.clone_from(&self.given);
@@ -532,8 +538,7 @@ impl Engine {
 
     /// A summary has taken the place of the history, with all that was told in it.
     pub(super) fn renew_instructions(&mut self) {
-        let warn = |warning| self.live.notice(warning);
-        self.instructions.renew(&self.policy, warn);
+        self.instructions.take_in();
         let before = self.prompt.len_chars();
         self.prompt.instructions = self.instructions.block();
         self.overhead = (self.overhead + self.prompt.len_chars() / 4).saturating_sub(before / 4);

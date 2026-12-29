@@ -247,7 +247,9 @@ impl Engine {
         }
         self.session
             .append("context_evicted", json!({"calls": dropped}))?;
+        let files = media::all(&self.messages).cloned().collect();
         let saved = context::drop_outputs(&mut self.messages, &dropped);
+        self.tell_gone(files);
         self.measured = self.measured.map(|measured| measured.without(saved));
         self.forget_reads(&dropped);
         self.recovery(&format!("dropped {} old tool outputs", dropped.len()))?;
@@ -355,6 +357,11 @@ impl Engine {
         kept: Kept,
         request: Option<&str>,
     ) -> Result<()> {
+        let own = match request {
+            Some(_) => self.own.clone(),
+            None => Vec::new(),
+        };
+        let (files, attached) = self.attached_before(&kept, &own, room.files());
         // A quarter of the window, so a pasted log survives as far as it can. This turn's own request, not
         // the newest "user" message: that can be one of our notes about failed checks.
         let request = request.map_or_else(String::new, |request| {
@@ -363,6 +370,8 @@ impl Engine {
                 prompt::cut(request, room.limit)
             )
         });
+        // They are part of every request, so they count too.
+        self.renew_instructions();
         let tasks = self.task_list();
         let facts = self.facts(&kept, room.limit, !request.is_empty()).await;
         let follows = match kept.is_empty() {
@@ -370,27 +379,29 @@ impl Engine {
             false => " The newest part of it follows after this message, as it was.",
         };
         let whole = format!(
-            "{HANDOFF}{follows} Files on disk are the truth: read before you edit.\n\n{summary}{tasks}{facts}{request}"
+            "{HANDOFF}{follows} Files on disk are the truth: read before you edit.\n\n{summary}{tasks}{facts}{attached}{request}"
         );
-        let size = |engine: &Self, packet: &str, kept: &Kept| {
+        let size = |engine: &Self, packet: &str, files: &[Attachment], kept: &Kept| {
             let bytes = packet.len() + context::kept_bytes(&engine.messages, kept);
-            engine.overhead + density.tokens(bytes)
+            engine.overhead + density.tokens(bytes) + context::tokens(files)
         };
-        let mut tokens = size(self, &whole, &kept);
-        let (mut packet, mut kept) = (whole, kept);
+        let mut tokens = size(self, &whole, &files, &kept);
+        let (mut packet, mut files, mut kept) = (whole, files, kept);
         if tokens >= room.limit {
             // In a very small window only what nobody can do without.
-            packet = format!(
-                "{HANDOFF} Files on disk are the truth: read before you edit.\n\n{summary}{tasks}{request}"
-            );
             kept = Kept::new();
-            tokens = size(self, &packet, &kept);
+            let attached;
+            (files, attached) = self.attached_before(&kept, &own, 0);
+            packet = format!(
+                "{HANDOFF} Files on disk are the truth: read before you edit.\n\n{summary}{tasks}{attached}{request}"
+            );
+            tokens = size(self, &packet, &files, &kept);
         }
-        self.reset_context(&packet, &kept, Some(tokens))?;
+        self.reset_context(&packet, files, &kept, Some(tokens))?;
         self.tell_size(tier, tokens)?;
         if tokens >= room.limit {
-            if !self.own.is_empty() {
-                return Err(media::too_long(tier, &self.own));
+            if tokens - context::tokens(&own) < room.limit {
+                return Err(media::too_long(tier, &own));
             }
             // Summarising again would cost the same and change nothing.
             return Err(Error::Config(format!(
@@ -403,27 +414,25 @@ impl Engine {
         Ok(())
     }
 
-    /// `tokens` is how large it is then, as far as we know. The files of the request at hand stay.
+    /// `files` go along with the packet. `tokens` is how large it is then, as far as we know.
     pub(super) fn reset_context(
         &mut self,
         packet: &str,
+        files: Vec<Attachment>,
         kept: &Kept,
         tokens: Option<usize>,
     ) -> Result<()> {
         self.forget_ahead()?;
-        let own = self.own.clone();
-        let mut text = packet.to_owned();
-        if !own.is_empty() {
-            text += &format!("\n\n[With it: {}]", media::names(&own));
-        }
         self.session.append(
             "context_reset",
-            json!({"packet": text, "kept": kept, "tokens": tokens, "attachments": own}),
+            json!({"packet": packet, "attachments": files, "kept": kept, "tokens": tokens}),
         )?;
         let known = self.texts_in(kept);
-        context::replace(&mut self.messages, &text, kept, own);
-        self.measured = tokens.map(|tokens| Measured::anew(self.messages.len(), tokens));
+        let before = media::all(&self.messages).cloned().collect();
+        context::replace(&mut self.messages, packet, kept, files);
+        self.tell_gone(before);
         self.renew_instructions();
+        self.measured = tokens.map(|tokens| Measured::anew(self.messages.len(), tokens));
         // The packet is new to every agent, whatever it knew of the messages before.
         self.agents_seen.clear();
         if let Ok(mut state) = self.state.lock() {

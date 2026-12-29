@@ -227,7 +227,8 @@ impl Engine {
             };
             let packet = escalation_packet(&task, &attempts);
             self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.whole_cost_usd()}))?;
-            self.reset_context(&packet, &Vec::new(), None)?;
+            let own = self.own.clone();
+            self.reset_context(&packet, own, &Vec::new(), None)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
             tier = Tier { spec, backend };
             escalated = true;
@@ -286,12 +287,12 @@ impl Engine {
             if self.purse.is_empty() {
                 return Ok(None);
             }
-            self.make_room(tier, role, false, cancel).await?;
+            self.free_context(tier, role, false, cancel).await?;
             let known = self.media_limits.get(&tier.spec).copied();
             let (mut request, left) = self.request(tier, role, fewer.or(known));
             self.tell_left_out(&tier.spec, &left);
             let sent = media::count(&request.messages);
-            let own = media::own(&request.messages).len();
+            let own = self.own.len();
             let names = media::names(media::all(&request.messages));
             request.max_tokens = shorter
                 .unwrap_or(request.max_tokens)
@@ -376,7 +377,7 @@ impl Engine {
                     compactions += 1;
                     shorter = None;
                     self.recovery("the conversation is too long for the model; making room")?;
-                    self.make_room(tier, role, true, cancel).await?;
+                    self.free_context(tier, role, true, cancel).await?;
                 }
                 _ => {
                     let asked = tier.spec.clone();
@@ -487,7 +488,7 @@ impl Engine {
         let mut messages = self.messages.clone();
         let load = |one: &Attachment| self.session.media(one);
         let most = files.unwrap_or(usize::MAX);
-        let (media, left) = media::gather(&mut messages, backend.takes(), most, load);
+        let (media, left) = media::gather(&mut messages, &self.own, backend.takes(), most, load);
         let request = Request {
             system: self.prompt.with_note(note),
             media,
@@ -555,25 +556,6 @@ impl Engine {
         stop
     }
 
-    /// Pictures and PDFs do not survive it yet, so the user hears that they are gone.
-    async fn make_room(
-        &mut self,
-        tier: &Tier,
-        role: Role,
-        force: bool,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let before = media::count(&self.messages);
-        self.free_context(tier, role, force, cancel).await?;
-        if media::count(&self.messages) < before {
-            self.live.notice(
-                "To save room, the model no longer sees the older pictures and PDFs of this chat. Attach \
-                 one again if it matters.",
-            );
-        }
-        Ok(())
-    }
-
     /// The size of the conversation, for whoever shows it, now or when it is opened again.
     pub(super) fn tell_size(&mut self, tier: &Tier, used: usize) -> Result<()> {
         let used = used as u64;
@@ -594,13 +576,6 @@ impl Engine {
         self.live.send(LiveEvent::Usage { usage, cost_usd });
         Ok(())
     }
-}
-
-/// The tokens for a prompt, next to an answer.
-pub(super) fn window(caps: &Capabilities) -> usize {
-    const REPLY_ROOM: u32 = 32_768;
-    let room = caps.max_output.min(REPLY_ROOM);
-    caps.context_window.saturating_sub(room).max(4_000) as usize
 }
 
 /// Goal, failed diffs and the evidence that rejected them. Never the transcript: it anchors the next model.

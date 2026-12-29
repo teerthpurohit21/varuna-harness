@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use super::context::Kept;
 use super::undo::typed;
-use super::{Engine, PLAN_APPROVED, prompt, text};
+use super::{Engine, PLAN_APPROVED, attachments, context, media, prompt, text};
 use crate::extend::clip;
-use crate::protocol::Message;
+use crate::protocol::{Attachment, Message};
 use crate::session::Event;
 use crate::tools::{ask, hash};
 
@@ -54,6 +54,44 @@ impl Engine {
             section("Files read or changed, newest first", files),
         ]
         .concat()
+    }
+
+    /// What the user attached before the part that stays: the files that go along with the summary, and
+    /// words about all of them. `own` goes along in any case, and of the others the newest, up to `room`
+    /// tokens.
+    pub(super) fn attached_before(
+        &self,
+        kept: &Kept,
+        own: &[Attachment],
+        room: usize,
+    ) -> (Vec<Attachment>, String) {
+        let stays = &self.messages[self.messages.len().saturating_sub(kept.len())..];
+        let is_in =
+            |files: &[Attachment], one: &Attachment| files.iter().any(|f| f.file == one.file);
+        let mut files = attached(&self.session.now().events);
+        files.retain(|one| media::all(stays).all(|other| other.file != one.file));
+        let mut left = room;
+        let mut goes = Vec::new();
+        for one in files.iter().rev() {
+            let rest = left.checked_sub(context::tokens(std::slice::from_ref(one)));
+            if is_in(own, one) {
+                goes.push(one.clone());
+            } else if let Some(rest) = rest {
+                left = rest;
+                goes.push(one.clone());
+            }
+        }
+        goes.reverse();
+        let lines = files.iter().rev().map(|one| {
+            let how = match is_in(&goes, one) {
+                true => "it comes with this message. Stored as",
+                false => "left out to save room. The `read` tool shows it again:",
+            };
+            let path = self.session.store().media_path(one);
+            format!("\n- {}: {how} {}", one.name, path.display())
+        });
+        let told = section("Files the user attached", newest(lines, DECIDED));
+        (goes, told)
     }
 
     async fn files(&self, events: &[&Event], kept: &Kept) -> String {
@@ -131,17 +169,44 @@ fn said(events: &[&Event], stays: &[Message], at_work: bool, room: usize) -> Str
             .iter()
             .any(|m| matches!(m, Message::User { text, .. } if text.contains(said)))
     };
-    let mut messages = events
-        .iter()
-        .rev()
-        .filter(|e| e.kind == "user_message" && e.payload["source"] == "user");
-    let is_added = |e: &&Event| e.payload["mid_turn"] == true;
+    let mut messages = by_user(events).into_iter().rev();
+    let is_added = |e: &Event| e.payload["mid_turn"] == true;
     while at_work && messages.next().is_some_and(is_added) {}
     let lines = messages
-        .filter_map(|e| typed(e))
+        .filter_map(typed)
         .filter(|said| !said.trim().is_empty() && !stays(said))
         .map(|said| format!("\n- {}", clip(&said, ONE_MESSAGE).replace('\n', "\n  ")));
     newest(lines, room)
+}
+
+/// The messages of the user that are still in the conversation: one without an answer was given back.
+fn by_user<'a>(events: &[&'a Event]) -> Vec<&'a Event> {
+    let mut said: Vec<&Event> = Vec::new();
+    for event in events {
+        let is_same = |other: &&Event| other.payload["text"] == event.payload["text"];
+        match event.kind.as_str() {
+            "user_message" if event.payload["source"] == "user" => said.push(event),
+            "message_dropped" => {
+                if let Some(at) = said.iter().rposition(is_same) {
+                    said.remove(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    said
+}
+
+/// What the user attached, each file once, the oldest first.
+fn attached(events: &[&Event]) -> Vec<Attachment> {
+    let mut files: Vec<Attachment> = Vec::new();
+    for event in by_user(events) {
+        for one in attachments(&event.payload) {
+            files.retain(|known| known.file != one.file);
+            files.push(one);
+        }
+    }
+    files
 }
 
 /// Answers to questions, and what was refused.

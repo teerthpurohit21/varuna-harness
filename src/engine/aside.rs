@@ -124,10 +124,10 @@ impl Aside {
             messages.clear();
             push_user(&mut messages, &untrusted("chat", &chat), Vec::new());
         }
-        push_user(&mut messages, question, files);
+        push_user(&mut messages, question, files.clone());
         let load = |one: &Attachment| self.store.media(one);
         // What does not go along is named in its place, and the answer says so.
-        let (media, _) = media::gather(&mut messages, backend.takes(), usize::MAX, load);
+        let (media, _) = media::gather(&mut messages, &files, backend.takes(), usize::MAX, load);
         let size = self.overhead + context::estimate(&messages);
         let request = Request {
             system: self.system.clone(),

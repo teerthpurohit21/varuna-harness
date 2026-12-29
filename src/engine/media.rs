@@ -3,14 +3,15 @@
 //! The history keeps all of them. What a model does not get is named in its place, so that it neither
 //! guesses nor asks why, and the user hears it once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
 use super::Engine;
 use super::context::tokens;
-use super::model::{Tier, window};
+use super::model::Tier;
+use super::size::Room;
 use super::team::Gate;
 use crate::files::Files;
 use crate::media::{self, Media};
@@ -34,31 +35,29 @@ pub(super) enum Why {
 pub(super) type LeftOut = Vec<(Why, Attachment)>;
 
 /// Leaves the files in `messages` that the model gets, and returns their content by name in the store.
-/// `most` is their number. Those of the last message of the user always go along: the question is about
-/// them, and `Engine::check_attached` has seen to it that they fit.
+/// `most` is their number. `asked` came with what is worked on. Those always go along, and
+/// `Engine::check_attached` has seen to it that they fit.
 pub(super) fn gather(
     messages: &mut [Message],
+    asked: &[Attachment],
     takes: Takes,
     most: usize,
     load: impl Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (HashMap<String, Vec<u8>>, LeftOut) {
     let is_taken = |one: &Attachment| takes.takes(one);
-    let mine = own(messages);
-    let room = takes.room.saturating_sub(in_base64(mine));
-    let fit = most.saturating_sub(mine.len());
-    let asked = messages.iter().rposition(is_user);
-    let others = messages.iter().enumerate();
-    let others = others.filter(|(at, _)| Some(*at) != asked);
-    let others = others.flat_map(|(_, message)| attached(message));
-    let others = others.filter(|one| is_taken(one));
-    let sizes: Vec<usize> = others.map(|one| in_base64([one])).collect();
+    let room = takes.room.saturating_sub(in_base64(asked));
+    let fit = most.saturating_sub(asked.len());
+    let own = places(messages, asked);
+    let others = all(messages).enumerate();
+    let others = others.filter(|(at, one)| !own.contains(at) && is_taken(one));
+    let sizes: Vec<usize> = others.map(|(_, one)| in_base64([one])).collect();
     let mut old = match most {
         0 => 0,
         _ => left_out(&sizes, room, fit),
     };
     let (mut contents, mut left) = (HashMap::new(), Vec::new());
-    for (at, message) in messages.iter_mut().enumerate() {
-        let is_own = Some(at) == asked;
+    let mut place = 0;
+    for message in messages {
         let parts = match message {
             Message::User { text, attachments } => vec![(text, attachments)],
             Message::Tool { results } => results
@@ -69,6 +68,8 @@ pub(super) fn gather(
         };
         for (text, attachments) in parts {
             attachments.retain(|one| {
+                let is_own = own.contains(&place);
+                place += 1;
                 let why = if !is_taken(one) || (most == 0 && !is_own) {
                     Why::Kind
                 } else if old > 0 && !is_own {
@@ -103,16 +104,18 @@ pub(super) fn gather(
     (contents, left)
 }
 
-fn is_user(message: &Message) -> bool {
-    matches!(message, Message::User { .. })
-}
-
-/// What the user sent with the last message.
-pub(super) fn own(messages: &[Message]) -> &[Attachment] {
-    match messages.iter().rfind(|message| is_user(message)) {
-        Some(Message::User { attachments, .. }) => attachments,
-        _ => &[],
+/// Where these are among all files of the conversation. Of the same file twice it is the later one.
+fn places(messages: &[Message], files: &[Attachment]) -> HashSet<usize> {
+    let mut left = files.to_vec();
+    let mut places = HashSet::new();
+    let known: Vec<&Attachment> = all(messages).collect();
+    for (at, one) in known.into_iter().enumerate().rev() {
+        if let Some(found) = left.iter().position(|wanted| wanted == one) {
+            left.swap_remove(found);
+            places.insert(at);
+        }
     }
+    places
 }
 
 pub(super) fn count(messages: &[Message]) -> usize {
@@ -352,11 +355,21 @@ impl Engine {
                 megabytes(room)
             )));
         }
-        let window = window(&tier.backend.capabilities());
-        if self.overhead + tokens(own) >= window {
+        let limit = Room::of(&tier.backend.capabilities()).limit;
+        if self.overhead + tokens(own) >= limit {
             return Err(too_long(tier, own));
         }
         Ok(())
+    }
+
+    /// Says which of `before` the model has no longer in front of it.
+    pub(super) fn tell_gone(&mut self, before: Vec<Attachment>) {
+        let now: HashSet<&str> = all(&self.messages).map(|one| &one.file[..]).collect();
+        let gone = before
+            .into_iter()
+            .filter(|one| !now.contains(&one.file[..]));
+        let gone = gone.map(|one| (Why::Room, one)).collect();
+        self.tell_left_out("", &gone);
     }
 
     /// Once for each file, or for each model that takes none of its kind.
@@ -477,7 +490,7 @@ mod tests {
         };
         for (takes, most) in [(blind, usize::MAX), (takes(100), 0)] {
             let mut messages = [shown("a", 3)];
-            let (sent, left) = gather(&mut messages, takes, most, |_| panic!("not needed"));
+            let (sent, left) = gather(&mut messages, &[], takes, most, |_| panic!("not needed"));
             assert!(sent.is_empty() && count(&messages) == 0);
             assert!(texts(&messages)[0].contains("[a was not sent, because this model takes no"));
             assert_eq!(left, [(Why::Kind, attachment("a", 3))]);
@@ -488,7 +501,7 @@ mod tests {
     fn the_newest_go_along_and_the_oldest_are_named() {
         let mut messages = ["a", "b", "c", "d"].map(|name| shown(name, 30));
         // Each takes 40, so the fourth is too much, and only two fit below three fifths.
-        let (sent, left) = gather(&mut messages, takes(150), usize::MAX, load);
+        let (sent, left) = gather(&mut messages, &[], takes(150), usize::MAX, load);
         assert_eq!(sent.len(), 2);
         assert_eq!(sent["d.png"], b"d");
         assert_eq!(count(&messages), 2);
@@ -511,8 +524,9 @@ mod tests {
                 shown("d", 15),
             ]
         };
+        let own = [attachment("own", 30)];
         let sent = |room: usize, most: usize| {
-            let mut sent: Vec<_> = gather(&mut all(), takes(room), most, load)
+            let mut sent: Vec<_> = gather(&mut all(), &own, takes(room), most, load)
                 .0
                 .into_keys()
                 .collect();
@@ -538,7 +552,7 @@ mod tests {
     fn a_picture_that_is_gone_is_named_and_stops_nothing() {
         let mut messages = [shown("a", 3), shown("b", 3)];
         let load = |one: &Attachment| (one.name == "b").then(|| vec![1]);
-        let (sent, left) = gather(&mut messages, takes(100), 9, load);
+        let (sent, left) = gather(&mut messages, &[], takes(100), 9, load);
         assert_eq!(sent.into_keys().collect::<Vec<_>>(), ["b.png"]);
         assert!(texts(&messages)[0].ends_with("[a is no longer here.]"));
         assert_eq!(left, [(Why::Gone, attachment("a", 3))]);

@@ -342,7 +342,7 @@ impl Writing {
                     (request, size)
                 }
             };
-            let has_pictures = !request.media.is_empty();
+            let has_files = !request.media.is_empty();
             match self.ask(request, cancel).await {
                 Err(
                     error @ Error::Backend {
@@ -358,11 +358,11 @@ impl Writing {
                     let less = size * SHRINK[0] / 100;
                     room = room.min(*first.get_or_insert(size) * share / 100).min(less);
                 }
-                // It may take fewer pictures in one request, or none. As text the conversation has none.
+                // It may take fewer files in one request, or none. As text the conversation has none.
                 Err(Error::Backend {
                     kind: BackendErrorKind::InvalidRequest,
                     ..
-                }) if has_pictures => self.whole = None,
+                }) if has_files => self.whole = None,
                 other => return other,
             }
         }

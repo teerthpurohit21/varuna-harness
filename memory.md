@@ -2019,3 +2019,16 @@ files get the same fingerprint however they were named (`src/verify/untracked.rs
 - `Workspace::resolve_read` only relaxes the workspace jail for exact canonical paths explicitly added via `Workspace::allow_read` (user-attached blobs for helpers), never for writes or network paths.
 - Pre-existing unfinished failures from `3eefc71` (`Merge formatting after an edit, the reasons of undo and a half-typed message at a question`) still remain untouched on `main`: `cli::chat::tests::enter_answers_nothing_when_the_question_came_in_the_middle_of_a_message` (hangs), `cli::question::tests::every_kind_of_rule_is_spelled_out`, `engine::beside_tests::each_file_that_stays_has_its_own_reason`, `engine::tests::undo_names_the_files_it_could_not_save`, and `tests/start/format::a_formatter_runs_after_an_edit_and_only_in_a_folder_that_is_trusted`.
 **Checked:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (clean), full `cargo test --lib` (1,887 passed including `plan_only_holds_an_agent_that_asks_and_names_one_that_was_told_before`; only the 3 pre-existing `3eefc71` failures + 1 skipped hang remain), and `cargo test --test start` (94 passed; only the 1 pre-existing `3eefc71` `format.rs` failure remains). Nothing pushed.
+
+## 2026-12-29 - Ported remaining `/compact` attachment & instruction-news work, removed `feature/undo-and-compact` and `archive-main`
+
+**Did:** Ported the remaining uncommitted `/compact` work from `.worktrees/fair-checks` (`feature/undo-and-compact`) onto `main`:
+- User-attached files survive `/compact` up to `Room::files()` (`src/engine/facts.rs` `attached_before`, `src/engine/size.rs`, `src/engine/shorten.rs`, `src/engine/media.rs` `tell_gone` and `places`-based `gather`, `src/engine/model.rs`, `src/engine/aside.rs`).
+- Instruction news beside a summary keeps message indices aligned across replay/restart (`src/engine/mod.rs` `replay`, `src/engine/past.rs`, `src/engine/size.rs` `Measured::earlier_by`, `src/engine/instructions.rs` `take_in`).
+- Added the 6 new `engine::shorten_tests`, `engine::context::tests::a_picture_in_the_last_step_stays_and_the_text_beside_it_is_cut`, and `cli::recall::tests::a_chat_that_was_shortened_still_shows_all_of_it_and_where_that_was`.
+- Removed `.worktrees/fair-checks` and deleted local branches `feature/undo-and-compact` and `archive-main`.
+**Why:** Complete the `feature/undo-and-compact` merge onto `main`, push to `origin/main`, and clean up the requested local branches.
+**Gotchas:**
+- `Past::of` must not strip `instructions::is_news` events before `replay`: `context_reset`'s `kept` counts from the end of `messages`, so `replay` keeps empty placeholders until after `context_reset` and then removes them while shifting `measured.messages` via `earlier_by`.
+- `attached_before` excludes files already in `stays`; in `what_the_user_attached_goes_on_as_far_as_there_is_room_and_can_be_seen_again`, reading `second.pdf` back puts it in `stays` until another turn scrolls it out.
+**Checked:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and 123 tests across `engine::shorten_tests`, `engine::media`, `engine::context`, `engine::instructions`, `engine::aside`, `engine::steer`, and `cli::recall` — all passing with 0 failures.

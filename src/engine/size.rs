@@ -44,6 +44,11 @@ impl Room {
         }
     }
 
+    /// How much of what the user attached before that still goes along after a summary.
+    pub fn files(&self) -> usize {
+        self.limit / 4
+    }
+
     /// The size from which on a summary is written ahead, in a conversation that had `began` tokens after
     /// it was last shortened. `None` where that is not worth it.
     pub fn ahead_from(&self, began: usize) -> Option<usize> {
@@ -108,6 +113,12 @@ impl Measured {
             tokens,
             began: tokens,
         }
+    }
+
+    /// After so many of its messages were left out, in which there was next to nothing.
+    pub fn earlier_by(self, messages: usize) -> Self {
+        let messages = self.messages.saturating_sub(messages);
+        Self { messages, ..self }
     }
 
     /// After so many bytes were taken out of it, at the least that they can have been.
