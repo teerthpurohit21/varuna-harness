@@ -2,6 +2,7 @@
 //! opened again, and when the user went back in it.
 
 use super::*;
+use crate::session::Origin;
 use crate::session::back::Now;
 
 pub(super) struct Past {
@@ -37,21 +38,6 @@ impl Past {
         }
         past
     }
-}
-
-/// What the user has to know before they go on with a chat that somebody else may have written.
-pub(super) fn warning(origin: &Origin) -> Option<String> {
-    let begin = match origin {
-        Origin::Here => return None,
-        Origin::Project => "This chat came with the project.".to_owned(),
-        Origin::Unknown(why) => {
-            format!("Git could not tell whether this chat came with the project ({why}).")
-        }
-    };
-    Some(format!(
-        "{begin} Somebody else can have written it, and the model reads all of it. An approved plan in it does \
-         not count, nor does the model that it names."
-    ))
 }
 
 /// The agents that worked on a part which was taken back, and have not started anew since.
@@ -94,6 +80,21 @@ fn todos(events: &[&Event]) -> Vec<Todo> {
 }
 
 impl Engine {
+    /// What the user has to know before they go on with a chat that somebody else may have written.
+    pub fn warning(&self) -> Option<String> {
+        let begin = match self.session.origin() {
+            Origin::Here => return None,
+            Origin::Project => "This chat came with the project.".to_owned(),
+            Origin::Unknown(why) => {
+                format!("Git could not tell whether this chat came with the project ({why}).")
+            }
+        };
+        Some(format!(
+            "{begin} Somebody else can have written it, and the model reads all of it. An approved plan in it \
+             does not count, nor does the model that it names."
+        ))
+    }
+
     /// The conversation is another one now, because the user went back in it or forward again.
     pub(super) fn begin_from(&mut self, past: Past) {
         self.messages = past.messages;

@@ -18,7 +18,7 @@ use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
-use crate::session::{Event, Origin, Session, SessionStore};
+use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
@@ -272,9 +272,6 @@ impl Engine {
             saved,
             reports.listen(&live),
         );
-        if let Some(warning) = past::warning(session.origin()) {
-            live.notice(warning);
-        }
         let purse = purse::Purse::default();
         if trusted {
             let tool = team::TeamTool::new(config.clone(), purse.clone(), consent.clone());

@@ -434,6 +434,9 @@ impl Agent {
                     self.update(&id, update);
                 }
             }
+            if let Some(warning) = engine.warning() {
+                self.update(&id, thought(&warning));
+            }
         }
         let talk = Talk {
             engine,

@@ -457,6 +457,9 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let mut engine = cx.engine(ui.live.clone(), approver(&cx, &ui)).await?;
+    if let Some(warning) = engine.warning() {
+        ui.live.notice(warning);
+    }
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     engine.attach_files(files, &cancel).await?;

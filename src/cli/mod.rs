@@ -19,7 +19,7 @@ use crate::permissions::{Approver, Consent, DenyAll, Policy, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::{Origin, SessionStore};
 use crate::workspace::Workspace;
-use crate::{Error, Result, auth, eval, state};
+use crate::{Result, auth, eval, state};
 
 mod back;
 mod change;

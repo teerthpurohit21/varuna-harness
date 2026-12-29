@@ -5,7 +5,7 @@ use std::process::Output;
 
 use serde_json::{Value, json};
 
-use crate::harness::{Model, Place, call, said};
+use crate::harness::{Model, Place, Terminal, call, said};
 
 const NAME: &str = "0b5ce5b4-3f5c-4b8f-9a53-0d2f3f3a7a11";
 
@@ -71,6 +71,33 @@ fn a_chat_that_came_with_the_project_is_only_opened_by_its_name() {
     assert_eq!(asked[0]["model"], "x", "not the one that it names");
     assert!(asked[0].to_string().contains("their words"));
     assert!(!place.project().join("new.txt").exists(), "{told}");
+}
+
+#[test]
+fn a_chat_that_came_with_the_project_says_so_right_above_the_place_to_type() {
+    let place = cloned().trusted();
+    let model = Model::saying(vec![]);
+    let open = |args: &[&str]| {
+        let mut command = model.command(&place);
+        command.args(args);
+        Terminal::start(command, "", None)
+    };
+    let check = |mut terminal: Terminal, keys: &str| {
+        let shown = terminal.press_until(keys, "Somebody else can have written it");
+        let (before, after) = shown.rsplit_once("This chat came with").unwrap();
+        assert!(before.contains("their words"), "{shown}");
+        let (warning, _) = after.split_once('╭').unwrap();
+        let words: Vec<&str> = warning.split_whitespace().collect();
+        assert!(words.ends_with(&["that", "it", "names."]), "{shown}");
+        terminal.press("\u{4}");
+        terminal.end();
+    };
+    let mut menu = open(&[]);
+    menu.wait_for("what shall we make?");
+    menu.press("/resume\r");
+    menu.wait_for("came with the project");
+    check(menu, "\r");
+    check(open(&["--resume", NAME]), "");
 }
 
 #[test]
