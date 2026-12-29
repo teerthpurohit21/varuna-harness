@@ -20,7 +20,7 @@ use crate::protocol::*;
 use crate::redaction::redact_text;
 use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
-use crate::tools::{Registry, SharedState, Todo};
+use crate::tools::{Format, Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
 use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
@@ -140,6 +140,7 @@ pub struct Engine {
     before: Before,
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
+    format: Format,
     prompt: prompt::Prompt,
     instructions: Instructions,
     messages: Vec<Message>,
@@ -302,6 +303,7 @@ impl Engine {
             .map(|s| s.description.len() + s.input_schema.to_string().len())
             .sum();
         Ok(Self {
+            format: Format::new(&config.format, trusted)?,
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
             instructions,

@@ -9,7 +9,7 @@ use crate::process::find;
 use crate::workspace::slashed;
 
 /// Where a Python environment keeps its programs.
-const VENV: &str = if cfg!(windows) {
+pub(crate) const VENV: &str = if cfg!(windows) {
     ".venv/Scripts"
 } else {
     ".venv/bin"
@@ -235,7 +235,7 @@ fn local(places: [&Path; 2], tool: &str) -> Option<String> {
 
 /// Whether the project says that it is checked with this tool: by a setting for it, by naming it, or
 /// by having it in its environment.
-fn uses(places: [&Path; 2], tool: &str) -> bool {
+pub(crate) fn uses(places: [&Path; 2], tool: &str) -> bool {
     let settings: &[&str] = match tool {
         "mypy" => &["mypy.ini", ".mypy.ini"],
         "pyright" => &["pyrightconfig.json"],

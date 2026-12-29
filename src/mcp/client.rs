@@ -1154,6 +1154,7 @@ for line in sys.stdin:
             workspace: Workspace::at(dir).unwrap(),
             state: Default::default(),
             live: LiveSink::null(),
+            format: Default::default(),
             cancel: CancellationToken::new(),
             call_id: "c".into(),
         }
