@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -475,6 +475,11 @@ impl AgentBackend for CliAgent {
         }
     }
 
+    fn takes_messages(&self) -> bool {
+        let known = |program| conversing().contains(&program);
+        self.cli.asks == Asks::Itself && self.current().is_some_and(known)
+    }
+
     /// The caller must have checked project trust for `task.workdir`: the CLI loads that
     /// project's hooks and MCP servers without asking.
     async fn run(
@@ -540,31 +545,41 @@ impl AgentBackend for CliAgent {
     }
 }
 
-impl CliAgent {
-    /// Whether this version takes a conversation in which it asks and we answer. Only a yes is remembered:
-    /// the user may update the program while the chat is open.
-    async fn converses(&self) -> bool {
-        /// The programs that do, each as it was when it was asked.
-        static KNOWN: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
+/// A program as it was when it was looked at. The user may update it while the chat is open.
+type Version = (PathBuf, SystemTime);
 
+/// Those that take a conversation in which they ask and we answer.
+fn conversing() -> MutexGuard<'static, Vec<Version>> {
+    static KNOWN: Mutex<Vec<Version>> = Mutex::new(Vec::new());
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl CliAgent {
+    /// `None` when it is not there, or can only print.
+    fn current(&self) -> Option<Version> {
         // A test never starts the programs of whoever runs it. Its own have a whole path.
         if self.by_key || (cfg!(test) && self.program.is_relative()) {
-            return false;
+            return None;
         }
-        let Some(program) = install::located(&self.program) else {
+        let program = install::located(&self.program)?;
+        let changed = std::fs::metadata(&program).and_then(|about| about.modified());
+        // Without a date there is no telling whether it is still the same.
+        changed.ok().map(|changed| (program, changed))
+    }
+
+    /// Whether it takes a conversation. Only a yes is remembered.
+    async fn converses(&self) -> bool {
+        let Some(program) = self.current() else {
             return false;
         };
-        let changed = std::fs::metadata(&program).and_then(|about| about.modified());
-        let known = changed.ok().map(|changed| (program, changed));
-        let remembered = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        if known.as_ref().is_some_and(|k| remembered().contains(k)) {
+        if conversing().contains(&program) {
             return true;
         }
         let mut command = vendor(self.cli.id, &self.program);
         command.arg("app-server").current_dir(std::env::temp_dir());
         let converses = codex::greets(command, ASK_LIMIT).await;
         if converses {
-            remembered().extend(known);
+            conversing().push(program);
         }
         converses
     }

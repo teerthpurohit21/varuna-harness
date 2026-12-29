@@ -396,6 +396,12 @@ impl<'a> News<'a> {
     }
 }
 
+/// Whether the model gets the message that we gave this name.
+pub(super) fn is_read(method: &str, params: &Value, name: &str) -> bool {
+    let item = &params["item"];
+    method == "item/started" && item["type"] == "userMessage" && item["clientId"] == name
+}
+
 /// The card of the file with this number in a change.
 pub(super) fn card(item: &str, number: usize) -> String {
     format!("{item}_{number}")

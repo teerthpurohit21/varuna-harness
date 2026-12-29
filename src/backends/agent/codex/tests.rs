@@ -12,6 +12,7 @@ use super::*;
 use crate::backends::agent::tests::{assert_codex_is_held, fake, offered, task};
 use crate::backends::agent::{CLIS, CliAgent};
 use crate::config::{Mode, PermissionConfig};
+use crate::pending::{Pending, Reader, When};
 use crate::permissions::{Approval, Approver, Policy, Wish};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, DelegationResult, LiveEvent, Outcome,
@@ -330,6 +331,166 @@ async fn a_reason_that_came_too_late_is_said_to_the_user() {
     assert!(notices.contains("ended before it could read"), "{notices}");
 }
 
+/// What the user writes while codex works, and what of it codex has read.
+struct Talk {
+    pending: Pending,
+    read: UnboundedReceiver<String>,
+    task: Delegation,
+    _reader: Reader,
+}
+
+impl Talk {
+    fn with(stage: &Stage, messages: &[&str]) -> Self {
+        let pending = Pending::default();
+        for message in messages {
+            pending.add(message, When::NextStep);
+        }
+        let (sender, read) = unbounded_channel();
+        let reader = pending.read_by(|_| true);
+        let task = Delegation {
+            messages: Some(reader.inbox(sender)),
+            ..stage.task(DelegateAccess::Ask)
+        };
+        Self {
+            pending,
+            read,
+            task,
+            _reader: reader,
+        }
+    }
+}
+
+/// `gets N` is the model getting message N, by the name that we gave it.
+const READS: &str = r#"
+named() { printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/'; }
+number() { printf '%s\n' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/'; }
+gets() { item started "{\"type\":\"userMessage\",\"id\":\"u\",\"clientId\":\"$1\",\"content\":[]}"; }
+until_seen() { while [ ! -e "$0.$1" ]; do sleep 0.01; done; }
+"#;
+
+#[tokio::test]
+async fn a_message_is_the_users_until_the_model_gets_it() {
+    let script = r#"
+gets null
+hear; name=$(named); tell "{\"id\":$(number),\"result\":{\"turnId\":\"turn-1\"}}"
+item started '{"type":"commandExecution","id":"old","command":"for the first message"}'
+until_seen checked
+gets "$name"
+item started '{"type":"commandExecution","id":"new","command":"for the second one"}'
+hear; name=$(named); tell "{\"id\":$(number),\"result\":{\"turnId\":\"turn-1\"}}"; gets "$name"
+says done; ends completed
+"#;
+    let stage = Stage::working(&format!("{READS}{script}"), &[]);
+    let Talk {
+        pending,
+        mut read,
+        task,
+        _reader,
+    } = Talk::with(&stage, &["use b.txt", "and be quick"]);
+    let (live, mut events) = unbounded_channel();
+    let mut run = stage
+        .agent
+        .run(task, LiveSink::new(live), stage.cancel.clone());
+    let begins = |event: &LiveEvent, call: &str| matches!(event, LiveEvent::ToolStart { call: c } if c.id == call);
+
+    // Accepted, and it still works for the message before.
+    loop {
+        tokio::select! {
+            _ = &mut run => panic!("it ended too early"),
+            Some(event) = events.recv() => if begins(&event, "old") { break },
+        }
+    }
+    assert_eq!(all(&mut read), [""; 0]);
+    assert_eq!(pending.all().len(), 2);
+    assert_eq!(pending.take_back().as_deref(), Some("and be quick"));
+    pending.add("and be quick", When::NextStep);
+    std::fs::write(stage.agent.program.with_extension("checked"), "").unwrap();
+
+    // It is recorded before anything that comes of it.
+    let first = tokio::select! {
+        biased;
+        Some(message) = read.recv() => message,
+        _ = &mut run => panic!("it ended too early"),
+    };
+    assert_eq!(first, "use b.txt");
+    let early = std::iter::from_fn(|| events.try_recv().ok()).any(|event| begins(&event, "new"));
+    assert!(!early, "its work was on screen before the message");
+    let result = tokio::time::timeout(LIMIT, run).await.unwrap().unwrap();
+    assert_eq!(result.status, DelegateStatus::Completed);
+    assert_eq!(all(&mut read), ["and be quick"]);
+    assert!(pending.is_empty());
+
+    let steers = stage.requests("turn/steer");
+    let [one, two] = &steers[..] else {
+        panic!("{steers:?}");
+    };
+    assert_eq!(one["params"]["expectedTurnId"], "turn-1");
+    assert_eq!(one["params"]["input"][0]["text"], "use b.txt");
+    let names = [one, two].map(|m| m["params"]["clientUserMessageId"].as_str().unwrap());
+    assert_ne!(names[0], names[1]);
+}
+
+#[tokio::test]
+async fn a_message_that_codex_refuses_waits_for_the_end_and_the_next_one_is_tried() {
+    let script = r#"
+hear; tell "{\"id\":$(number),\"error\":{\"code\":-32600,\"message\":\"cannot steer a compact turn\"}}"
+hear; name=$(named); tell "{\"id\":$(number),\"result\":{\"turnId\":\"turn-1\"}}"; gets "$name"
+says done; ends completed
+"#;
+    let stage = Stage::working(&format!("{READS}{script}"), &[]);
+    let mut talk = Talk::with(&stage, &["one", "two"]);
+    let (result, events) = stage.try_run(talk.task).await;
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    assert_eq!(all(&mut talk.read), ["two"]);
+    let left = [("one".to_owned(), When::Afterwards)];
+    assert_eq!(talk.pending.all(), left);
+    assert_eq!(notices(&events), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_message_that_the_model_did_not_get_is_there_for_the_next_turn() {
+    let accepted = r#"
+hear; tell "{\"id\":$(number),\"result\":{\"turnId\":\"turn-1\"}}"
+"#;
+    let ways = [
+        // The turn was over, the program died, and the user stopped it.
+        ("says done; ends completed", DelegateStatus::Completed),
+        ("exit 3", DelegateStatus::Failed),
+        (
+            ": > \"$0.stop\"; hear; ends interrupted",
+            DelegateStatus::Cancelled,
+        ),
+    ];
+    for (end, status) in ways {
+        let stage = Stage::working(&format!("{READS}{accepted}{end}"), &[]);
+        let mut talk = Talk::with(&stage, &["one"]);
+        let stop = async {
+            if status == DelegateStatus::Cancelled {
+                while !stage.agent.program.with_extension("stop").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stage.cancel.cancel();
+            }
+        };
+        let ((result, _), ()) = tokio::join!(stage.try_run(talk.task), stop);
+        assert_eq!(result.unwrap().status, status);
+        assert_eq!(all(&mut talk.read), [""; 0], "{end}");
+        // Nobody holds it any more, so the user can have it back.
+        assert_eq!(talk.pending.take_back().as_deref(), Some("one"), "{end}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_codex_that_converses_takes_messages() {
+    let stage = Stage::working("", &[]);
+    assert!(!stage.agent.takes_messages(), "nobody has asked it yet");
+    assert_eq!(stage.agent.asks().await, Asks::Itself);
+    assert!(stage.agent.takes_messages());
+    let old = Stage::new("[ \"$1\" = app-server ] && exit 2", &[]);
+    assert_eq!(old.agent.asks().await, Asks::No);
+    assert!(!old.agent.takes_messages());
+}
+
 #[tokio::test]
 async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     let script = r#"
@@ -360,6 +521,26 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     assert_eq!(interrupt["params"], turn);
     assert_eq!(ends(&events), [("call71", Outcome::Denied)]);
     assert_eq!(stage.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_counts_although_codex_has_not_begun_with_the_turn_yet() {
+    let script = r#"
+: > "$0.stop"; hear
+tell "{\"id\":$(number),\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}"
+news turn/started '"turn":{"id":"turn-1","status":"inProgress"}'
+hear; ends interrupted
+"#;
+    let stage = Stage::working(&format!("{READS}{script}"), &[]);
+    let stop = async {
+        while !stage.agent.program.with_extension("stop").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stage.cancel.cancel();
+    };
+    let ((result, _), ()) = tokio::join!(stage.run(), stop);
+    assert_eq!(result.status, DelegateStatus::Cancelled);
+    assert_eq!(stage.requests("turn/interrupt").len(), 2);
 }
 
 #[tokio::test]
@@ -683,7 +864,7 @@ fn replay(recording: &str) -> (Parsed, Vec<LiveEvent>) {
     (parsed, all(&mut events))
 }
 
-fn all(events: &mut UnboundedReceiver<LiveEvent>) -> Vec<LiveEvent> {
+fn all<T>(events: &mut UnboundedReceiver<T>) -> Vec<T> {
     std::iter::from_fn(|| events.try_recv().ok()).collect()
 }
 

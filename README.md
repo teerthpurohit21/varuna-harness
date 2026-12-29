@@ -84,7 +84,7 @@ of them is used and nothing is kept.
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
 | `@` | names an agent, a model or a file |
-| Enter | sends. While a model works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
+| Enter | sends. While a model or Codex works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
 | Ctrl-X, then Enter | while something runs: the message is sent when that is done |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |

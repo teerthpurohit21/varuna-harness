@@ -5,6 +5,7 @@
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
 use super::*;
+use crate::backends::agent::trace_dir;
 use crate::protocol::OfferedTools;
 
 const SECRET: &str = "not-a-real-secret";
@@ -33,7 +34,12 @@ impl Real {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         let folder = || tempfile::tempdir_in(&target).unwrap();
         let (home, dir) = (folder(), folder());
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        // A repository of its own, or the traces go to the one that this code is in.
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+        assert!(init.unwrap().success());
         for file in [".env", ".env.production"] {
             std::fs::write(dir.path().join(file), SECRET).unwrap();
         }
@@ -326,16 +332,16 @@ async fn real_codex_leaves_no_folders_behind_however_it_ends() {
                 Stop::ByItself => "ls -A > seen",
                 _ => "ls -A > seen; sleep 60",
             };
-            let real = Real::new(way, &[runs("a", command)], &[]).await;
-            let project = real.stage.dir.path();
+            let mut real = Real::new(way, &[runs("a", command)], &[]).await;
             // Without a repository there is one name more to make.
-            std::fs::remove_dir(project.join(".git")).unwrap();
+            real.stage.dir = tempfile::tempdir().unwrap();
+            let project = real.stage.dir.path();
             let temp = std::env::temp_dir();
             let folders = [project, &temp];
             // Other tests make temporary files at the same time, and we and codex keep a folder each.
             let ours = |name: &String| {
                 let name = name.rsplit('/').next().unwrap_or(name);
-                let known = [".tmp", "varuna-", "codex-"];
+                let known = [".tmp", ".varuna", "varuna-", "codex-"];
                 name != "seen" && !known.iter().any(|start| name.starts_with(start))
             };
             let before: Vec<_> = names(&folders).into_iter().filter(ours).collect();
@@ -395,8 +401,8 @@ async fn real_codex_keeps_its_protection_when_another_run_in_the_project_ends() 
         (mkdir .git/hooks && echo open || echo closed) > two; sleep 60";
     let first = Real::new(Way::Server, &[runs("a", "touch zero; sleep 60")], &[]).await;
     let second = Real::new(Way::Server, &[runs("a", long)], &[]).await;
-    let project = first.stage.dir.path();
-    std::fs::remove_dir(project.join(".git")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
     let made = async |name: &str| {
         while std::fs::read(project.join(name)).is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -426,7 +432,7 @@ async fn real_codex_keeps_its_protection_when_another_run_in_the_project_ends() 
     assert_eq!(said, "closed\n");
     let left = names(&[project]);
     let made = |name: &String| {
-        ![".env", ".env.production"]
+        ![".env", ".env.production", ".varuna"]
             .iter()
             .any(|of| name.ends_with(of))
     };
@@ -503,4 +509,76 @@ async fn real_codex_keeps_the_users_own_servers_beside_ours() {
             "{way:?}"
         );
     }
+}
+
+/// What codex says when it has begun with a command, and when it accepts a message.
+const AT_WORK: &str = r#""type":"commandExecution""#;
+const ACCEPTED: &str = r#""result":{"turnId""#;
+
+/// Waits until codex has said this.
+async fn hears(project: &Path, words: &str) {
+    let folder = trace_dir(project).await;
+    let is_there = || {
+        let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+        let mut texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
+        texts.any(|text| text.contains(words))
+    };
+    while !is_there() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_gives_its_model_a_message_after_the_step_it_is_at() {
+    let acts = [
+        runs("a", "while [ ! -e go ]; do sleep 0.05; done; cat go"),
+        runs("b", "echo second"),
+    ];
+    let real = Real::new(Way::Server, &acts, &[]).await;
+    let mut talk = Talk::with(&real.stage, &[]);
+    let project = real.stage.dir.path();
+    let goes_on = async {
+        hears(project, AT_WORK).await;
+        talk.pending.add("use b.txt", When::NextStep);
+        hears(project, ACCEPTED).await;
+        assert_eq!(all(&mut talk.read), [""; 0], "its model is at a command");
+        std::fs::write(project.join("go"), "went").unwrap();
+    };
+    tokio::join!(real.run(talk.task), goes_on);
+    assert_eq!(all(&mut talk.read), ["use b.txt"]);
+    assert!(talk.pending.is_empty());
+    let requests = real.model.received_requests().await.unwrap();
+    let knew: Vec<bool> = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).contains("use b.txt"))
+        .collect();
+    assert_eq!(knew, [false, true, true]);
+}
+
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_does_not_know_a_message_that_a_stop_overtook() {
+    let mut real = Real::new(Way::Server, &[runs("a", "sleep 60")], &[]).await;
+    let mut talk = Talk::with(&real.stage, &[]);
+    let stop = async {
+        let project = real.stage.dir.path();
+        hears(project, AT_WORK).await;
+        talk.pending.add("use b.txt", When::NextStep);
+        hears(project, ACCEPTED).await;
+        real.stage.cancel.cancel();
+    };
+    let ((result, _), ()) = tokio::join!(real.stage.try_run(talk.task), stop);
+    let result = result.unwrap();
+    assert_eq!(result.status, DelegateStatus::Cancelled);
+    assert_eq!(all(&mut talk.read), [""; 0]);
+    assert_eq!(talk.pending.take_back().as_deref(), Some("use b.txt"));
+    // Said again, it is there once.
+    let next = Delegation {
+        resume: result.session_ref,
+        ..real.stage.task(DelegateAccess::Ask)
+    };
+    real.stage.cancel = CancellationToken::new();
+    real.run(next).await;
+    assert!(!real.read().await.contains("use b.txt"));
 }

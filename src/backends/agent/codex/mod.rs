@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::parse::{Parsed, text};
 use super::rpc::{self, Fault, Message, Peer};
 use crate::backends::effort;
 use crate::permissions::Consent;
 use crate::process::{self, Placeholders};
-use crate::protocol::{Delegation, LiveSink, Running};
+use crate::protocol::{Delegation, Inbox, LiveSink, Running};
 pub(crate) use apart::clear_leftovers;
 pub(super) use apart::set_apart;
 use ask::{Question, Reply};
@@ -121,6 +122,8 @@ pub(super) async fn talk(
         open: HashMap::new(),
         told: HashSet::new(),
         steers: HashSet::new(),
+        inbox: task.messages.as_ref(),
+        said: None,
     };
     turn.follow(consent, waiting, cancel).await;
     news.finish()
@@ -234,6 +237,13 @@ struct Open {
     withdrawn: CancellationToken,
 }
 
+/// What the user said in the middle of the turn. Codex has it, and its model does not yet.
+struct Said {
+    /// Comes back with the message when the model gets it.
+    name: String,
+    request: u64,
+}
+
 struct Turn<'a, 'b> {
     peer: &'a mut Peer,
     news: &'a mut News<'b>,
@@ -244,6 +254,8 @@ struct Turn<'a, 'b> {
     told: HashSet<String>,
     /// Those messages that codex has not confirmed.
     steers: HashSet<u64>,
+    inbox: Option<&'a Inbox>,
+    said: Option<Said>,
 }
 
 impl Turn<'_, '_> {
@@ -279,22 +291,47 @@ impl Turn<'_, '_> {
                         }
                     }
                     Some(Message::News { method, params }) => {
+                        self.message_read(&method, &params).await;
                         if self.news.hear(&method, &params) {
                             return self.unheard();
                         }
                     }
-                    Some(Message::Answer { to, result }) => {
-                        if result.is_ok() {
-                            self.steers.remove(&to);
-                        }
-                    }
+                    Some(Message::Answer { to, result: Ok(_) }) => drop(self.steers.remove(&to)),
+                    Some(Message::Answer { to, result: Err(_) }) => self.message_refused(to),
                 },
                 Some((id, reply)) = asked.next(), if !asked.is_empty() => {
                     if let Some((open, reply)) = self.open.remove(&id).zip(reply) {
                         self.reply(&open, reply);
                     }
                 }
+                words = next_message(self.inbox), if self.said.is_none() => self.pass_on(&words),
             }
+        }
+    }
+
+    fn pass_on(&mut self, words: &str) {
+        let name = Uuid::new_v4().to_string();
+        let mut steer = self.news.steer(words);
+        steer["clientUserMessageId"] = json!(name);
+        let request = self.peer.request("turn/steer", steer);
+        self.said = Some(Said { name, request });
+    }
+
+    /// Codex says yes to a message long before its model gets it. A stop in between loses it there, so
+    /// it is the user's until then.
+    async fn message_read(&mut self, method: &str, params: &Value) {
+        let read = |said: &mut Said| news::is_read(method, params, &said.name);
+        if let (Some(_), Some(inbox)) = (self.said.take_if(read), self.inbox) {
+            inbox.taken();
+            // Whoever keeps the conversation writes it down before the next news.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn message_refused(&mut self, request: u64) {
+        let refused = self.said.take_if(|said| said.request == request);
+        if let (Some(_), Some(inbox)) = (refused, self.inbox) {
+            inbox.refused();
         }
     }
 
@@ -367,19 +404,34 @@ impl Turn<'_, '_> {
         for (_, open) in self.open.drain().collect::<Vec<_>>() {
             self.refuse(&open.id, &open.method);
         }
-        let turn = self.news.of_turn();
-        self.peer.request("turn/interrupt", turn);
+        self.peer.request("turn/interrupt", self.news.of_turn());
         let last_words = async {
             while let Some(message) = self.peer.next().await {
                 match message {
                     Message::Request { id, method, .. } => self.refuse(&id, &method),
-                    Message::News { method, params } if self.news.hear(&method, &params) => break,
-                    Message::News { .. } | Message::Answer { .. } => {}
+                    Message::News { method, params } => {
+                        // Before this it had no turn that could be stopped, and said so.
+                        if method == "turn/started" {
+                            self.peer.request("turn/interrupt", self.news.of_turn());
+                        }
+                        self.message_read(&method, &params).await;
+                        if self.news.hear(&method, &params) {
+                            break;
+                        }
+                    }
+                    Message::Answer { .. } => {}
                 }
             }
         };
         // One that does not listen is ended by the caller.
         let _ = timeout(STOP_LIMIT, last_words).await;
+    }
+}
+
+async fn next_message(inbox: Option<&Inbox>) -> String {
+    match inbox {
+        Some(inbox) => inbox.next().await,
+        None => std::future::pending().await,
     }
 }
 
