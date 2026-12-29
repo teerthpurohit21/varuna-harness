@@ -5,8 +5,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc::unbounded_channel;
 
-use super::tests::{Bench, Script, bench, call, say, says, start, test_config, warned, write};
+use super::tests::{
+    Bench, Script, bench, call, order, say, says, start, test_config, warned, write,
+};
 use super::undo::Undone;
 use super::*;
 use crate::pending::{Pending, When};
@@ -328,7 +331,9 @@ impl AgentBackend for Agent {
 async fn agent_turn(b: &mut Bench, agent: Agent) -> TurnOutcome {
     b.engine.push_user("do it", "user").unwrap();
     let never = CancellationToken::new();
-    let done = b.engine.work_of(Arc::new(agent), "claude", "do it", &never);
+    let done = b
+        .engine
+        .work_of(Arc::new(agent), order("claude", "do it"), &never);
     let mut done = done.await.unwrap();
     b.engine.note_changes().await.unwrap();
     done.uncovered = b.engine.unsaved.changed.iter().cloned().collect();

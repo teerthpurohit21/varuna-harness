@@ -491,6 +491,36 @@ async fn only_a_codex_that_converses_takes_messages() {
     assert!(!old.agent.takes_messages());
 }
 
+/// An answer names nothing but the number, so a yes to one of them could count for the other.
+#[tokio::test]
+async fn two_questions_under_one_number_are_both_refused() {
+    let script = r#"
+        wants 71 "make a"
+        while [ ! -e "$0.asked" ]; do sleep 0.05; done
+        wants 71 "make b"; hear
+        wants 71 "make c"; hear
+        says done; ends completed; hear"#;
+    let stage = Stage::working(script, &[]);
+    let user = async {
+        stage.user.was_asked.notified().await;
+        // For the third question: the first one never gets an answer.
+        stage.user.answers.lock().unwrap().push_back(Approval::Once);
+        std::fs::write(stage.agent.program.with_extension("asked"), "").unwrap();
+    };
+    let ((result, events), ()) = tokio::join!(stage.run(), user);
+    assert_eq!(result.status, DelegateStatus::Completed, "{result:?}");
+    let heard = stage.heard().into_iter();
+    let answers = heard.filter(|m| m["id"] == 71 && m["method"].is_null());
+    let answers: Vec<Value> = answers.map(|m| m["result"]["decision"].clone()).collect();
+    assert_eq!(answers, ["decline", "accept"]);
+    let asked: Vec<Value> = (stage.asked().iter())
+        .map(|wish| wish.call.arguments["command"].clone())
+        .collect();
+    assert_eq!(asked, ["make a", "make c"]);
+    let notices = notices(&events).join("\n");
+    assert!(notices.contains("two things under one number"), "{notices}");
+}
+
 #[tokio::test]
 async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     let script = r#"
@@ -500,6 +530,8 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
         wants 72 "make more"
         hear
         item completed '{"type":"commandExecution","id":"call71","command":"make","status":"declined"}'
+        item started '{"type":"commandExecution","id":"call73","command":"sleep 9"}'
+        item completed '{"type":"commandExecution","id":"call73","command":"sleep 9","status":"failed","exitCode":130}'
         ends interrupted
         hear"#;
     let stage = Stage::working(script, &[]);
@@ -519,7 +551,8 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     };
     let turn = json!({"threadId": "thread-1", "turnId": "turn-1"});
     assert_eq!(interrupt["params"], turn);
-    assert_eq!(ends(&events), [("call71", Outcome::Denied)]);
+    let stopped = ["call71", "call73"].map(|id| (id, Outcome::Cancelled));
+    assert_eq!(ends(&events), stopped);
     assert_eq!(stage.asked().len(), 1);
 }
 
@@ -996,8 +1029,8 @@ fn shown(workspace: &Workspace, method: &str, params: Value, changes: Value) -> 
         Ok(Question::May(act)) => {
             let (call, subjects) = (act.call, act.subjects);
             let told = format!(
-                "{} {}\n{subjects:?}\n{}",
-                call.name, call.arguments, act.more
+                "{} {}\n{subjects:?}\n{}|{}",
+                call.name, call.arguments, act.more, act.says
             );
             told.replace(&root, "/work")
         }
@@ -1023,7 +1056,7 @@ fn every_question_shows_all_that_would_happen() {
     });
     assert_eq!(
         show(command, plain.clone()),
-        "bash {\"command\":\"sleep 300\"}\n[Exec(\"sleep 300\")]\n. It says: needs the host"
+        "bash {\"command\":\"sleep 300\"}\n[Exec(\"sleep 300\")]\n|needs the host"
     );
     let mut more = plain.clone();
     more["reason"] = Value::Null;
@@ -1046,7 +1079,7 @@ fn every_question_shows_all_that_would_happen() {
         [Read(\"/work/sub\"), Exec(\"./bash -lc 'cat .env'\"), \
         External(\"codex_permissions(use the network, have {\\\"path\\\":{\\\"type\\\":\\\"special\\\",\\\"value\\\":\\\"root\\\"},\\\"access\\\":\\\"write\\\"}, read .env, change anything in /srv/x)\"), \
         Read(\"/work/.env\"), Write(\"/srv/x\")]\n\
-        , and to use the network, have {\"path\":{\"type\":\"special\",\"value\":\"root\"},\"access\":\"write\"}, read .env, change anything in /srv/x"
+        , and to use the network, have {\"path\":{\"type\":\"special\",\"value\":\"root\"},\"access\":\"write\"}, read .env, change anything in /srv/x|"
     );
     // Of a newer codex, or of another place than this computer.
     let mut newer = plain.clone();
@@ -1065,7 +1098,7 @@ fn every_question_shows_all_that_would_happen() {
     let asked = json!({"itemId": "call1", "reason": "to look", "permissions": {"network": {"enabled": true}, "fileSystem": null}, "forEver": true});
     assert_eq!(
         show(permissions, asked),
-        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true. It says: to look"
+        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true|to look"
     );
     assert_eq!(show(permissions, json!({"permissions": {}})), "refused: ");
 
@@ -1079,7 +1112,7 @@ fn every_question_shows_all_that_would_happen() {
     });
     assert_eq!(
         show(mcp, tool),
-        "mcp__demo__poke {\"at\":1}\n[External(\"mcp__demo__poke\")]\n"
+        "mcp__demo__poke {\"at\":1}\n[External(\"mcp__demo__poke\")]\n|"
     );
     let form = |properties: Value| json!({"serverName": "demo", "mode": "form", "message": "Which one?", "requestedSchema": {"properties": properties}});
     let fields = json!({"color": {"type": "string", "enum": ["red", "blue"]}, "sure": {"type": "boolean", "title": "Are you sure?"}});
@@ -1116,11 +1149,19 @@ fn a_question_about_files_shows_all_of_them() {
     let new = file("new.txt", json!({"type": "add"}), "fresh\n");
     assert_eq!(
         show(json!([new])),
-        "write {\"path\":\"new.txt\",\"content\":\"fresh\\n\"}\n[Write(\"/work/new.txt\")]\n"
+        "write {\"path\":\"new.txt\",\"content\":\"fresh\\n\"}\n[Write(\"/work/new.txt\")]\n|"
     );
     assert_eq!(
         show(json!([changed])),
-        "edit {\"path\":\"a.txt\",\"old\":\"@@ -1,2 +1,2 @@\\none\\ntwo\\n\",\"new\":\"@@ -1,2 +1,2 @@\\none\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n"
+        "edit {\"path\":\"a.txt\",\"old\":\"one\\ntwo\\n\",\"new\":\"one\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n|"
+    );
+    let far = "@@ -1 +1 @@\n-one\n+ONE\n@@ -40,2 +40,3 @@ fn far()\n four\n+more\n@@ what\n";
+    let places = show(json!([file("a.txt", json!({"type": "update"}), far)]));
+    let before = r#""old":"line 1:\none\nline 40:\nfour\n@@ what\n""#;
+    let after = r#""new":"line 1:\nONE\nline 40:\nfour\nmore\n@@ what\n""#;
+    assert!(
+        places.contains(before) && places.contains(after),
+        "{places}"
     );
     let gone = file("old.txt", json!({"type": "delete"}), "last\n");
     let moved = json!({"type": "update", "move_path": format!("{root}/b/c.txt")});
@@ -1200,7 +1241,7 @@ async fn an_always_does_not_cover_a_field_that_this_varuna_does_not_know() {
             let [wish] = &wishes[..] else {
                 panic!("{method} {field}: {wishes:?}");
             };
-            assert!(wish.reason.contains(field), "{method}: {}", wish.reason);
+            assert!(wish.more.contains(field), "{method}: {}", wish.more);
             // And then no "always" is offered, because there would be none.
             assert_eq!(wish.rule, "", "{method} {field}");
         }
@@ -1303,7 +1344,7 @@ async fn an_always_for_more_rights_is_for_exactly_these() {
     assert_eq!(wish.rule, rule);
     let sentence =
         "codex_permissions: use the network until it has answered. It says: npm needs it";
-    assert_eq!(wish.reason, sentence);
+    assert_eq!(wish.told(), sentence);
     // The same again is settled, and anything else is a new question.
     assert!(ask(None, network).await.0);
     let no = || Some(Approval::Deny(BARE_NO.into()));

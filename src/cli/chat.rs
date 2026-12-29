@@ -44,6 +44,7 @@ const LEAVE_LIMIT: Duration = Duration::from_secs(12);
 const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
+const YOUR_TURN: &str = "now you can answer, your message waits in the box";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
 const STOP_ALL: &str = "esc again stops all the agents";
 /// How often something that moves is drawn again.
@@ -682,8 +683,14 @@ impl Chat {
             Event::Paste(text) => {
                 let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed();
                 match &mut self.seat {
+                    Seat::Asked(asked) if asked.panel.hears_a_message() => self.input.paste(&text),
                     Seat::Asked(asked) => match asked.settled(quiet) {
-                        true => asked.panel.paste(&text),
+                        true => {
+                            asked.panel.paste(&text);
+                            self.input.paste(&asked.panel.stray());
+                        }
+                        // The box would show it.
+                        false if asked.panel.hidden() => self.hint(TOO_EARLY),
                         false => self.input.paste(&text),
                     },
                     Seat::Picking(..) => {}
@@ -813,11 +820,38 @@ impl Chat {
             let after = asked.stopped(self.paint);
             return self.after(after, who).or(Some(Did::Quit));
         }
+        let hidden = asked.panel.hidden();
+        if asked.panel.hears_a_message() {
+            let handled = match key.code {
+                KeyCode::Char(_) | KeyCode::Backspace => {
+                    self.input.key(key);
+                    true
+                }
+                // It was to send the message. Whoever presses it twice has still not read the question.
+                KeyCode::Enter => {
+                    asked.panel.attend();
+                    asked.seen_anew();
+                    self.hint(YOUR_TURN);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                self.seat = Seat::Asked(asked);
+                return None;
+            }
+        }
         if !asked.settled(quiet) {
             // A hasty "y" with no message begun is not the start of one.
-            let writing = !self.input.text().is_empty();
+            let writing = !self.input.text().is_empty() && !hidden;
+            let letter = match key.code {
+                KeyCode::Char(letter) if !control => Some(letter),
+                _ => None,
+            };
             if writing && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
                 self.input.key(key);
+            } else if let Some(words) = letter.and_then(|letter| asked.panel.too_early(letter)) {
+                self.input.paste(&words);
             } else {
                 self.hint(TOO_EARLY);
             }
@@ -825,6 +859,7 @@ impl Chat {
             return None;
         }
         let reply = asked.panel.key(key);
+        self.input.paste(&asked.panel.stray());
         self.replied(asked, reply)
     }
 

@@ -157,6 +157,21 @@ fn a_run_says_once_that_a_key_travels_without_encryption() {
 }
 
 #[test]
+fn testing_a_key_says_before_it_that_the_key_travels_without_encryption() {
+    let model = Model::saying(vec![json!({"content": "x"})]);
+    let place = Place::new();
+    let run = |settings: &str| {
+        place.config(settings);
+        let mut command = place.varuna(&["auth", "test", "groq"]);
+        let out = command.env("GROQ_API_KEY", "k").output().unwrap();
+        said(&out.stderr).matches("without encryption").count()
+    };
+    let near = instead_of("groq", &model);
+    assert_eq!(run(&as_if_elsewhere(&near)), 1);
+    assert_eq!(run(&near), 0);
+}
+
+#[test]
 fn a_chat_says_only_once_that_a_key_travels_without_encryption() {
     let model = Model::saying(
         ["First.", "Second."]

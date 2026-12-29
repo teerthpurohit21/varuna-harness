@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::{Approval, Approver, Decision, Lasts, Policy, Replaced, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
@@ -23,6 +23,8 @@ pub struct Request<'a> {
     pub subjects: &'a [Subject],
     /// What else it would do that the call does not show.
     pub more: &'a str,
+    /// Why, in its own words. They are no fact.
+    pub says: &'a str,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,46 @@ impl std::fmt::Debug for Consent {
 }
 
 impl Consent {
+    /// The second is where every question and its answer arrives.
+    pub fn new(
+        policy: Policy,
+        workspace: Workspace,
+        approver: Arc<dyn Approver>,
+        saved: Option<Saved>,
+        live: LiveSink,
+    ) -> (Self, UnboundedReceiver<Value>) {
+        let (records, decided) = unbounded_channel();
+        let consent = Self {
+            policy,
+            workspace,
+            who: None,
+            approver,
+            saved,
+            turn: Arc::default(),
+            records,
+            live,
+        };
+        (consent, decided)
+    }
+
+    /// Read before every message, because another chat may have changed the list, and a pull may have
+    /// ended the trust in this project.
+    pub fn load_saved(&self) {
+        let Some(saved) = &self.saved else {
+            return;
+        };
+        let rules = match saved.rules() {
+            Ok(rules) if saved.counts() => rules,
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                self.live
+                    .notice(format!("Nothing you allowed for good counts now: {error}"));
+                Vec::new()
+            }
+        };
+        self.policy.set_saved(rules);
+    }
+
     /// For somebody who works beside others, on a copy of these files.
     pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
         Ok(Self {
@@ -71,7 +113,7 @@ impl Consent {
             return Ok(());
         };
         let call = request.call;
-        let reason = self.named(call, &reason) + request.more;
+        let reason = self.named(call, &reason);
         let (name, subjects) = (&call.name, request.subjects);
         // What a run that nobody watches says is how to allow it before the next one.
         let rule = match self.approver.attended() {
@@ -86,15 +128,18 @@ impl Consent {
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),
-            reason: reason.clone(),
+            reason,
+            more: request.more.into(),
+            says: request.says.into(),
             lasts: self.lasts(self.is_for_later(&rule, call, request.subjects)),
             rule,
             replaces,
         };
+        let told = wish.told();
         let approval = self.approver.approve(wish).await;
         let for_later = matches!(approval, Approval::Always(_));
         match approval {
-            Approval::Once => self.record(call, "approved_once", &reason),
+            Approval::Once => self.record(call, "approved_once", &told),
             Approval::Session(rule) | Approval::Always(rule) => {
                 self.record(call, "approved_session", &rule);
                 self.allow(&rule, call, request.subjects, for_later);

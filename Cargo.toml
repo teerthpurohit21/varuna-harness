@@ -15,6 +15,7 @@ name = "varuna"
 path = "src/main.rs"
 
 [dependencies]
+aes = "0.9"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -27,6 +28,7 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 keyring-core = "1"
 libc = "0.2"
+md-5 = "0.10"
 # Pinned: version 0.1 changes its interface. No transport of its own: ours carries its requests.
 opencode-ai = { version = "=0.1.1", default-features = false, features = [
     "alibaba", "anthropic", "anthropic-compatible", "baseten", "cerebras", "cohere", "deepinfra",

@@ -25,8 +25,8 @@ pub(super) const UNKNOWN: &str = "and it does not show beforehand which files th
 /// Flags as getopt writes them: `k:` takes a value, `u::` only one that is glued to it. Long ones
 /// have `=` and `?` for the same.
 pub(super) struct Flags {
-    short: &'static str,
-    long: &'static str,
+    pub short: &'static str,
+    pub long: &'static str,
 }
 
 const SORT: Flags = Flags {
@@ -116,7 +116,7 @@ const FIND: &str = "H L P E a amin and anewer atime cmin cnewer ctime daystart d
 pub(super) struct Words<'a> {
     /// Each with its value, which is empty when it has none.
     pub flags: Vec<(&'a str, &'a str)>,
-    operands: Vec<&'a str>,
+    pub operands: Vec<&'a str>,
     /// Flags that are not on the list.
     pub unknown: Vec<&'a str>,
 }
@@ -427,6 +427,32 @@ pub(super) fn find(
     Ok(())
 }
 
+/// The first private file that a `git add` in the command would record.
+pub(super) fn recorded(command: &str, base: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let mut segments = Vec::new();
+    shell::all_segments(command, 0, &mut segments);
+    let mut left = MAX_FOUND;
+    for (segment, places) in shell::places(&segments, base) {
+        let words = unwrap(&segment.words);
+        let Some((name, args)) = words.split_first() else {
+            continue;
+        };
+        if program(name) != "git" {
+            continue;
+        }
+        let first = segment.words.len() - args.len();
+        // After a `cd` it runs in the last one. The others are for when that failed.
+        for place in places.iter().rev().filter(|place| place.is_dir()) {
+            let (args, _) = arguments(segment, first, place, &mut left)?;
+            let found = git_files::records(&args, &git_files::place(&args, place))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Shows `see` each file below a folder whose name fits one of the patterns, until `see` returns false.
 /// They are read generously, because another program searches there and may take them in its own way.
 pub(super) fn below(
@@ -477,7 +503,7 @@ fn see_named(path: &Path, see: &mut dyn FnMut(PathBuf) -> bool) -> bool {
 
 /// The arguments from the word `first` on as the program gets them, and the files with a `*` in their name
 /// that it gets for its input.
-fn arguments(
+pub(super) fn arguments(
     segment: &Segment,
     first: usize,
     place: &Path,

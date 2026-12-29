@@ -324,10 +324,11 @@ impl Store {
 
         let _lock = self.lock()?;
         let mut entries = self.catalog()?;
-        let previous = self.keyring_ready(&summary.provider, &summary.id)?;
+        let not_saved = |error| not_saved(&summary.provider, summary.is_login(), &error);
+        let previous = self.secrets.get(&summary.id).map_err(not_saved)?;
         self.secrets
             .set(&summary.id, &encode(&secret)?)
-            .map_err(|error| not_saved(&summary.provider, &error))?;
+            .map_err(not_saved)?;
         entries.retain(|entry| entry.id != summary.id);
         entries.push(summary.clone());
         if let Err(error) = self.write_catalog(&entries) {
@@ -342,16 +343,17 @@ impl Store {
         Ok(summary)
     }
 
-    /// The stored value, or an error that says how to go on without a keyring.
-    pub fn keyring_ready(&self, provider: &str, id: &str) -> Result<Option<String>> {
-        self.secrets
-            .get(id)
-            .map_err(|error| not_saved(provider, &error))
+    /// An error that says how to go on when no key could be saved under this id.
+    pub fn keyring_ready(&self, provider: &str, id: &str) -> Result<()> {
+        let value = self.secrets.get(id);
+        value.map_err(|error| not_saved(provider, false, &error))?;
+        Ok(())
     }
 
     /// The value of a saved login as it is, expired or not. `None` when there is none.
     pub fn login(&self, provider: &str, id: &str) -> Result<Option<Secret>> {
-        let value = self.keyring_ready(provider, id)?;
+        let value = self.secrets.get(id);
+        let value = value.map_err(|error| not_saved(provider, true, &error))?;
         // One that cannot be read is as good as none: signing in again replaces it.
         Ok(value.and_then(|value| decode("oauth", value).ok()))
     }
@@ -550,18 +552,31 @@ pub(super) async fn blocking<T: Send + 'static>(
     }
 }
 
-fn not_saved(provider: &str, error: &Error) -> Error {
+#[cfg(target_os = "macos")]
+const KEYRING_HELP: &str = "Unlock your login keychain in Keychain Access";
+#[cfg(windows)]
+const KEYRING_HELP: &str = "Look whether the Credential Manager of Windows opens";
+#[cfg(not(any(target_os = "macos", windows)))]
+const KEYRING_HELP: &str = "Install GNOME Keyring or KWallet if you have neither, and unlock it";
+
+/// What is missing and what helps. `login` when it was for a plan, and not for a key.
+fn not_saved(provider: &str, login: bool, error: &Error) -> Error {
     let reason = match error {
         Error::Credential(reason) => reason.clone(),
         other => other.to_string(),
     };
     let instead = match super::env_key(provider) {
-        Some(name) => format!("set {name} in your environment instead, or "),
+        // Whoever wants to use a plan does not want to pay for a key as well without knowing.
+        Some(name) if login => format!(
+            ". Without it only an API key in {name} works, which is billed by use and is not part of \
+             your plan"
+        ),
+        Some(name) => format!(". Or set {name} in your environment, which needs none of this"),
         None => String::new(),
     };
-    Error::Credential(format!(
-        "nothing was saved because {reason}. To go on, {instead}\
-         start and unlock a keyring service (GNOME Keyring, KWallet)"
+    Error::Unsaved(format!(
+        "nothing was saved: {reason}. Varuna keeps keys and sign-ins only there, never in a file. \
+         {KEYRING_HELP}, then try again{instead}"
     ))
 }
 

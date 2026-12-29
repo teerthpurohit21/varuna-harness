@@ -66,10 +66,7 @@ async fn run(
 ) -> Result<TeamReport> {
     let workspace = &consent.workspace;
     still_trusted(workspace)?;
-    let mut agents: Vec<_> = backends::agents()
-        .into_iter()
-        .map(|agent| attended(agent, consent))
-        .collect();
+    let mut agents = agents(consent);
     for job in &jobs {
         let new = agents.iter().all(|a| a.id() != job.agent);
         if new && backends::agent(&job.agent).is_none() {
@@ -79,6 +76,12 @@ async fn run(
     }
     let live = consent.live.clone();
     swarm::team(jobs, audience, workspace, config, agents, live, cancel).await
+}
+
+/// The agents of this machine, for work whose questions go to whoever gave this consent.
+pub fn agents(consent: &Consent) -> Vec<Arc<dyn AgentBackend>> {
+    let agents = backends::agents().into_iter();
+    agents.map(|agent| attended(agent, consent)).collect()
 }
 
 /// The same agent, with somebody to ask while it works in a team, if it can.
@@ -185,6 +188,21 @@ pub(super) enum Work {
     },
 }
 
+pub const UNASKED_IN_COPY: &str = "cannot ask, so it runs commands without asking";
+const UNASKED_HERE: &str =
+    "cannot ask, so it changes your files and runs commands here without asking";
+
+impl Work {
+    /// What an agent that cannot ask does then without a question.
+    fn unasked(self) -> Option<&'static str> {
+        match self {
+            Self::Reading => None,
+            Self::InCopies => Some(UNASKED_IN_COPY),
+            Self::Here { .. } => Some(UNASKED_HERE),
+        }
+    }
+}
+
 /// Who wants to start them.
 #[derive(Clone, Copy)]
 enum By<'a> {
@@ -207,6 +225,8 @@ pub struct Gate {
     pub(super) consent: Consent,
     /// Whom the user always lets start in this chat, also where a rule says to ask.
     allowed: Arc<Mutex<HashSet<String>>>,
+    /// Which agents were named as working without a question, and what they do then.
+    told: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Gate {
@@ -282,6 +302,8 @@ impl Gate {
 
     /// For the agents in a call of a model that has our own tools.
     pub async fn call(&self, call: &ToolCall, cancel: &CancellationToken) -> Result<()> {
+        // Before the question, which would be for nothing.
+        swarm::check_repo(self.consent.workspace.root()).await?;
         let tasks = call.arguments["tasks"].as_array();
         let wanted = tasks.into_iter().flatten().map(|task| {
             let work = match task["read_only"].as_bool() {
@@ -355,6 +377,32 @@ impl Gate {
         by: By<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<No>> {
+        let no = self.question(wanted, by, cancel).await?;
+        if no.is_none() {
+            for (name, work) in wanted {
+                let id = split(name).0;
+                let silent = work.unasked().is_some() && asks_of(id, cancel).await? == Asks::No;
+                if silent && let Some(what) = self.tell(id, *work) {
+                    self.consent.live.notice(what);
+                }
+            }
+        }
+        Ok(no)
+    }
+
+    /// The line about an agent that cannot ask, once: nobody has to read it before every message.
+    fn tell(&self, id: &str, work: Work) -> Option<String> {
+        let what = format!("{id} {}.", work.unasked()?);
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        told.insert(what.clone()).then_some(what)
+    }
+
+    async fn question(
+        &self,
+        wanted: &[(String, Work)],
+        by: By<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<No>> {
         if self.unsure(wanted, by)?.is_empty() {
             return Ok(None);
         }
@@ -396,10 +444,11 @@ impl Gate {
         };
         let mut ways = Vec::new();
         for (id, work) in &unsure {
-            let asks = tokio::select! {
-                () = cancel.cancelled() => return Err(Error::Cancelled),
-                asks = backends::asks(id) => asks,
-            };
+            let asks = asks_of(id, cancel).await?;
+            if asks == Asks::No {
+                // The question says it.
+                self.tell(id, *work);
+            }
             ways.push((id.as_str(), *work, asks));
         }
         let reason = says(&ways, self.consent.policy.mode);
@@ -411,6 +460,8 @@ impl Gate {
             who: self.consent.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
+            more: String::new(),
+            says: String::new(),
             rule: rule.clone(),
             lasts: self.consent.lasts(rules.iter().all(for_later)),
             replaces: None,
@@ -463,6 +514,13 @@ impl Gate {
     }
 }
 
+async fn asks_of(id: &str, cancel: &CancellationToken) -> Result<Asks> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        asks = backends::asks(id) => Ok(asks),
+    }
+}
+
 fn each(names: &[String], work: Work) -> Vec<(String, Work)> {
     names.iter().map(|name| (name.clone(), work)).collect()
 }
@@ -505,12 +563,12 @@ pub(super) fn says(starting: &[(&str, Work, Asks)], mode: Mode) -> String {
     );
     say(
         who(&|work, asks| work == Work::InCopies && asks == Asks::No),
-        "cannot ask, so it runs commands without asking",
+        UNASKED_IN_COPY,
         "cannot ask, so they run commands without asking",
     );
     say(
         who(&|work, _| work == Work::Here { asks: false }),
-        "cannot ask, so it changes your files and runs commands here without asking",
+        UNASKED_HERE,
         "cannot ask, so they change your files and run commands here without asking",
     );
     // Only the one that leads a turn works here and asks, so there is never more than one.
@@ -622,6 +680,7 @@ impl TeamTool {
             names.push(job.agent.clone());
         }
         let gate = &lead.gate;
+        swarm::check_repo(gate.consent.workspace.root()).await?;
         gate.may_start(&readers, Work::Reading, &ctx.cancel).await?;
         if !writers.is_empty() {
             access = gate.access(&writers, Work::InCopies, &ctx.cancel).await?;
@@ -864,6 +923,7 @@ impl Engine {
         Gate {
             consent: self.consent(),
             allowed: Arc::clone(&self.agents_allowed),
+            told: Arc::clone(&self.agents_told),
         }
     }
 
@@ -932,6 +992,7 @@ impl Engine {
         mut jobs: Vec<Job>,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
+        swarm::check_repo(self.workspace.root()).await?;
         if !self.trusted {
             return Err(Error::Trust(
                 "agents load this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it".into(),

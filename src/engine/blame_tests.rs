@@ -390,7 +390,10 @@ const TEAM_TEST: &str = "bad=0; \
     if grep -q bad c.log; then echo 'not ok 3 - c'; echo '  error: c is bad'; bad=1; fi; \
     exit $bad";
 
-/// A chat in a repository, in which `@local/one` makes `one.txt`.
+/// Two agents that write the same. One alone would be no team.
+const TEAM: &str = "@local/one write it @local/one write it too";
+
+/// A chat in a repository, in which `TEAM` makes `one.txt`.
 async fn with_team(test: Option<&str>) -> (Bench, wiremock::MockServer) {
     let (dir, server) = (repo().await, team_tests::workers().await);
     std::fs::write(dir.path().join(".gitignore"), "*.log\n.varuna/\n").unwrap();
@@ -425,8 +428,7 @@ async fn team_works(
             std::fs::write(dir.join(name), text).unwrap();
         }
     };
-    let work = team_tests::meanwhile(&mut b.engine, server, "@local/one write it", edit);
-    let done = work.await;
+    let done = team_tests::meanwhile(&mut b.engine, server, TEAM, edit).await;
     assert_eq!(done.changed, [dir.canonicalize().unwrap().join("one.txt")]);
     done.checks
 }

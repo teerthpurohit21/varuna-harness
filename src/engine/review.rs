@@ -46,15 +46,41 @@ pub fn pick_reviewer(authors: &[String], signed_in: &[String], deny: &[String]) 
             && check_agent(a.id(), deny).is_ok()
     });
     agents.sort_by_key(|a| !signed_in.iter().any(|id| id == a.id()));
-    agents
-        .first()
-        .map(|a| a.id().to_string())
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "no installed agent from a family other than {}. Name one: /review codex, or --by codex",
-                authors.join(", ")
-            ))
-        })
+    agents.first().map(|a| a.id().to_string()).ok_or_else(|| {
+        let all = backends::agents();
+        let ids = |here: bool| {
+            let some = all.iter().filter(|a| a.available() == here);
+            some.map(|a| a.id().to_owned()).collect::<Vec<_>>()
+        };
+        no_reviewer(&ids(true), &ids(false), deny)
+    })
+}
+
+/// Why none of the agents that are `here` can review, and what would help.
+fn no_reviewer(here: &[String], missing: &[String], deny: &[String]) -> Error {
+    if here.is_empty() {
+        return Error::Other(format!(
+            "a review is done by another coding agent, and none is installed here. \
+             Install one of {} and sign in to it",
+            missing.join(", ")
+        ));
+    }
+    let allowed = here.iter().filter(|id| check_agent(id, deny).is_ok());
+    let allowed: Vec<&str> = allowed.map(String::as_str).collect();
+    let Some(first) = allowed.first() else {
+        return Error::Other(
+            "the rules under `permissions.deny` leave no agent that could review".into(),
+        );
+    };
+    let install = match missing {
+        [] => "Name".into(),
+        missing => format!("Install one of {}, or name", missing.join(", ")),
+    };
+    Error::Other(format!(
+        "the change is from the same maker as every agent that can be used here ({}). \
+         {install} one all the same: /review {first}, or --by {first}",
+        allowed.join(", ")
+    ))
 }
 
 /// Read-only. Reviews uncommitted work, or everything since the branch left `base`. `deny` are the
@@ -618,6 +644,33 @@ mod tests {
             &Workspace::at(dir).unwrap(),
             &names.iter().map(PathBuf::from).collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn who_cannot_review_is_told_with_what_would_help() {
+        let names = |names: &str| {
+            names
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let said = |here: &str, missing: &str, rule: &str| {
+            no_reviewer(&names(here), &names(missing), &names(rule)).to_string()
+        };
+        assert_eq!(
+            said("", "claude codex agy", ""),
+            "a review is done by another coding agent, and none is installed here. \
+             Install one of claude, codex, agy and sign in to it"
+        );
+        assert_eq!(
+            said("claude codex", "agy", "agent(codex)"),
+            "the change is from the same maker as every agent that can be used here (claude). \
+             Install one of agy, or name one all the same: /review claude, or --by claude"
+        );
+        assert_eq!(
+            said("claude codex", "", "agent"),
+            "the rules under `permissions.deny` leave no agent that could review"
+        );
     }
 
     #[tokio::test]

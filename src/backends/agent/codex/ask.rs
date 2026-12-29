@@ -32,6 +32,8 @@ pub(super) struct Act {
     pub subjects: Vec<Subject>,
     /// What the call does not show.
     pub more: String,
+    /// The reason that codex's model gives, which is its word and no fact.
+    pub says: String,
     /// What codex hears when it may.
     yes: Value,
 }
@@ -122,6 +124,7 @@ impl Question {
                     call: &act.call,
                     subjects: &act.subjects,
                     more: &act.more,
+                    says: &act.says,
                 };
                 match consent.decide(&request).await {
                     Ok(()) => Reply::Yes {
@@ -217,6 +220,7 @@ fn act(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Valu
         call,
         subjects,
         more: String::new(),
+        says: String::new(),
         yes,
     }
 }
@@ -230,14 +234,6 @@ fn unshown(params: &Value, known: &[&str]) -> String {
         .filter(|(key, value)| !says_nothing(key, value) && !known.contains(&key.as_str()))
         .map(|(key, value)| format!(", with {key}: {value}"))
         .collect()
-}
-
-/// Codex's model gives a reason, which is its word and no fact.
-fn reason(params: &Value) -> String {
-    match text(params, "reason") {
-        "" => String::new(),
-        why => format!(". It says: {why}"),
-    }
 }
 
 fn command(params: &Value, workspace: &Workspace) -> Question {
@@ -302,7 +298,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         "availableDecisions",
     ];
     act.add_unknown(&unshown(params, &known));
-    act.more += &reason(params);
+    act.says = text(params, "reason").into();
     Question::May(Box::new(act))
 }
 
@@ -379,7 +375,7 @@ fn permissions(params: &Value, workspace: &Workspace) -> Question {
     ];
     act.more = " until it has answered".into();
     act.add_unknown(&unshown(params, &known));
-    act.more += &reason(params);
+    act.says = text(params, "reason").into();
     Question::May(Box::new(act))
 }
 
@@ -452,8 +448,14 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
     let mut act = act(&id, name, arguments, subjects, yes);
     act.more = more;
     act.add_unknown(&unshown(params, &known));
-    act.more += &reason(params);
+    act.says = text(params, "reason").into();
     Ok(Question::May(Box::new(act)))
+}
+
+/// Where a place of a diff begins in the old file, when this line is the head of one.
+fn hunk_start(line: &str) -> Option<usize> {
+    let range = line.strip_prefix("@@ -")?;
+    range.split([',', ' ']).next()?.parse().ok()
 }
 
 /// The changed places of a file before and after.
@@ -465,7 +467,16 @@ fn sides(change: &Change) -> (String, String) {
         Kind::Update { .. } | Kind::Unknown => {}
     }
     let (mut old, mut new) = (String::new(), String::new());
+    let several = text.lines().filter_map(hunk_start).count() > 1;
     for line in text.split_inclusive('\n') {
+        if let Some(number) = hunk_start(line) {
+            if several {
+                let place = format!("line {number}:\n");
+                old += &place;
+                new += &place;
+            }
+            continue;
+        }
         match line.split_at_checked(1) {
             Some(("-", line)) => old += line,
             Some(("+", line)) => new += line,
@@ -473,7 +484,7 @@ fn sides(change: &Change) -> (String, String) {
                 old += line;
                 new += line;
             }
-            // Where the next place begins, or that a file has no line end.
+            // That a file has no line end, or what a newer codex writes.
             _ => {
                 old += line;
                 new += line;

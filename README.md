@@ -35,6 +35,7 @@ cd your-project
 varuna                     # the chat
 varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
+varuna run "why is the button cut off?" --file shot.png
 varuna swarm "add CSV export with tests and docs"
 varuna review              # a different vendor's agent reviews your changes
 varuna undo                # take the last message back, with what it did to the files
@@ -46,10 +47,10 @@ varuna undo                # take the last message back, with what it did to the
 | choose how hard it thinks | `--effort high`, or at the end of the name: `claude:opus:high` |
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
-| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
+| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks. An agent that cannot ask runs commands without, and a line says so when it starts) |
 | continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
+| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed. `cost_usd` is `null` when the price of a model is not known, and `cost_usd_at_least` then says what the rest came to |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
 | let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |
@@ -63,6 +64,21 @@ price do not count, and Varuna says so once for such a model. Without a network,
 when a provider is busy, Varuna waits and goes on by itself: an hour at most for one
 answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
 stops it.
+
+Tell the model how you work in `AGENTS.md` (or `CLAUDE.md`, or `VARUNA.md`; the last
+of these three wins over the others in its folder). Varuna reads the one in your user
+config folder, or else that of Claude Code, then those from the top of the repository
+(without one, from your home folder) down to the folder you are in. One that lies
+deeper comes with the first file that is read next to it. When you change one, the
+model is told with its next step, and so are you. More can be listed in the settings:
+
+```toml
+instructions = ["CONTRIBUTING.md", "docs/rules/*.md", "~/my-rules.md", "https://example.com/rules.md"]
+```
+
+They are advice for the model and allow nothing. A project that you do not trust can
+list none, a link that leads out of the project is left out, and an address gets five
+seconds when the chat opens.
 
 ## The chat
 
@@ -78,7 +94,9 @@ same.
 Whether you trust the folder is asked once, when it matters: before an agent
 works there, when the folder brings settings, hooks or servers of its own, or
 when an answer of yours is to be kept for later chats. Until you say yes, none
-of them is used and nothing is kept.
+of them is used and nothing is kept. If these files change later, or a script of
+the project that they start by name, you are asked again. What such a script
+loads itself is not looked at.
 
 | Key | What it does |
 |---|---|
@@ -128,12 +146,15 @@ It names them when the work ends, as "not covered by undo", and again when you
 undo. What the work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
 same for the last one here.
 
-A model can look at pictures in the project: say "look at shot.png". It gets PNG,
-JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
-as a screenshot of a page. Varuna sends a copy that it wrote anew, at most 2000
-pixels a side and without the place where a photo was taken. The copies stay in
-`.varuna/blobs`; `varuna doctor` says how much room they take. A model that takes
-no pictures is told so, and can tell you.
+A model can look at pictures and PDFs in the project: say "look at shot.png". It
+gets PNG, JPEG, GIF (the first image) and WebP files, and what an MCP server
+returns, such as a screenshot of a page. `varuna run --file` shows it one from
+anywhere on the computer. Of a picture, Varuna sends a copy that it wrote anew, at
+most 2000 pixels a side and without the place where a photo was taken. A PDF goes
+as it is, up to 19 MB, so what it says about its author stays in it. The copies
+stay in `.varuna/blobs`; `varuna doctor` says how much room they take. When a
+model takes no pictures or no PDFs, a task with `--file` stops before anything is
+sent. One that a model opens itself is left out, and you hear it.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
@@ -190,20 +211,27 @@ everything if your files changed meanwhile and the result no longer fits.
 
 One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
-still do, one by one; an agent that cannot ask runs them without, and the
-question says so.
+still do, one by one: `npm run build` and `make test` are ordinary, `npm run
+publish` and a bare `make` are not. An agent that cannot ask runs them without,
+and the question says so, or a line where no question comes.
+
+Name just one, and it does that message in your own files, with the mode you see
+on the screen, like the agent of a chat; the next message goes to whoever had
+the chat before. One that cannot ask works in a copy instead, where git can make
+one.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
 started this way cannot start more.
 
-This needs a git repository with at least one commit. Pressing Esc twice stops
-them all. What had finished by then stays on a branch, not in your files.
+Several at once need a git repository. Pressing Esc twice stops them all. What
+had finished by then stays on a branch, not in your files.
 
 `varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
-leaves the result on a branch. It names files that an agent made and git does not
-record, such as ignored ones, and keeps them under `.varuna/worktrees/`. Remove
-such a copy with `git worktree remove --force <path>`.
+leaves the result on a branch. It starts from your last commit. It names files
+that an agent made and git does not record, such as ignored ones, and keeps
+them under `.varuna/worktrees/`. Remove such a copy with `git worktree remove
+--force <path>`.
 
 Agents started from the chat get a copy without credentials and without changed
 files over 2 MB. Varuna names what it left out.
@@ -233,17 +261,24 @@ ask = ["bash(git push*)"]
 deny = ["read(private/**)", "edit(migrations/**)"]
 ```
 
+After an ordinary build, test, `git add`, `git commit` or a `gh` command that only
+looks, the star stands for the usual options. An option that names a program or
+another project, such as `cargo test --config`, is still a question, and "always"
+then keeps exactly that command. `bash(cargo *)` covers everything.
+
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
 passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
 OpenRouter never pass, because an agent could then bill the key instead of using
 your plan. The first command that fails in a session says which ones it did not
-get.
+get. An address with a password inside, such as `DATABASE_URL` or `HTTPS_PROXY`,
+does reach them, because tests and the network need it.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
-when it cannot tell which files a git command prints, as with `git archive`.
+when it cannot tell which files a git command prints, as with `git archive`, and
+before `git add .` records such a file because `.gitignore` does not name it.
 
 An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
 part of a swarm. `allow = ["agent(claude)"]` lets Claude start in a team without
