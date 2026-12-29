@@ -1,5 +1,6 @@
 //! The swarm on disk: `.varuna/swarms/<id>.json`, replaced whole on every transition.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -13,8 +14,8 @@ use crate::backends::agent_cost;
 use crate::process::at_work_in;
 use crate::protocol::DelegateStatus;
 use crate::redaction::redact_value;
-use crate::session::{Session, SessionStore};
-use crate::vcs::git::COPIES;
+use crate::session::{ASK_GIT, Origin, Session, SessionStore, origin_of};
+use crate::vcs::git::{self, COPIES};
 use crate::workspace::Workspace;
 use crate::{Error, Result, state};
 
@@ -116,10 +117,11 @@ impl Journal {
         Ok(journal)
     }
 
-    pub fn open(workspace: &Workspace, id: &str) -> Result<Self> {
+    pub fn open(workspace: &Workspace, id: &str) -> Result<(Self, Origin)> {
         let dir = workspace.state_dir().join("swarms");
+        let brought = git::kept_now(&dir, ".json", ASK_GIT);
         let id = if id == "latest" {
-            latest(&dir)?
+            latest(&dir, &brought)?
         } else {
             id.to_owned()
         };
@@ -138,14 +140,21 @@ impl Journal {
             )));
         }
         // Read only now: its last owner may have written until it let go of the lock.
-        let state = read(&dir, &id)?;
+        let mut state = read(&dir, &id)?;
         if state.tasks.iter().all(Record::finished) {
             return Err(Error::Other(format!(
                 "swarm {id} has nothing left to do; its work is on {}",
                 state.integration_branch
             )));
         }
-        Ok(Self::new(&dir, state, lock))
+        let origin = origin_of(&format!("{id}.json"), &brought);
+        if origin != Origin::Here {
+            // It could name any session that the user has with that agent.
+            let runs = state.tasks.iter_mut();
+            let runs = runs.flat_map(|task| &mut task.report.attempts);
+            runs.for_each(|run| run.session_ref = None);
+        }
+        Ok((Self::new(&dir, state, lock), origin))
     }
 
     fn new(dir: &Path, state: State, lock: File) -> Self {
@@ -236,11 +245,19 @@ fn read(dir: &Path, id: &str) -> Result<State> {
     if state.id != id || state.integration_branch != branch(id) {
         return Err(damaged("it belongs to another swarm".into()));
     }
+    // These name folders and commits for git.
+    if state.tasks.iter().any(|r| r.report.id != r.task.id) {
+        return Err(damaged("a report belongs to another task".into()));
+    }
+    let is_commit = |id: &String| id.len() >= 40 && id.chars().all(|c| c.is_ascii_hexdigit());
+    if !state.merging_from.as_ref().is_none_or(is_commit) {
+        return Err(damaged("it does not name a commit to go back to".into()));
+    }
     Ok(state)
 }
 
-/// The most recently written swarm that still has work to do.
-fn latest(dir: &Path) -> Result<String> {
+/// The most recently written swarm of this user that still has work to do.
+fn latest(dir: &Path, brought: &Result<HashSet<String>>) -> Result<String> {
     let none = || Error::Config("there is no unfinished swarm here".into());
     let mut found: Vec<_> = std::fs::read_dir(dir)
         .map_err(|_| none())?
@@ -257,6 +274,21 @@ fn latest(dir: &Path) -> Result<String> {
     found.sort();
     let open =
         |id: &String| read(dir, id).is_ok_and(|s| !s.team && !s.tasks.iter().all(Record::finished));
-    let mut newest_first = found.into_iter().rev().map(|(_, id)| id);
-    newest_first.find(open).ok_or_else(none)
+    let mut newest_first = found.into_iter().rev().map(|(_, id)| id).filter(open);
+    let newest = newest_first.next().ok_or_else(none)?;
+    let is_ours = |id: &String| origin_of(&format!("{id}.json"), brought) == Origin::Here;
+    if is_ours(&newest) {
+        return Ok(newest);
+    }
+    let by_id = format!("To go on with it, name it: `varuna swarm --resume {newest}`");
+    if let Err(why) = brought {
+        return Err(Error::Other(format!(
+            "git could not tell whether the unfinished swarm here came with the project ({why}). {by_id}"
+        )));
+    }
+    newest_first.find(is_ours).ok_or_else(|| {
+        Error::Other(format!(
+            "there is no unfinished swarm of yours here. One came with the project. {by_id}"
+        ))
+    })
 }

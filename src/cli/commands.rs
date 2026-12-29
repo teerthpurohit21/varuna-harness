@@ -146,6 +146,15 @@ async fn resume_swarm(cx: &Context, id: &str, dry_run: bool, yes: bool) -> Resul
     tasks
         .iter()
         .for_each(|line| eprintln!("  {}", visible(line)));
+    if let Some(begin) = saved.origin().told("swarm") {
+        eprintln!(
+            "{begin} Somebody else can have written its commands above, and what its agents are told:"
+        );
+        for (task, order) in saved.orders() {
+            eprintln!("  {}:", visible(&task));
+            order.lines().for_each(|line| eprintln!("    {}", visible(line)));
+        }
+    }
     if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
         return Ok(ExitCode::SUCCESS);
     }
