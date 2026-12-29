@@ -143,6 +143,7 @@ impl Engine {
             while let Ok(message) = messages.try_recv() {
                 self.interrupted(&mut spoken, &message).await?;
             }
+            self.credit(spoken.edited());
             if let Some(lead) = lead {
                 for note in lead.close().await {
                     self.note(note)?;

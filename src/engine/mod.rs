@@ -14,6 +14,7 @@ use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
 use crate::pending::Pending;
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -56,6 +57,8 @@ const REPO_MAP_TOKENS: usize = 1_200;
 const MAX_LESSONS: usize = 5;
 /// How much of the chat an agent is told about, in bytes. The newest part is kept.
 const MAX_CHAT: usize = 16_000;
+/// How many files a warning names.
+const MAX_OTHERS: usize = 5;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 const PLAN_APPROVED: &str = "plan_approved";
@@ -139,6 +142,10 @@ pub struct Engine {
     checkpoint: Option<String>,
     /// Snapshot from before the first change for the user's last message, which undo goes back to.
     undo_from: Option<String>,
+    /// The files that whoever works is known to have changed since then.
+    wrote: BTreeSet<PathBuf>,
+    /// Other files that changed during this turn.
+    others: BTreeSet<PathBuf>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -273,6 +280,8 @@ impl Engine {
             agents_allowed: Arc::default(),
             checkpoint: None,
             undo_from: None,
+            wrote: BTreeSet::new(),
+            others: BTreeSet::new(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
@@ -357,6 +366,8 @@ impl Engine {
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
         self.undo_from = None;
+        self.wrote.clear();
+        self.others.clear();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -419,6 +430,7 @@ impl Engine {
             other => other,
         };
         let outcome = self.note_changes().await.and(outcome);
+        self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
         match &outcome {
@@ -498,16 +510,56 @@ impl Engine {
         // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
         let mut after = after.ok().map(|point| point.id);
+        let wrote = std::mem::take(&mut self.wrote);
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
-            && files.is_empty()
         {
-            // Said with the same snapshot twice, because work that says nothing counts as cut off.
-            after = Some(before.clone());
+            if files.is_empty() {
+                // Said with the same snapshot twice, because work that says nothing counts as cut off.
+                after = Some(before.clone());
+            }
+            let others = files.into_iter().filter(|file| !wrote.contains(file));
+            self.others.extend(others);
         }
-        self.session
-            .append("turn_changed", json!({"before": before, "after": after}))?;
+        self.record_change(&Change {
+            before,
+            after: after.clone(),
+        })?;
         Ok(after)
+    }
+
+    fn record_change(&mut self, change: &Change) -> Result<()> {
+        let change = json!({"before": change.before, "after": change.after});
+        self.session.append("turn_changed", change).map(drop)
+    }
+
+    /// Whoever works says that it changed these.
+    fn credit(&mut self, files: Vec<String>) {
+        let files = files.into_iter().map(|file| self.workspace.place(file));
+        self.wrote.extend(files);
+    }
+
+    /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
+    fn warn_of_others(&mut self) {
+        let others = std::mem::take(&mut self.others);
+        // What a helper works on is a copy.
+        if others.is_empty() || self.helper {
+            return;
+        }
+        let who = if self.ran_commands {
+            "by a command or by you"
+        } else {
+            "but not by this session"
+        };
+        let names = others.iter().take(MAX_OTHERS);
+        let names = names.map(|file| self.workspace.relative(file).display().to_string());
+        let mut list = names.collect::<Vec<_>>().join(", ");
+        if others.len() > MAX_OTHERS {
+            list += &format!(" and {} more", others.len() - MAX_OTHERS);
+        }
+        self.live.notice(format!(
+            "Also changed during this turn, {who}: {list}. Undo would put them back too."
+        ));
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {

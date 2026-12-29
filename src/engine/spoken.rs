@@ -1,21 +1,21 @@
-//! What an agent says while the user speaks in between. Its answer comes only at its end, but what it said
-//! before the user's words belongs before them, also in a chat that is opened again.
+//! What an agent says and changes while the user speaks in between. Its answer comes only at its end, but
+//! what it said before the user's words belongs before them, also in a chat that is opened again.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::protocol::{LiveSink, Transcript};
+use crate::protocol::{LiveSink, Noted};
 
 /// Listens to one run of an agent.
 #[derive(Default)]
 pub(super) struct Spoken {
-    text: Transcript,
+    noted: Arc<Mutex<Noted>>,
     /// How much of it is in the conversation already.
     saved: usize,
 }
 
 impl Spoken {
     pub fn listen(&self, live: &LiveSink) -> LiveSink {
-        live.noted_in(&self.text)
+        live.noted_in(&self.noted)
     }
 
     /// What it has said since the last time.
@@ -26,9 +26,17 @@ impl Spoken {
         (!part.is_empty()).then(|| part.into())
     }
 
+    /// The files that it says it has changed since the last time.
+    pub fn edited(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().edited)
+    }
+
     fn so_far(&self) -> String {
-        let text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
-        text.clone()
+        self.lock().text.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Noted> {
+        self.noted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Its answer without what is in the conversation already. `None` when nothing is left.

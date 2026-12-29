@@ -108,6 +108,21 @@ pub(super) async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>
     Bench { dir, engine, seen }
 }
 
+/// The files that the user was warned about, because undo takes them back too.
+pub(super) fn warned(events: &mut UnboundedReceiver<LiveEvent>) -> Vec<String> {
+    let mut warned = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Notice { text } = event
+            && let Some(rest) = text.strip_prefix("Also changed during this turn, ")
+        {
+            let (_, files) = rest.split_once(": ").unwrap();
+            let (files, _) = files.split_once(". Undo").unwrap();
+            warned.extend(files.split(", ").map(String::from));
+        }
+    }
+    warned
+}
+
 pub(super) async fn start(
     root: &std::path::Path,
     config: Config,
