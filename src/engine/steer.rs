@@ -4,8 +4,7 @@
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::spoken::Spoken;
-use super::{Engine, TurnOutcome, mention, take_back};
+use super::{Engine, TurnOutcome, mention, push_user, take_back};
 use crate::pending::Reader;
 use crate::protocol::LiveEvent;
 use crate::{Error, Result};
@@ -42,11 +41,20 @@ impl Engine {
     }
 
     /// An agent has read this in the middle of what it says.
-    pub(super) async fn interrupted(&mut self, spoken: &mut Spoken, text: &str) -> Result<()> {
-        let part = spoken.part();
-        let saved = part.map_or(Ok(()), |part| self.push_answer(&part));
+    pub(super) async fn interrupted(&mut self, text: &str) -> Result<()> {
+        let saved = self.save_words();
         saved.inspect_err(|_| self.pending.put_back(text))?;
         self.said(text).await
+    }
+
+    /// What the agent that leads has said and done so far.
+    fn save_words(&mut self) -> Result<()> {
+        self.reports.catch_up(&mut self.session)?;
+        let Some(part) = self.reports.lead.part() else {
+            return Ok(());
+        };
+        let shown = self.reports.lead.unshown();
+        self.push_answer(&part, &shown)
     }
 
     /// Whoever works has read this. It goes into the conversation here, and what is done from now on can
@@ -58,8 +66,13 @@ impl Engine {
             events: self.session.events().len() as u64,
         });
         let changes = self.note_changes().await;
-        let recorded = changes.and_then(|now| self.push_user(text, "user").map(|()| now));
+        let words = json!({"text": text, "source": "user", "mid_turn": true});
+        let recorded = changes.and_then(|now| {
+            self.session.append("user_message", words)?;
+            Ok(now)
+        });
         let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
+        push_user(&mut self.messages, text, Vec::new());
         append(&mut self.goal, text);
         self.unanswered.push(text.into());
         match now {

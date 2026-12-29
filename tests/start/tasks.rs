@@ -459,3 +459,36 @@ fn a_reply_reaches_a_file_as_it_was_written() {
     let out = model.run(&place, &[]).output().unwrap();
     assert_eq!(said(&out.stdout), format!("{reply}\n"));
 }
+
+#[test]
+fn a_run_with_a_failed_check_ends_well_only_when_that_is_old_for_certain() {
+    // How a check ended before the change, how it ends now, and what a script learns from that.
+    for (test, expected, says) in [
+        ("read w < word; exit 0", 0, "checks passed"),
+        (
+            "echo 'error: old'; exit 1",
+            0,
+            "failed before this change too",
+        ),
+        (
+            "read w < word; echo \"error: $w\"; exit 1",
+            1,
+            "unclear whether",
+        ),
+        ("no-such-program", 0, "not fully checked"),
+    ] {
+        let place = Place::new().trusted();
+        place.config(&format!("[verify]\ntest = {test:?}\n"));
+        place.write("word", "one\n");
+        let model = Model::saying(vec![
+            call("read", json!({"path": "word"})),
+            call("write", json!({"path": "word", "content": "two\n"})),
+            json!({"content": "All done."}),
+        ]);
+        let out = model.run(&place, &["--mode", "accept-edits"]).output();
+        let out = out.unwrap();
+        let shown = said(&out.stderr);
+        assert_eq!(out.status.code(), Some(expected), "{test}: {shown}");
+        assert!(shown.contains(says), "{test}: {shown}");
+    }
+}

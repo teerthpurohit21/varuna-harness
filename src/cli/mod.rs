@@ -42,6 +42,7 @@ mod notice;
 mod page;
 mod panel;
 mod question;
+mod recall;
 mod repl;
 mod reply;
 mod screen;
@@ -467,6 +468,7 @@ fn cancel_on_ctrl_c(ui: Option<&Ui>) -> (CancellationToken, tokio::task::JoinHan
 
 /// Ctrl-C, a closed terminal, or a request to end. All must stop the children too.
 /// Says whether it was Ctrl-C. On Unix it listens from the call on, and not only once it is waited for.
+#[cfg_attr(not(unix), allow(clippy::manual_async_fn))]
 fn stop_signal() -> impl Future<Output = bool> {
     #[cfg(unix)]
     let signals = {

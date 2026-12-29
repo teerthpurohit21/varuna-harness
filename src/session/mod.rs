@@ -178,11 +178,15 @@ impl SessionStore {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok(meta) = path.metadata() else { continue };
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
             let stamp = projection::Stamp::of(&meta);
+            // A link that came with the project can lead anywhere, also to something without an end.
+            let is_ours = state::check(&path).is_ok() && meta.is_file();
             if let Some(summary) = cache.as_ref().and_then(|c| c.get(id, stamp)) {
                 out.push(summary);
-            } else if let Some(summary) = summarize(&path, id) {
+            } else if let Some(summary) = is_ours.then(|| summarize(&path, id)).flatten() {
                 if let Some(cache) = &cache {
                     cache.put(&summary, stamp);
                 }

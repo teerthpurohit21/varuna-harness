@@ -8,7 +8,7 @@ use super::line::Line;
 use super::menu::{Item, Menu};
 use super::page::Cut;
 use super::panel::{Choice, Panel, Reply};
-use super::repl::recall;
+use super::recall::{context, recall};
 use super::todo::Todos;
 use super::ui::plain;
 use crate::engine::Engine;
@@ -136,9 +136,9 @@ fn anew(chat: &mut Chat, engine: &Engine) {
 fn refresh(chat: &mut Chat, engine: &Engine) {
     chat.go_to_end();
     chat.view.next_reply();
-    chat.view.todos = Todos::of(engine.session.now().events);
-    // Known again with the next answer.
-    chat.view.context = None;
+    let events = engine.session.now().events;
+    chat.view.todos = Todos::of(&events);
+    chat.view.context = context(&events);
 }
 
 fn tell(chat: &mut Chat, undone: &Undone) {

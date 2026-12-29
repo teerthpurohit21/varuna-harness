@@ -1,39 +1,47 @@
 //! What an agent says while the user speaks in between. Its answer comes only at its end, but what it said
 //! before the user's words belongs before them, also in a chat that is opened again.
 
-use std::sync::PoisonError;
-
-use crate::protocol::{LiveSink, Transcript};
-
-/// Listens to one run of an agent.
+/// The words of one run of an agent.
 #[derive(Default)]
 pub(super) struct Spoken {
-    text: Transcript,
+    text: String,
     /// How much of it is in the conversation already.
     saved: usize,
+    /// How much of it is written down with the steps, to show the chat again.
+    shown: usize,
 }
 
 impl Spoken {
-    pub fn listen(&self, live: &LiveSink) -> LiveSink {
-        live.noted_in(&self.text)
+    pub fn add(&mut self, text: &str) {
+        self.text += text;
     }
 
     /// What it has said since the last time.
     pub fn part(&mut self) -> Option<String> {
-        let text = self.so_far();
-        let part = text.get(self.saved..).unwrap_or_default().trim();
-        self.saved = text.len();
+        let part = self.text.get(self.saved..).unwrap_or_default().trim();
+        self.saved = self.text.len();
         (!part.is_empty()).then(|| part.into())
     }
 
-    fn so_far(&self) -> String {
-        let text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
-        text.clone()
+    /// What no step has followed yet, exactly as it came.
+    pub fn unshown(&mut self) -> String {
+        let words = self.text.get(self.shown..).unwrap_or_default().to_owned();
+        self.shown = self.text.len();
+        words
+    }
+
+    /// The end of what it said, or its answer when it never said that.
+    pub fn end(&mut self, answer: &str) -> String {
+        let words = self.unshown();
+        match words.trim().is_empty() {
+            true if !self.text.contains(answer.trim()) => answer.into(),
+            _ => words,
+        }
     }
 
     /// Its answer without what is in the conversation already. `None` when nothing is left.
     pub fn rest(&self, answer: &str) -> Option<String> {
-        let text = self.so_far();
+        let text = &self.text;
         // It can be its last message or all of them, and only the text as it came tells which.
         let before = text.trim_end().strip_suffix(answer.trim());
         if self.saved == 0 || before.is_none_or(|before| before.len() >= self.saved) {
@@ -47,16 +55,13 @@ impl Spoken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::LiveEvent;
 
     /// The parts before and after the user's words, when the agent gives this answer at its end.
     fn split(before: &str, after: &str, answer: &str) -> (Option<String>, Option<String>) {
         let mut spoken = Spoken::default();
-        let live = spoken.listen(&LiveSink::null());
-        let say = |text: &str| live.send(LiveEvent::Text { text: text.into() });
-        say(before);
+        spoken.add(before);
         let part = spoken.part();
-        say(after);
+        spoken.add(after);
         (part, spoken.rest(answer))
     }
 
@@ -101,5 +106,16 @@ mod tests {
         assert_eq!(split("\n", "Done.", "Done."), (None, Some("Done.".into())));
         // Without a word in between it is as it always was, also when there is no answer.
         assert_eq!(split("", "", ""), (None, Some(String::new())));
+    }
+
+    #[test]
+    fn the_end_is_what_no_step_has_followed_and_else_an_answer_that_was_never_said() {
+        let mut spoken = Spoken::default();
+        spoken.add("I look.\n");
+        assert_eq!(spoken.unshown(), "I look.\n");
+        assert_eq!(spoken.end("I look."), "", "it stands there already");
+        assert_eq!(spoken.end("It is red."), "It is red.");
+        spoken.add("\nIt is blue.");
+        assert_eq!(spoken.end("I look. It is blue."), "\nIt is blue.");
     }
 }

@@ -245,6 +245,22 @@ fn unreadable_sessions_are_listed_last() {
 }
 
 #[test]
+fn a_session_that_is_a_link_is_listed_without_reading_it() {
+    if !crate::workspace::can_link() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = SessionStore::new(dir.path().join("theirs"), Vec::new());
+    let (id, path) = new_session(&theirs);
+    let state = dir.path().join("project").join(crate::workspace::STATE_DIR);
+    let link = state.join("sessions").join(format!("{id}.jsonl"));
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    crate::workspace::symlink(&path, &link).unwrap();
+    let all = SessionStore::new(state, Vec::new()).list().unwrap();
+    assert!(all.len() == 1 && all[0].unreadable, "{all:?}");
+}
+
+#[test]
 fn a_forked_copy_of_the_lock_does_not_outlive_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(&dir, &[]);

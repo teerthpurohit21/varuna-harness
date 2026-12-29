@@ -14,6 +14,7 @@ use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
 use crate::pending::Pending;
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -21,7 +22,7 @@ use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
-use crate::verify::{Before, Evidence, Ladder, Rung, Status, verdict};
+use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
@@ -29,6 +30,7 @@ mod allowed;
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod history;
 mod media;
 mod mention;
 mod model;
@@ -38,8 +40,10 @@ mod patience;
 mod pipeline;
 pub mod prompt;
 mod purse;
+mod reports;
 pub mod review;
 pub mod router;
+pub mod shown;
 mod spoken;
 mod steer;
 mod team;
@@ -56,11 +60,13 @@ const REPO_MAP_TOKENS: usize = 1_200;
 const MAX_LESSONS: usize = 5;
 /// How much of the chat an agent is told about, in bytes. The newest part is kept.
 const MAX_CHAT: usize = 16_000;
+/// How many files a warning names.
+const MAX_OTHERS: usize = 5;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 const PLAN_APPROVED: &str = "plan_approved";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     Done,
@@ -84,6 +90,8 @@ pub struct TurnOutcome {
     pub text: String,
     pub changed: Vec<PathBuf>,
     pub checks: Status,
+    /// A check fails, and nobody knows whether it did before this change.
+    pub unclear: bool,
 }
 
 pub struct Options {
@@ -111,6 +119,8 @@ pub struct Engine {
     consent: Consent,
     /// What was asked and answered, until the session has it.
     decided: UnboundedReceiver<Value>,
+    /// The same for what agents do.
+    reports: reports::Reports,
     hooks: Hooks,
     ladder: Ladder,
     before: Before,
@@ -145,6 +155,10 @@ pub struct Engine {
     checkpoint: Option<String>,
     /// Snapshot from before the first change for the user's last message, which undo goes back to.
     undo_from: Option<String>,
+    /// The files that whoever works is known to have changed since then.
+    wrote: BTreeSet<PathBuf>,
+    /// Other files that changed during this turn.
+    others: BTreeSet<PathBuf>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -238,6 +252,8 @@ impl Engine {
         let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
         let (records, decided) = unbounded_channel();
+        let reports = reports::Reports::default();
+        let live = reports.listen_for_notices(&live);
         let consent = Consent {
             policy: policy.clone(),
             workspace: workspace.clone(),
@@ -246,7 +262,7 @@ impl Engine {
             saved,
             turn: Arc::default(),
             records,
-            live: live.clone(),
+            live: reports.listen(&live),
         };
         let purse = purse::Purse::default();
         if trusted {
@@ -256,7 +272,8 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        let warn = |warning| live.notice(warning);
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
@@ -279,6 +296,8 @@ impl Engine {
             agents_allowed: Arc::default(),
             checkpoint: None,
             undo_from: None,
+            wrote: BTreeSet::new(),
+            others: BTreeSet::new(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
@@ -300,6 +319,7 @@ impl Engine {
             registry,
             consent,
             decided,
+            reports,
             hooks,
             live,
             messages: past.messages,
@@ -366,6 +386,9 @@ impl Engine {
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
         self.undo_from = None;
+        self.wrote.clear();
+        self.reports.edited.clear();
+        self.others.clear();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -421,6 +444,7 @@ impl Engine {
                     text: String::new(),
                     changed: self.changed_this_turn().await,
                     checks: Status::Inconclusive,
+                    unclear: false,
                 })
             }
             Err(error) if self.old.is_open() && !self.went_on().await => {
@@ -436,16 +460,23 @@ impl Engine {
             other => other,
         };
         let outcome = self.note_changes().await.and(outcome);
+        self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
+        let outcome = self.reports.close(&mut self.session).and(outcome);
         match &outcome {
             Ok(done) => {
                 let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
                 let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
-                self.session.append(
-                    "turn_ended",
-                    json!({"stop": done.stop, "checks": done.checks, "planned": planned}),
-                )?;
+                let changed = done
+                    .changed
+                    .iter()
+                    .map(|path| self.workspace.relative(path));
+                let ended = json!({
+                    "stop": done.stop, "checks": done.checks, "planned": planned,
+                    "changed": changed.collect::<Vec<_>>(), "unclear": done.unclear,
+                });
+                self.session.append("turn_ended", ended)?;
             }
             Err(error) => {
                 // Before anything that needs a session which can still be written.
@@ -517,16 +548,65 @@ impl Engine {
         // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
         let mut after = after.ok().map(|point| point.id);
+        self.reports.catch_up(&mut self.session)?;
+        let edited = std::mem::take(&mut self.reports.edited);
+        self.credit(edited);
+        let noted = match &after {
+            Some(now) => Some(self.before.ended(now).await),
+            None => None,
+        };
+        let wrote = std::mem::take(&mut self.wrote);
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
-            && files.is_empty()
         {
-            // Said with the same snapshot twice, because work that says nothing counts as cut off.
-            after = Some(before.clone());
+            if files.is_empty() {
+                // Said with the same snapshot twice, because work that says nothing counts as cut off.
+                after = Some(before.clone());
+            }
+            let others = files.into_iter().filter(|file| !wrote.contains(file));
+            self.others.extend(others);
         }
-        self.session
-            .append("turn_changed", json!({"before": before, "after": after}))?;
+        let change = Change {
+            before,
+            after: after.clone(),
+        };
+        self.record_change(&change, noted.as_ref())?;
         Ok(after)
+    }
+
+    /// `noted` is what later turns need to know about the files after it.
+    fn record_change(&mut self, change: &Change, noted: Option<&Noted>) -> Result<()> {
+        let change = json!({"before": change.before, "after": change.after, "noted": noted});
+        self.session.append("turn_changed", change).map(drop)
+    }
+
+    /// Whoever works says that it changed these.
+    fn credit(&mut self, files: Vec<String>) {
+        let files = files.into_iter().map(|file| self.workspace.place(file));
+        self.wrote.extend(files);
+    }
+
+    /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
+    fn warn_of_others(&mut self) {
+        let others = std::mem::take(&mut self.others);
+        // What a helper works on is a copy.
+        if others.is_empty() || self.helper {
+            return;
+        }
+        let who = if self.ran_commands {
+            "by a command or by you"
+        } else {
+            "but not by this session"
+        };
+        let names = others.iter().take(MAX_OTHERS);
+        let names = names.map(|file| self.workspace.relative(file).display().to_string());
+        let mut list = names.collect::<Vec<_>>().join(", ");
+        if others.len() > MAX_OTHERS {
+            list += &format!(" and {} more", others.len() - MAX_OTHERS);
+        }
+        self.live.notice(format!(
+            "Also changed during this turn, {who}: {list}. Undo would put them back too."
+        ));
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
@@ -548,10 +628,11 @@ impl Engine {
     }
 
     /// An answer that did not come from a model step. Kept so whoever is next knows what happened.
-    fn push_answer(&mut self, text: &str) -> Result<()> {
+    /// `shown` is what of it the reports do not have, to show the chat again.
+    fn push_answer(&mut self, text: &str, shown: &str) -> Result<()> {
         self.session.append(
             "assistant_message",
-            json!({"text": text, "calls": [], "native": null}),
+            json!({"text": text, "shown": shown, "calls": [], "native": null}),
         )?;
         self.messages.push(Message::Assistant {
             text: text.into(),
@@ -583,7 +664,7 @@ impl Engine {
             Ok(point) => self.begin_changes(point.id).await?,
             Err(error) => {
                 if self.checkpoint.is_none() {
-                    self.before.start(None).await;
+                    self.start_comparing(None).await;
                 }
                 let why = json!({"error": error.to_string()});
                 self.session.append(undo::NO_CHECKPOINT, why)?;
@@ -599,15 +680,24 @@ impl Engine {
     /// Undo of the last message goes back to this snapshot. The first one of a turn is also what its
     /// checks compare with, whatever the user says in the middle.
     async fn begin_changes(&mut self, snapshot: String) -> Result<()> {
-        self.session.append("checkpoint", json!({"id": snapshot}))?;
+        let mut event = json!({"id": snapshot});
         if self.checkpoint.is_none() {
             // After a change that no snapshot was taken for, this is not how the files were.
             let is_start = !self.unsnapshotted;
-            self.before.start(is_start.then_some(&*snapshot)).await;
+            let noted = self.start_comparing(is_start.then_some(&*snapshot)).await;
+            event["noted"] = serde_json::to_value(noted)?;
             self.checkpoint = Some(snapshot.clone());
         }
+        self.session.append("checkpoint", event)?;
         self.undo_from = Some(snapshot);
         Ok(())
+    }
+
+    /// The checks of this turn say what is new since this snapshot. Returns what later turns need to know
+    /// about it.
+    async fn start_comparing(&mut self, snapshot: Option<&str>) -> Noted {
+        let history = history::of(self.session.events());
+        self.before.start(snapshot, history).await
     }
 
     /// Every file changed since this turn's checkpoint, including by shell commands and agents.
@@ -655,26 +745,30 @@ impl Engine {
         if checks == Status::Passed {
             self.learn(&changed);
         }
+        // A check that is missing or was stopped is no failure, and leaves the same status.
+        let has_ended = stop == Stop::Done && checks == Status::Inconclusive;
+        let unclear = has_ended && self.last_checks().iter().any(Evidence::is_unclear);
         Ok(TurnOutcome {
             stop,
             text,
             changed,
             checks,
+            unclear,
+        })
+    }
+
+    fn last_checks(&self) -> Vec<Evidence> {
+        let mut events = self.session.events().iter().rev();
+        let last = events.find(|event| event.kind == "verification");
+        last.map_or_else(Vec::new, |event| {
+            serde_json::from_value(event.payload["evidence"].clone()).unwrap_or_default()
         })
     }
 
     /// Tests that failed at least twice and now pass become a lesson for later sessions.
     fn learn(&mut self, changed: &[PathBuf]) {
-        let passed: Vec<Evidence> = self
-            .session
-            .events()
-            .iter()
-            .rev()
-            .find(|e| e.kind == "verification")
-            .map_or_else(Vec::new, |e| {
-                serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
-            });
-        for pass in passed
+        for pass in self
+            .last_checks()
             .into_iter()
             .filter(|e| e.rung == Rung::Test && e.status == Status::Passed)
         {
@@ -1106,11 +1200,15 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+mod blame_tests;
+#[cfg(test)]
 mod media_tests;
 #[cfg(test)]
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod reports_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

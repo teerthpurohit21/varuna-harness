@@ -16,7 +16,8 @@ use super::text::{self, Fit};
 use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
-use crate::verify::{Evidence, Rung, Status};
+use crate::swarm::TaskState;
+use crate::verify::{Evidence, Rung, Status, failed_tests};
 use crate::workspace::without_root;
 
 const MAX_DIFF: usize = 16;
@@ -213,6 +214,16 @@ impl View {
         self.lead.restart(call_id, now, seen);
     }
 
+    /// This step of `who` has waited until now, and its question is not in view.
+    pub fn waited(&mut self, who: Option<&str>, call_id: &str, now: Instant) {
+        let member = who.and_then(|who| self.team.find(who));
+        let track = match member.and_then(|at| self.team.get_mut(at)) {
+            Some(member) => &mut member.view.lead,
+            None => &mut self.lead,
+        };
+        track.restart(call_id, now, false);
+    }
+
     /// The name of whoever asks. `None` is the one that leads the turn.
     pub fn asker<'a>(&'a self, who: Option<&'a str>) -> &'a str {
         match (who, self.speaker.as_str()) {
@@ -237,9 +248,13 @@ impl View {
         [self.close_thought(), self.close_words(), self.close_work()].concat()
     }
 
-    /// Returns the last lines of the turn.
+    /// Returns the last lines of the turn. A step that has not ended was stopped with it.
     pub fn end(&mut self, now: Instant) -> Lines {
-        let out = self.pause();
+        let mut out = self.pause();
+        for running in std::mem::take(&mut self.lead.running) {
+            let result = ToolResult::unfinished(running.call.id.clone());
+            out.extend(self.finished(&running, &result, now));
+        }
         self.team.end(now);
         self.started = None;
         self.lead = Track::default();
@@ -248,10 +263,7 @@ impl View {
 
     /// Whether this is about one agent of a team, which joins it now if it had not been named before.
     pub fn meet(&mut self, event: &LiveEvent, now: Instant) -> bool {
-        let (LiveEvent::Agent { agent, .. }
-        | LiveEvent::Answer { agent, .. }
-        | LiveEvent::Task { id: agent, .. }) = event
-        else {
+        let Some(agent) = event.member() else {
             return false;
         };
         self.join(agent, now);
@@ -270,11 +282,7 @@ impl View {
     /// The lines this event adds to the conversation.
     pub fn event(&mut self, event: &LiveEvent, now: Instant) -> Lines {
         let paint = self.paint;
-        let of_another = matches!(
-            event,
-            LiveEvent::Agent { .. } | LiveEvent::Answer { .. } | LiveEvent::Task { .. }
-        );
-        if !of_another && !matches!(event, LiveEvent::Waiting { .. }) {
+        if event.member().is_none() && !matches!(event, LiveEvent::Waiting { .. }) {
             self.lead.wait = None;
         }
         match event {
@@ -306,7 +314,7 @@ impl View {
                 self.thoughts(&lines)
             }
             LiveEvent::ToolStart { call } => {
-                let out = [self.close_thought(), self.close_words()].concat();
+                let out = self.close_message();
                 self.start(call, now);
                 out
             }
@@ -368,7 +376,7 @@ impl View {
                     return Lines::new();
                 }
                 let name = name.unwrap_or_else(|| plain(id));
-                let state = paint.dim(&plain(state));
+                let state = paint.dim(&plain(TaskState::told_of(state)));
                 self.work(&format!("{}  {state}", paint.agent(&name, &name)))
             }
             LiveEvent::Context { used, window } => {
@@ -585,6 +593,8 @@ impl View {
             // It never ran, so the time is only how long the user took to say so.
             Outcome::Denied => "not allowed".into(),
             Outcome::Cancelled => format!("stopped {time}"),
+            // Nobody knows when.
+            Outcome::Interrupted => "stopped".into(),
             _ => format!("failed {time}"),
         };
         self.output(running, result, &paint.red(&how))
@@ -750,7 +760,11 @@ impl View {
                     _ => "failed",
                 };
                 let mut out = self.close_words();
-                let head = paint.red(&format!("✗ {name} {how}"));
+                let which = match evidence.status {
+                    Status::Failed => which(evidence),
+                    _ => String::new(),
+                };
+                let head = paint.red(&format!("✗ {name} {how}{which}"));
                 out.extend(self.open_frame(Rail::Failed, &head));
                 let (body, more) = match evidence.rung {
                     Rung::Test => self.ending(Rail::Failed, &evidence.output),
@@ -763,12 +777,13 @@ impl View {
             }
             // Both ran, so "not checked" would be wrong. The first line says what is known.
             Status::FailedBefore => {
-                let how = "failed before this change too";
+                let how = format!("failed before this change too{}", which(evidence));
                 let (body, more) = self.body(Rail::Quiet, &evidence.output, 1);
                 self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
             }
             Status::Inconclusive if evidence.is_unclear() => {
-                let how = "fail, unclear whether before this change too";
+                let which = which(evidence);
+                let how = format!("fail, unclear whether before this change too{which}");
                 let output = evidence.output.as_str();
                 let (why, said) = output.split_once('\n').unwrap_or((output, ""));
                 let (mut body, _) = self.body(Rail::Quiet, why, 1);
@@ -909,6 +924,13 @@ impl View {
         self.thoughts(&thought)
     }
 
+    /// What is being said is finished. The next words begin a message of their own.
+    pub fn close_message(&mut self) -> Lines {
+        let out = [self.close_thought(), self.close_words()].concat();
+        self.reply.part();
+        out
+    }
+
     pub fn close_words(&mut self) -> Lines {
         let open = std::mem::take(&mut self.open);
         let mut out = match open.trim().is_empty() {
@@ -938,7 +960,7 @@ impl View {
 
     fn words(&mut self, line: &str) -> Lines {
         if self.raw {
-            let gap = self.reply.shown(false).then(Line::blank);
+            let gap = self.reply.written().then(Line::blank);
             let line = Line::words(plain(line.trim_end_matches(['\r', '\n'])));
             return gap.into_iter().chain([line]).collect();
         }
@@ -1032,6 +1054,25 @@ impl View {
 fn joined(parts: &[&str]) -> String {
     let parts = parts.iter().filter(|part| !part.is_empty());
     parts.copied().collect::<Vec<_>>().join("  ")
+}
+
+/// The names of the failed tests, to go on with after what became of them.
+fn which(evidence: &Evidence) -> String {
+    const SHOWN: usize = 3;
+    const MAX_NAME: usize = 60;
+    if evidence.rung != Rung::Test {
+        return String::new();
+    }
+    let names = failed_tests(&evidence.output);
+    if names.is_empty() {
+        return String::new();
+    }
+    let some = names.iter().take(SHOWN);
+    let some: Vec<String> = some.map(|name| text::cut(&plain(name), MAX_NAME)).collect();
+    match names.len().saturating_sub(SHOWN) {
+        0 => format!(": {}", some.join(", ")),
+        more => format!(": {} and {more} more", some.join(", ")),
+    }
 }
 
 #[cfg(test)]

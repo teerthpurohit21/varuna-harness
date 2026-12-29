@@ -40,6 +40,8 @@ const ANSWERS: &str = "The agents before you are done, and what they changed is 
 const ANSWER_MARGIN: usize = 100;
 const VERIFY_TIMEOUT_SECS: u64 = 600;
 const MAX_ATTEMPTS: u32 = 2;
+/// How much of the reason for a second try is shown.
+const MAX_REASON: usize = 300;
 
 /// What the checks said, and which failures among that nobody can blame on the work.
 #[derive(Default)]
@@ -495,9 +497,11 @@ impl Swarm {
                 }
                 work.record.report.note = why;
                 if retry && work.tries < MAX_ATTEMPTS && !self.cancel.is_cancelled() {
+                    let why = work.record.report.note.lines().next().unwrap_or_default();
                     self.live.notice(format!(
-                        "Task {} failed ({state:?}), retrying once",
-                        work.record.task.id
+                        "{} tries once more. {}",
+                        self.name(&work),
+                        clip(why.trim_end_matches(':'), MAX_REASON),
                     ));
                     work.record.report.state = TaskState::Pending;
                     self.save(&work);
@@ -730,7 +734,7 @@ impl Swarm {
             | DelegateStatus::TimedOut
             | DelegateStatus::OverBudget
             | DelegateStatus::Unreachable => {
-                let why = format!("agent {status:?}: {summary}");
+                let why = format!("{} {}: {summary}", work.agent.id(), status.told());
                 let final_ones = [DelegateStatus::OverBudget, DelegateStatus::Unreachable];
                 let retry = !final_ones.contains(&status);
                 Some(failed(TaskState::AgentFailed, why, retry))
@@ -1002,8 +1006,8 @@ impl Swarm {
                 }
             }
             Ok(result) => unclear(format!(
-                "not reviewed: {id} {:?}: {}",
-                result.status,
+                "not reviewed: {id} {}: {}",
+                result.status.told(),
                 clip(&result.summary, 2 << 10)
             )),
             Err(error) => unclear(format!("not reviewed: {error}")),

@@ -228,6 +228,7 @@ fn read(dir: &Path, id: &str) -> Result<State> {
             branch(id)
         ))
     };
+    state::check(&path)?;
     let state: State = serde_json::from_slice(&std::fs::read(&path)?)
         .map_err(|e| damaged(format!("not a swarm state ({e})")))?;
     let tasks = state.tasks.iter().map(|r| r.task.clone()).collect();

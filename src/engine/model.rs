@@ -182,15 +182,6 @@ impl Engine {
             if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
                 return self.finish(done, text, Status::Skipped).await;
             }
-            let names: Vec<String> = changed
-                .iter()
-                .filter(|p| !wrote.contains(*p))
-                .take(5)
-                .map(|p| self.workspace.relative(p).display().to_string())
-                .collect();
-            if !names.is_empty() && !self.ran_commands {
-                self.live.notice(format!("Also changed during this turn, but not by this session: {}. Undo would put them back too.", names.join(", ")));
-            }
             let evidence = self.check_all(&changed, cancel).await?;
             let checks = verdict(&evidence);
             if checks != Status::Failed {
@@ -295,7 +286,10 @@ impl Engine {
             let answer = request.max_tokens;
             let mut reply = Reply::default();
             let live = self.live.clone();
-            let error = match self.ask(tier, request, &live, cancel, &mut reply).await {
+            let asked = self.ask(tier, request, &live, cancel, &mut reply).await;
+            // Whatever the user was told before the answer stands above it.
+            self.record_decided()?;
+            let error = match asked {
                 Ok(stop) => {
                     if let Some(limit) = fewer {
                         self.media_limits.insert(tier.spec.clone(), limit);
@@ -309,10 +303,11 @@ impl Engine {
                     } = reply.usage;
                     let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
                     self.measured = (size > 0).then_some((self.messages.len(), size));
-                    self.live.send(LiveEvent::Context {
-                        used: self.context_size() as u64,
-                        window: tier.backend.capabilities().context_window.into(),
-                    });
+                    let used = self.context_size() as u64;
+                    let window = tier.backend.capabilities().context_window.into();
+                    let size = json!({"used": used, "window": window});
+                    self.session.append("context", size)?;
+                    self.live.send(LiveEvent::Context { used, window });
                     return Ok(Some((reply, stop)));
                 }
                 Err(error) => error,

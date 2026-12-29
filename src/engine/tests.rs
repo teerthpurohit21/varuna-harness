@@ -108,6 +108,21 @@ pub(super) async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>
     Bench { dir, engine, seen }
 }
 
+/// The files that the user was warned about, because undo takes them back too.
+pub(super) fn warned(events: &mut UnboundedReceiver<LiveEvent>) -> Vec<String> {
+    let mut warned = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Notice { text } = event
+            && let Some(rest) = text.strip_prefix("Also changed during this turn, ")
+        {
+            let (_, files) = rest.split_once(": ").unwrap();
+            let (files, _) = files.split_once(". Undo").unwrap();
+            warned.extend(files.split(", ").map(String::from));
+        }
+    }
+    warned
+}
+
 pub(super) async fn start(
     root: &std::path::Path,
     config: Config,
@@ -140,6 +155,17 @@ pub(super) async fn start(
         live: LiveSink::null(),
     };
     Engine::with_router(options, router).await.unwrap()
+}
+
+/// What the main model says from here on.
+pub(super) fn says(b: &mut Bench, script: Vec<Script>) {
+    let fake = Fake {
+        name: "main".into(),
+        replies: StdMutex::new(script.into()),
+        seen: b.seen.clone(),
+        window: 100_000,
+    };
+    b.engine.router.insert("fake/main", Arc::new(fake));
 }
 
 /// Every emitted call has exactly one terminal result.
@@ -642,6 +668,52 @@ async fn cancelling_after_approval_still_stops_the_write() {
     assert_eq!(outcome.stop, Stop::Cancelled);
     assert!(!b.dir.path().join("new.txt").exists());
     assert_ledger_closed(&b.engine);
+}
+
+/// Says yes and keeps what it was asked for.
+#[derive(Default)]
+struct SaysYes(Mutex<Vec<Value>>);
+
+#[async_trait]
+impl Approver for SaysYes {
+    async fn approve(&self, wish: Wish) -> crate::permissions::Approval {
+        self.0.lock().unwrap().push(wish.call.arguments);
+        crate::permissions::Approval::Once
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_change_that_would_be_refused_anyway() {
+    let edit = |old: &str| json!({"path": "b.txt", "old": old, "new": "new"});
+    let script = vec![
+        call("write", json!({"path": "a.txt", "content": "new"})),
+        call("read", json!({"path": "b.txt"})),
+        call("edit", edit("not in it")),
+        call("edit", edit("old")),
+        say("done"),
+    ];
+    let config = Config {
+        mode: Mode::Ask,
+        ..test_config()
+    };
+    let mut b = bench(config, script, vec![]).await;
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(b.dir.path().join(file), "old").unwrap();
+    }
+    let user = Arc::new(SaysYes::default());
+    b.engine.consent.approver = user.clone();
+    let never = CancellationToken::new();
+    b.engine.turn("change them", &never).await.unwrap();
+
+    assert_eq!(*user.0.lock().unwrap(), [edit("old")]);
+    let events = b.engine.session.events();
+    let results = events.iter().filter(|e| e.kind == "tool_result_recorded");
+    let told: Vec<String> = results.map(|e| e.payload["content"].to_string()).collect();
+    assert!(
+        told[0].contains("Read a.txt before changing it"),
+        "{told:?}"
+    );
+    assert!(told[2].contains("was not found in b.txt"), "{told:?}");
 }
 
 #[tokio::test]
