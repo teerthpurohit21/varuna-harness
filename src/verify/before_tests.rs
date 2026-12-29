@@ -416,14 +416,30 @@ async fn what_a_turn_broke_stays_its_own_until_it_is_repaired() {
     );
     assert!(old.contains("bad old") && old.contains("bad mine"), "{old}");
 
-    // It is repaired once. The same from the user's hand is the user's.
-    project.put("a.py", "fine\n");
-    assert_eq!(project.lint().await.status, Status::FailedBefore);
-    project.end().await;
-    project.put("a.py", "# bad new\n");
-    project.next().await;
-    project.put("e.py", "fine\n");
-    assert_eq!(project.lint().await.status, Status::FailedBefore);
+    for (text, expected) in [
+        // As with `git stash pop`, or by the user's own hand.
+        ("# bad new\n", Status::Failed),
+        ("# mine\n# bad new\n", Status::Inconclusive),
+        ("# bad mine\n", Status::FailedBefore),
+    ] {
+        // It is repaired once, and the next time that is from others.
+        project.put("a.py", "fine\n");
+        project.before.finishing();
+        assert_eq!(project.lint().await.status, Status::FailedBefore, "{text}");
+        project.end_checked().await;
+        project.put("a.py", text);
+        project.next().await;
+        project.put("e.py", &format!("fine {}\n", text.len()));
+        project.before.finishing();
+        let lint = project.lint().await;
+        assert_eq!(lint.status, expected, "{text}{}", lint.output);
+        if expected == Status::Inconclusive {
+            // What is known about the others stays known.
+            assert!(lint.output.contains("\nNot new, 2:\n"), "{}", lint.output);
+        }
+        project.end_checked().await;
+        project.next().await;
+    }
 }
 
 #[tokio::test]
@@ -445,7 +461,8 @@ async fn one_look_is_enough_when_only_the_chat_changed_files() {
     project.put("c", "");
     let test = project.test().await;
     assert_eq!((test.status, runs()), (Status::Failed, 2));
-    assert_eq!(test.output, "error: broken\n");
+    let which = "From a change in this chat, this one or an earlier one:\n";
+    assert_eq!(test.output, format!("{which}error: broken\n"));
 }
 
 #[tokio::test]

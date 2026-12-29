@@ -2,14 +2,13 @@
 //! that was there already: the chat's until it was repaired once, or old. It is made anew from the
 //! events of the session in each turn, so it is the same after the session was opened again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::BitOr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use super::before::Reading;
-use super::findings::Findings;
 use super::untracked::Unsaved;
 use super::{Rung, Status};
 
@@ -79,24 +78,10 @@ pub(super) struct Said {
     pub check: Check,
     pub status: Status,
     pub reading: Reading,
-    pub own: Own,
-    /// Why nobody knows whose the others are.
-    pub doubt: Option<String>,
-}
-
-impl Said {
-    /// Whether it came to its end, so that the failures have names.
-    pub fn names_it(&self) -> bool {
-        self.status == Status::Failed
-    }
-}
-
-/// The failures that are the chat's.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) enum Own {
-    Nothing,
-    All,
-    These(Findings),
+    /// The places of the failures that are the chat's.
+    pub own: Vec<usize>,
+    /// Of those of which nobody knows whose they are, and why. All others are old.
+    pub unclear: BTreeMap<usize, String>,
 }
 
 /// Who changed files between two states.
@@ -245,97 +230,146 @@ impl BitOr for Whose {
     }
 }
 
-/// Follows failures back through the states of the files, from now to the first change of the chat.
+/// Follows failures back through the states of the files, up to the first change of the chat.
 #[derive(Debug, Default)]
 pub(super) struct Trail {
     /// Those that are followed still.
-    pub open: Vec<usize>,
+    open: BTreeMap<usize, Way>,
     pub own: Vec<usize>,
-    /// How many of those were there before the present change.
+    /// Those of which nobody knows whose they are, and why. All others are old.
+    pub unclear: BTreeMap<usize, String>,
+    /// How many of its own were there before the present change.
     pub earlier: usize,
-    /// Why nobody knows whose the others are. `None` when they are all old.
-    pub doubt: Option<String>,
-    /// Whoever changed files since they were there for certain.
+    /// How many of those may have been, because nobody knows it of some state.
+    pub undated: usize,
+}
+
+/// What is known about one of them so far.
+#[derive(Debug, Default)]
+struct Way {
+    /// Whoever changed files since it was there for certain.
     since: Whose,
     /// Of those, whoever did after a state about which nothing is certain.
     unsure: Whose,
-    /// Whoever may have brought them later on, because of such states.
+    /// Whoever may have brought it later on, because of such states.
     maybe: Whose,
     why: Option<String>,
+    /// It was there for certain in one of the states.
     was_there: bool,
 }
 
 impl Trail {
-    pub fn new(open: Vec<usize>) -> Self {
+    pub fn new(failures: Vec<usize>) -> Self {
+        let open = failures.into_iter().map(|one| (one, Way::default()));
         Self {
-            open,
+            open: open.collect(),
             ..Self::default()
         }
     }
 
+    pub fn open(&self) -> Vec<usize> {
+        self.open.keys().copied().collect()
+    }
+
     pub fn went(&mut self, by: By) {
-        let whose = match by {
-            By::Chat => CHAT,
-            By::Others => OTHERS,
-            By::Unknown(why) => {
-                self.why.get_or_insert_with(|| why.into());
-                UNCLEAR
-            }
+        for way in self.open.values_mut() {
+            let whose = match by {
+                By::Chat => CHAT,
+                By::Others => OTHERS,
+                By::Unknown(why) => {
+                    way.why.get_or_insert_with(|| why.into());
+                    UNCLEAR
+                }
+            };
+            way.since = way.since | whose;
+        }
+    }
+
+    /// It was there in this state.
+    pub fn is_there(&mut self, one: usize) {
+        if let Some(way) = self.open.get_mut(&one) {
+            way.maybe = way.maybe | way.unsure;
+            (way.since, way.unsure) = Default::default();
+            way.was_there = true;
+        }
+    }
+
+    /// Nobody can say whether it was.
+    pub fn is_unsure(&mut self, one: usize, why: &str) {
+        if let Some(way) = self.open.get_mut(&one) {
+            way.unsure = way.since;
+            way.why.get_or_insert_with(|| why.into());
+        }
+    }
+
+    /// It was not. Returns whether others alone have brought it since.
+    pub fn is_not_there(&mut self, one: usize) -> bool {
+        let Some(way) = self.open.remove(&one) else {
+            return false;
         };
-        self.since = self.since | whose;
+        let whose = way.maybe | way.since;
+        self.settle(one, way, whose);
+        whose == OTHERS
     }
 
-    /// All that are followed were there in this state.
-    pub fn is_there(&mut self) {
-        self.maybe = self.maybe | self.unsure;
-        (self.since, self.unsure) = Default::default();
-        self.was_there = true;
+    /// It was there, and that is whose it was.
+    pub fn is_known(&mut self, one: usize, whose: Whose) {
+        if let Some(mut way) = self.open.remove(&one) {
+            way.was_there = true;
+            let whose = way.maybe | way.unsure | whose;
+            self.settle(one, way, whose);
+        }
     }
 
-    /// Nobody can say whether they were.
-    pub fn is_unsure(&mut self, why: &str) {
-        self.unsure = self.since;
-        self.why.get_or_insert_with(|| why.into());
+    /// Others brought it back, just as the chat had left it once.
+    pub fn is_back(&mut self, one: usize) {
+        self.earlier += 1;
+        self.own.push(one);
     }
 
-    /// These were not.
-    pub fn is_not_there(&mut self, some: &[usize]) {
-        self.settle(some, self.maybe | self.since);
-    }
-
-    /// These were there, and that is whose they were.
-    pub fn is_known(&mut self, some: &[usize], whose: Whose) {
-        self.was_there = true;
-        self.settle(some, self.maybe | self.unsure | whose);
+    /// Nobody knows whose it is, for this reason.
+    pub fn is_unclear(&mut self, one: usize, why: &str) {
+        self.open.remove(&one);
+        self.unclear.entry(one).or_insert_with(|| why.into());
     }
 
     /// What the chat began with is not its own.
     pub fn end(&mut self) {
-        let open = self.open.clone();
-        self.settle(&open, self.maybe | self.since);
+        for (one, way) in std::mem::take(&mut self.open) {
+            let whose = way.maybe | way.since;
+            self.settle(one, way, whose);
+        }
     }
 
     /// Whether nothing further back can say whose they are.
     pub fn is_hopeless(&self) -> bool {
-        self.maybe == UNCLEAR
+        self.open.values().all(|way| way.maybe == UNCLEAR)
     }
 
-    fn settle(&mut self, some: &[usize], whose: Whose) {
-        let some: Vec<usize> = some
-            .iter()
-            .copied()
-            .filter(|one| self.open.contains(one))
-            .collect();
-        self.open.retain(|one| !some.contains(one));
-        if some.is_empty() {
-            return;
-        }
+    fn settle(&mut self, one: usize, way: Way, whose: Whose) {
         if whose == CHAT {
-            self.earlier += if self.was_there { some.len() } else { 0 };
-            self.own.extend(some);
-        } else if whose != OTHERS && self.doubt.is_none() {
-            let why = self.why.clone();
-            self.doubt = why.or_else(|| Some("it is not known who changed what".into()));
+            if way.was_there {
+                self.earlier += 1;
+            } else if way.maybe | way.unsure != Whose::default() {
+                self.undated += 1;
+            }
+            self.own.push(one);
+        } else if whose != OTHERS {
+            let why = way.why.as_deref();
+            self.is_unclear(one, why.unwrap_or("it is not known who changed what"));
+        }
+    }
+
+    /// Which change of the chat brought its own failures.
+    pub fn when(&self) -> &'static str {
+        match (self.earlier, self.undated, self.own.len()) {
+            (0, 0, _) => "New since this change",
+            (earlier, _, all) if earlier == all => "From an earlier change in this chat",
+            (_, 0, _) => "From this change and an earlier one in this chat",
+            (0, undated, all) if undated == all => {
+                "From a change in this chat, this one or an earlier one"
+            }
+            _ => "From changes in this chat, this one or earlier ones",
         }
     }
 }
@@ -358,18 +392,18 @@ mod tests {
         for state in words.iter().rev() {
             let (who, how) = state.split_once('-').unwrap();
             match how {
-                "there" => trail.is_there(),
-                "fine" => trail.is_not_there(&[0]),
-                "own" => trail.is_known(&[0], CHAT),
-                "old" => trail.is_known(&[0], OTHERS),
-                _ => trail.is_unsure("nobody knows"),
+                "there" => trail.is_there(0),
+                "fine" => drop(trail.is_not_there(0)),
+                "own" => trail.is_known(0, CHAT),
+                "old" => trail.is_known(0, OTHERS),
+                _ => trail.is_unsure(0, "nobody knows"),
             }
             trail.went(by(who));
         }
         trail.end();
-        match (trail.own.is_empty(), trail.doubt) {
-            (false, None) => "chat",
-            (true, None) => "old",
+        match (trail.own.is_empty(), trail.unclear.is_empty()) {
+            (false, true) => "chat",
+            (true, true) => "old",
             _ => "unclear",
         }
     }
@@ -408,6 +442,30 @@ mod tests {
         ] {
             assert_eq!(whose(states), expected, "{states}");
         }
+    }
+
+    #[test]
+    fn of_several_failures_each_has_its_own_past() {
+        let mut trail = Trail::new(vec![0, 1, 2, 3]);
+        trail.went(By::Chat);
+        // The first was the chat's already, and the second came with the present change.
+        trail.is_known(0, CHAT);
+        assert!(!trail.is_not_there(1));
+        assert_eq!((trail.own.len(), trail.earlier, trail.undated), (2, 1, 0));
+        // Of the others, one was there and nobody knows about the last one.
+        trail.is_unsure(2, "nobody knows");
+        trail.is_there(3);
+        trail.went(By::Others);
+        trail.end();
+        assert_eq!(trail.own, [0, 1]);
+        assert_eq!(trail.unclear.keys().collect::<Vec<_>>(), [&2]);
+
+        let mut trail = Trail::new(vec![0]);
+        trail.went(By::Chat);
+        trail.is_unsure(0, "nobody has looked");
+        trail.went(By::Chat);
+        trail.is_not_there(0);
+        assert_eq!((trail.own.len(), trail.earlier, trail.undated), (1, 0, 1));
     }
 
     fn named(names: &[&str]) -> Noted {

@@ -24,6 +24,7 @@ mod old;
 mod reason;
 mod run;
 mod shelf;
+mod stops;
 mod trial;
 mod untracked;
 
@@ -110,6 +111,7 @@ pub fn failed_tests(output: &str) -> Vec<String> {
         text: output,
         errors: 0,
         cut: false,
+        is_chain: false,
     };
     let findings = findings::Findings::read(&output, Rung::Test, &[], false);
     findings.tests().into_iter().map(Into::into).collect()
