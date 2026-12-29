@@ -266,18 +266,31 @@ Antigravity cannot be given any. Varuna names the rules an agent may not follow.
 an agent changes a file that a rule protects, Varuna puts it back and keeps the
 agent's version for you.
 
-Codex runs its commands in a sandbox that can read the whole disk. So at the start
-of each task Varuna looks for files that hold credentials, in the project and in your
-home folder, and tells Codex to keep them closed. These stay readable for its
-commands:
+Codex runs its commands in a sandbox, and Varuna tells it what they may see: your
+project, the programs of the system and the usual folders of build tools, such as
+`~/.cargo/bin`, `~/.rustup`, `~/.nvm/versions` or `~/go`. For a command everything
+else does not exist, so neither do your other projects, `~/.ssh` or the files where
+those tools keep a login. Good to know:
 
-- files outside your home folder, and those behind a link to a folder elsewhere
-- files made or renamed after the task began, outside the project
-- what the search does not reach in 10 seconds or 32 folders down, and all above 500
-  names; Varuna then says how many it knows of
-- on Windows, everything outside the project
+- Tool folders are only read. Codex is told to give a tool that has to write to its
+  cache one in a temporary folder.
+- For a folder that is not on the list Codex can ask you, and the question names it.
+  After a yes its commands can read all of that folder, files with secrets included.
+- Settings outside the project, such as `~/.gitconfig` and `~/.cargo/config.toml`,
+  are not seen either. A private package registry named there needs your yes.
+- A `git push` that needs a key from `~/.ssh` only works with an ssh agent.
+- In a git worktree Git's shared folder is open too, and in a part of a repository
+  the whole repository, without the files that hold credentials.
+- None of these paths and none of your deny rules go to OpenAI. Codex does send where
+  its skills are, which is a path in your home folder, and it keeps the list in its
+  own session files on your computer. A Codex version that cannot keep the list to
+  itself ends before it sends anything, and Varuna shows why.
+- If the sandbox cannot run anything on your computer, Varuna says so at the start.
 
-A `git push` by Codex that needs a key from `~/.ssh` only works with an ssh agent.
+This is measured on Linux with Codex 0.170 to 0.180. Versions up to 0.160 refuse every
+command in a project with a `.env` in a subfolder. On macOS it is not measured. On
+Windows it is not measured either; from its source, the usual sandbox of Codex there
+refuses every command under such limits, and each one then needs your yes.
 
 On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
 your project while Codex runs a command. Its sandbox makes them so that no command

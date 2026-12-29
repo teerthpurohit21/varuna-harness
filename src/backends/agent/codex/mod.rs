@@ -3,9 +3,10 @@
 
 mod apart;
 mod ask;
-mod closed;
+mod files;
 mod limits;
 mod news;
+mod open;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -23,14 +24,15 @@ use super::parse::{Parsed, text};
 use super::rpc::{self, Fault, Message, Peer};
 use crate::backends::effort;
 use crate::permissions::Consent;
-use crate::process::{self, Placeholders};
+use crate::process::{self, End, Placeholders};
 use crate::protocol::{Delegation, Inbox, LiveSink, Running};
 pub(crate) use apart::clear_leftovers;
 pub(super) use apart::set_apart;
 use ask::{Question, Reply};
-pub(super) use closed::Closed;
+pub(super) use files::Files;
 use limits::Limits;
 use news::News;
+pub(super) use open::Home;
 
 /// Each answer before the work begins. Codex gives them in a tenth of a second.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -38,6 +40,10 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const RESUME_LIMIT: Duration = Duration::from_secs(30);
 /// From our word to stop until it says that it has.
 const STOP_LIMIT: Duration = Duration::from_secs(3);
+/// For a command that does nothing. It takes a tenth of a second.
+const TRIAL_LIMIT: Duration = Duration::from_secs(10);
+/// Of what the sandbox says, in bytes.
+const MAX_REASON: usize = 4 << 10;
 /// What a user can do about a codex that is too old. A very old one does not have this command.
 pub(super) const UPDATE: &str =
     "Update it with `codex update`, or the way you installed it if it does not know that.";
@@ -47,11 +53,19 @@ const LOST: [&str; 2] = ["no rollout found for thread id", "invalid session id"]
 /// The arguments of the program that `talk` talks to.
 pub(super) fn server_args(task: &Delegation) -> Vec<OsString> {
     let mut args = vec!["app-server".into()];
-    args.extend(limits::trusted_flags(task));
+    args.extend(limits::first_flags(task));
     args
 }
 
-/// Whether this codex takes a conversation. An older one does not know the command.
+/// What a codex that is only asked by `greets` starts with.
+pub(super) fn greeting_args() -> Vec<OsString> {
+    let mut args = vec!["app-server".into()];
+    args.extend(limits::silent_flags());
+    args
+}
+
+/// Whether this codex takes a conversation in which our limits stay between the two of us. An older one does
+/// not know the command. Its settings can hold keys, so they are looked at here, where nothing is written down.
 pub(super) async fn greets(command: Command, limit: Duration) -> bool {
     let limits = process::Limits {
         total: limit,
@@ -60,7 +74,14 @@ pub(super) async fn greets(command: Command, limit: Duration) -> bool {
         family: None,
     };
     // It has to be waited for: codex leaves without an answer when its input ends too early.
-    let greet = async |peer: &mut Peer| peer.ask("initialize", about_us(), limit).await.is_ok();
+    let greet = async |peer: &mut Peer| {
+        if peer.ask("initialize", about_us(), limit).await.is_err() {
+            return false;
+        }
+        peer.tell("initialized");
+        let settings = peer.ask("config/read", json!({}), limit).await;
+        settings.is_ok_and(|settings| limits::is_silent(&settings["config"]))
+    };
     let talked = rpc::converse(command, limits, |_| {}, greet).await;
     talked.is_ok_and(|(_, greeted)| greeted)
 }
@@ -73,13 +94,67 @@ fn about_us() -> Value {
     })
 }
 
+/// What the model has to know about its limits. `converses` is whether codex can ask us.
+pub(super) fn in_words(task: &Delegation, converses: bool) -> String {
+    let files = Files::default();
+    let limits = match converses {
+        true => Limits::of(task, &files),
+        false => Limits::unasked(task, &files),
+    };
+    limits.in_words()
+}
+
+/// Why no command can run within the limits here, if so. Without this the user would only see each of them
+/// fail: the sandbox needs something that this computer does not have, or a newer codex means something else.
+pub(super) async fn stuck(
+    mut command: Command,
+    task: &Delegation,
+    files: &Files,
+) -> Option<String> {
+    command
+        .args(limits::trial(task, files))
+        .current_dir(&task.workdir);
+    // Codex counts there which of its sandboxes share a folder. The task itself says when it cannot be made.
+    let _left = set_apart(&mut command, task).ok()?;
+    let never = CancellationToken::new();
+    let said = process::capture(command, None, TRIAL_LIMIT, MAX_REASON, &never);
+    // Whoever cannot even start it hears that from the task itself, and a busy computer says nothing.
+    let said = said.await.ok().filter(|said| said.end == End::Exited)?;
+    if said.status.success() {
+        return None;
+    }
+    let mut lines = said
+        .stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    Some(
+        lines
+            .next_back()
+            .map_or("it gave no reason".into(), without_paths),
+    )
+}
+
+/// Everybody who looks at the screen reads it, and a path in there can be that of a private file.
+fn without_paths(why: &str) -> String {
+    let parts = why.split(": ").map(|part| {
+        let Some(at) = part.find(['/', '\\']) else {
+            return part.to_owned();
+        };
+        // The path can have spaces, so the rest of this part goes as well.
+        let words = part[..at].rsplit_once(' ').map_or("", |(before, _)| before);
+        format!("{words} …").trim_start().to_owned()
+    });
+    parts.collect::<Vec<_>>().join(": ")
+}
+
 /// The arguments for `codex exec`.
-pub(super) fn exec_args(task: &Delegation, closed: &Closed) -> Vec<OsString> {
+pub(super) fn exec_args(task: &Delegation, files: &Files) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["exec", "--json", "--skip-git-repo-check", "-C"]
         .map(OsString::from)
         .into();
     args.push(task.workdir.clone().into());
-    args.extend(Limits::unasked(task, closed).as_flags(task));
+    args.extend(Limits::unasked(task, files).as_flags(task));
     let (model, effort) = effort::of_agent(task.model.as_deref());
     args.extend(model.map(|m| format!("--model={m}").into()));
     if let Some(effort) = effort {
@@ -98,7 +173,7 @@ pub(super) fn exec_args(task: &Delegation, closed: &Closed) -> Vec<OsString> {
 pub(super) struct Order<'a> {
     pub task: &'a Delegation,
     pub prompt: String,
-    pub closed: &'a Closed,
+    pub files: &'a Files,
 }
 
 /// Does the task with the codex at the other end of `peer`, up to the end of the turn or to a stop.
@@ -147,7 +222,7 @@ async fn start<'a>(
     let Order {
         task,
         prompt,
-        closed,
+        files,
     } = order;
     peer.ask("initialize", about_us(), ANSWER_LIMIT)
         .await
@@ -164,7 +239,7 @@ async fn start<'a>(
         }));
     }
 
-    let limits = Limits::of(task, closed);
+    let limits = Limits::of(task, files);
     let mut params = limits.of_thread(task);
     let opened = if let Some(id) = &task.resume {
         params["threadId"] = json!(id);

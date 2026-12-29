@@ -28,7 +28,7 @@ const MAX_PATTERNS: usize = 64;
 const SCAN_DEPTH: usize = 32;
 
 /// The files that hold secrets, for a program that has to be told each name.
-fn secrets() -> impl Iterator<Item = &'static str> {
+pub(super) fn secrets() -> impl Iterator<Item = &'static str> {
     secret_patterns().chain(ENV_FILES)
 }
 

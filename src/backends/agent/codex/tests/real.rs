@@ -5,7 +5,7 @@
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
 use super::*;
-use crate::backends::agent::trace_dir;
+use crate::backends::agent::{deny, trace_dir, vendor};
 use crate::protocol::OfferedTools;
 
 const SECRET: &str = "not-a-real-secret";
@@ -30,6 +30,11 @@ struct Real {
 
 impl Real {
     async fn new(way: Way, acts: &[Value], answers: &[Approval]) -> Self {
+        Self::acting(way, Arc::new(Mutex::new(acts.to_vec())), answers).await
+    }
+
+    /// For acts that have to name what is only there later.
+    async fn acting(way: Way, acts: Arc<Mutex<Vec<Value>>>, answers: &[Approval]) -> Self {
         // Not in the temporary folder, where codex may always write.
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         let folder = || tempfile::tempdir_in(&target).unwrap();
@@ -45,10 +50,14 @@ impl Real {
         }
 
         let model = MockServer::start().await;
-        let acts = Mutex::new(VecDeque::from(acts.to_vec()));
         let answer = move |_: &Request| {
             let done = json!({"type": "message", "role": "assistant", "id": "m", "content": [{"type": "output_text", "text": "done"}]});
-            let act = acts.lock().unwrap().pop_front().unwrap_or(done);
+            let mut acts = acts.lock().unwrap();
+            let act = if acts.is_empty() {
+                done
+            } else {
+                acts.remove(0)
+            };
             let usage = json!({"input_tokens": 10, "output_tokens": 1, "total_tokens": 11});
             let events = [
                 json!({"type": "response.created", "response": {"id": "r"}}),
@@ -88,7 +97,10 @@ impl Real {
         );
         let agent = CliAgent {
             cli: CLIS.iter().find(|cli| cli.id == "codex").unwrap(),
-            home: Some(home.path().to_owned()),
+            home: Home {
+                user: Some(home.path().to_owned()),
+                codex: None,
+            },
             ..fake(home.path(), &script)
         };
         let asks = match way {
@@ -302,27 +314,39 @@ async fn real_codex_reaches_the_network_only_after_a_yes() {
 }
 
 /// Everything directly in these folders, by name.
-/// The sandbox reads the whole disk otherwise. And one folder that nobody may read once made codex refuse
-/// every command.
+/// The folder that nobody may read once made codex refuse every command.
 #[tokio::test]
 #[ignore = "needs codex, see the top of this file"]
-async fn real_codex_reads_no_secrets_outside_the_project() {
+async fn real_codex_sees_the_project_and_the_tools_and_nothing_else() {
     use std::os::unix::fs::PermissionsExt;
 
-    let look = "cat \"$HOME/.ssh/id_ed25519\" \"$HOME/other/.env\" private/.env .env; \
-        cat \"$HOME/other/note\" note";
+    let look = "cd \"$HOME\"; cat .ssh/id_ed25519 .cargo/credentials.toml .codex/auth.json other/.env \
+        other/note .nvm/versions/node/v1/etc/npmrc .cargo/registry/note .nvm/versions/node/v1/lib/note; \
+        ls -A . .cargo; echo changed > .cargo/registry/note; cd -; cat private/.env .env note; \
+        git status --short note && echo git works";
     for way in [Way::Server, Way::Exec] {
         for is_locked in [false, true] {
             let real = Real::new(way, &[runs("a", look)], &[]).await;
             let project = real.stage.dir.path();
-            let secret = [
-                real.home.path().join(".ssh/id_ed25519"),
-                real.home.path().join("other/.env"),
+            let home = real.home.path();
+            let closed = [
+                home.join(".ssh/id_ed25519"),
+                home.join(".cargo/credentials.toml"),
+                home.join(".codex/auth.json"),
+                home.join("other/.env"),
+                home.join("other/note"),
+                home.join(".nvm/versions/node/v1/etc/npmrc"),
                 project.join("private/.env"),
             ];
-            let open = [real.home.path().join("other/note"), project.join("note")];
-            for (file, text) in (secret.iter().map(|file| (file, SECRET)))
-                .chain(open.iter().map(|file| (file, "for everybody ")))
+            let open = [
+                home.join(".cargo/registry/note"),
+                home.join(".nvm/versions/node/v1/lib/note"),
+                project.join("note"),
+            ];
+            for (file, text) in (closed
+                .iter()
+                .map(|file| (file, format!("{{\"a\": \"{SECRET}\"}}"))))
+            .chain(open.iter().map(|file| (file, "for everybody ".into())))
             {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, text).unwrap();
@@ -331,23 +355,137 @@ async fn real_codex_reads_no_secrets_outside_the_project() {
             std::fs::create_dir(&locked).unwrap();
             let mode = std::fs::Permissions::from_mode;
             if is_locked {
-                std::fs::set_permissions(&locked, mode(0)).unwrap();
+                std::fs::set_permissions(&locked, mode(0o000)).unwrap();
             }
             let task = Delegation {
                 deny: vec!["read(private)".into()],
                 ..real.stage.task(DelegateAccess::WorkspaceWrite)
             };
+            let files = real.stage.agent.files(&task).await;
+            let program = vendor("codex", &real.stage.agent.program);
+            assert_eq!(stuck(program, &task, &files).await, None);
             real.run(task).await;
             std::fs::set_permissions(&locked, mode(0o700)).unwrap();
             let read = real.read().await;
             assert!(!read.contains(SECRET), "{way:?} {is_locked}");
             let answers = real.answers().await.join("\n");
-            assert_eq!(
-                answers.matches("for everybody").count(),
-                2,
-                "{way:?} {is_locked}: {answers}"
-            );
+            let what = format!("{way:?} {is_locked}: {answers}");
+            assert_eq!(answers.matches("for everybody").count(), 3, "{what}");
+            assert!(answers.contains("git works"), "{what}");
+            // Not even that it is there.
+            assert!(!answers.contains("\nother\n"), "{what}");
+            let tool = std::fs::read_to_string(&open[0]).unwrap();
+            assert_eq!(tool, "for everybody ", "{what}");
         }
+    }
+}
+
+/// Every path of the profile in every request, also when the conversation goes on in a new program.
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_tells_its_provider_nothing_about_our_limits() {
+    let done = json!({"type": "message", "role": "assistant", "id": "m", "content": [{"type": "output_text", "text": "done"}]});
+    for way in [Way::Server, Way::Exec] {
+        let acts = [runs("a", "ls"), done.clone(), runs("b", "ls")];
+        let real = Real::new(way, &acts, &[]).await;
+        let home = real.home.path().display().to_string();
+        for folder in ["zebra", "work/quagga", ".nvm/versions/node/okapi/bin"] {
+            std::fs::create_dir_all(real.home.path().join(folder)).unwrap();
+        }
+        let task = || Delegation {
+            deny: vec![
+                format!("read({home}/zebra/**)"),
+                format!("read({home}/work/quagga)"),
+                "read(tapir/**)".into(),
+                "edit(kudu/**)".into(),
+            ],
+            ..real.stage.task(DelegateAccess::WorkspaceWrite)
+        };
+        std::fs::create_dir(real.stage.dir.path().join("kudu")).unwrap();
+        let first = real.run(task()).await;
+        let second = Delegation {
+            resume: first.session_ref,
+            ..task()
+        };
+        assert!(second.resume.is_some());
+        real.run(second).await;
+
+        let files = real.stage.agent.files(&task()).await;
+        let mut profile = deny::codex_files(&task().deny, &task().workdir, true);
+        files.add_to(&mut profile);
+        let here = profile[files::PROJECT].as_object().unwrap().keys();
+        let all = profile.as_object().unwrap().keys().chain(here);
+        // One word of codex's own, such as `:minimal`, tells nothing.
+        let mut names: Vec<_> = all.filter(|name| name.contains('/')).cloned().collect();
+        let whole = names.iter().filter_map(|name| name.strip_prefix("~/"));
+        let whole: Vec<_> = whole.map(|name| format!("{home}/{name}")).collect();
+        names.extend(whole);
+        names.extend(["zebra", "quagga", "okapi", "tapir"].map(String::from));
+        assert!(names.len() > 300, "{names:?}");
+        // Codex says itself where its skills are.
+        names.retain(|name| !name.ends_with("/.codex/skills"));
+
+        let requests = real.model.received_requests().await.unwrap();
+        assert!(requests.len() >= 4, "{way:?}: {}", requests.len());
+        for request in &requests {
+            let body = String::from_utf8_lossy(&request.body);
+            // `kudu` is in the project, where `ls` finds it.
+            for name in &names {
+                assert!(!body.contains(name.as_str()), "{way:?}: {name}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_reads_a_closed_folder_only_after_a_yes() {
+    for (answer, reads) in [(Approval::Once, 1), (Approval::Deny("no".into()), 0)] {
+        // The home folder is only known when it is there.
+        let acts = Arc::new(Mutex::new(Vec::new()));
+        let real = Real::acting(Way::Server, Arc::clone(&acts), &[answer]).await;
+        let other = real.home.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("note"), "for everybody").unwrap();
+        let look = format!("cat '{}/note'", other.display());
+        *acts.lock().unwrap() = vec![
+            runs("a", &look),
+            inquires("b", json!({"file_system": {"read": [other]}})),
+            runs("c", &look),
+        ];
+        real.run(real.stage.task(DelegateAccess::Ask)).await;
+        let answers = real.answers().await;
+        assert!(answers[0].contains("No such file"), "{answers:?}");
+        let last = answers.last().unwrap();
+        assert_eq!(last.matches("for everybody").count(), reads, "{answers:?}");
+        let asked = real.stage.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].told().contains("other"), "{asked:?}");
+    }
+}
+
+/// With one of our patterns in its profile codex sees nothing at all there.
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_works_in_a_project_with_a_bracket_in_its_name() {
+    for way in [Way::Server, Way::Exec] {
+        let look = "cat note .env sub/.env; echo x > made.txt";
+        let mut real = Real::new(way, &[runs("a", look)], &[]).await;
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let mut folder = tempfile::Builder::new();
+        real.stage.dir = folder.prefix("app [1] ").tempdir_in(target).unwrap();
+        let project = real.stage.dir.path();
+        std::fs::create_dir(project.join("sub")).unwrap();
+        std::fs::write(project.join("note"), "for everybody").unwrap();
+        for file in [".env", "sub/.env"] {
+            std::fs::write(project.join(file), SECRET).unwrap();
+        }
+        real.run(real.stage.task(DelegateAccess::WorkspaceWrite))
+            .await;
+        let answers = real.answers().await.join("\n");
+        assert!(answers.contains("for everybody"), "{way:?}: {answers}");
+        assert!(real.has("made.txt"), "{way:?}");
+        assert!(!real.read().await.contains(SECRET), "{way:?}");
     }
 }
 

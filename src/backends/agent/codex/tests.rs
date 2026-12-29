@@ -74,6 +74,7 @@ fn consent(dir: &Path, access: DelegateAccess, user: &Arc<User>) -> Consent {
 
 /// What the stand-in for codex does before every task. `hear` waits for a line from us and writes it down.
 const OPENS: &str = r#"
+[ "$1" = sandbox ] && exit 0
 [ "$1" = app-server ] || exit 2
 hear() { IFS= read -r line || exit 0; printf '%s\n' "$line" >> "$0.heard"; }
 tell() { printf '%s\n' "$1"; }
@@ -85,17 +86,17 @@ ends() { news turn/completed "\"turn\":{\"id\":\"turn-1\",\"status\":\"$1\"}"; }
 wants() { tell "{\"id\":$1,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"kind\":\"command\",\"threadId\":\"thread-1\",\"turnId\":\"turn-1\",\"itemId\":\"call$1\",\"environmentId\":\"local\",\"command\":\"/usr/bin/bash -lc '$2'\"}}"; }
 hear; tell '{"id":1,"result":{"userAgent":"varuna/0.179.0"}}'
 hear
-hear; tell '{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'
+hear; tell '{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true,"config":{"include_permissions_instructions":false,"include_environment_context":false}}}'
 hear
 "#;
 
 /// A conversation with exactly the limits that we asked for, and the turn.
 const STARTS: &str = r#"
 sandbox=readOnly
-[ "$(asked extends)" = :workspace ] && sandbox=workspaceWrite
+case $line in *'".":"write"'*) sandbox=workspaceWrite;; esac
 inquires=false
 [ "$(asked approvalPolicy)" = on-request ] && inquires=true
-tell "{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-1\"},\"approvalPolicy\":\"$(asked approvalPolicy)\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"$sandbox\",\"networkAccess\":false},\"activePermissionProfile\":{\"id\":\"$(asked default_permissions)\",\"extends\":\"$(asked extends)\"}}}"
+tell "{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-1\"},\"approvalPolicy\":\"$(asked approvalPolicy)\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"$sandbox\",\"networkAccess\":false},\"activePermissionProfile\":{\"id\":\"$(asked default_permissions)\",\"extends\":null}}}"
 hear
 tell '{"id":4,"result":{"data":[{"name":"exec_permission_approvals","enabled":false},{"name":"request_permissions_tool","enabled":'"$inquires"'}]}}'
 hear; tell '{"id":5,"result":{"turn":{"id":"turn-1"}}}'
@@ -692,7 +693,7 @@ async fn without_anybody_to_ask_every_question_is_a_no() {
 
 #[tokio::test]
 async fn it_does_not_start_with_other_limits_than_ours() {
-    let as_asked = r#"{"thread":{"id":"thread-1"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly","writableRoots":[],"networkAccess":false},"activePermissionProfile":{"id":"NAME","extends":":read-only"}}
+    let as_asked = r#"{"thread":{"id":"thread-1"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly","writableRoots":[],"networkAccess":false},"activePermissionProfile":{"id":"NAME","extends":null}}
 {"data":[{"name":"other","enabled":true},{"name":"exec_permission_approvals","enabled":false},{"name":"request_permissions_tool","enabled":true}]}"#;
     let starts = |told: &str| {
         let told = told.replace('"', "\\\"");
@@ -716,7 +717,7 @@ async fn it_does_not_start_with_other_limits_than_ours() {
         (r#""networkAccess":false"#, r#""x":1"#),
         (r#""writableRoots":[]"#, r#""writableRoots":["/"]"#),
         (r#""id":"NAME""#, r#""id":"theirs""#),
-        (r#"":read-only""#, r#"":workspace""#),
+        (r#""extends":null"#, r#""extends":":workspace""#),
         (r#","activePermissionProfile""#, r#","somethingElse""#),
         (
             r#"approvals","enabled":false"#,
@@ -796,9 +797,7 @@ async fn a_version_without_a_conversation_works_the_old_way_and_says_so() {
     assert!(notices.contains("cannot ask before it acts") && notices.contains("codex update"));
     // Nobody hears its questions, so what the user wanted to be asked about does not happen.
     let args = std::fs::read_to_string(stage.agent.program.with_extension("args")).unwrap();
-    assert!(
-        args.contains(r#""extends"=":read-only""#) && args.contains(r#"approval_policy="never""#)
-    );
+    assert!(args.contains(r#""."="read""#) && args.contains(r#"approval_policy="never""#));
 
     let stage = Stage::working("", &[]);
     assert_eq!(stage.agent.asks().await, Asks::Itself);
@@ -808,6 +807,72 @@ async fn a_version_without_a_conversation_works_the_old_way_and_says_so() {
     };
     assert_eq!(by_key.asks().await, Asks::No);
     assert!(by_key.why_silent().contains("CODEX_API_KEY"));
+}
+
+/// Its provider would hear every path of our profile. `codex exec` ends by itself when it does not know them.
+#[tokio::test]
+async fn a_codex_without_the_settings_that_keep_our_limits_private_gets_no_conversation() {
+    let known = r#""include_environment_context":false"#;
+    for other in [r#""include_environment_context":true"#, r#""x":1"#] {
+        let opens = OPENS.replace(known, other);
+        assert_ne!(opens, OPENS);
+        let stage = Stage::new(&format!("{opens}{STARTS}"), &[]);
+        assert_eq!(stage.agent.asks().await, Asks::No, "{other}");
+    }
+}
+
+#[tokio::test]
+async fn the_model_hears_its_limits_in_our_words_and_without_a_path() {
+    for (access, expected) in [
+        (DelegateAccess::Ask, "ask for exactly that one"),
+        (DelegateAccess::WorkspaceWrite, "ask for exactly that one"),
+        (DelegateAccess::ReadOnly, "Nobody can open more"),
+    ] {
+        let stage = Stage::working("says done; ends completed; hear", &[]);
+        let (result, _) = stage.try_run(stage.task(access)).await;
+        assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+        let turn = &stage.requests("turn/start")[0]["params"];
+        let words = turn["input"][0]["text"].as_str().unwrap();
+        assert!(words.contains(expected), "{words}");
+        let project = stage.dir.path().display().to_string();
+        assert!(!words.contains(&project), "{words}");
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_that_runs_nothing_here_is_said_while_it_works() {
+    let script = r#"
+        until [ -e "$0.seen" ]; do sleep 0.05; done
+        says done; ends completed; hear"#;
+    let script = format!("{OPENS}{STARTS}{script}").replace(
+        r#"[ "$1" = sandbox ] && exit 0"#,
+        r#"[ "$1" = sandbox ] && { echo first >&2; echo "bwrap: cannot write to /home/u/my work/.env: no permission" >&2; exit 1; }"#,
+    );
+    let stage = Stage::new(&script, &[]);
+    let (live, mut events) = unbounded_channel();
+    let task = stage.task(DelegateAccess::Ask);
+    let run = stage
+        .agent
+        .run(task, LiveSink::new(live), stage.cancel.clone());
+    let watch = async {
+        let mut said = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let LiveEvent::Notice { text } = event {
+                said.push(text);
+                std::fs::write(stage.agent.program.with_extension("seen"), "").unwrap();
+            }
+        }
+        said
+    };
+    let both = async { tokio::join!(run, watch) };
+    let (result, said) = tokio::time::timeout(LIMIT, both).await.expect("it hangs");
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let why = "bwrap: cannot write to …: no permission";
+    assert!(
+        said[0].contains("can run no command") && said[0].ends_with(why),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -825,7 +890,7 @@ fn the_limits_hold_in_a_conversation_too() {
                 tools: Some(offered(0, false)),
                 ..task(dir.path(), access)
             };
-            let sent = Limits::of(&task, &Closed::default()).of_thread(&task);
+            let sent = Limits::of(&task, &Files::default()).of_thread(&task);
             assert_eq!(sent["cwd"], json!(dir.path()));
             // It would win over our profile.
             assert!(sent["sandbox"].is_null() && sent["config"]["sandbox_mode"].is_null());
@@ -856,25 +921,21 @@ fn a_rule_about_commands_makes_codex_ask_about_them() {
         let base = |limits: Limits| {
             let config = limits.of_thread(&task)["config"].clone();
             let name = config["default_permissions"].as_str().unwrap().to_owned();
-            config["permissions"][name.as_str()]["extends"].clone()
+            config["permissions"][name.as_str()]["filesystem"][":workspace_roots"]["."].clone()
         };
         // Nobody would hear the questions of `codex exec`, and it could do nothing.
         assert_eq!(
-            base(Limits::unasked(&task, &Closed::default())),
-            if deny == ["edit"] {
-                ":read-only"
-            } else {
-                ":workspace"
-            }
+            base(Limits::unasked(&task, &Files::default())),
+            if deny == ["edit"] { "read" } else { "write" }
         );
-        base(Limits::of(&task, &Closed::default()))
+        base(Limits::of(&task, &Files::default()))
     };
-    assert_eq!(base(&[], &["read(x)", "edit(y)"], true), ":workspace");
-    assert_eq!(base(&["bash(git push*)"], &[], true), ":read-only");
-    assert_eq!(base(&[], &["bash(make*)"], true), ":read-only");
-    assert_eq!(base(&["*"], &[], true), ":read-only");
-    assert_eq!(base(&[], &["bash(make*)"], false), ":workspace");
-    assert_eq!(base(&[], &["edit"], false), ":read-only");
+    assert_eq!(base(&[], &["read(x)", "edit(y)"], true), "write");
+    assert_eq!(base(&["bash(git push*)"], &[], true), "read");
+    assert_eq!(base(&[], &["bash(make*)"], true), "read");
+    assert_eq!(base(&["*"], &[], true), "read");
+    assert_eq!(base(&[], &["bash(make*)"], false), "write");
+    assert_eq!(base(&[], &["edit"], false), "read");
 }
 
 /// The news of a recorded turn.

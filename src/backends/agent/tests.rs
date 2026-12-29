@@ -314,7 +314,7 @@ async fn an_empty_final_answer_is_a_failure_for_every_vendor() {
 fn agy_is_told_that_commands_are_refused() {
     let told = |id: &str, access| {
         let cli = CLIS.iter().find(|c| c.id == id).unwrap();
-        prompt(cli, &task(Path::new("/w"), access)).contains("Shell commands are refused")
+        prompt(cli, &task(Path::new("/w"), access), false).contains("Shell commands are refused")
     };
     assert!(told("agy", DelegateAccess::WorkspaceWrite));
     assert!(!told("claude", DelegateAccess::WorkspaceWrite));
@@ -338,7 +338,7 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
             tools,
             ..task(Path::new("/w"), access)
         };
-        let args = (cli.args)(&task, &Closed::default());
+        let args = (cli.args)(&task, &Files::default());
         let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         args.join("\n")
     };
@@ -364,7 +364,7 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
         assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
     }
     // The others cannot ask, so there it means no more than reading.
-    assert!(line("codex", DelegateAccess::Ask, None).contains(r#""extends"=":read-only""#));
+    assert!(line("codex", DelegateAccess::Ask, None).contains(r#""."="read""#));
     assert!(line("agy", DelegateAccess::Ask, None).contains("plan"));
     let claude = line("claude", WorkspaceWrite, Some(offered(0, false)));
     assert!(
@@ -391,7 +391,7 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
 
 /// The settings that `codex exec` is started with, as codex puts them together from its flags.
 fn codex_settings(task: &Delegation) -> Value {
-    let args = codex::exec_args(task, &Closed::default());
+    let args = codex::exec_args(task, &Files::default());
     let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
     let set = args.windows(2).filter(|pair| pair[0] == "-c");
     let set = set.map(|pair| pair[1].to_string()).collect::<Vec<_>>();
@@ -416,6 +416,10 @@ pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, ask
             "approvals_reviewer" => assert_eq!(settings[&key], "user"),
             "web_search" => assert_eq!(settings[&key], "disabled"),
             "model_reasoning_effort" | "suppress_unstable_features_warning" => {}
+            // Codex would write every path of the profile into its requests.
+            "include_permissions_instructions" | "include_environment_context" => {
+                assert_eq!(settings[&key], false);
+            }
             // The first one gives a command more without a question, when the user's own codex rules allow it.
             "features" => {
                 let more =
@@ -430,21 +434,29 @@ pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, ask
     assert!(name.len() > "varuna_".len() + 30, "{name}");
     assert_eq!(keys(&settings["permissions"]), [name]);
     let profile = &settings["permissions"][name];
-    // No `network` and nothing else that would open more.
-    assert_eq!(keys(profile), ["extends", "filesystem"]);
-    let base = match access {
-        DelegateAccess::WorkspaceWrite => ":workspace",
-        DelegateAccess::ReadOnly | DelegateAccess::Ask => ":read-only",
+    // No base, which would open the whole disk, no `network` and nothing else that would open more.
+    assert_eq!(keys(profile), ["filesystem"]);
+    let may_here = match access {
+        DelegateAccess::WorkspaceWrite => "write",
+        DelegateAccess::ReadOnly | DelegateAccess::Ask => "read",
     };
-    assert_eq!(profile["extends"], base);
+    for silent in [
+        "include_permissions_instructions",
+        "include_environment_context",
+    ] {
+        assert_eq!(settings[silent], false);
+    }
     let files = profile["filesystem"].as_object().unwrap();
     let here = files[":workspace_roots"].as_object().unwrap();
+    assert_eq!(here["."], may_here);
     for (path, may) in files.iter().chain(here) {
         let known = match path.as_str() {
             ":workspace_roots" => true,
             "glob_scan_max_depth" => may.is_u64(),
             // Its sandbox makes a `.git` wherever it may write.
-            ":slash_tmp" => may == "read",
+            ":slash_tmp" if cfg!(target_os = "linux") => may == "read",
+            "." | ":tmpdir" | ":slash_tmp" => may == may_here,
+            ":root" | "/" | "~" => false,
             // They only ever take away.
             _ => may == "deny" || may == "read",
         };
@@ -468,7 +480,7 @@ fn flags_never_bypass_permissions() {
                     resume,
                     ..task(dir, access)
                 };
-                let args = (cli.args)(&task, &Closed::default());
+                let args = (cli.args)(&task, &Files::default());
                 let line = args
                     .iter()
                     .map(|a| a.to_string_lossy())
@@ -487,7 +499,7 @@ fn flags_never_bypass_permissions() {
                     ("claude", DelegateAccess::ReadOnly) => "--tools Read,Glob,Grep",
                     ("claude", DelegateAccess::WorkspaceWrite) => "--permission-mode acceptEdits",
                     // What is in the profile has been looked at above.
-                    ("codex", _) => "--strict-config\0-c\0default_permissions=",
+                    ("codex", _) => "--strict-config\0-c\0include_permissions_instructions=false",
                     (_, DelegateAccess::ReadOnly) => "--mode plan",
                     (_, DelegateAccess::WorkspaceWrite) => "--mode accept-edits",
                     (_, DelegateAccess::Ask) => unreachable!("not in this list"),
@@ -501,7 +513,7 @@ fn flags_never_bypass_permissions() {
         resume: Some("s1".into()),
         ..task(dir, DelegateAccess::ReadOnly)
     };
-    assert!(codex::exec_args(&resumed, &Closed::default()).ends_with(&[
+    assert!(codex::exec_args(&resumed, &Files::default()).ends_with(&[
         "resume".into(),
         "s1".into(),
         "-".into()
@@ -554,7 +566,10 @@ pub(super) fn fake(dir: &Path, script: &str) -> CliAgent {
         idle: IDLE_LIMIT,
         by_key: false,
         // One with nothing in it, and not that of whoever runs the tests.
-        home: Some(dir.join("home")),
+        home: Home {
+            user: Some(dir.join("home")),
+            codex: None,
+        },
     }
 }
 
@@ -769,7 +784,7 @@ fn an_effort_becomes_each_programs_own_flag() {
         let cli = CLIS.iter().find(|c| c.id == id).unwrap();
         let mut task = task(Path::new("/w"), DelegateAccess::ReadOnly);
         task.model = Some(model.into());
-        let args = (cli.args)(&task, &Closed::default());
+        let args = (cli.args)(&task, &Files::default());
         let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         args.join(" ")
     };

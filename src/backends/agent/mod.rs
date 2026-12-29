@@ -27,8 +27,8 @@ use crate::protocol::{
 };
 use crate::{Error, Result};
 pub use approve::Approve;
-use codex::Closed;
 pub(crate) use codex::clear_leftovers;
+use codex::{Files, Home};
 use parse::Parsed;
 use rpc::Peer;
 
@@ -91,8 +91,8 @@ struct Cli {
     login: &'static str,
     /// How it asks, when its version can.
     asks: Asks,
-    /// `Closed` is for the one that has to be told by name.
-    args: fn(&Delegation, &Closed) -> Vec<OsString>,
+    /// `Files` is for the one whose commands we tell what they see.
+    args: fn(&Delegation, &Files) -> Vec<OsString>,
     /// Otherwise the prompt is the last argument.
     stdin_prompt: bool,
     parse: fn(&Value, &mut Parsed, &LiveSink),
@@ -200,7 +200,8 @@ fn agy_args(task: &Delegation) -> Vec<OsString> {
     args.into_iter().map(Into::into).collect()
 }
 
-fn prompt(cli: &Cli, task: &Delegation) -> String {
+/// `converses` is whether it can ask us in the middle of the work.
+fn prompt(cli: &Cli, task: &Delegation, converses: bool) -> String {
     let mut prompt = task.objective.clone();
     if !task.inputs.is_empty() {
         prompt.push_str("\n\nContext:");
@@ -225,6 +226,10 @@ fn prompt(cli: &Cli, task: &Delegation) -> String {
             Use only your file tools to look, search and edit. The harness runs the checks after you.",
         );
     }
+    if cli.id == "codex" {
+        prompt.push_str("\n\n");
+        prompt.push_str(&codex::in_words(task, converses));
+    }
     prompt
 }
 
@@ -234,8 +239,7 @@ struct CliAgent {
     idle: Duration,
     /// The user signs codex in with `CODEX_KEY`.
     by_key: bool,
-    /// The user's own folder.
-    home: Option<PathBuf>,
+    home: Home,
 }
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
@@ -246,7 +250,10 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
                 program: cli.id.into(),
                 idle: IDLE_LIMIT,
                 by_key: cli.id == "codex" && std::env::var_os(CODEX_KEY).is_some(),
-                home: dirs::home_dir(),
+                home: Home {
+                    user: dirs::home_dir(),
+                    codex: std::env::var_os("CODEX_HOME").map(PathBuf::from),
+                },
             }) as Arc<dyn AgentBackend>
         })
         .collect()
@@ -509,7 +516,8 @@ impl AgentBackend for CliAgent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let prompt = prompt(self.cli, &task);
+        let converses = self.asks().await == Asks::Itself;
+        let prompt = prompt(self.cli, &task, converses);
         if !self.cli.stdin_prompt && prompt.len() > MAX_ARGUMENT + FRAME {
             return Err(Error::Other(format!(
                 "This task is too long for {id}: {} KiB, and it takes {}. Name files instead of quoting them, split the task, or give it to claude or codex.",
@@ -517,14 +525,13 @@ impl AgentBackend for CliAgent {
                 MAX_ARGUMENT >> 10
             )));
         }
-        let converses = self.asks().await == Asks::Itself;
         let untold = deny::untold(id, &task.deny, &task.workdir);
-        let closed = match id {
+        let files = match id {
             "codex" => tokio::select! {
                 () = cancel.cancelled() => return Err(Error::Cancelled),
-                closed = Closed::of(self.home.clone(), &task) => closed,
+                files = self.files(&task) => files,
             },
-            _ => Closed::default(),
+            _ => Files::default(),
         };
         // A conversation that goes on has been through this.
         if task.resume.is_none() {
@@ -539,7 +546,7 @@ impl AgentBackend for CliAgent {
             if self.cli.asks == Asks::Itself && !converses {
                 live.notice(self.why_silent());
             }
-            if let Some(open) = &closed.open {
+            if let Some(open) = &files.left_open {
                 live.notice(open.clone());
             }
         }
@@ -548,16 +555,22 @@ impl AgentBackend for CliAgent {
         let run = Run {
             agent: self,
             task: &task,
-            closed: &closed,
+            files: &files,
             live: &live,
             cancel: &cancel,
         };
-        let (ended, parsed) = if converses {
-            run.converse(prompt, trace).await
-        } else {
-            run.print(prompt, trace).await
-        }
-        .map_err(|e| {
+        let work = async {
+            match converses {
+                true => run.converse(prompt, trace).await,
+                false => run.print(prompt, trace).await,
+            }
+        };
+        tokio::pin!(work);
+        let ended = tokio::select! {
+            ended = &mut work => ended,
+            () = run.warn_when_stuck() => work.await,
+        };
+        let (ended, parsed) = ended.map_err(|e| {
             let help = match e.kind() {
                 std::io::ErrorKind::NotFound => ". Install it or put it on PATH.",
                 _ => "",
@@ -590,6 +603,13 @@ impl CliAgent {
         changed.ok().map(|changed| (program, changed))
     }
 
+    /// What codex's commands see. Dropping this ends the search for it.
+    async fn files(&self, task: &Delegation) -> Files {
+        let program = install::located(&self.program);
+        let program = program.unwrap_or_else(|| self.program.clone());
+        Files::of(self.home.clone(), program, task).await
+    }
+
     /// Whether it takes a conversation. Only a yes is remembered.
     async fn converses(&self) -> bool {
         let Some(program) = self.current() else {
@@ -599,7 +619,9 @@ impl CliAgent {
             return true;
         }
         let mut command = vendor(self.cli.id, &self.program);
-        command.arg("app-server").current_dir(std::env::temp_dir());
+        command
+            .args(codex::greeting_args())
+            .current_dir(std::env::temp_dir());
         let converses = codex::greets(command, ASK_LIMIT).await;
         if converses {
             conversing().push(program);
@@ -633,7 +655,7 @@ struct Ended {
 struct Run<'a> {
     agent: &'a CliAgent,
     task: &'a Delegation,
-    closed: &'a Closed,
+    files: &'a Files,
     live: &'a LiveSink,
     cancel: &'a CancellationToken,
 }
@@ -644,7 +666,7 @@ impl Run<'_> {
         let Self { agent, task, .. } = self;
         let mut command = vendor(agent.cli.id, &agent.program);
         command
-            .args((agent.cli.args)(task, self.closed))
+            .args((agent.cli.args)(task, self.files))
             .current_dir(&task.workdir);
         // Dropped after the program has ended, also when this is given up.
         let _left = match agent.cli.id {
@@ -695,7 +717,7 @@ impl Run<'_> {
             let order = codex::Order {
                 task,
                 prompt,
-                closed: self.closed,
+                files: self.files,
             };
             codex::talk(peer, order, self.live, &waiting, &mut left, self.cancel).await
         };
@@ -715,6 +737,22 @@ impl Run<'_> {
             finished,
         };
         Ok((ended, parsed))
+    }
+
+    /// Beside the work, which does not wait for it.
+    async fn warn_when_stuck(&self) {
+        let Self { agent, task, .. } = self;
+        // A conversation that goes on has been through this.
+        if agent.cli.id != "codex" || task.resume.is_some() {
+            return;
+        }
+        let codex = vendor(agent.cli.id, &agent.program);
+        if let Some(why) = codex::stuck(codex, task, self.files).await {
+            self.live.notice(format!(
+                "codex can run no command within its limits here, so each one fails or needs your yes: {}",
+                clip(&why, MAX_REFUSAL)
+            ));
+        }
     }
 
     /// Counts what the program waits for. It is silent meanwhile, and the time is not its own.
