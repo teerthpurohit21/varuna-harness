@@ -30,6 +30,7 @@ use crate::mcp::read_message;
 use crate::permissions::{Approval, Approver, Replaced, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
 use crate::session::{Event, SessionStore};
+use crate::swarm::TaskState;
 use crate::vcs::forge::untrusted;
 use crate::verify::{Evidence, Status};
 use crate::workspace::Workspace;
@@ -768,7 +769,9 @@ impl View {
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
             LiveEvent::Message { text, .. } => chunk("user_message_chunk", &text),
-            LiveEvent::Task { id, state } => thought(&format!("Task {id}: {state}")),
+            LiveEvent::Task { id, state } => {
+                thought(&format!("{id}: {}", TaskState::told_of(&state)))
+            }
             LiveEvent::Agent { agent, event } => match *event {
                 LiveEvent::ToolStart { call } => thought(&format!("[{agent}] {}", title(&call))),
                 LiveEvent::Notice { text }

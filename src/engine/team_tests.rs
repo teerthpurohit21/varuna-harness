@@ -1356,6 +1356,67 @@ async fn agents_of_a_team_are_refused_when_nobody_can_answer() {
     assert_eq!(decided(&engine), [no]);
 }
 
+#[tokio::test]
+async fn a_run_without_anybody_to_ask_says_why_agents_only_read_and_what_to_do() {
+    let (dir, server) = (repo().await, workers().await);
+    let ask = Config {
+        mode: Mode::Ask,
+        ..config(&server)
+    };
+    let mut rule = config(&server);
+    rule.permissions.ask = vec!["agent".into()];
+    let cases = [
+        (ask, "`--mode accept-edits` lets them change files"),
+        (rule, "one of your rules says to ask first"),
+    ];
+    for (config, way_out) in cases {
+        let mut engine = chat(dir.path(), config, vec![]).await;
+        let (sender, mut events) = unbounded_channel();
+        engine.live = LiveSink::new(sender);
+        let never = CancellationToken::new();
+        let turn = engine.turn("@local/one go @local/two go", &never).await;
+        assert!(turn.unwrap().changed.is_empty());
+        let mut told = String::new();
+        while let Ok(event) = events.try_recv() {
+            told += &match event {
+                LiveEvent::Notice { text } => text + "\n",
+                LiveEvent::Agent { event, .. } => match *event {
+                    LiveEvent::ToolEnd { result } => result.content + "\n",
+                    _ => continue,
+                },
+                _ => continue,
+            };
+        }
+        assert!(told.contains("nobody can be asked here"), "{told}");
+        assert!(told.contains(way_out), "{told}");
+        // Nobody chose that mode.
+        assert!(
+            told.contains("refused") && !told.contains("plan mode"),
+            "{told}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_rule_that_would_let_several_agents_start_is_one_that_works() {
+    let (dir, server) = (repo().await, workers().await);
+    let ask = Config {
+        mode: Mode::Ask,
+        ..config(&server)
+    };
+    let engine = chat(dir.path(), ask, vec![]).await;
+    let tasks = json!([{"agent": "claude", "task": "a"}, {"agent": "codex", "task": "b"}]);
+    let call = ToolCall {
+        id: "1".into(),
+        name: "agent".into(),
+        arguments: json!({"tasks": tasks}),
+    };
+    let refused = engine.gate().call(&call, &CancellationToken::new()).await;
+    let why = refused.unwrap_err().to_string();
+    let allow = r#"permissions.allow = ["agent(claude)", "agent(codex)"]"#;
+    assert!(why.contains(allow), "{why}");
+}
+
 /// Says that it was asked, and never answers.
 struct Silent(Arc<tokio::sync::Notify>);
 

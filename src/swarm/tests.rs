@@ -1153,9 +1153,18 @@ fn job(agent: &str, task: &str) -> Job {
 }
 
 async fn run_team(dir: &Path, agents: Vec<Arc<Fake>>, jobs: Vec<Job>) -> TeamReport {
+    heard_team(dir, agents, jobs, LiveSink::null()).await
+}
+
+async fn heard_team(
+    dir: &Path,
+    agents: Vec<Arc<Fake>>,
+    jobs: Vec<Job>,
+    live: LiveSink,
+) -> TeamReport {
     let workspace = Workspace::at(dir).unwrap();
     let agents = agents.into_iter().map(|a| a as Arc<dyn AgentBackend>);
-    let (live, cancel) = (LiveSink::null(), CancellationToken::new());
+    let cancel = CancellationToken::new();
     team(
         jobs,
         Audience::Lead,
@@ -1231,6 +1240,31 @@ async fn a_team_sees_uncommitted_work_but_no_credentials() {
     assert_eq!(read(root, ".env"), "KEY=1");
     let after = git::run(root, &["diff", "--cached", "--name-only"]).await;
     assert_eq!(staged.unwrap(), after.unwrap());
+}
+
+#[tokio::test]
+async fn a_second_try_and_a_failure_are_told_without_internal_names() {
+    let dir = repo().await;
+    let agent = Arc::new(Fake {
+        reply: "out of paper",
+        ..Fake::new(|_, _| DelegateStatus::Failed)
+    });
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let jobs = vec![job("claude:opus", "a.txt=A")];
+    let report = heard_team(dir.path(), vec![agent], jobs, LiveSink::new(sender)).await;
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Notice { text } = event {
+            notices.push(text);
+        }
+    }
+    assert_eq!(
+        notices,
+        ["claude:opus tries once more. claude failed: out of paper"]
+    );
+    assert_eq!(report.swarm.tasks[0].note, "claude failed: out of paper");
+    assert_eq!(TaskState::told_of("AgentFailed"), "failed");
+    assert_eq!(TaskState::told_of("started on claude"), "started on claude");
 }
 
 #[tokio::test]
