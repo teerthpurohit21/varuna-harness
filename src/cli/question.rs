@@ -9,7 +9,9 @@ use super::consent::{self, Why};
 use super::line::{Line, Lines};
 use super::panel::{Choice, Panel, Reply};
 use super::text;
-use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
+use super::ui::{
+    Paint, Question, beside, chosen, one_line, own_words, plain, preview, visible, why_asked,
+};
 use crate::backends;
 use crate::permissions::trust::Seen;
 use crate::permissions::{Approval, Lasts};
@@ -488,14 +490,24 @@ fn in_short(rule: &str) -> String {
     }
 }
 
+/// Why this is a question, with what else it would do where that is not below the call.
+fn reason(question: &Question) -> String {
+    let wish = &question.wish;
+    match beside(wish) {
+        Some(_) => why_asked(&wish.call, &wish.reason),
+        None => why_asked(&wish.call, &format!("{}{}", wish.reason, wish.more)),
+    }
+}
+
 /// What it wants to do: `edit a.rs`.
 fn wish(question: &Question) -> String {
-    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let reason = reason(question);
     let what = reason.strip_prefix(&format!("{}: ", question.wish.call.name));
     what.map_or(reason.clone(), String::from)
 }
 
-/// The whole command, or the change itself: this is what gets approved, so nothing is left out.
+/// The whole command, or the change itself: this is what gets approved, so nothing is left out. Below it what
+/// else it would do, and last what the agent says for itself.
 fn subject(question: &Question, paint: Paint) -> Lines {
     let change = matches!(question.wish.call.name.as_str(), "edit" | "write");
     let wish = wish(question);
@@ -517,12 +529,14 @@ fn subject(question: &Question, paint: Paint) -> Lines {
             _ => line,
         })
     });
-    lines.collect()
+    let more = beside(&question.wish).map(|more| Line::said(&paint.bold(&more)));
+    let says = own_words(&question.wish).map(|says| Line::said(&paint.dim(&says)));
+    lines.chain(more).chain(says).collect()
 }
 
 /// The question as it stays in the conversation: `claude wants to run this command`.
 pub fn about(question: &Question, who: &str, paint: Paint) -> Lines {
-    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let reason = reason(question);
     let sentence = match reason.strip_prefix(&format!("{}: ", question.wish.call.name)) {
         Some(what) => format!("{who} wants to {what}"),
         // Anything else is a sentence already.

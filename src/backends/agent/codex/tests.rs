@@ -1026,8 +1026,8 @@ fn shown(workspace: &Workspace, method: &str, params: Value, changes: Value) -> 
         Ok(Question::May(act)) => {
             let (call, subjects) = (act.call, act.subjects);
             let told = format!(
-                "{} {}\n{subjects:?}\n{}",
-                call.name, call.arguments, act.more
+                "{} {}\n{subjects:?}\n{}|{}",
+                call.name, call.arguments, act.more, act.says
             );
             told.replace(&root, "/work")
         }
@@ -1053,7 +1053,7 @@ fn every_question_shows_all_that_would_happen() {
     });
     assert_eq!(
         show(command, plain.clone()),
-        "bash {\"command\":\"sleep 300\"}\n[Exec(\"sleep 300\")]\n. It says: needs the host"
+        "bash {\"command\":\"sleep 300\"}\n[Exec(\"sleep 300\")]\n|needs the host"
     );
     let mut more = plain.clone();
     more["reason"] = Value::Null;
@@ -1076,7 +1076,7 @@ fn every_question_shows_all_that_would_happen() {
         [Read(\"/work/sub\"), Exec(\"./bash -lc 'cat .env'\"), \
         External(\"codex_permissions(use the network, have {\\\"path\\\":{\\\"type\\\":\\\"special\\\",\\\"value\\\":\\\"root\\\"},\\\"access\\\":\\\"write\\\"}, read .env, change anything in /srv/x)\"), \
         Read(\"/work/.env\"), Write(\"/srv/x\")]\n\
-        , and to use the network, have {\"path\":{\"type\":\"special\",\"value\":\"root\"},\"access\":\"write\"}, read .env, change anything in /srv/x"
+        , and to use the network, have {\"path\":{\"type\":\"special\",\"value\":\"root\"},\"access\":\"write\"}, read .env, change anything in /srv/x|"
     );
     // Of a newer codex, or of another place than this computer.
     let mut newer = plain.clone();
@@ -1095,7 +1095,7 @@ fn every_question_shows_all_that_would_happen() {
     let asked = json!({"itemId": "call1", "reason": "to look", "permissions": {"network": {"enabled": true}, "fileSystem": null}, "forEver": true});
     assert_eq!(
         show(permissions, asked),
-        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true. It says: to look"
+        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true|to look"
     );
     assert_eq!(show(permissions, json!({"permissions": {}})), "refused: ");
 
@@ -1109,7 +1109,7 @@ fn every_question_shows_all_that_would_happen() {
     });
     assert_eq!(
         show(mcp, tool),
-        "mcp__demo__poke {\"at\":1}\n[External(\"mcp__demo__poke\")]\n"
+        "mcp__demo__poke {\"at\":1}\n[External(\"mcp__demo__poke\")]\n|"
     );
     let form = |properties: Value| json!({"serverName": "demo", "mode": "form", "message": "Which one?", "requestedSchema": {"properties": properties}});
     let fields = json!({"color": {"type": "string", "enum": ["red", "blue"]}, "sure": {"type": "boolean", "title": "Are you sure?"}});
@@ -1146,11 +1146,11 @@ fn a_question_about_files_shows_all_of_them() {
     let new = file("new.txt", json!({"type": "add"}), "fresh\n");
     assert_eq!(
         show(json!([new])),
-        "write {\"path\":\"new.txt\",\"content\":\"fresh\\n\"}\n[Write(\"/work/new.txt\")]\n"
+        "write {\"path\":\"new.txt\",\"content\":\"fresh\\n\"}\n[Write(\"/work/new.txt\")]\n|"
     );
     assert_eq!(
         show(json!([changed])),
-        "edit {\"path\":\"a.txt\",\"old\":\"@@ -1,2 +1,2 @@\\none\\ntwo\\n\",\"new\":\"@@ -1,2 +1,2 @@\\none\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n"
+        "edit {\"path\":\"a.txt\",\"old\":\"@@ -1,2 +1,2 @@\\none\\ntwo\\n\",\"new\":\"@@ -1,2 +1,2 @@\\none\\nTWO\\n\"}\n[Write(\"/work/a.txt\")]\n|"
     );
     let gone = file("old.txt", json!({"type": "delete"}), "last\n");
     let moved = json!({"type": "update", "move_path": format!("{root}/b/c.txt")});
@@ -1230,7 +1230,7 @@ async fn an_always_does_not_cover_a_field_that_this_varuna_does_not_know() {
             let [wish] = &wishes[..] else {
                 panic!("{method} {field}: {wishes:?}");
             };
-            assert!(wish.reason.contains(field), "{method}: {}", wish.reason);
+            assert!(wish.more.contains(field), "{method}: {}", wish.more);
             // And then no "always" is offered, because there would be none.
             assert_eq!(wish.rule, "", "{method} {field}");
         }
@@ -1333,7 +1333,7 @@ async fn an_always_for_more_rights_is_for_exactly_these() {
     assert_eq!(wish.rule, rule);
     let sentence =
         "codex_permissions: use the network until it has answered. It says: npm needs it";
-    assert_eq!(wish.reason, sentence);
+    assert_eq!(wish.told(), sentence);
     // The same again is settled, and anything else is a new question.
     assert!(ask(None, network).await.0);
     let no = || Some(Approval::Deny(BARE_NO.into()));

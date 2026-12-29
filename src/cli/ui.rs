@@ -393,6 +393,32 @@ pub fn why_asked(call: &ToolCall, reason: &str) -> String {
     one_line(&reason.replace(&format!("run `{command}`"), "run this command"))
 }
 
+/// About three rows: enough for a reason, and too little to push the call away.
+const MAX_OWN_WORDS: usize = 240;
+
+/// What else a call would do, for a line of its own below the call. `None` when it stands in the sentence:
+/// only a command comes before everything else, because all that its agent adds can be long.
+pub fn beside(wish: &Wish) -> Option<String> {
+    let is_command = wish.call.name == "bash";
+    let more = wish.more.trim_start_matches(", ");
+    (is_command && !more.is_empty()).then(|| one_line(more))
+}
+
+/// What the agent says for itself, cut to a few rows. It is no fact, so that is no loss.
+pub fn own_words(wish: &Wish) -> Option<String> {
+    let words: Vec<&str> = wish.says.split_whitespace().collect();
+    let words = one_line(&words.join(" "));
+    let (kept, cut) = match words.char_indices().nth(MAX_OWN_WORDS) {
+        Some((at, _)) => words.split_at(at),
+        None => (words.as_str(), ""),
+    };
+    let more = match cut.chars().count() {
+        0 => String::new(),
+        more => format!("… ({more} more characters)"),
+    };
+    (!kept.is_empty()).then(|| format!("It says: {kept}{more}"))
+}
+
 /// What the user is really approving: the whole command, or the change itself.
 pub fn preview(wish: &Wish) -> Option<String> {
     let call = &wish.call;

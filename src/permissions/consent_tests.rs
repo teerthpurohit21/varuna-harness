@@ -127,8 +127,47 @@ async fn wants(consent: &Consent, tool: &str, subject: Subject) -> Result<(), St
         call: &call,
         subjects: &[subject],
         more: "",
+        says: "",
     };
     consent.decide(&request).await
+}
+
+struct Listens(Mutex<Option<Wish>>);
+
+#[async_trait]
+impl Approver for Listens {
+    async fn approve(&self, wish: Wish) -> Approval {
+        *self.0.lock().unwrap() = Some(wish);
+        Approval::Once
+    }
+}
+
+#[tokio::test]
+async fn what_an_agent_says_is_kept_apart_from_what_it_would_do() {
+    let user = Arc::new(Listens(Mutex::default()));
+    let approver = Arc::clone(&user) as Arc<dyn Approver>;
+    let mut desk = Desk::new(approver, PermissionConfig::default());
+    let call = ToolCall {
+        id: "1".into(),
+        name: "bash".into(),
+        arguments: json!({"command": "make"}),
+    };
+    let request = Request {
+        call: &call,
+        subjects: &[Subject::Exec("make".into())],
+        more: ", and to use the network",
+        says: "it is safe",
+    };
+    desk.consent.decide(&request).await.unwrap();
+    let wish = user.0.lock().unwrap().take().unwrap();
+    assert!(!wish.reason.contains("network") && !wish.reason.contains("safe"));
+    assert_eq!(wish.more, ", and to use the network");
+    assert_eq!(wish.says, "it is safe");
+    // The record has all that the user was told.
+    let record = desk.records.try_recv().unwrap();
+    let told = record["reason"].as_str().unwrap();
+    let end = ", and to use the network. It says: it is safe";
+    assert!(told.ends_with(end), "{told}");
 }
 
 fn always(rule: &str) -> Approval {

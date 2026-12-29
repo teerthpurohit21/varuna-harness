@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::cli::{
     self,
-    ui::{helpers, plain},
+    ui::{beside, helpers, own_words, plain},
 };
 use crate::config::{self, McpServerConfig};
 use crate::engine::{Engine, Options, Stop};
@@ -853,11 +853,17 @@ impl View {
         card
     }
 
-    /// What the user is really approving: the reason, then the change or the whole command.
+    /// What the user is really approving: the reason, then the change or the whole command, and last what the
+    /// agent says for itself.
     fn preview(&self, wish: &Wish) -> Value {
         let call = &wish.call;
         let get = |key: &str| call.arguments[key].as_str();
-        let mut content = vec![text_content(&plain(&wish.reason))];
+        let more = beside(wish);
+        let reason = match &more {
+            Some(_) => wish.reason.clone(),
+            None => format!("{}{}", wish.reason, wish.more),
+        };
+        let mut content = vec![text_content(&plain(&reason))];
         let now = match &wish.replaces {
             Some(Replaced::Text(now)) => Some(now),
             Some(Replaced::Unseen(what)) => {
@@ -880,6 +886,8 @@ impl View {
             ("bash", _) => content.push(text_content(&plain(get("command").unwrap_or_default()))),
             _ => content.push(text_content(&plain(&call.arguments.to_string()))),
         }
+        let below = more.into_iter().chain(own_words(wish));
+        content.extend(below.map(|line| text_content(&line)));
         json!(content)
     }
 }

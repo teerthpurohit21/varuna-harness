@@ -70,6 +70,10 @@ pub struct Wish {
     pub call: ToolCall,
     /// `run x`, or a whole sentence.
     pub reason: String,
+    /// What else it would do, as the end of that sentence.
+    pub more: String,
+    /// Why, in the words of whoever asks. They are no fact, so they stand after everything that is one.
+    pub says: String,
     /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
     pub lasts: Lasts,
@@ -78,6 +82,15 @@ pub struct Wish {
 }
 
 impl Wish {
+    /// All of it in one line of words, for whoever only reads it.
+    pub fn told(&self) -> String {
+        let says = match self.says.as_str() {
+            "" => String::new(),
+            says => format!(". It says: {says}"),
+        };
+        format!("{}{}{says}", self.reason, self.more)
+    }
+
     /// What an "always" means as long as nobody was asked to trust the project.
     pub fn always(&self) -> Approval {
         let rule = self.rule.clone();
@@ -96,6 +109,8 @@ impl Wish {
             who: None,
             call: call.clone(),
             reason: reason.into(),
+            more: String::new(),
+            says: String::new(),
             rule: rule.into(),
             lasts: Lasts::ForGood,
             replaces: None,
@@ -158,12 +173,13 @@ pub struct DenyAll;
 
 #[async_trait]
 impl Approver for DenyAll {
-    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
-        let way_out = match rule.as_str() {
+    async fn approve(&self, wish: Wish) -> Approval {
+        let way_out = match wish.rule.as_str() {
             "" => String::new(),
             rule => format!("; allow it with permissions.allow = [\"{rule}\"]"),
         };
-        Approval::Deny(format!("{reason}. This run cannot ask{way_out}"))
+        let what = wish.reason + &wish.more;
+        Approval::Deny(format!("{what}. This run cannot ask{way_out}"))
     }
 
     fn attended(&self) -> bool {
