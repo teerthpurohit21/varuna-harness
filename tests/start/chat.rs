@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
 
-use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, echoes, says};
+use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, echoes, read, says};
 
 #[test]
 fn a_chat_has_a_window_of_its_own_and_gives_the_terminal_back() {
@@ -294,14 +294,19 @@ fn undo_puts_back_an_ignored_file_that_an_agent_named_alone_changed() {
         "it leads in the user's own folder"
     );
     terminal.press("/undo\r");
-    let undone = conversation(&terminal, "message taken back");
+    // The message is in the box again, so the window is not as `conversation` expects it.
+    terminal.wait_for("brings");
+    let undone = terminal.window(0, 100, 60).screen().contents();
     assert_eq!(file("notes.local"), "mine\n", "{undone}");
     assert_eq!(file(".env"), "its\n");
     assert!(
         undone.contains("Not put back") && undone.contains(".env"),
         "{undone}"
     );
-    terminal.press("\u{4}");
+    // The first empties the box, the second leaves.
+    for key in ["\u{3}", "\u{4}"] {
+        terminal.press(key);
+    }
     assert!(terminal.end().0.success());
     assert!(
         model
