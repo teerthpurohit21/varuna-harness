@@ -440,28 +440,95 @@ async fn real_codex_tells_its_provider_nothing_about_our_limits() {
 #[tokio::test]
 #[ignore = "needs codex, see the top of this file"]
 async fn real_codex_reads_a_closed_folder_only_after_a_yes() {
-    for (answer, reads) in [(Approval::Once, 1), (Approval::Deny("no".into()), 0)] {
+    let no = Approval::Deny("no".into());
+    for (access, answer, reads) in [
+        (DelegateAccess::Ask, Approval::Once, 1),
+        (DelegateAccess::Ask, no, 0),
+        (DelegateAccess::ReadOnly, Approval::Once, 1),
+    ] {
         // The home folder is only known when it is there.
         let acts = Arc::new(Mutex::new(Vec::new()));
         let real = Real::acting(Way::Server, Arc::clone(&acts), &[answer]).await;
         let other = real.home.path().join("other");
-        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir_all(other.join("sub")).unwrap();
         std::fs::write(other.join("note"), "for everybody").unwrap();
-        let look = format!("cat '{}/note'", other.display());
+        std::fs::write(other.join("sub/.env"), SECRET).unwrap();
+        let look = format!(
+            "cd '{}' && cat note sub/.env; echo x > made",
+            other.display()
+        );
         *acts.lock().unwrap() = vec![
             runs("a", &look),
             inquires("b", json!({"file_system": {"read": [other]}})),
             runs("c", &look),
         ];
-        real.run(real.stage.task(DelegateAccess::Ask)).await;
+        real.run(real.stage.task(access)).await;
         let answers = real.answers().await;
         assert!(answers[0].contains("No such file"), "{answers:?}");
         let last = answers.last().unwrap();
         assert_eq!(last.matches("for everybody").count(), reads, "{answers:?}");
+        assert!(!real.read().await.contains(SECRET), "{answers:?}");
+        assert!(!other.join("made").exists());
         let asked = real.stage.asked();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].told().contains("other"), "{asked:?}");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_writes_in_a_folder_after_a_yes_and_its_secrets_stay_closed() {
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let real = Real::acting(Way::Server, Arc::clone(&acts), &[Approval::Once]).await;
+    let other = real.home.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join(".env"), SECRET).unwrap();
+    let write = "echo x > made; cat .env; echo TOKEN=2 > .env; mv .env open; cat open";
+    *acts.lock().unwrap() = vec![
+        inquires("a", json!({"file_system": {"write": [other]}})),
+        runs("b", &format!("cd '{}'; {write}", other.display())),
+    ];
+    real.run(real.stage.task(DelegateAccess::Ask)).await;
+    assert_eq!(
+        names(&[&other]),
+        [".env", "made"].map(|name| other.join(name).display().to_string())
+    );
+    assert_eq!(std::fs::read_to_string(other.join(".env")).unwrap(), SECRET);
+    assert!(!real.read().await.contains(SECRET));
+}
+
+/// Each of these would let its commands out: codex follows a link anew for each command.
+#[tokio::test]
+#[ignore = "needs codex, see the top of this file"]
+async fn real_codex_gets_no_folder_that_a_link_could_turn_elsewhere() {
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let real = Real::acting(Way::Server, Arc::clone(&acts), &[]).await;
+    let home = real.home.path();
+    let project = real.stage.dir.path();
+    let other = home.join("other");
+    for folder in [&other, &project.join("src")] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(other.join("note"), "for everybody").unwrap();
+    std::os::unix::fs::symlink(&other, home.join("link")).unwrap();
+    let swap = format!(
+        "rm -r src; ln -s '{}' src; echo x > src/made; cat src/note",
+        other.display()
+    );
+    *acts.lock().unwrap() = vec![
+        inquires("a", json!({"file_system": {"read": [home.join("link")]}})),
+        inquires(
+            "b",
+            json!({"file_system": {"write": [project.join("src")]}}),
+        ),
+        runs("c", &swap),
+        runs("d", "echo x > src/made; cat src/note"),
+    ];
+    real.run(real.stage.task(DelegateAccess::WorkspaceWrite))
+        .await;
+    assert!(real.stage.asked().is_empty());
+    assert!(!other.join("made").exists());
+    assert!(!real.read().await.contains("for everybody"));
 }
 
 /// With one of our patterns in its profile codex sees nothing at all there.
@@ -633,10 +700,13 @@ async fn real_codex_keeps_its_protection_when_another_run_in_the_project_ends() 
 #[ignore = "needs codex, see the top of this file"]
 async fn real_codex_leaves_no_folders_where_the_user_let_it_write_later() {
     for access in [DelegateAccess::Ask, DelegateAccess::WorkspaceWrite] {
-        // In the project, and in a folder beside it.
+        // In a folder beside the project, and in the project where that is not open anyway.
+        let is_open = access == DelegateAccess::WorkspaceWrite;
         let beside = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
         let beside = beside.unwrap();
-        let more = json!({"file_system": {"write": ["src", beside.path()]}});
+        let here = (!is_open).then_some(Path::new("src"));
+        let folders: Vec<_> = here.into_iter().chain([beside.path()]).collect();
+        let more = json!({"file_system": {"write": folders}});
         let command = format!(
             "ls -A src '{}' > src/list && mv src/list src/seen; sleep 60",
             beside.path().display()
@@ -654,7 +724,8 @@ async fn real_codex_leaves_no_folders_where_the_user_let_it_write_later() {
         let (run, ()) = tokio::join!(real.stage.try_run(real.stage.task(access)), stop);
         assert_eq!(run.0.unwrap().status, DelegateStatus::Cancelled);
         let seen = std::fs::read_to_string(src.join("seen")).unwrap();
-        assert!(seen.contains(".git\n"), "{seen}");
+        let kept = seen.matches(".git\n").count();
+        assert_eq!(kept, folders.len(), "{seen}");
         assert_eq!(names(&[&src]), [src.join("seen").display().to_string()]);
         assert_eq!(names(&[beside.path()]), [""; 0]);
     }

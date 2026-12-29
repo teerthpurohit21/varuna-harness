@@ -10,6 +10,7 @@ mod open;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use crate::process::{self, End, Placeholders};
 use crate::protocol::{Delegation, Inbox, LiveSink, Running};
 pub(crate) use apart::clear_leftovers;
 pub(super) use apart::set_apart;
-use ask::{Question, Reply};
+use ask::{Barred, Question, Reply};
 pub(super) use files::Files;
 use limits::Limits;
 use news::News;
@@ -138,12 +139,17 @@ pub(super) async fn stuck(
 /// Everybody who looks at the screen reads it, and a path in there can be that of a private file.
 fn without_paths(why: &str) -> String {
     let parts = why.split(": ").map(|part| {
-        let Some(at) = part.find(['/', '\\']) else {
-            return part.to_owned();
+        let slash = part.find(['/', '\\']);
+        let path = slash.map(|at| part[..at].rfind(' ').map_or(0, |space| space + 1));
+        let is_quote = |&(at, letter): &(usize, char)| {
+            "\"'`‘“".contains(letter) && (at == 0 || part[..at].ends_with([' ', '(']))
         };
-        // The path can have spaces, so the rest of this part goes as well.
-        let words = part[..at].rsplit_once(' ').map_or("", |(before, _)| before);
-        format!("{words} …").trim_start().to_owned()
+        let quoted = part.char_indices().find(is_quote).map(|(at, _)| at);
+        // It can have spaces, so the rest of this part goes as well.
+        match path.into_iter().chain(quoted).min() {
+            Some(at) => format!("{}…", &part[..at]),
+            None => part.to_owned(),
+        }
     });
     parts.collect::<Vec<_>>().join(": ")
 }
@@ -188,11 +194,13 @@ pub(super) async fn talk(
     cancel: &CancellationToken,
 ) -> Parsed {
     let task = order.task;
+    let limits = Limits::of(task, order.files);
+    let writable = limits.writable(task);
     let started = tokio::select! {
         biased;
         // Codex stops by itself when nobody talks to it any more.
         () = cancel.cancelled() => return Parsed { cancelled: true, ..Parsed::default() },
-        started = start(peer, order, live) => started,
+        started = start(peer, order, &limits, live) => started,
     };
     let mut news = match started {
         Ok(news) => news,
@@ -206,6 +214,7 @@ pub(super) async fn talk(
         open: HashMap::new(),
         told: HashSet::new(),
         steers: HashSet::new(),
+        writable,
         inbox: task.messages.as_ref(),
         said: None,
     };
@@ -217,13 +226,10 @@ pub(super) async fn talk(
 async fn start<'a>(
     peer: &mut Peer,
     order: Order<'_>,
+    limits: &Limits<'_>,
     live: &'a LiveSink,
 ) -> Result<News<'a>, Box<Parsed>> {
-    let Order {
-        task,
-        prompt,
-        files,
-    } = order;
+    let Order { task, prompt, .. } = order;
     peer.ask("initialize", about_us(), ANSWER_LIMIT)
         .await
         .map_err(|fault| not_started(fault, "It did not answer the first message."))?;
@@ -239,7 +245,6 @@ async fn start<'a>(
         }));
     }
 
-    let limits = Limits::of(task, files);
     let mut params = limits.of_thread(task);
     let opened = if let Some(id) = &task.resume {
         params["threadId"] = json!(id);
@@ -342,6 +347,8 @@ struct Turn<'a, 'b> {
     told: HashSet<String>,
     /// Those messages that codex has not confirmed.
     steers: HashSet<u64>,
+    /// Where codex may write by now.
+    writable: Vec<PathBuf>,
     inbox: Option<&'a Inbox>,
     said: Option<Said>,
 }
@@ -393,7 +400,7 @@ impl Turn<'_, '_> {
                 Some((id, reply)) = asked.next(), if !asked.is_empty() => {
                     // One that was taken back is no longer in there, and another may have its number by now.
                     if let Some(reply) = reply && let Some(open) = self.open.remove(&id) {
-                        self.reply(&open, reply);
+                        self.reply(&open, reply, consent);
                     }
                 }
                 words = next_message(self.inbox), if self.said.is_none() => self.pass_on(&words),
@@ -443,7 +450,15 @@ impl Turn<'_, '_> {
         });
         let notice = match read {
             Some((Ok(Question::Unclear(notice)), _)) => notice,
-            Some((Ok(question), consent)) => return Some((question, consent)),
+            Some((Ok(question), consent)) => {
+                match question.holds(&self.writable, &consent.workspace) {
+                    Ok(()) => return Some((question, consent)),
+                    Err(barred) => {
+                        self.bar(id, method, &barred);
+                        return None;
+                    }
+                }
+            }
             Some((Err(error), _)) => Some(format!("{error}. So it was refused")),
             None => None,
         };
@@ -476,12 +491,26 @@ impl Turn<'_, '_> {
             .notice("asked for two things under one number, so both were refused");
     }
 
-    fn reply(&mut self, open: &Open, reply: Reply) {
+    fn reply(&mut self, open: &Open, reply: Reply, consent: Option<&Consent>) {
         match reply {
-            Reply::Yes { answer, opened } => {
+            Reply::Yes {
+                answer,
+                what,
+                opened,
+                places,
+            } => {
+                let held = consent.map_or(Ok(()), |consent| {
+                    ask::hold(&places, &self.writable, &consent.workspace)
+                });
+                if let Err(why) = held {
+                    return self.bar(&open.id, &open.method, &Barred { what, why });
+                }
                 apart::watch(self.left, &opened);
+                let written = places.into_iter().filter(|place| place.writes);
+                self.writable.extend(written.map(|place| place.path));
                 self.peer.answer(&open.id, answer);
             }
+            Reply::Barred(barred) => self.bar(&open.id, &open.method, &barred),
             Reply::No { what, why } => {
                 self.refuse(&open.id, &open.method);
                 self.news.parsed.denied.extend(what.clone());
@@ -489,10 +518,25 @@ impl Turn<'_, '_> {
                 let bare = why == BARE_NO || why.is_empty();
                 if !bare && self.told.insert(why.clone()) {
                     let what = what.unwrap_or_else(|| "That".into());
-                    let steer = self.news.steer(&format!("`{what}` was not allowed. {why}"));
-                    self.steers.insert(self.peer.request("turn/steer", steer));
+                    self.explain(&format!("`{what}` was not allowed. {why}"));
                 }
             }
+        }
+    }
+
+    fn explain(&mut self, why: &str) {
+        let steer = self.news.steer(why);
+        self.steers.insert(self.peer.request("turn/steer", steer));
+    }
+
+    /// Refuses what no yes can be given to. The model does not hear what it was, because that can say where a
+    /// link of the user's leads.
+    fn bar(&mut self, id: &Value, method: &str, barred: &Barred) {
+        let Barred { what, why } = barred;
+        self.refuse(id, method);
+        self.news.notice(&format!("`{what}` was refused. {why}"));
+        if self.told.insert((*why).to_owned()) {
+            self.explain(&format!("What you asked for was not allowed. {why}"));
         }
     }
 
