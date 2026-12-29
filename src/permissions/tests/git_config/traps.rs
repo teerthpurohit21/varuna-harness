@@ -35,6 +35,16 @@ fn nested(p: &Planted) -> PathBuf {
     sub
 }
 
+/// Puts the program there as a hook that git calls once it has written the index. A command that only reads
+/// does that when a file may be newer, which would depend on how fast this test runs.
+fn index_hook(p: &Planted, repo: &str, hook: &str) {
+    p.copy_program(hook);
+    let index = p.root().join(repo).join(".git/index");
+    let index = std::fs::File::options().write(true).open(index).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    index.set_modified(old).unwrap();
+}
+
 /// Its history lacks the text of a file, and it names a place to fetch it from.
 fn promisor(p: &Planted) {
     let root = p.root();
@@ -119,14 +129,14 @@ const TRAPS: &[Trap] = &[
     (
         "hook",
         "git status",
-        |p| p.copy_program(".git/hooks/post-index-change"),
+        |p| index_hook(p, "", ".git/hooks/post-index-change"),
         "post-index-change",
     ),
     (
         "hooks path",
         "git status",
         |p| {
-            p.copy_program(".husky/_/post-index-change");
+            index_hook(p, "", ".husky/_/post-index-change");
             set(p.root(), "core.hooksPath", ".husky/_");
         },
         ".husky/_/post-index-change",
@@ -200,7 +210,7 @@ const TRAPS: &[Trap] = &[
         "git status",
         |p| {
             nested(p);
-            p.copy_program("sub/.git/hooks/post-index-change");
+            index_hook(p, "sub", "sub/.git/hooks/post-index-change");
         },
         "post-index-change",
     ),
