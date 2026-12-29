@@ -27,7 +27,12 @@ enum Entry {
         /// Something stands right above it.
         gap: bool,
     },
+    /// What the user's message began, after so many events of the session. It has no rows.
+    Mark(u64),
 }
+
+/// The end of a page, taken out from a mark on.
+pub struct Cut(Vec<Entry>);
 
 /// A row of the page, whatever the width of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,9 +91,9 @@ impl Page {
 
     /// The place of an agent that has joined.
     pub fn add_agent(&mut self, at: usize) {
-        let gap = match self.entries.last() {
+        let gap = match self.last() {
             Some(Entry::Line(line)) => !line.ends_open(),
-            Some(Entry::Agent { .. }) => true,
+            Some(_) => true,
             None => false,
         };
         self.entries.push(Entry::Agent { at, answer: 0, gap });
@@ -131,18 +136,64 @@ impl Page {
     pub fn printed(&self, paint: Paint, columns: usize) -> String {
         let lines = self.entries.iter().filter_map(|entry| match entry {
             Entry::Line(line) => Some(line.printed(paint, columns)),
-            Entry::Agent { .. } => None,
+            Entry::Agent { .. } | Entry::Mark(_) => None,
         });
         lines.collect()
     }
 
     /// Whether what follows needs no blank line before it.
     pub fn ends_blank(&self) -> bool {
-        match self.entries.last() {
+        match self.last() {
             Some(Entry::Line(line)) => line.is_blank(),
-            Some(Entry::Agent { .. }) => false,
+            Some(_) => false,
             None => true,
         }
+    }
+
+    /// The last entry that can be seen.
+    fn last(&self) -> Option<&Entry> {
+        let mut entries = self.entries.iter().rev();
+        entries.find(|entry| !matches!(entry, Entry::Mark(_)))
+    }
+
+    /// Everything from this entry on belongs to a message that came after so many events.
+    pub fn mark(&mut self, at: usize, events: u64) {
+        let at = at.min(self.entries.len());
+        self.entries.insert(at, Entry::Mark(events));
+        if let Some(top) = self.top.as_mut().filter(|top| top.entry >= at) {
+            top.entry += 1;
+        }
+    }
+
+    pub fn drop_last(&mut self, count: usize) {
+        self.entries
+            .truncate(self.entries.len() - count.min(self.entries.len()));
+    }
+
+    /// Take out what belongs to the message with this number in the session, and all after it. `None`
+    /// when it is not here.
+    pub fn cut(&mut self, message: u64) -> Option<Cut> {
+        let is_its = |entry: &Entry| matches!(entry, Entry::Mark(events) if *events < message);
+        let at = self.entries.iter().rposition(is_its)?;
+        let cut = self.entries.split_off(at);
+        // For the way back.
+        if let Some(Entry::Mark(events)) = cut.first() {
+            self.entries.push(Entry::Mark(*events));
+        }
+        self.top = None;
+        Some(Cut(cut))
+    }
+
+    /// The same page as before the cut. What was shown since is taken out.
+    pub fn put_again(&mut self, cut: Cut) {
+        if let Some(Entry::Mark(events)) = cut.0.first() {
+            let is_its = |entry: &Entry| matches!(entry, Entry::Mark(other) if other == events);
+            if let Some(at) = self.entries.iter().rposition(is_its) {
+                self.entries.truncate(at);
+            }
+        }
+        self.entries.extend(cut.0);
+        self.top = None;
     }
 
     pub fn len(&self) -> usize {
@@ -243,7 +294,9 @@ impl Page {
             for (row, text) in own.iter().enumerate().skip(skip) {
                 if rows.len() == pane.height {
                     // The rest of a line that is cut by the lower edge counts as one.
-                    let below = total - entry;
+                    let marks = self.entries.iter().skip(entry);
+                    let marks = marks.filter(|e| matches!(e, Entry::Mark(_))).count();
+                    let below = total - entry - marks;
                     return Sight { rows, below };
                 }
                 rows.push((Place { entry, row }, text.clone()));
@@ -297,6 +350,7 @@ impl Page {
                 let gap = gap.then(Row::default);
                 gap.into_iter().chain((pane.agent)(*at)).collect()
             }
+            Some(Entry::Mark(_)) => Vec::new(),
             None => {
                 let open = pane.open.get(entry - self.entries.len());
                 open.map_or_else(Vec::new, |line| line.rows(pane.paint, pane.fit))
@@ -399,6 +453,46 @@ mod tests {
         let mut page = Page::default();
         page.add(lines.map(|n| Line::words(format!("line {n}"))).collect());
         page
+    }
+
+    #[test]
+    fn what_a_message_brought_goes_out_of_the_page_and_comes_again() {
+        let mut page = page(0..2);
+        // The message itself is on the page when its turn begins.
+        page.mark(1, 7);
+        page.add(vec![Line::words("answer")]);
+        page.mark(page.len(), 9);
+        page.add(vec![Line::words("more")]);
+        let window = Window::new(20, 9);
+        assert_eq!(window.show(&page), ["line 0", "line 1", "answer", "more"]);
+        assert!(page.cut(7).is_none(), "that was before the first mark");
+
+        let last = page.cut(10).unwrap();
+        assert_eq!(window.show(&page), ["line 0", "line 1", "answer"]);
+        page.add(vec![Line::words("taken back")]);
+        let first = page.cut(8).unwrap();
+        page.add(vec![Line::words("again")]);
+        assert_eq!(window.show(&page), ["line 0", "again"]);
+
+        page.put_again(first);
+        assert_eq!(window.show(&page)[..3], ["line 0", "line 1", "answer"]);
+        page.put_again(last);
+        assert_eq!(window.show(&page), ["line 0", "line 1", "answer", "more"]);
+    }
+
+    #[test]
+    fn a_mark_is_neither_seen_nor_counted() {
+        let mut page = page(0..9);
+        page.mark(8, 1);
+        let window = Window::new(20, 3);
+        window.scroll(&mut page, -2);
+        assert_eq!(window.show(&page), ["line 4", "line 5", "line 6"]);
+        assert_eq!(window.below(&page), 2);
+        window.scroll(&mut page, 2);
+        assert!(page.follows());
+        page.add(vec![Line::blank()]);
+        page.mark(page.len(), 2);
+        assert!(page.ends_blank());
     }
 
     #[test]

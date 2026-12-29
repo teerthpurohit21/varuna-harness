@@ -24,7 +24,7 @@ needs none.
 varuna run "fix the failing test in src/parser.rs"
 varuna run "@claude:opus fix the parser bug @codex write tests for the lexer"
 varuna review             # another vendor's agent reviews your changes
-varuna undo               # puts the files back
+varuna undo               # takes the last message back, with what it did to the files
 varuna --help
 ```
 

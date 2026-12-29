@@ -25,8 +25,6 @@ const SIGN: usize = 2;
 const MIN_PAGE: usize = 3;
 /// A window with fewer rows leaves all of them to a question.
 const SMALL: usize = 24;
-/// Messages that wait, before the rest is only counted.
-const MAX_QUEUE: usize = 3;
 const KEYS: &str = "shift-tab mode   / commands   @ agents";
 const TEAM_KEYS: &str = "↓ open an agent   shift-tab mode   / commands";
 
@@ -304,32 +302,11 @@ impl Chat {
         rows > 0
     }
 
-    fn waiting_rows(&self, wide: usize) -> Vec<String> {
-        let when = if self.held { "held" } else { "next" };
-        let shown = self.queue.iter().take(MAX_QUEUE).map(|message| {
-            let line = message.lines().next().unwrap_or_default();
-            format!("{MARGIN}{when}: {line}")
-        });
-        let more = self.queue.len().saturating_sub(MAX_QUEUE);
-        let more = (more > 0).then(|| format!("{MARGIN}and {more} more"));
-        let rows = shown.chain(more);
-        rows.map(|row| self.paint.dim(&text::cut(&row, wide)))
-            .collect()
-    }
-
     /// The place at the bottom: the box, a question or a list.
     fn seat(&mut self, wide: usize, high: usize) -> Part {
         let paint = self.paint;
         match &mut self.seat {
-            Seat::Typing => {
-                let empty = match (self.input.text().is_empty(), self.busy) {
-                    (false, _) => "",
-                    (true, true) => "write the next message, it is sent when this is done",
-                    (true, false) if self.held => "enter sends what is held, up takes it back",
-                    (true, false) => "what shall we make?",
-                };
-                self.type_box(empty, wide, high)
-            }
+            Seat::Typing => self.type_box(&self.invitation(), wide, high),
             Seat::Asked(asked) => {
                 // Enough of the conversation stays to know what it is about.
                 let most = if high < SMALL { high } else { high * 2 / 3 };
@@ -413,7 +390,9 @@ impl Chat {
         let team = self.busy && self.view.team.size() > 0;
         Edge {
             left: vec![left],
-            right: paint.keys(if team { TEAM_KEYS } else { KEYS }),
+            right: self
+                .ways_to_send()
+                .unwrap_or_else(|| paint.keys(if team { TEAM_KEYS } else { KEYS })),
             gauge: None,
         }
     }

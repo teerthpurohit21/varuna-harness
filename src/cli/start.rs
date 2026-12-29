@@ -26,7 +26,10 @@ const TIPS: &[(&str, &str)] = &[
         "shift-tab",
         "goes from asking first to editing freely to only planning",
     ),
-    ("/undo", "puts your files back to before the last change"),
+    (
+        "/undo",
+        "takes your last message back, with what it did to the files",
+    ),
     ("/review", "lets another vendor's agent look over the work"),
     (
         "enter",
