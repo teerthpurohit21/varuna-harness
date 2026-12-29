@@ -114,10 +114,12 @@ works while something still runs, and after a restart. `/redo` cancels it, step 
 step, until you send something new. What you wrote in the middle of the work goes
 back alone, with what followed it, and the next `/undo` takes the message before
 it. `/back` lists all your messages, to go back to an earlier one, with its files
-or only in the conversation. What you or another program changed in the meantime
-is never overwritten: such a file stays as it is, and Varuna names it. What the
-work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
-same for the last one here.
+or only in the conversation. What you or another program changed afterwards is
+never overwritten: such a file stays as it is, and Varuna names it. Nobody can
+tell a file that you changed during the work from one that a command changed, so
+these go back too. Varuna names them when the work ends, before you undo
+anything. What the work cost stays counted. Outside the chat, `varuna undo` and
+`varuna redo` do the same for the last one here.
 
 A model can look at pictures in the project: say "look at shot.png". It gets PNG,
 JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
@@ -168,10 +170,11 @@ their whole answers: `@claude explain the build, then @agy draw it as a page`.
 A name is `claude`, `codex` or `agy`, one of them with a model
 (`claude:haiku`), or `provider/model` for a model you have a key for. Each
 works in its own copy of your files as they are now, uncommitted work
-included. What they change is then put into your files and checked once, and
-`/undo` takes it all back. If two changes collide, the second agent redoes its
-part. If your files changed meanwhile and the result no longer fits, it stays
-on a branch and Varuna says which.
+included. What they change is then put into your files and checked once.
+`/undo` takes all of that back, and leaves what you changed yourself meanwhile.
+If two changes collide, only the first gets into your files. The other one stays
+on a branch, and Varuna says which branch and which files. The same happens to
+everything if your files changed meanwhile and the result no longer fits.
 
 One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests

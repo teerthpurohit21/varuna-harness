@@ -25,6 +25,37 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+impl ToolCall {
+    /// The name without the server that offers it.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit("__").next().unwrap_or(&self.name)
+    }
+
+    /// Whether it changes a file, whoever's tool it is.
+    pub fn is_edit(&self) -> bool {
+        let edits = [
+            "edit",
+            "write",
+            "write_file",
+            "multiedit",
+            "notebookedit",
+            "apply_patch",
+            "file_change",
+            "write_to_file",
+            "replace_file_content",
+        ];
+        edits.contains(&self.short_name().to_lowercase().as_str())
+    }
+
+    /// The file it changes.
+    fn edited(&self) -> Option<&str> {
+        let mut names = ["path", "file_path", "notebook_path"].into_iter();
+        names
+            .find_map(|name| self.arguments[name].as_str())
+            .filter(|_| self.is_edit())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -432,15 +463,41 @@ pub enum LiveEvent {
     TurnEnd,
 }
 
-/// Everything that was said through a sink so far.
-pub type Transcript = Arc<Mutex<String>>;
+/// What came through a sink so far.
+#[derive(Debug, Default)]
+pub struct Noted {
+    /// Everything that was said.
+    pub text: String,
+    /// The files that were changed, by the names they were given.
+    pub edited: Vec<String>,
+    /// The same for changes that have not ended, by the id of their call.
+    editing: HashMap<String, String>,
+}
+
+impl Noted {
+    fn note(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::Text { text } => self.text.push_str(text),
+            LiveEvent::ToolStart { call } => {
+                let file = call.edited().map(|file| (call.id.clone(), file.to_owned()));
+                self.editing.extend(file);
+            }
+            LiveEvent::ToolEnd { result } => {
+                let file = self.editing.remove(&result.call_id);
+                let is_done = result.outcome == Outcome::Success;
+                self.edited.extend(file.filter(|_| is_done));
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Cheap cloneable sender. Sending never fails and never blocks.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSink {
     events: Option<UnboundedSender<LiveEvent>>,
     agent: Option<String>,
-    noted: Option<Transcript>,
+    noted: Option<Arc<Mutex<Noted>>>,
 }
 
 impl LiveSink {
@@ -465,10 +522,10 @@ impl LiveSink {
         }
     }
 
-    /// The same sink, for somebody whose words are also written down.
-    pub fn noted_in(&self, transcript: &Transcript) -> Self {
+    /// The same sink, for somebody whose words and changes are also written down.
+    pub fn noted_in(&self, noted: &Arc<Mutex<Noted>>) -> Self {
         Self {
-            noted: Some(transcript.clone()),
+            noted: Some(noted.clone()),
             ..self.clone()
         }
     }
@@ -479,9 +536,9 @@ impl LiveSink {
     }
 
     pub fn send(&self, event: LiveEvent) {
-        if let (Some(noted), LiveEvent::Text { text }) = (&self.noted, &event) {
+        if let Some(noted) = &self.noted {
             let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
-            noted.push_str(text);
+            noted.note(&event);
         }
         let Some(sender) = &self.events else { return };
         let event = match &self.agent {

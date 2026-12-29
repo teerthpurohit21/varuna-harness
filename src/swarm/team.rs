@@ -14,6 +14,8 @@ use super::journal::{Journal, State, forget};
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
+use crate::permissions::checkpoint;
+use crate::permissions::take_back::Change;
 use crate::process::clip;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
@@ -47,8 +49,10 @@ pub struct TeamReport {
     pub swarm: SwarmReport,
     /// The name of each agent and its final answer.
     pub answers: Vec<(String, String)>,
-    /// Changed in the user's files, relative to the top of the checkout.
+    /// Changed in the user's files, relative to the project. Those outside of it with their whole path.
     pub landed: Vec<PathBuf>,
+    /// The project right before and right after that. `None` when it could not be saved, too.
+    pub change: Option<Change>,
     /// Why finished work is still on the integration branch.
     pub kept: Option<String>,
 }
@@ -123,6 +127,7 @@ pub async fn team(
         audience,
     };
     let stop = cancel.clone();
+    let told = live.clone();
     let swarm = drive(journal, crew, workspace, config, purpose, live, stop).await?;
 
     let answered = |task: &TaskReport| (voices.name(&task.id).to_owned(), voices.answer(task));
@@ -130,6 +135,7 @@ pub async fn team(
         answers: swarm.tasks.iter().map(answered).collect(),
         swarm,
         landed: Vec::new(),
+        change: None,
         kept: None,
     };
     // What is left to do is said in the chat and retried there, not with `swarm --resume`.
@@ -142,8 +148,23 @@ pub async fn team(
             ));
             return Ok(report);
         }
+        let save = |label| checkpoint::create(workspace, label, "unknown");
+        let before = save("before the team's work").await;
         match git::land(repo, &base, &branch).await {
-            Ok(files) => report.landed = files,
+            Ok(files) => {
+                let top = repo.ancestors().nth(depth).unwrap_or(repo);
+                let files = files.iter().map(|file| top.join(file));
+                report.landed = files
+                    .map(|file| workspace.relative(&file).into_owned())
+                    .collect();
+                if let Ok(before) = before {
+                    let after = save("after the team's work").await;
+                    report.change = Some(Change {
+                        before: before.id,
+                        after: after.ok().map(|after| after.id),
+                    });
+                }
+            }
             Err(error) => {
                 report.kept = Some(format!(
                     "The work does not fit your files as they are now, so nothing was put into them. It is on branch {branch}. ({error})"
@@ -153,7 +174,13 @@ pub async fn team(
     }
     if report.kept.is_none() {
         // Everything on it is in the user's files now. Failed parts have branches of their own.
-        git::run(repo, &["branch", "-D", "--", &branch]).await?;
+        // The work is done all the same when that fails.
+        let removed = git::run(repo, &["branch", "-D", "--", &branch]).await;
+        if let Err(error) = removed {
+            told.notice(format!(
+                "The branch {branch} is not needed any more, and could not be removed: {error}"
+            ));
+        }
     }
     Ok(report)
 }

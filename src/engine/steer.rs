@@ -43,6 +43,7 @@ impl Engine {
 
     /// An agent has read this in the middle of what it says.
     pub(super) async fn interrupted(&mut self, spoken: &mut Spoken, text: &str) -> Result<()> {
+        self.credit(spoken.edited());
         let part = spoken.part();
         let saved = part.map_or(Ok(()), |part| self.push_answer(&part));
         saved.inspect_err(|_| self.pending.put_back(text))?;
