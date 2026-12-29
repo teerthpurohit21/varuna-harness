@@ -1250,8 +1250,15 @@ mod tests {
     async fn a_question_about_writing_over_a_file_says_what_goes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
-        std::fs::write(dir.path().join("b.bin"), b"\xff\0").unwrap();
-        let replies = vec![write("a.txt"), write("b.bin"), say("No.")];
+        std::fs::write(dir.path().join("b.txt"), "old\n".repeat(300_000)).unwrap();
+        let read = |name: &str| call("read", json!({"path": name, "limit": 1}));
+        let replies = vec![
+            read("a.txt"),
+            write("a.txt"),
+            read("b.txt"),
+            write("b.txt"),
+            say("No."),
+        ];
         let mut editor = Editor::start(replies).await;
         let session = editor.session(dir.path()).await;
         editor.prompt(2, &session, "write").await;
@@ -1262,7 +1269,7 @@ mod tests {
         editor.answer(&question, picked(REJECT)).await;
         let (_, question) = editor.until_question().await;
         let content = question["params"]["toolCall"]["content"].to_string();
-        assert!(content.contains("2 bytes that are no text"), "{content}");
+        assert!(content.contains("1200000 bytes, too many"), "{content}");
         editor.answer(&question, picked(REJECT)).await;
         editor.until(2).await;
         editor.leave().await.unwrap();
