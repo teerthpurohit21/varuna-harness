@@ -16,7 +16,7 @@ use super::text::{self, Fit};
 use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
-use crate::verify::{Evidence, Rung, Status};
+use crate::verify::{Evidence, Rung, Status, failed_tests};
 use crate::workspace::without_root;
 
 const MAX_DIFF: usize = 16;
@@ -750,7 +750,11 @@ impl View {
                     _ => "failed",
                 };
                 let mut out = self.close_words();
-                let head = paint.red(&format!("✗ {name} {how}"));
+                let which = match evidence.status {
+                    Status::Failed => which(evidence),
+                    _ => String::new(),
+                };
+                let head = paint.red(&format!("✗ {name} {how}{which}"));
                 out.extend(self.open_frame(Rail::Failed, &head));
                 let (body, more) = match evidence.rung {
                     Rung::Test => self.ending(Rail::Failed, &evidence.output),
@@ -763,12 +767,13 @@ impl View {
             }
             // Both ran, so "not checked" would be wrong. The first line says what is known.
             Status::FailedBefore => {
-                let how = "failed before this change too";
+                let how = format!("failed before this change too{}", which(evidence));
                 let (body, more) = self.body(Rail::Quiet, &evidence.output, 1);
                 self.unblamed(&format!("{name} {how}"), body, &evidence.command, &more)
             }
             Status::Inconclusive if evidence.is_unclear() => {
-                let how = "fail, unclear whether before this change too";
+                let which = which(evidence);
+                let how = format!("fail, unclear whether before this change too{which}");
                 let output = evidence.output.as_str();
                 let (why, said) = output.split_once('\n').unwrap_or((output, ""));
                 let (mut body, _) = self.body(Rail::Quiet, why, 1);
@@ -1032,6 +1037,25 @@ impl View {
 fn joined(parts: &[&str]) -> String {
     let parts = parts.iter().filter(|part| !part.is_empty());
     parts.copied().collect::<Vec<_>>().join("  ")
+}
+
+/// The names of the failed tests, to go on with after what became of them.
+fn which(evidence: &Evidence) -> String {
+    const SHOWN: usize = 3;
+    const MAX_NAME: usize = 60;
+    if evidence.rung != Rung::Test {
+        return String::new();
+    }
+    let names = failed_tests(&evidence.output);
+    if names.is_empty() {
+        return String::new();
+    }
+    let some = names.iter().take(SHOWN);
+    let some: Vec<String> = some.map(|name| text::cut(&plain(name), MAX_NAME)).collect();
+    match names.len().saturating_sub(SHOWN) {
+        0 => format!(": {}", some.join(", ")),
+        more => format!(": {} and {more} more", some.join(", ")),
+    }
 }
 
 #[cfg(test)]

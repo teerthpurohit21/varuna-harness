@@ -174,6 +174,8 @@ pattern!(LINE_NUMBER, r"\bline \d+");
 // minitest writes this where others write the name, which is on the next line: `TestCart#test_sum [a.rb:6]:`.
 pattern!(pub(super) NAMELESS, r"^\s*\d+\) (?:Failure|Error):$");
 pattern!(BELOW, r"^(\S.*?)(?: \[[^\]]*\])?:$");
+/// What Node writes over the failed tests, with the sign that it puts before each of them.
+const HEADING: &str = "✖ failing tests:";
 // Counts of what is named above them, or a runner that only repeats that its program failed.
 pattern!(
     SUMMARY,
@@ -598,6 +600,14 @@ impl Findings {
         others.map(|(_, seen)| seen.finding.name()).collect()
     }
 
+    /// The names of the failed tests. Groups only when nothing in them is named.
+    pub fn tests(&self) -> Vec<&str> {
+        let tests = || self.seen.iter().filter(|seen| seen.finding.file.is_none());
+        let has_single = tests().any(|seen| !seen.is_group);
+        let named = tests().filter(|seen| !(has_single && seen.is_group));
+        named.map(|seen| &*seen.finding.message).collect()
+    }
+
     /// The output about these complaints, without that about the others.
     pub fn about(&self, some: &[usize]) -> String {
         let lines: Vec<&str> = self.text.lines().collect();
@@ -741,6 +751,9 @@ impl Reader<'_> {
                 None => name(&TEST_AGAIN, line).map(|name| (name, at)),
             };
             let Some((name, at)) = again else { continue };
+            if line.trim() == HEADING {
+                continue;
+            }
             // TAP: a test that is known not to work yet.
             if name.contains("# TODO") || name.contains("# SKIP") {
                 continue;
@@ -1210,6 +1223,18 @@ mod tests {
         assert_eq!(new(Rung::Test, &run(1), &run(1)), "Nothing");
         let said = new(Rung::Test, &run(1), &run(2));
         assert!(said.contains("counts more"), "{said}");
+    }
+
+    #[test]
+    fn a_heading_over_the_failed_tests_is_none_of_them() {
+        let said = read(
+            Rung::Test,
+            "✖ cart (0.5ms)\nℹ fail 1\n\n✖ failing tests:\n\ntest at a.js:2:1\n✖ cart (0.5ms)\n  Error: no\n",
+        );
+        assert_eq!(
+            (said.count(), said.others(&[])),
+            (1, vec!["cart".to_owned()])
+        );
     }
 
     #[test]
