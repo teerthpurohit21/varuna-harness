@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -48,7 +48,7 @@ impl ToolCall {
     }
 
     /// The file it changes.
-    fn edited(&self) -> Option<&str> {
+    pub fn edited(&self) -> Option<&str> {
         let mut names = ["path", "file_path", "notebook_path"].into_iter();
         names
             .find_map(|name| self.arguments[name].as_str())
@@ -94,6 +94,20 @@ pub struct Attachment {
     pub bytes: usize,
     pub width: u32,
     pub height: u32,
+}
+
+impl ToolResult {
+    /// Of a call that nobody has seen the end of.
+    pub fn unfinished(call_id: String) -> Self {
+        Self {
+            call_id,
+            outcome: Outcome::Interrupted,
+            content: String::new(),
+            diff: None,
+            data: Value::Null,
+            attachments: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -395,8 +409,9 @@ pub trait AgentBackend: Send + Sync {
     ) -> Result<DelegationResult>;
 }
 
-/// Ephemeral progress for a renderer. Never a source of truth for resume.
-#[derive(Debug, Clone, Serialize)]
+/// Ephemeral progress for a renderer. Never a source of truth for resume. Some of it is kept, but only to
+/// show it again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
     Text {
@@ -477,31 +492,14 @@ pub enum LiveEvent {
     TurnEnd,
 }
 
-/// What came through a sink so far.
-#[derive(Debug, Default)]
-pub struct Noted {
-    /// Everything that was said.
-    pub text: String,
-    /// The files that were changed, by the names they were given.
-    pub edited: Vec<String>,
-    /// The same for changes that have not ended, by the id of their call.
-    editing: HashMap<String, String>,
-}
-
-impl Noted {
-    fn note(&mut self, event: &LiveEvent) {
-        match event {
-            LiveEvent::Text { text } => self.text.push_str(text),
-            LiveEvent::ToolStart { call } => {
-                let file = call.edited().map(|file| (call.id.clone(), file.to_owned()));
-                self.editing.extend(file);
-            }
-            LiveEvent::ToolEnd { result } => {
-                let file = self.editing.remove(&result.call_id);
-                let is_done = result.outcome == Outcome::Success;
-                self.edited.extend(file.filter(|_| is_done));
-            }
-            _ => {}
+impl LiveEvent {
+    /// The agent of a team that this is about. `None` for whoever leads the turn.
+    pub fn member(&self) -> Option<&str> {
+        match self {
+            Self::Agent { agent, .. }
+            | Self::Answer { agent, .. }
+            | Self::Task { id: agent, .. } => Some(agent),
+            _ => None,
         }
     }
 }
@@ -511,7 +509,15 @@ impl Noted {
 pub struct LiveSink {
     events: Option<UnboundedSender<LiveEvent>>,
     agent: Option<String>,
-    noted: Option<Arc<Mutex<Noted>>>,
+    keeper: Option<Keeper>,
+}
+
+/// Gets the events too, and writes them down.
+#[derive(Debug, Clone)]
+struct Keeper {
+    to: UnboundedSender<LiveEvent>,
+    /// Else only the notices, because whoever sends writes down the rest.
+    all: bool,
 }
 
 impl LiveSink {
@@ -532,14 +538,25 @@ impl LiveSink {
         Self {
             events: self.events.clone(),
             agent: Some(agent.into()),
-            noted: None,
+            keeper: self.keeper.clone(),
         }
     }
 
-    /// The same sink, for somebody whose words and changes are also written down.
-    pub fn noted_in(&self, noted: &Arc<Mutex<Noted>>) -> Self {
+    /// The same sink, for somebody whose work is also written down. What has a keeper stays with it.
+    pub fn kept_by(&self, to: &UnboundedSender<LiveEvent>) -> Self {
+        self.with_keeper(to, true)
+    }
+
+    /// The same for somebody who writes down everything but notices.
+    pub fn notices_kept_by(&self, to: &UnboundedSender<LiveEvent>) -> Self {
+        self.with_keeper(to, false)
+    }
+
+    fn with_keeper(&self, to: &UnboundedSender<LiveEvent>, all: bool) -> Self {
+        let to = to.clone();
+        let old = self.keeper.clone().filter(|keeper| keeper.all);
         Self {
-            noted: Some(noted.clone()),
+            keeper: Some(old.unwrap_or(Keeper { to, all })),
             ..self.clone()
         }
     }
@@ -550,11 +567,8 @@ impl LiveSink {
     }
 
     pub fn send(&self, event: LiveEvent) {
-        if let Some(noted) = &self.noted {
-            let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
-            noted.note(&event);
-        }
-        let Some(sender) = &self.events else { return };
+        let keeper = self.keeper.as_ref();
+        let keeper = keeper.filter(|k| k.all || matches!(event, LiveEvent::Notice { .. }));
         let event = match &self.agent {
             Some(agent) => LiveEvent::Agent {
                 agent: agent.clone(),
@@ -562,8 +576,14 @@ impl LiveSink {
             },
             None => event,
         };
-        // A closed receiver means the UI is gone; the durable record is unaffected.
-        let _ = sender.send(event);
+        if let Some(keeper) = keeper {
+            // It is gone only when the session is, and nobody could write it down then.
+            let _ = keeper.to.send(event.clone());
+        }
+        if let Some(sender) = &self.events {
+            // A closed receiver means the UI is gone; the durable record is unaffected.
+            let _ = sender.send(event);
+        }
     }
 
     pub fn notice(&self, text: impl Into<String>) {
