@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::checkpoint::{
-    MAX_UNTRACKED, check_settings, commit, git, ignored, lock, one, run_with, shadow, verify_id,
+    MAX_UNTRACKED, check_settings, commit, git, ignored, lock, one, run_with, secrets, shadow,
+    verify_id,
 };
 use super::secrets::is_secret;
 use crate::workspace::{Workspace, slashed};
@@ -119,6 +120,12 @@ pub async fn hold(workspace: &Workspace, id: &str, files: &[Earlier]) -> Result<
     };
     ask(&["read-tree", id], None).await?;
     let mut list = Vec::new();
+    // An older one can have some. This is how git is told to drop a file.
+    let names = git(workspace, &["ls-tree", "-r", "--name-only", "-z", id]).await?;
+    let nothing = "0".repeat(point.id.len());
+    for name in secrets(&names) {
+        list.extend([format!("0 {nothing}\t").as_bytes(), name, b"\0"].concat());
+    }
     for file in files.iter().filter(|file| !is_secret(&file.path)) {
         let path = slashed(&file.path);
         if let Some(content) = &file.content {
@@ -196,6 +203,7 @@ pub async fn elsewhere(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> 
 mod tests {
     use std::fs;
 
+    use super::super::checkpoint::tests::with_secrets;
     use super::super::checkpoint::{create, list, restore, restore_only};
     use super::*;
 
@@ -317,6 +325,17 @@ mod tests {
             std::os::unix::fs::symlink("real", root.join("link")).unwrap();
             assert!(Earlier::read(root, "link/b.local".into()).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_fuller_version_of_an_older_checkpoint_has_no_secret_of_it() {
+        let folder = Folder::new();
+        folder.put("a.local", "a");
+        folder.put(".ENV", "KEY=1");
+        let old = with_secrets(&folder.ws, "old", &[".ENV"]).await;
+        assert_eq!(folder.tree(&old.id).await, ".ENV\n.gitignore\n");
+        let id = folder.hold(&old.id, &[folder.now("a.local")]).await;
+        assert_eq!(folder.tree(&id).await, ".gitignore\na.local\n");
     }
 
     #[tokio::test]

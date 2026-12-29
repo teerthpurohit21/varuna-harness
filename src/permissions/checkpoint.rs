@@ -10,7 +10,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::held::{Held, can_be_held};
-use super::secrets::SECRETS;
+use super::secrets::{SECRETS, is_secret};
 use crate::process::{self, End};
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
 use crate::workspace::{FileLock, Workspace};
@@ -258,8 +258,20 @@ async fn init(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// New, changed and deleted files that the index does not have as they are now.
-async fn pending(workspace: &Workspace) -> Result<Vec<String>> {
+fn names(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let names = list.split(|byte| *byte == 0);
+    names.filter(|name| !name.is_empty())
+}
+
+/// For names as git gives them. Its own list of what to leave out is not enough: a `.gitignore` of the
+/// project counts more, and on most systems it tells capital letters from small ones.
+pub(super) fn secrets(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    names(list).filter(|name| is_secret(Path::new(&*String::from_utf8_lossy(name))))
+}
+
+/// New, changed and deleted files that the index does not have as they are now, and apart from them
+/// those with secrets.
+async fn pending(workspace: &Workspace) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
     let args = [
         "ls-files",
         "-z",
@@ -275,20 +287,18 @@ async fn pending(workspace: &Workspace) -> Result<Vec<String>> {
             git(workspace, &args).await?
         }
     };
-    let mut paths: Vec<String> = out
-        .split(|b| *b == 0)
-        .filter(|path| !path.is_empty())
+    let mut paths: Vec<String> = names(&out)
         .filter_map(|path| String::from_utf8(path.to_vec()).ok())
+        .filter(|path| !is_secret(Path::new(path)))
         .collect();
     paths.sort();
     paths.dedup();
-    Ok(paths)
+    Ok((paths, secrets(&out).map(<[u8]>::to_vec).collect()))
 }
 
 /// Those of them over the limit that the user's own git does not track.
-async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
+async fn too_large(workspace: &Workspace, mut large: Vec<String>) -> Result<Vec<String>> {
     let root = workspace.root();
-    let mut large = pending(workspace).await?;
     large.retain(|path| {
         let meta = root.join(path).symlink_metadata();
         meta.is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED)
@@ -306,11 +316,13 @@ async fn too_large(workspace: &Workspace) -> Result<Vec<String>> {
     Ok(large)
 }
 
-async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
+async fn untrack(workspace: &Workspace, paths: &[impl AsRef<[u8]>]) -> Result<()> {
     let args = [
         "--literal-pathspecs",
         "rm",
         "--cached",
+        // Also what is in no commit yet, from a snapshot that was cut off.
+        "-f",
         "-r",
         "-q",
         "--ignore-unmatch",
@@ -324,12 +336,16 @@ async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
 
 /// The tree of the workspace as it is now, and what could not be saved in it.
 async fn snapshot(workspace: &Workspace, held: &BTreeSet<String>) -> Result<(String, Vec<String>)> {
-    let mut skipped = too_large(workspace).await?;
-    let mut specs = vec![".".to_string()];
+    let (open, secret) = pending(workspace).await?;
+    let mut skipped = too_large(workspace, open).await?;
+    let without = |path: &[u8]| [b":(exclude,literal)", path].concat();
+    // Before `add`, which keeps the content of all that it takes.
+    let mut specs = vec![b".".to_vec()];
+    specs.extend(secret.iter().map(|path| without(path)));
     if !skipped.is_empty() {
         // An old, smaller version in the index would pass for the current one.
         untrack(workspace, &skipped).await?;
-        specs.extend(skipped.iter().map(|p| format!(":(exclude,literal){p}")));
+        specs.extend(skipped.iter().map(|path| without(path.as_bytes())));
     }
     let args = [
         "add",
@@ -341,7 +357,7 @@ async fn snapshot(workspace: &Workspace, held: &BTreeSet<String>) -> Result<(Str
     let added = run(workspace, &args, Some(&nul_list(&specs))).await?;
     if added.code != Some(0) {
         // It cannot read some of it, or that is a repository without a commit. The rest is added.
-        skipped = pending(workspace).await?;
+        skipped = pending(workspace).await?.0;
         untrack(workspace, &skipped).await?;
     }
     let root = workspace.root();
@@ -381,6 +397,12 @@ async fn snapshot(workspace: &Workspace, held: &BTreeSet<String>) -> Result<(Str
         // What the index has of them is from before.
         untrack(workspace, &cannot).await?;
         skipped.extend(cannot);
+    }
+    // From an earlier version, or made since we looked.
+    let index = git(workspace, &["ls-files", "-z"]).await?;
+    let secret: Vec<&[u8]> = secrets(&index).collect();
+    if !secret.is_empty() {
+        untrack(workspace, &secret).await?;
     }
     Ok((line(workspace, &["write-tree"]).await?, skipped))
 }
@@ -502,7 +524,7 @@ pub(super) async fn commit(
     one(workspace, &id).await
 }
 
-/// Those of them that git ignores here, and those that hold secrets.
+/// Those of them that git ignores here.
 pub(super) async fn ignored(workspace: &Workspace, paths: &[&String]) -> Result<HashSet<String>> {
     if paths.is_empty() {
         return Ok(HashSet::new());
@@ -576,7 +598,11 @@ struct Change {
 
 async fn changes(workspace: &Workspace, from: &str, to: &str) -> Result<Vec<Change>> {
     let args = ["diff", "--raw", "-z", "--no-renames", from, to];
-    Ok(parse_raw(&git(workspace, &args).await?)?.0)
+    let (mut changes, _) = parse_raw(&git(workspace, &args).await?)?;
+    // An older checkpoint can have some. They stay as they are, and that a later one lacks them says
+    // nothing.
+    changes.retain(|change| !is_secret(Path::new(&change.path)));
+    Ok(changes)
 }
 
 /// Changed files, and nested repositories that changed.
@@ -600,11 +626,13 @@ fn parse_raw(out: &[u8]) -> Result<(Vec<Change>, Vec<String>)> {
     Ok((changes, nested))
 }
 
-fn nul_list<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
-    paths
-        .into_iter()
-        .flat_map(|p| p.bytes().chain([0]))
-        .collect()
+fn nul_list(paths: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend_from_slice(path.as_ref());
+        list.push(0);
+    }
+    list
 }
 
 async fn check_out(workspace: &Workspace, id: &str, paths: &[&String]) -> Result<()> {
@@ -726,8 +754,9 @@ async fn put_back(
     Ok(changed)
 }
 
-/// What a `restore` of `id` left as it is: files that were or are not saved, and repositories inside
-/// this folder that changed or have uncommitted changes. Ask right after the restore, and tell the user.
+/// What a `restore` of `id` left as it is: files that were or are not saved, secrets that an older
+/// version did save, and repositories inside this folder that changed or have uncommitted changes. Ask
+/// right after the restore, and tell the user.
 pub async fn uncovered(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> {
     verify_id(workspace, id).await?;
     // The newest one is what `restore` took before it changed anything.
@@ -736,7 +765,10 @@ pub async fn uncovered(workspace: &Workspace, id: &str) -> Result<Vec<PathBuf>> 
     let moved = ["diff", "--raw", "-z", "--no-renames", id, "HEAD"];
     let dirty = ["diff-files", "--raw", "-z", "--ignore-submodules=none"];
     for args in [&moved[..], &dirty[..]] {
-        paths.extend(parse_raw(&git(workspace, args).await?)?.1);
+        let (changes, nested) = parse_raw(&git(workspace, args).await?)?;
+        let secret = changes.into_iter().map(|change| change.path);
+        paths.extend(secret.filter(|path| is_secret(Path::new(path))));
+        paths.extend(nested);
     }
     paths.sort();
     paths.dedup();
@@ -758,7 +790,16 @@ pub async fn changed(workspace: &Workspace, from: &str, to: &str) -> Result<Vec<
 pub async fn diff(workspace: &Workspace, from: &str, to: &str) -> Result<String> {
     verify_id(workspace, from).await?;
     verify_id(workspace, to).await?;
-    let args = [
+    // Models read it, and an older checkpoint can have secrets.
+    let names = ["diff", "--name-only", "-z", "--no-renames", from, to];
+    let names = git(workspace, &names).await?;
+    let mut without = Vec::new();
+    for name in secrets(&names) {
+        let name = std::str::from_utf8(name)
+            .map_err(|_| Error::tool("A file with secrets has a name that is not UTF-8."))?;
+        without.push(format!(":(exclude,literal){name}"));
+    }
+    let mut args = vec![
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -766,7 +807,10 @@ pub async fn diff(workspace: &Workspace, from: &str, to: &str) -> Result<String>
         "--no-renames",
         from,
         to,
+        "--",
+        ".",
     ];
+    args.extend(without.iter().map(String::as_str));
     let out = git(workspace, &args).await?;
     Ok(cut_middle(
         String::from_utf8_lossy(&out).into_owned(),
@@ -775,7 +819,7 @@ pub async fn diff(workspace: &Workspace, from: &str, to: &str) -> Result<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::*;
@@ -869,6 +913,112 @@ mod tests {
         restore(&ws, &second.id).await.unwrap();
         assert_eq!(get(&root, "a.txt").unwrap(), "two\n");
         assert_eq!(get(&root, "new/deep/file").unwrap(), "n");
+    }
+
+    /// Whether any object holds this text, also one that no checkpoint has.
+    async fn is_stored(ws: &Workspace, text: &str) -> bool {
+        let args = ["cat-file", "--batch", "--batch-all-objects"];
+        String::from_utf8_lossy(&git(ws, &args).await.unwrap()).contains(text)
+    }
+
+    async fn saved(ws: &Workspace, id: &str) -> Vec<String> {
+        let tree = line(ws, &["ls-tree", "-r", "--name-only", id]).await;
+        tree.unwrap().lines().map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn no_secret_is_saved_however_its_name_is_written_and_whatever_the_project_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        // What a project does not ignore counts more for git than our own list.
+        put(&root, ".gitignore", "!.env.test\n!*.key\n");
+        put(&root, "a", "1");
+        let mut secrets = vec![
+            ".ENV",
+            "Server.PEM",
+            "deep/ID_RSA",
+            ".env.test",
+            "x [1].key",
+        ];
+        if cfg!(target_os = "linux") {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"\xff.Key");
+            fs::write(root.join(name), "KEY=canary").unwrap();
+        }
+        // Too large to be saved, so it is not named for that either.
+        let large = fs::File::create(root.join("Large.PEM")).unwrap();
+        large.set_len(MAX_UNTRACKED + 1).unwrap();
+        for name in &secrets {
+            put(&root, name, "KEY=canary");
+        }
+        let first = create(&ws, "start", "unknown").await.unwrap();
+        assert_eq!(saved(&ws, &first.id).await, [".gitignore", "a"]);
+        assert!(first.skipped.is_empty(), "{first:?}");
+
+        secrets.pop();
+        for name in &secrets {
+            put(&root, name, "KEY=canary and more");
+        }
+        assert_eq!(create(&ws, "again", "unknown").await.unwrap(), first);
+        put(&root, "a", "2");
+        restore(&ws, &first.id).await.unwrap();
+        assert_eq!(get(&root, "a").unwrap(), "1");
+        for name in &secrets {
+            assert_eq!(get(&root, name).unwrap(), "KEY=canary and more", "{name}");
+        }
+        assert!(!is_stored(&ws, "canary").await);
+    }
+
+    /// What a version made that knew these names in small letters alone.
+    pub(crate) async fn with_secrets(ws: &Workspace, label: &str, secrets: &[&str]) -> Checkpoint {
+        let point = create(ws, label, "unknown").await.unwrap();
+        let args = [&["add", "-f", "--"], secrets].concat();
+        git(ws, &args).await.unwrap();
+        let tree = line(ws, &["write-tree"]).await.unwrap();
+        commit(ws, &tree, &point).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_an_older_checkpoint_goes_no_further_and_the_file_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let root = ws.root().to_path_buf();
+        for (name, text) in [("a", "1"), (".ENV", "KEY=old"), ("Gone.PEM", "old")] {
+            put(&root, name, text);
+        }
+        let old = with_secrets(&ws, "old", &[".ENV", "Gone.PEM"]).await;
+        assert_eq!(saved(&ws, &old.id).await, [".ENV", "Gone.PEM", "a"]);
+
+        // And its next snapshot was cut off half way.
+        put(&root, ".ENV", "KEY=half");
+        git(&ws, &["add", "-f", "--", ".ENV"]).await.unwrap();
+
+        put(&root, ".ENV", "KEY=now");
+        fs::remove_file(root.join("Gone.PEM")).unwrap();
+        put(&root, "a", "2");
+        let new = create(&ws, "new", "unknown").await.unwrap();
+        assert_eq!(saved(&ws, &new.id).await, ["a"]);
+        assert!(!is_stored(&ws, "KEY=now").await);
+        // It was not deleted, so nobody hears that it was, or what was in it.
+        assert_eq!(
+            changed(&ws, &old.id, &new.id).await.unwrap(),
+            [root.join("a")]
+        );
+        let text = diff(&ws, &old.id, &new.id).await.unwrap();
+        assert!(text.contains("+2") && !text.contains("KEY"), "{text}");
+
+        assert_eq!(restore(&ws, &old.id).await.unwrap(), [Path::new("a")]);
+        assert_eq!(get(&root, "a").unwrap(), "1");
+        assert_eq!(get(&root, ".ENV").unwrap(), "KEY=now");
+        assert_eq!(get(&root, "Gone.PEM"), None);
+        let left = uncovered(&ws, &old.id).await.unwrap();
+        assert_eq!(left, [".ENV", "Gone.PEM"].map(PathBuf::from));
+        assert!(uncovered(&ws, &new.id).await.unwrap().is_empty());
+        // And to a state from after it.
+        restore(&ws, &new.id).await.unwrap();
+        assert_eq!(get(&root, "a").unwrap(), "2");
+        assert_eq!(get(&root, ".ENV").unwrap(), "KEY=now");
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::text;
 use crate::permissions::take_back::{Change, TakenBack, Why, short, take_back};
-use crate::permissions::{checkpoint, held};
+use crate::permissions::{checkpoint, held, is_secret};
 use crate::session::back::{CAME_AGAIN, WENT_BACK};
 use crate::session::{Event, Session};
 use crate::workspace::Workspace;
@@ -358,11 +358,14 @@ async fn to_checkpoint(workspace: &Workspace, session: &mut Session, id: &str) -
         json!({"checkpoint": id, "files": changed, "chosen": true}),
     )?;
     session.append("user_message", json!({"text": NOTE, "source": "undo"}))?;
+    let unsaved = unsaved.map(|path| match is_secret(&path) {
+        true => (path, Why::NoCopy),
+        false => (path, Why::NotSaved),
+    });
     Ok(Undone {
         way: Way::Files,
         changed,
         left: unsaved
-            .map(|path| (path, Why::NotSaved))
             .chain(unheld.map(|path| (path, Why::NoCopy)))
             .collect(),
         ..Undone::default()

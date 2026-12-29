@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::checkpoint::{ATTRIBUTES, GITLINK, git, one, run, run_in, shadow};
 use super::held;
+use super::secrets::is_secret;
 use crate::vcs;
 use crate::workspace::{Workspace, real_path, slashed};
 use crate::{Error, Result};
@@ -219,6 +220,16 @@ impl State {
             Some(path.to_owned())
         });
         paths.extend(inside);
+        if let Self::Checkpoint(_) = self {
+            let args = ["ls-files", "-z", "--others", "--exclude-standard"];
+            let others = self.ask(workspace, &args).await?;
+            // An older one can have a secret all the same.
+            let is_saved = |path: &str| {
+                names(&tree).any(|entry| entry.split_once('\t').is_some_and(|(_, one)| one == path))
+            };
+            let secret = names(&others).filter(|path| is_secret(Path::new(path)));
+            paths.extend(secret.filter(|path| !is_saved(path)));
+        }
         Ok(paths)
     }
 }
@@ -281,6 +292,7 @@ mod tests {
         put(dir.path(), "src/a.py", "old\r\n");
         put(dir.path(), "out/b.js", "built");
         put(dir.path(), ".env", "KEY=1");
+        put(dir.path(), "Server.PEM", "KEY=1");
         let point = checkpoint::create(&workspace, "before", "unknown")
             .await
             .unwrap();
@@ -299,7 +311,7 @@ mod tests {
             fs::read_to_string(copy.path().join("src/a.py")).unwrap(),
             "old\r\n"
         );
-        for absent in ["src/later.py", "out", ".env"] {
+        for absent in ["src/later.py", "out", ".env", "Server.PEM"] {
             assert!(!copy.path().join(absent).exists(), "{absent}");
         }
         assert_eq!(
@@ -318,7 +330,7 @@ mod tests {
         );
         let mut left_out = state.left_out(&workspace, &place).await.unwrap();
         left_out.sort();
-        assert_eq!(left_out, [".env", ".varuna/", "out/"]);
+        assert_eq!(left_out, [".env", ".varuna/", "Server.PEM", "out/"]);
     }
 
     #[tokio::test]
