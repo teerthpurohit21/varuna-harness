@@ -1316,6 +1316,36 @@ async fn no_agent_starts_once_the_project_changed_what_it_runs() {
 }
 
 #[tokio::test]
+async fn a_helper_opens_what_the_user_attached_without_a_question() {
+    let (dir, copy) = (repo().await, repo().await);
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let picture = dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let never = CancellationToken::new();
+    engine.attach_files(&[picture], &never).await.unwrap();
+    let enclosed = media::enclosed(&engine.attached, "look", engine.session.store());
+    let script = vec![
+        call("read", json!({"path": enclosed[0].path})),
+        say("Blue."),
+    ];
+    let inner = chat(copy.path(), test_config(), script).await;
+    let purse = engine.purse.clone();
+    let worker = worker::ModelWorker::new("fake/main", &engine.config, purse, engine.consent());
+    let task = Delegation {
+        enclosed,
+        ..delegation(copy.path(), DelegateAccess::ReadOnly)
+    };
+    let done = worker.work(inner, task, &never).await.unwrap();
+    let said = std::fs::read_to_string(done.trace_path.unwrap()).unwrap();
+    let said = said
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let mut read = said.filter(|event| event["type"] == "tool_result_recorded");
+    let read = read.next().unwrap();
+    assert_eq!(read["payload"]["outcome"], "success", "{read}");
+}
+
+#[tokio::test]
 async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
     let dir = repo().await;
     std::fs::write(dir.path().join("a.txt"), "one").unwrap();
@@ -1564,6 +1594,8 @@ fn delegation(workdir: &Path, access: DelegateAccess) -> Delegation {
         tools: None,
         consent: None,
         messages: None,
+        enclosed: Vec::new(),
+        has_seen: false,
     }
 }
 
@@ -1684,6 +1716,7 @@ async fn answers_of(engine: &Engine, agents: Vec<Asking>) -> Vec<String> {
         read_only: false,
         after: 0,
         context: None,
+        enclosed: Vec::new(),
     };
     let jobs = agents.iter().map(job).collect();
     let agents = agents

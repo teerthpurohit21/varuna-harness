@@ -9,7 +9,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 
-use super::chat::{Chat, Did};
+use super::chat::{Chat, Did, Seat};
+use super::copied::{self, Copied};
 use super::dropped;
 use super::editor;
 use super::input::{Typed, path_of};
@@ -26,6 +27,10 @@ use crate::workspace::elsewhere;
 /// So many files are listed below the box.
 const MAX_LISTED: usize = 4;
 
+/// Stands for what is being taken from the clipboard. Nobody can type it.
+const COPIED: &str = "\0copied";
+const PASTE_HERE: &str = "here, paste with the key of your terminal, such as ctrl-shift-v";
+
 /// The files that are being read.
 #[derive(Default)]
 pub struct Reading {
@@ -41,6 +46,9 @@ pub struct Reading {
 pub(super) enum Found {
     /// Each with the path that the user gave.
     Files(Vec<(String, Media)>),
+    /// From the clipboard.
+    Picture(Media),
+    Text(String),
     /// It names no file.
     Nothing,
     /// Why this file cannot go along.
@@ -85,6 +93,18 @@ async fn read(gate: Gate, readings: Vec<Vec<String>>) -> Found {
     Found::Nothing
 }
 
+async fn take(copied: impl Future<Output = Result<Copied, String>>) -> Found {
+    match copied.await {
+        Ok(Copied::Picture(content)) => match media::prepare("pasted", content).await {
+            Ok(picture) => Found::Picture(picture),
+            Err(why) => Found::Refused(format!("what you copied: {why}")),
+        },
+        Ok(Copied::Text(text)) => Found::Text(text),
+        Ok(Copied::Nothing) => Found::Refused("nothing was copied that can be pasted".into()),
+        Err(why) => Found::Refused(why),
+    }
+}
+
 async fn are_files(gate: &Gate, paths: &[String]) -> bool {
     for path in paths {
         let found = tokio::fs::metadata(gate.root().join(path)).await;
@@ -110,6 +130,29 @@ impl Chat {
         }
         let paths = dropped::paths(&pasted, cfg!(windows));
         self.read_files(pasted.trim(), paths);
+    }
+
+    /// Ctrl-v. A terminal passes on only text, so what was copied is asked for here. While a question is
+    /// open it waits for the answer, like a file that is dropped then.
+    pub(super) fn paste_copied(&mut self) {
+        match &self.seat {
+            Seat::Picking(..) => {}
+            Seat::Asked(asked) if asked.panel.is_writing() => self.hint(PASTE_HERE),
+            _ => self.take_copied(copied::copied()),
+        }
+    }
+
+    fn take_copied(
+        &mut self,
+        copied: impl Future<Output = Result<Copied, String>> + Send + 'static,
+    ) {
+        if self.reading.is_known(COPIED) {
+            return;
+        }
+        let what = "what you copied".into();
+        self.reading.texts.push((COPIED.into(), what));
+        let work = async { (COPIED.to_owned(), take(copied).await) };
+        self.reading.files.push(Box::pin(work));
     }
 
     /// `text` in the box names these files, if they exist.
@@ -190,10 +233,10 @@ impl Chat {
         let reading = &mut self.reading;
         reading.send = None;
         reading.files.clear();
+        let was_reading = !reading.texts.is_empty();
         let texts = reading.texts.drain(..).map(|(text, _)| text);
-        let before = reading.other.len();
-        reading.other.extend(texts);
-        reading.other.len() > before
+        reading.other.extend(texts.filter(|text| text != COPIED));
+        was_reading
     }
 
     pub(super) fn has_read(&mut self, text: &str, found: Found) -> Option<Did> {
@@ -216,6 +259,22 @@ impl Chat {
                 self.read_mentions(sends);
             }
             Found::Files(_) => {}
+            Found::Picture(_) if self.input.is_for_shell() => {
+                self.hint("a command takes only text, so the picture was not pasted");
+            }
+            Found::Picture(picture) => {
+                let label = self.input.files.add(picture, "");
+                self.input.paste(&format!("[{label}] "));
+                self.popup = None;
+            }
+            Found::Text(text) => {
+                self.paste(&text);
+                self.suggest();
+            }
+            Found::Refused(why) if text == COPIED => {
+                self.reading.send = None;
+                self.say(&self.paint.yellow(&format!("{MARGIN}{why}")));
+            }
             Found::Nothing => self.reading.other.push(text.into()),
             Found::Refused(why) => self.refused(text, &why),
         }

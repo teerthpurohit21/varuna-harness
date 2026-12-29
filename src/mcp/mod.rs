@@ -18,6 +18,7 @@ pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub(crate) async fn read_message(
     reader: &mut (impl AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
+    most: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
     loop {
         let chunk = reader.fill_buf().await?;
@@ -26,8 +27,9 @@ pub(crate) async fn read_message(
         }
         let end = chunk.iter().position(|b| *b == b'\n');
         let take = end.map_or(chunk.len(), |i| i + 1);
-        if line.len() + take > MAX_MESSAGE {
-            return Err(std::io::Error::other("message is larger than 8 MiB"));
+        if line.len() + take > most {
+            let text = format!("message is larger than {} MiB", most >> 20);
+            return Err(std::io::Error::other(text));
         }
         line.extend_from_slice(&chunk[..take]);
         reader.consume(take);

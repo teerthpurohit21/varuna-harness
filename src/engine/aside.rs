@@ -81,6 +81,7 @@ impl Aside {
         // Calls that run now have no result yet.
         close_dangling(&mut messages);
         let attached = media::named_in(question, &self.files, &self.store)?;
+        let enclosed = media::enclosed(&attached, question, &self.store);
         let question = |place| {
             let files = media::attached_lines(&attached, None, place);
             format!("{ASK}\n\n{question}{files}")
@@ -93,7 +94,8 @@ impl Aside {
             }
             Target::Agent(name) => {
                 let question = question(Some(&self.store));
-                self.ask_agent(&name, &messages, question, cancel).await?
+                self.ask_agent(&name, &messages, question, enclosed, cancel)
+                    .await?
             }
         };
         match answer.trim() {
@@ -156,6 +158,7 @@ impl Aside {
         name: &str,
         messages: &[Message],
         question: String,
+        enclosed: Vec<Enclosed>,
         cancel: &CancellationToken,
     ) -> Result<String> {
         let (id, model) = split(name);
@@ -184,6 +187,8 @@ impl Aside {
             tools: None,
             consent: None,
             messages: None,
+            enclosed,
+            has_seen: false,
         };
         let started = Instant::now();
         let done = agent.run(task, LiveSink::null(), cancel.clone()).await?;

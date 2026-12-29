@@ -35,7 +35,7 @@ fn is_remote(env: impl Fn(&str) -> bool) -> bool {
     env("SSH_CONNECTION") || env("SSH_TTY")
 }
 
-fn is_set(name: &str) -> bool {
+pub(super) fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 

@@ -1,6 +1,10 @@
 //! Pictures in a conversation, against a scripted model.
 
-use super::tests::{Script, assert_ledger_closed, bench, call, calls, fails, say, test_config};
+use async_trait::async_trait;
+
+use super::tests::{
+    Script, assert_ledger_closed, bench, call, calls, fails, order, say, test_config,
+};
 use super::*;
 use crate::BackendErrorKind::InvalidRequest;
 use crate::media::Media;
@@ -277,4 +281,97 @@ fn each_agent_gets_the_files_that_its_part_names() {
         "\n\n[Image 2 is x]\n\n[ is x]"
     );
     assert_eq!(lines(None).matches(" is x]").count(), 3);
+}
+
+#[tokio::test]
+async fn each_agent_gets_the_pictures_that_its_part_names() {
+    let b = bench(test_config(), vec![], vec![]).await;
+    let labels = ["1.png", "2.png"].map(|name| drop_in(&b.engine, name));
+    let (files, store) = (&b.engine.files, b.engine.session.store());
+    let attached = media::named_in(&labels.join(" "), files, store).unwrap();
+    let pictures = |task| media::enclosed(&attached, task, store);
+    let [second] = &pictures("use [Image 2]")[..] else {
+        panic!("one is named")
+    };
+    assert_eq!(second.path, store.media_path(&attached[1].1));
+    assert!(pictures("use none").is_empty());
+}
+
+/// Has lost its conversation, then breaks the checks, and then does what it should.
+#[derive(Default)]
+struct Looking {
+    seen: Mutex<Vec<Delegation>>,
+}
+
+#[async_trait]
+impl AgentBackend for Looking {
+    fn id(&self) -> &str {
+        "claude"
+    }
+    fn family(&self) -> &str {
+        "test"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    async fn run(
+        &self,
+        task: Delegation,
+        _: LiveSink,
+        _: CancellationToken,
+    ) -> Result<DelegationResult> {
+        let start = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(task.clone());
+            seen.len()
+        };
+        let text = if start == 3 { "good" } else { "bad" };
+        std::fs::write(task.workdir.join("b.txt"), text)?;
+        let is_lost = start == 1;
+        Ok(DelegationResult {
+            agent: "claude".into(),
+            status: match is_lost {
+                true => DelegateStatus::Failed,
+                false => DelegateStatus::Completed,
+            },
+            summary: "done".into(),
+            session_ref: Some("s".into()),
+            usage: None,
+            exit_code: Some(0),
+            trace_path: None,
+            lost: is_lost,
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_agent_gets_the_pictures_once_in_each_conversation() {
+    let mut config = test_config();
+    config.verify.test = Some("grep good b.txt".into());
+    config.permissions.allow = vec!["agent".into()];
+    let mut b = bench(config, vec![], vec![]).await;
+    let picture = b.dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let report = b.dir.path().join("a.pdf");
+    std::fs::write(&report, include_bytes!("../../tests/pdf/plain.pdf")).unwrap();
+    let never = CancellationToken::new();
+    let files = [picture, report];
+    b.engine.attach_files(&files, &never).await.unwrap();
+    b.engine
+        .agent_sessions
+        .insert("claude".into(), "old".into());
+    let agent = Arc::new(Looking::default());
+    let work = b
+        .engine
+        .work_of(agent.clone(), order("claude", "look"), &never);
+    assert_eq!(work.await.unwrap().checks, Status::Passed);
+    let seen = agent.seen.lock().unwrap();
+    let counts = seen.iter().map(|task| task.pictures().count());
+    assert_eq!(counts.collect::<Vec<_>>(), [1, 1, 0], "a PDF is only named");
+    assert!(seen.iter().all(|task| task.enclosed.len() == 2));
+    let picture = seen[0].pictures().next().unwrap();
+    assert_eq!(picture.mime, "image/png");
+    assert!(crate::picture::is_picture(
+        &std::fs::read(&picture.path).unwrap()
+    ));
 }

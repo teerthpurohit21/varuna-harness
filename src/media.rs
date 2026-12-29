@@ -56,6 +56,14 @@ pub fn is_ours(path: &str) -> bool {
     })
 }
 
+pub fn check_size(bytes: u64) -> Result<(), String> {
+    if bytes <= MAX_FILE {
+        return Ok(());
+    }
+    let (size, most) = (bytes.div_ceil(1_000_000), MAX_FILE / 1_000_000);
+    Err(format!("it has {size} MB, and {most} MB is the most"))
+}
+
 /// Told by the content, because a name can say anything.
 pub fn is_media(bytes: &[u8]) -> bool {
     picture::is_picture(bytes) || pdf::is_pdf(bytes)

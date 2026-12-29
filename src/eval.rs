@@ -888,6 +888,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         replies: Mutex<VecDeque<Script>>,
+        pub(crate) seen: Mutex<Vec<Request>>,
         pub(crate) hung: Arc<Notify>,
     }
 
@@ -895,7 +896,7 @@ pub(crate) mod tests {
         pub(crate) fn new(replies: Vec<Script>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
-                hung: Arc::default(),
+                ..Self::default()
             }
         }
     }
@@ -918,7 +919,8 @@ pub(crate) mod tests {
                 local: true,
             }
         }
-        async fn stream(&self, _: Request) -> Result<EventStream> {
+        async fn stream(&self, request: Request) -> Result<EventStream> {
+            self.seen.lock().unwrap().push(request);
             let script = self.replies.lock().unwrap().pop_front();
             let hung = self.hung.clone();
             let hang = futures::stream::once(async move {

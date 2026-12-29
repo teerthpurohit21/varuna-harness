@@ -55,7 +55,7 @@ impl Tool for Read {
 
     fn subjects(&self, args: &Value, workspace: &Workspace) -> Result<Vec<Subject>> {
         Ok(vec![Subject::Read(
-            workspace.resolve(str_arg(args, "path")?)?,
+            workspace.resolve_read(str_arg(args, "path")?)?,
         )])
     }
 
@@ -64,7 +64,7 @@ impl Tool for Read {
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
-        let path = ctx.workspace.resolve(str_arg(&args, "path")?)?;
+        let path = ctx.workspace.resolve_read(str_arg(&args, "path")?)?;
         let offset = int_arg(&args, "offset", 1, 1, u64::MAX)? as usize;
         let limit = int_arg(&args, "limit", 2000, 1, 2000)? as usize;
         let shown = &ctx.workspace.relative(&path);

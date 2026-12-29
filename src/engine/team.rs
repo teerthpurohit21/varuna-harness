@@ -670,6 +670,7 @@ impl TeamTool {
                 read_only: item.get("read_only").and_then(Value::as_bool) == Some(true),
                 after: 0,
                 context: (!rules.is_empty()).then_some(rules),
+                enclosed: Vec::new(),
             });
         }
         Ok(jobs)

@@ -9,6 +9,7 @@ use crate::config::{Config, Mode};
 use crate::permissions::Consent;
 use crate::protocol::*;
 use crate::session::{Event, SessionStore};
+use crate::tools::Subject;
 use crate::verify::Status;
 use crate::workspace::Workspace;
 use crate::{Result, auth, backends};
@@ -57,6 +58,15 @@ impl ModelWorker {
         engine.policy.share(&self.consent.policy);
         let copy = engine.workspace.root();
         engine.consent = self.consent.for_helper(copy, &engine.live)?;
+        // The user attached these to the task, so there is nothing to ask. A `deny` still counts.
+        for file in &task.enclosed {
+            engine.workspace.allow_read(&file.path);
+            let read = [Subject::Read(file.path.clone())];
+            let rule = engine
+                .policy
+                .suggest_rule("read", &read, &engine.consent.workspace);
+            engine.policy.rules.allow.push(rule);
+        }
         let id = engine.session.id().to_owned();
         if let Some(started) = &task.started {
             let _ = started.send(id.clone());

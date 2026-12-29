@@ -33,6 +33,7 @@ mod clipboard;
 mod commands;
 mod complete;
 mod consent;
+mod copied;
 mod dropped;
 mod edge;
 mod editor;

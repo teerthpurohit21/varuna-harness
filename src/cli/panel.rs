@@ -214,6 +214,11 @@ impl Panel {
         self
     }
 
+    /// Whether the keys go into a line of this question.
+    pub fn is_writing(&self) -> bool {
+        self.line.is_some()
+    }
+
     pub fn hidden(&self) -> bool {
         self.line.as_ref().is_some_and(|line| line.hidden)
     }

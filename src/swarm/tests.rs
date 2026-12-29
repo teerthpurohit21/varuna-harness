@@ -130,6 +130,7 @@ fn task(id: &str, objective: &str) -> Task {
         verify: None,
         read_only: false,
         context: None,
+        enclosed: vec![],
     }
 }
 
@@ -1153,6 +1154,7 @@ fn job(agent: &str, task: &str) -> Job {
         read_only: false,
         after: 0,
         context: None,
+        enclosed: Vec::new(),
     }
 }
 
@@ -1197,6 +1199,30 @@ fn pair() -> (Arc<Fake>, Arc<Fake>) {
         })
     };
     (agent("claude"), agent("codex"))
+}
+
+#[tokio::test]
+async fn a_picture_goes_along_with_the_first_try_of_its_part() {
+    let dir = repo().await;
+    let claude = Arc::new(Fake::new(|task, attempt| match attempt {
+        1 => DelegateStatus::Failed,
+        _ => writes(task, attempt),
+    }));
+    let picture = Enclosed {
+        path: "/p/a.png".into(),
+        mime: "image/png".into(),
+    };
+    let jobs = vec![Job {
+        enclosed: vec![picture.clone()],
+        ..job("claude", "a.txt=A")
+    }];
+    let report = run_team(dir.path(), vec![claude.clone()], jobs).await;
+    assert!(report.complete(), "{report:?}");
+    let calls = claude.calls.lock().unwrap();
+    assert!(calls[0].pictures().eq([&picture]));
+    assert_eq!(calls[1].resume.as_deref(), Some("s"));
+    assert_eq!(calls[1].pictures().count(), 0, "it has seen it");
+    assert_eq!(calls[1].enclosed, [picture], "and may still open it");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

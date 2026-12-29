@@ -16,6 +16,8 @@ pub struct Workspace {
     start: PathBuf,
     /// The project itself, when this is a copy of it that somebody works in.
     original: Option<PathBuf>,
+    /// Specific files outside `root` that the user attached to this task, readable only.
+    enclosed: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -35,6 +37,7 @@ impl Workspace {
             start: canonical.clone(),
             root: canonical,
             original: None,
+            enclosed: Vec::new(),
         })
     }
 
@@ -56,6 +59,7 @@ impl Workspace {
             start: root.clone(),
             root,
             original: None,
+            enclosed: Vec::new(),
         })
     }
 
@@ -78,6 +82,7 @@ impl Workspace {
             root: found.unwrap_or(here.root),
             start: here.start,
             original: None,
+            enclosed: Vec::new(),
         })
     }
 
@@ -134,6 +139,35 @@ impl Workspace {
             Ok(resolved)
         } else {
             Err(outside())
+        }
+    }
+
+    /// Allow `read` to open one specific file outside the workspace that the user attached.
+    pub(crate) fn allow_read(&mut self, path: &Path) {
+        if let Ok(real) = real_path(path)
+            && !self.enclosed.contains(&real)
+        {
+            self.enclosed.push(real);
+        }
+    }
+
+    /// Resolve a path for reading: inside the workspace, or one of the files explicitly enclosed for this task.
+    pub fn resolve_read(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        let requested = path.as_ref();
+        match self.resolve(requested) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) => {
+                let joined = self.root.join(requested);
+                if elsewhere(&joined, &self.root).is_some() {
+                    return Err(error);
+                }
+                if let Ok(real) = real_path(&joined)
+                    && self.enclosed.contains(&real)
+                {
+                    return Ok(real);
+                }
+                Err(error)
+            }
         }
     }
 

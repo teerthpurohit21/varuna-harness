@@ -20,7 +20,7 @@ use crate::protocol::LiveSink;
 use crate::tools::{Registry, Subject, ToolCtx, ToolOutput};
 use crate::workspace::Workspace;
 
-use super::{HANDSHAKE_PROTOCOL, META_VERSION, PROTOCOL, local, read_message};
+use super::{HANDSHAKE_PROTOCOL, MAX_MESSAGE, META_VERSION, PROTOCOL, local, read_message};
 
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
@@ -122,7 +122,7 @@ pub(crate) async fn serve(
     let read_error = loop {
         // Cancel-safe: a partial message stays in `line` when a call finishes first.
         let bytes = tokio::select! {
-            read = read_message(&mut input, &mut line) => match read {
+            read = read_message(&mut input, &mut line, MAX_MESSAGE) => match read {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break None,
                 Err(e) => break Some(e),

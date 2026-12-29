@@ -45,6 +45,7 @@ fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
             read_only: false,
             after: 0,
             context: None,
+            enclosed: Vec::new(),
         }]);
     }
     let before = tidy(without_then(before).unwrap_or(before));
@@ -57,6 +58,7 @@ fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
             read_only: false,
             after,
             context: None,
+            enclosed: Vec::new(),
         }));
     };
     let mut after = 0;

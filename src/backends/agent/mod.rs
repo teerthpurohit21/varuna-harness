@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +25,8 @@ use super::{effort, install};
 use crate::permissions::SCRIPTS;
 use crate::process::{self, End, Finished, Limits, Placeholders, clip};
 use crate::protocol::{
-    AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
+    AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, Enclosed,
+    LiveSink,
 };
 use crate::vcs::git::OWN;
 use crate::{Error, Result};
@@ -160,8 +163,13 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
             args.extend(["--permission-mode", mode].map(String::from));
         }
     }
+    if task.pictures().next().is_some() {
+        args.extend(["--input-format", "stream-json"].map(String::from));
+    }
     args.extend(deny::claude_args(&task.deny, &task.workdir));
-    let mut allowed = Vec::new();
+    // A copy of the project has them outside, where claude would ask or refuse.
+    let enclosed = task.enclosed.iter();
+    let mut allowed: Vec<String> = enclosed.map(|file| deny::may_read(&file.path)).collect();
     if free {
         // Nothing may follow, because claude would let everything follow: another program, too.
         let commands = build_commands().chain(LOOKS.map(String::from));
@@ -201,6 +209,20 @@ fn agy_args(task: &Delegation) -> Vec<OsString> {
     args.into_iter().map(Into::into).collect()
 }
 
+/// The task with its pictures, as claude reads it with `--input-format stream-json`.
+async fn claude_message(prompt: &str, task: &Delegation) -> Result<String> {
+    let mut content = vec![json!({"type": "text", "text": prompt})];
+    for Enclosed { path, mime } in task.pictures() {
+        let bytes = tokio::fs::read(path).await;
+        let bytes =
+            bytes.map_err(|error| Error::Attached(format!("{}: {error}", path.display())))?;
+        let source = json!({"type": "base64", "media_type": mime, "data": STANDARD.encode(bytes)});
+        content.push(json!({"type": "image", "source": source}));
+    }
+    let message = json!({"role": "user", "content": content});
+    Ok(format!("{}\n", json!({"type": "user", "message": message})))
+}
+
 /// `converses` is whether it can ask us in the middle of the work.
 fn prompt(cli: &Cli, task: &Delegation, converses: bool) -> String {
     let mut prompt = task.objective.clone();
@@ -220,6 +242,10 @@ fn prompt(cli: &Cli, task: &Delegation, converses: bool) -> String {
     // agy's plan mode otherwise writes a plan file and waits for an approval nobody can give.
     if cli.id == "agy" && task.access != DelegateAccess::WorkspaceWrite {
         prompt.push_str("\n\nPut the complete answer in your reply. Do not write a plan file or ask for approval.");
+    }
+    if cli.id != "agy" && task.pictures().next().is_some() {
+        prompt
+            .push_str("\n\nThe pictures come with this message, so you need not open them again.");
     }
     if cli.id == "agy" && task.access == DelegateAccess::WorkspaceWrite {
         prompt.push_str(
@@ -524,13 +550,16 @@ impl AgentBackend for CliAgent {
             return Err(Error::Cancelled);
         }
         let converses = self.asks().await == Asks::Itself;
-        let prompt = prompt(self.cli, &task, converses);
+        let mut prompt = prompt(self.cli, &task, converses);
         if !self.cli.stdin_prompt && prompt.len() > MAX_ARGUMENT + FRAME {
             return Err(Error::Other(format!(
                 "This task is too long for {id}: {} KiB, and it takes {}. Name files instead of quoting them, split the task, or give it to claude or codex.",
                 prompt.len() >> 10,
                 MAX_ARGUMENT >> 10
             )));
+        }
+        if id == "claude" && task.pictures().next().is_some() {
+            prompt = claude_message(&prompt, &task).await?;
         }
         let untold = deny::untold(id, &task.deny, &task.workdir);
         let files = match id {

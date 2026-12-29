@@ -772,6 +772,11 @@ impl Chat {
                 self.last_key = Instant::now();
                 self.key(&key, quiet)
             }
+            // Older versions of the Windows Terminal do this for a picture (from opencode).
+            Event::Paste(text) if text.is_empty() => {
+                self.paste_copied();
+                None
+            }
             Event::Paste(text) => {
                 let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed();
                 match &mut self.seat {
@@ -847,6 +852,12 @@ impl Chat {
             if !self.fold_todos() {
                 self.hint("there is no list of tasks to open");
             }
+            return None;
+        }
+        // Some terminals keep ctrl-v for themselves, so alt-v does the same.
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if control != alt && key.code == KeyCode::Char('v') {
+            self.paste_copied();
             return None;
         }
         #[cfg(unix)]
@@ -1177,7 +1188,7 @@ impl Chat {
         self.read_mention(&item.label);
     }
 
-    fn suggest(&mut self) {
+    pub(super) fn suggest(&mut self) {
         let word = self.input.word().to_string();
         let command = word.starts_with('/') && self.input.at_first_word();
         let known = command || word.starts_with('@');

@@ -20,6 +20,8 @@ pub(super) fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         tools: None,
         consent: None,
         messages: None,
+        enclosed: Vec::new(),
+        has_seen: false,
     }
 }
 
@@ -1219,5 +1221,115 @@ async fn a_trace_is_not_written_through_a_link() {
         theirs.link("sub", &dir.path().join(link));
         assert!(open_trace(dir.path(), "claude").await.is_none(), "{link}");
         theirs.assert_untouched(link);
+    }
+}
+
+fn picture(dir: &Path, name: &str) -> Enclosed {
+    let path = dir.join(name);
+    std::fs::write(&path, crate::picture::tests::png(4, 3)).unwrap();
+    Enclosed {
+        path,
+        mime: "image/png".into(),
+    }
+}
+
+#[tokio::test]
+async fn claude_gets_the_pictures_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        r#"printf '%s\n' "$@" > args; cat > heard; echo '{"type":"result","result":"ok"}'"#;
+    let agent = fake(dir.path(), script);
+    let task = Delegation {
+        enclosed: vec![picture(dir.path(), "a.png")],
+        ..task(dir.path(), DelegateAccess::ReadOnly)
+    };
+    let never = CancellationToken::new();
+    let result = agent.run(task, LiveSink::null(), never).await.unwrap();
+    assert_eq!(result.status, DelegateStatus::Completed);
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    assert!(read("args").contains("--input-format\nstream-json\n"));
+    let heard: Value = serde_json::from_str(&read("heard")).unwrap();
+    assert_eq!(
+        (&heard["type"], &heard["message"]["role"]),
+        (&json!("user"), &json!("user"))
+    );
+    let content = &heard["message"]["content"];
+    assert!(content[0]["text"].as_str().unwrap().starts_with("do it"));
+    let data = STANDARD.encode(crate::picture::tests::png(4, 3));
+    let source = json!({"type": "base64", "media_type": "image/png", "data": data});
+    assert_eq!(content[1], json!({"type": "image", "source": source}));
+}
+
+#[tokio::test]
+async fn a_picture_that_is_gone_is_named_and_nothing_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "touch started");
+    let one = picture(dir.path(), "a.png");
+    std::fs::remove_file(&one.path).unwrap();
+    let task = Delegation {
+        enclosed: vec![one],
+        ..task(dir.path(), DelegateAccess::ReadOnly)
+    };
+    let never = CancellationToken::new();
+    let error = agent.run(task, LiveSink::null(), never).await.unwrap_err();
+    assert!(matches!(&error, Error::Attached(why) if why.contains("a.png")));
+    assert!(!dir.path().join("started").exists());
+}
+
+#[test]
+fn only_an_agent_that_takes_pictures_is_told_that_they_come_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = Delegation {
+        enclosed: vec![picture(dir.path(), "a.png")],
+        ..task(dir.path(), DelegateAccess::ReadOnly)
+    };
+    let told = CLIS.iter().map(|cli| {
+        let told = prompt(cli, &task, false).contains("come with this message");
+        (cli.id, told)
+    });
+    let expected = [("claude", true), ("codex", true), ("agy", false)];
+    assert_eq!(told.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn codex_exec_gets_the_places_of_the_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = Delegation {
+        // Codex would take the second for two files.
+        enclosed: ["a.png", "b,c.png"]
+            .map(|name| picture(dir.path(), name))
+            .into(),
+        ..task(dir.path(), DelegateAccess::ReadOnly)
+    };
+    let args = codex::exec_args(&task, &Files::default());
+    let args = args
+        .iter()
+        .filter_map(|arg| arg.to_str()?.strip_prefix("--image="));
+    let first = dir.path().join("a.png");
+    assert_eq!(args.collect::<Vec<_>>(), [first.to_str().unwrap()]);
+}
+
+/// In a copy of the project the user's file lies outside, and nobody may be there to ask.
+#[test]
+fn claude_may_open_what_the_user_attached() {
+    for access in [DelegateAccess::ReadOnly, DelegateAccess::WorkspaceWrite] {
+        let args = claude_args(&Delegation {
+            enclosed: vec![Enclosed {
+                path: "/w/.varuna/blobs/[a].pdf".into(),
+                mime: "application/pdf".into(),
+            }],
+            ..task(Path::new("/copy"), access)
+        });
+        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+        let allowed = args.iter().find_map(|a| a.strip_prefix("--allowedTools="));
+        let rule = r"Read(//w/.varuna/blobs/\[a\].pdf)";
+        assert!(
+            allowed.unwrap().split(',').any(|one| one == rule),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--input-format"),
+            "a PDF is only named"
+        );
     }
 }

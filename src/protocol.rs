@@ -352,6 +352,27 @@ pub struct Delegation {
     /// What the user says while it works. Only for an agent that `takes_messages`.
     #[serde(skip)]
     pub messages: Option<Inbox>,
+    /// What the user attached. The text names these places too, for what an agent cannot take as it is.
+    #[serde(skip)]
+    pub enclosed: Vec<Enclosed>,
+    /// It goes on with a conversation that has seen them.
+    #[serde(skip)]
+    pub has_seen: bool,
+}
+
+impl Delegation {
+    /// Those that go along as they are, for an agent that takes them.
+    pub fn pictures(&self) -> impl Iterator<Item = &Enclosed> {
+        let is_new = |file: &&Enclosed| !self.has_seen && file.mime.starts_with("image/");
+        self.enclosed.iter().filter(is_new)
+    }
+}
+
+/// Our copy of a file from the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enclosed {
+    pub path: PathBuf,
+    pub mime: String,
 }
 
 /// An MCP server named `varuna` that an agent starts and then calls.

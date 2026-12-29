@@ -2002,3 +2002,20 @@ async fn answers_go_back_in_the_form_that_was_asked_for() {
     let given = answer(Some("A"), "item/tool/requestUserInput", question).await;
     assert_eq!(given, json!({"answers": {"q": {"answers": ["A"]}}}));
 }
+
+#[tokio::test]
+async fn pictures_go_along_with_the_task() {
+    let stage = Stage::working("says ok\nends completed\nhear", &[]);
+    let mut task = stage.task(DelegateAccess::Ask);
+    task.enclosed = vec![Enclosed {
+        path: "/p/a.png".into(),
+        mime: "image/png".into(),
+    }];
+    stage.try_run(task).await.0.unwrap();
+    let [start] = &stage.requests("turn/start")[..] else {
+        panic!("{:?}", stage.heard());
+    };
+    let input = &start["params"]["input"];
+    assert_eq!(input[0]["type"], "text");
+    assert_eq!(input[1], json!({"type": "localImage", "path": "/p/a.png"}));
+}

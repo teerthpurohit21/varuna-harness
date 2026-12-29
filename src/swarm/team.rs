@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::permissions::checkpoint;
 use crate::permissions::take_back::Change;
 use crate::process::clip;
-use crate::protocol::{AgentBackend, LiveSink};
+use crate::protocol::{AgentBackend, Enclosed, LiveSink};
 use crate::vcs::git;
 use crate::verify::Beside;
 use crate::workspace::Workspace;
@@ -35,6 +35,9 @@ pub struct Job {
     /// What the agent should know besides its task.
     #[serde(skip)]
     pub context: Option<String>,
+    /// What the user attached to it.
+    #[serde(skip)]
+    pub enclosed: Vec<Enclosed>,
 }
 
 /// Who the answers are for.
@@ -243,6 +246,7 @@ fn tasks(jobs: Vec<Job>) -> Vec<Task> {
                 verify: None,
                 read_only: job.read_only,
                 context: job.context,
+                enclosed: job.enclosed,
             }
         })
         .collect()

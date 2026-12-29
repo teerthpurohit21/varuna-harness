@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crossterm::event::KeyCode::{Backspace, Char, Enter, Esc, Tab};
-use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::KeyCode::{Backspace, Char, Enter, Esc, Left, Tab, Up};
+use crossterm::event::{Event, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Found, facts};
+use super::{Copied, Found, facts};
 use crate::cli::chat::tests::{ask, catch_up, chat, hold, press, seen, sure, wait, write};
 use crate::cli::chat::{Chat, Did, Seat};
 use crate::cli::menu::{Item, Menu};
@@ -440,4 +440,122 @@ async fn a_picture_dropped_on_the_question_of_an_agent_is_no_answer_to_it() {
             usize::from(hasty)
         );
     }
+}
+
+#[tokio::test]
+async fn a_copied_picture_comes_to_the_cursor_and_goes_out_with_the_message() {
+    let project = project();
+    let (mut chat, keys) = chat_in(project.path(), "").await;
+    write(&keys, "why  so?");
+    (0..4).for_each(|_| press(&keys, Left));
+    catch_up(&mut chat).await;
+    let picture = picture::tests::png(40, 30);
+    chat.take_copied(async { Ok(Copied::Picture(picture)) });
+    press(&keys, Enter);
+    let sent = settle(&mut chat).await;
+    assert_eq!(sent, Some(Did::Sent("why [Image 1]  so?".into())));
+    let held = chat.input.files.named_in("[Image 1]").remove(0);
+    assert_eq!((held.file.width, held.file.height), (40, 30));
+    press(&keys, Up);
+    catch_up(&mut chat).await;
+    assert_eq!(chat.input.text(), "why (a pasted picture)  so?");
+}
+
+#[tokio::test]
+async fn a_command_for_the_shell_takes_only_copied_text() {
+    let project = project();
+    let (mut chat, keys) = chat_in(project.path(), "").await;
+    write(&keys, "!cat ");
+    catch_up(&mut chat).await;
+    let picture = picture::tests::png(40, 30);
+    chat.take_copied(async { Ok(Copied::Picture(picture)) });
+    assert_eq!(settle(&mut chat).await, None);
+    assert!(seen(&mut chat).contains("only text"));
+    chat.take_copied(async { Ok(Copied::Text("shot.png".into())) });
+    assert_eq!(settle(&mut chat).await, None);
+    assert_eq!(chat.input.text(), "cat shot.png");
+}
+
+/// A file that was copied in a file manager comes as its path.
+#[tokio::test]
+async fn copied_text_is_pasted_and_a_path_in_it_becomes_a_label() {
+    for (copied, pasted) in [("grün\r\nblau", "grün\nblau"), ("shot.png", "[Image 1] ")] {
+        let project = project();
+        let (mut chat, _keys) = chat_in(project.path(), "").await;
+        chat.take_copied(async move { Ok(Copied::Text(copied.into())) });
+        assert_eq!(settle(&mut chat).await, None);
+        assert_eq!(chat.input.text(), pasted);
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_pasted_is_said_and_the_message_stays() {
+    let damaged = Copied::Picture(b"\x89PNG\r\n\x1a\nnothing more".to_vec());
+    for (copied, told) in [
+        (
+            Err("to paste pictures, install xclip".into()),
+            "install xclip",
+        ),
+        (Ok(Copied::Nothing), "nothing was copied"),
+        (Ok(damaged), "what you copied: it is damaged"),
+    ] {
+        let project = project();
+        let (mut chat, keys) = chat_in(project.path(), "").await;
+        write(&keys, "why?");
+        catch_up(&mut chat).await;
+        chat.take_copied(async { copied });
+        press(&keys, Enter);
+        assert_eq!(settle(&mut chat).await, None);
+        assert!(seen(&mut chat).contains(told), "{told}");
+        assert_eq!(chat.input.text(), "why?");
+    }
+}
+
+/// Also what older versions of the Windows Terminal send. The clipboard of whoever runs the tests is not
+/// looked at.
+#[tokio::test]
+async fn every_way_to_paste_asks_for_what_was_copied() {
+    let key = |modifiers| Event::Key(KeyEvent::new(Char('v'), modifiers));
+    for way in [
+        key(KeyModifiers::CONTROL),
+        key(KeyModifiers::ALT),
+        Event::Paste(String::new()),
+    ] {
+        let (mut chat, keys) = chat();
+        keys.send(way.clone()).unwrap();
+        settle(&mut chat).await;
+        assert!(seen(&mut chat).contains("not in a test"), "{way:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_picture_copied_during_a_question_is_no_answer_and_is_there_after_it() {
+    let project = project();
+    let (mut chat, keys) = chat_in(project.path(), "").await;
+    chat.seat = Seat::Asked(Box::new(Asked::by_chat(sure())));
+    wait(&mut chat);
+    let picture = picture::tests::png(40, 30);
+    chat.take_copied(async { Ok(Copied::Picture(picture)) });
+    for _ in 0..5 {
+        assert_eq!(catch_up(&mut chat).await, None);
+    }
+    press(&keys, Esc);
+    assert!(matches!(catch_up(&mut chat).await, Some(Did::Told(_))));
+    settle(&mut chat).await;
+    assert_eq!(chat.input.text(), "[Image 1] ");
+}
+
+/// A key for a provider must not end up in the box.
+#[tokio::test]
+async fn in_a_line_of_a_question_the_terminal_pastes() {
+    let (mut chat, keys) = chat();
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    write(&keys, "add tests first");
+    hold(&keys, Char('v'), KeyModifiers::CONTROL);
+    catch_up(&mut chat).await;
+    assert!(chat.reading.texts.is_empty());
+    assert!(seen(&mut chat).contains("ctrl-shift-v"));
+    assert!(!answer.is_finished());
 }

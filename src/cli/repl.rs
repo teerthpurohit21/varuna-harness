@@ -105,6 +105,10 @@ const KEYS: &[(&str, &str)] = &[
     ("ctrl-t", "opens and folds the list of tasks"),
     ("alt-enter", "new line"),
     (
+        "ctrl-v",
+        "pastes what you copied, also a picture. So does alt-v",
+    ),
+    (
         "@shot.png",
         "sends a picture or a PDF along, and so does dropping one here. A click on it opens it",
     ),

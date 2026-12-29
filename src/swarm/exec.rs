@@ -691,6 +691,8 @@ impl Swarm {
             tools: None,
             consent: None,
             messages: None,
+            enclosed: work.record.task.enclosed.clone(),
+            has_seen: work.record.session().is_some(),
         };
         let agent = Arc::clone(&work.agent);
         work.record.report.result = None;
@@ -968,6 +970,8 @@ impl Swarm {
             tools: None,
             consent: None,
             messages: None,
+            enclosed: Vec::new(),
+            has_seen: false,
         };
         let result = self
             .delegate(work, reviewer.as_ref(), |r| &mut r.reviews, task)

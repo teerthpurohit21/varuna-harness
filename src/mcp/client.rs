@@ -409,7 +409,9 @@ impl Conn {
                     async move {
                         let mut reader = BufReader::new(stdout);
                         let mut line = Vec::new();
-                        while let Ok(Some(bytes)) = read_message(&mut reader, &mut line).await {
+                        while let Ok(Some(bytes)) =
+                            read_message(&mut reader, &mut line, MAX_MESSAGE).await
+                        {
                             // Stray log lines on stdout are skipped.
                             let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
                                 continue;

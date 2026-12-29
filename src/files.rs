@@ -30,7 +30,8 @@ impl Files {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the label. The same file under the same name keeps the one it has.
+    /// Returns the label. The same file under the same name keeps the one it has. `path` is empty when it
+    /// has none, because it was copied.
     pub fn add(&self, media: Media, path: &str) -> String {
         let mut file = session::attachment(&media);
         let mut list = self.list();
@@ -49,9 +50,10 @@ impl Files {
         let label = file.label.clone();
         list.push(Held {
             line: format!("[{label} is {}{}]", file.name, media.size()),
-            name: match path.contains(char::is_whitespace) {
-                true => format!("@\"{path}\""),
-                false => format!("@{path}"),
+            name: match path {
+                "" => "(a pasted picture)".into(),
+                _ if path.contains(char::is_whitespace) => format!("@\"{path}\""),
+                _ => format!("@{path}"),
             },
             file,
             content: Some(Arc::new(media)),
@@ -170,9 +172,10 @@ mod tests {
         let files = Files::default();
         files.add(media("a.png", b"a", "image/png"), "shots/a.png");
         files.add(media("b c.pdf", b"b", pdf::MIME), "/tmp/b c.pdf");
+        files.add(media("pasted", b"c", "image/png"), "");
         assert_eq!(
-            files.unlabelled("see [Image 1] and [PDF 1], not [Image 2]"),
-            "see @shots/a.png and @\"/tmp/b c.pdf\", not [Image 2]"
+            files.unlabelled("see [Image 1], [PDF 1] and [Image 2], not [Image 3]"),
+            "see @shots/a.png, @\"/tmp/b c.pdf\" and (a pasted picture), not [Image 3]"
         );
     }
 }

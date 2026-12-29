@@ -15,7 +15,7 @@ use super::team::Gate;
 use crate::files::Files;
 use crate::media::{self, Media};
 use crate::permissions::{Decision, Policy};
-use crate::protocol::{Attachment, Message, Takes};
+use crate::protocol::{Attachment, Enclosed, Message, Takes};
 use crate::session::SessionStore;
 use crate::tools::Subject;
 use crate::workspace::{Workspace, real_path};
@@ -189,10 +189,7 @@ pub(super) fn attached_lines(
     task: Option<&str>,
     store: Option<&SessionStore>,
 ) -> String {
-    let is_its = |one: &Attachment| {
-        one.label.is_empty() || task.is_none_or(|task| task.contains(&one.mark()))
-    };
-    let its = attached.iter().filter(|(_, one)| is_its(one));
+    let its = attached.iter().filter(|(_, one)| belongs(one, task));
     let lines = its.map(|(line, one)| match store {
         Some(store) => format!(
             "\n\n{line}\nLook at it first. It is this file: {}",
@@ -201,6 +198,26 @@ pub(super) fn attached_lines(
         None => format!("\n\n{line}"),
     });
     lines.collect()
+}
+
+/// Our copies of those that go with this `task`.
+pub(super) fn enclosed(
+    attached: &[(String, Attachment)],
+    task: &str,
+    store: &SessionStore,
+) -> Vec<Enclosed> {
+    let its = attached.iter().map(|(_, one)| one);
+    let its = its.filter(|one| belongs(one, Some(task)));
+    let copy = |one: &Attachment| Enclosed {
+        path: store.media_path(one),
+        mime: one.mime.clone(),
+    };
+    its.map(copy).collect()
+}
+
+/// One without a label goes with every task.
+fn belongs(one: &Attachment, task: Option<&str>) -> bool {
+    one.label.is_empty() || task.is_none_or(|task| task.contains(&one.mark()))
 }
 
 /// The user named the file, which is a yes for this one. A rule that denies it still holds.
@@ -231,11 +248,7 @@ fn read(
     if !found.is_file() {
         return Err("it is no file".into());
     }
-    if found.len() > media::MAX_FILE {
-        let size = found.len().div_ceil(1_000_000);
-        let most = media::MAX_FILE / 1_000_000;
-        return Err(format!("it has {size} MB, and {most} MB is the most"));
-    }
+    media::check_size(found.len())?;
     let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
     if !media::is_media(&bytes) {
         return Err(

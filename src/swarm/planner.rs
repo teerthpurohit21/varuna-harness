@@ -58,6 +58,8 @@ pub(super) async fn plan(
         tools: None,
         consent: None,
         messages: None,
+        enclosed: Vec::new(),
+        has_seen: false,
     };
     let mut retried = false;
     loop {

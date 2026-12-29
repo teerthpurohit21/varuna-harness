@@ -550,6 +550,8 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         tools: None,
         consent: None,
         messages: None,
+        enclosed: Vec::new(),
+        has_seen: false,
     }
 }
 

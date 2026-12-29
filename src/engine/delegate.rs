@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::spoken::Spoken;
 use super::team::{LeadServer, Note, with_access};
-use super::{Engine, Stop, TurnOutcome, prompt, synthetic};
+use super::{Engine, Stop, TurnOutcome, media, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
 #[cfg(not(test))]
@@ -69,6 +69,9 @@ impl Engine {
         }
         // For when the vendor has lost its side of the conversation.
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
+        // Before the message takes them.
+        let enclosed = media::enclosed(&self.attached, task, self.session.store());
+        let mut has_seen = false;
         self.push_user(message, "user")?;
         let asks = agent.asks().await;
         let reader = agent.takes_messages().then(|| self.reader(true));
@@ -124,7 +127,10 @@ impl Engine {
                 tools: lead.as_ref().map(|lead| lead.offered.clone()),
                 consent: (asks == Asks::Itself).then(|| with_access(self.consent(), access)),
                 messages: inbox,
+                enclosed: enclosed.clone(),
+                has_seen,
             };
+            has_seen = true;
             let writes = access == DelegateAccess::WorkspaceWrite;
             let _bound = (access != DelegateAccess::Ask).then(|| self.policy.bind(writes));
             let started = std::time::Instant::now();
@@ -186,6 +192,7 @@ impl Engine {
             {
                 inputs.clone_from(&whole);
                 inputs.extend(skill_texts(&skills));
+                has_seen = false;
                 continue;
             }
             self.session.append("delegation", json!({

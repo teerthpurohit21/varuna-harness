@@ -26,7 +26,7 @@ use super::rpc::{self, Fault, Message, Peer};
 use crate::backends::effort;
 use crate::permissions::Consent;
 use crate::process::{self, End, Placeholders};
-use crate::protocol::{Delegation, Inbox, LiveSink, Running};
+use crate::protocol::{Delegation, Enclosed, Inbox, LiveSink, Running};
 pub(crate) use apart::clear_leftovers;
 pub(super) use apart::set_apart;
 use ask::{Barred, Question, Reply};
@@ -162,6 +162,14 @@ pub(super) fn exec_args(task: &Delegation, files: &Files) -> Vec<OsString> {
         args.push("-c".into());
         args.push(format!("model_reasoning_effort=\"{effort}\"").into());
     }
+    for Enclosed { path, .. } in task.pictures() {
+        // It splits at a comma. The task names the place as well.
+        if !path.to_string_lossy().contains(',') {
+            let mut arg = OsString::from("--image=");
+            arg.push(path);
+            args.push(arg);
+        }
+    }
     // `resume` has fewer flags of its own, so the ones above must come first.
     match &task.resume {
         Some(id) => args.extend(["resume", id, "-"].map(OsString::from)),
@@ -278,7 +286,12 @@ async fn start<'a>(
         let _ = started.send(thread.clone());
     }
 
-    let mut params = json!({"threadId": thread, "input": [{"type": "text", "text": prompt}]});
+    let mut input = vec![json!({"type": "text", "text": prompt})];
+    input.extend(
+        task.pictures()
+            .map(|one| json!({"type": "localImage", "path": one.path})),
+    );
+    let mut params = json!({"threadId": thread, "input": input});
     let (model, effort) = effort::of_agent(task.model.as_deref());
     for (key, value) in [("model", model), ("effort", effort)] {
         if let Some(value) = value {

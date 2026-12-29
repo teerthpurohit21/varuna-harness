@@ -486,6 +486,7 @@ impl Engine {
         };
         let place = to_agent.then_some(self.session.store());
         for job in named {
+            job.enclosed = media::enclosed(&self.attached, &job.task, self.session.store());
             let files = media::attached_lines(&self.attached, Some(&job.task), place);
             job.task += &files;
         }

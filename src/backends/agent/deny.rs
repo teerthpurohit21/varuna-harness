@@ -117,6 +117,11 @@ fn for_claude(rule: &str, workdir: &Path) -> Option<Vec<String>> {
     }
 }
 
+/// The rule that lets Claude read this one file, wherever it is.
+pub(super) fn may_read(file: &Path) -> String {
+    format!("Read(/{})", drive(&literal(&slashed(file))))
+}
+
 /// A path pattern the way Claude reads it: two slashes are the whole disk, so that a path in the
 /// project means this project wherever the rule is read.
 fn places(pattern: &str, workdir: &Path) -> Option<Vec<String>> {

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::protocol::{AgentBackend, DelegateStatus, DelegationResult, LiveSink, Usage};
+use crate::protocol::{AgentBackend, DelegateStatus, DelegationResult, Enclosed, LiveSink, Usage};
 use crate::session::Origin;
 use crate::verify::Evidence;
 use crate::workspace::Workspace;
@@ -51,6 +51,9 @@ pub struct Task {
     /// What the agent should know besides its task.
     #[serde(default)]
     pub context: Option<String>,
+    /// What the user attached to it.
+    #[serde(skip)]
+    pub enclosed: Vec<Enclosed>,
 }
 
 /// `[[task]]` tables in a TOML file.
