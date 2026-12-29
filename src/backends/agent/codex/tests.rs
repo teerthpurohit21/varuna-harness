@@ -1802,7 +1802,7 @@ async fn a_folder_that_became_a_link_while_the_user_thought_is_not_opened() {
 fn home_and_all_above_it_is_asked_for_every_time() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path()).unwrap();
-    let home = crate::workspace::real_path(&dirs::home_dir().unwrap()).unwrap();
+    let home = crate::workspace::real_path(dirs::home_dir().unwrap()).unwrap();
     for (folder, every_time) in [
         (home.as_path(), true),
         (home.parent().unwrap(), true),
