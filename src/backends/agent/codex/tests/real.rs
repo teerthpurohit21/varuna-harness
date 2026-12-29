@@ -315,6 +315,7 @@ async fn real_codex_reaches_the_network_only_after_a_yes() {
 
 /// Everything directly in these folders, by name.
 /// The folder that nobody may read once made codex refuse every command.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs codex, see the top of this file"]
 async fn real_codex_sees_the_project_and_the_tools_and_nothing_else() {
@@ -498,6 +499,7 @@ async fn real_codex_writes_in_a_folder_after_a_yes_and_its_secrets_stay_closed()
 }
 
 /// Each of these would let its commands out: codex follows a link anew for each command.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs codex, see the top of this file"]
 async fn real_codex_gets_no_folder_that_a_link_could_turn_elsewhere() {

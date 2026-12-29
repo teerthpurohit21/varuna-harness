@@ -186,22 +186,30 @@ async fn what_the_user_had_not_committed_is_not_the_changes() {
 
 #[tokio::test]
 async fn a_check_that_could_not_run_before_is_unknown_except_for_new_files() {
-    let mut project = Project::linted();
-    std::fs::remove_file(project.dir.path().join("check.sh")).unwrap();
-    project.put("old.py", "# bad\n");
-    project.start().await;
-    project.put("check.sh", CHECKER);
-    let lint = project.lint().await;
-    assert_eq!(lint.status, Status::Inconclusive);
-    assert!(lint.output.contains("nobody knows"), "{}", lint.output);
-    assert_eq!(verdict(&[lint]), Status::Inconclusive);
+    // Without its script a shell ends with the one or the other, and Python with the second.
+    for exit in [127, 2] {
+        let mut project = Project::new(VerifyConfig {
+            lint: Some(format!(
+                "test -e check.sh || {{ echo cannot open check.sh; exit {exit}; }}; sh check.sh"
+            )),
+            timeout_secs: Some(20),
+            ..Default::default()
+        });
+        project.put("old.py", "# bad\n");
+        project.start().await;
+        project.put("check.sh", CHECKER);
+        let lint = project.lint().await;
+        assert_eq!(lint.status, Status::Inconclusive, "{exit}");
+        assert!(lint.output.contains("nobody knows"), "{}", lint.output);
+        assert_eq!(verdict(&[lint]), Status::Inconclusive);
 
-    project.put("a.py", "# bad\n");
-    let lint = project.lint().await;
-    assert_eq!(lint.status, Status::Failed);
-    let (new, others) = lint.output.split_once("1 more, and nobody knows").unwrap();
-    assert!(new.contains("a.py:1") && !new.contains("old.py"), "{new}");
-    assert!(others.contains("old.py"), "{others}");
+        project.put("a.py", "# bad\n");
+        let lint = project.lint().await;
+        assert_eq!(lint.status, Status::Failed, "{exit}: {}", lint.output);
+        let (new, others) = lint.output.split_once("1 more, and nobody knows").unwrap();
+        assert!(new.contains("a.py:1") && !new.contains("old.py"), "{new}");
+        assert!(others.contains("old.py"), "{others}");
+    }
 }
 
 #[tokio::test]

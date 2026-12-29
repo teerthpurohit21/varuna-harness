@@ -144,8 +144,8 @@ fn a_command_of_the_user_ends_with_varuna() {
         // SAFETY: a plain call. The test has started it.
         unsafe { libc::kill(varuna, libc::SIGTERM) };
     };
-    let ends: [(&str, &dyn Fn(&mut Terminal)); 3] =
-        [("killed", &killed), ("left", &left), ("told", &told)];
+    type End<'a> = &'a dyn Fn(&mut Terminal);
+    let ends: [(&str, End); 3] = [("killed", &killed), ("left", &left), ("told", &told)];
     for (how, end) in ends {
         let place = place();
         let model = Model::with(runs);

@@ -70,9 +70,8 @@ not be used elsewhere. Claude's login may not be offered. Codex's own client id 
 
 ## State (2026-12-29)
 
-On `main`: steps 1 to 10, 12 without the owner's own run, 13, 14 and 15, and the gaps 1, 2, 3, 8, 9, 11, 18 and 19. Of gap 4,
-pictures and PDFs with `run --file` and from the project. Not there yet: step 11, the gaps 5 and 6, the rest of 4, and 7, 10,
-12 to 17 and 20.
+On `main`: steps 1 to 10, 12 without the owner's own run, 13, 14 and 15, and the gaps 1, 2, 3, 4, 5, 8, 9, 11, 18 and 19. Not
+there yet: step 11, and the gaps 6, 7, 10, 12 to 17 and 20.
 
 ## Done means
 

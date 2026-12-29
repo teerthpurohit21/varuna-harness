@@ -727,12 +727,7 @@ impl Before {
         let (then, exit_code, doubt) = match reading {
             Reading::Passed => return (now.places(), Unclear::new()),
             // Whatever is wrong in a file that came later came with it.
-            Reading::Unknown(why) => {
-                let new = self.made_since(asked, point).await;
-                let mut unsure = all(why);
-                unsure.retain(|one, _| !new.contains(one));
-                return (new, unsure);
-            }
+            Reading::Unknown(why) => return self.but_later(asked, point, all(why)).await,
             Reading::Failed {
                 findings,
                 exit_code,
@@ -762,6 +757,23 @@ impl Before {
                 .map(|(one, why)| (one, why.into()))
                 .collect(),
         };
+        // Without a name for anything it says no more than one that could not start: a script that was
+        // not there yet ends a shell with the one or the other.
+        match new.is_empty() && then.count() == 0 {
+            true => self.but_later(asked, point, unsure).await,
+            false => (new, unsure),
+        }
+    }
+
+    /// Takes those in files that came after this state out of `unsure`, because they came with them.
+    async fn but_later(
+        &self,
+        asked: &Asked<'_>,
+        point: &Point,
+        mut unsure: Unclear,
+    ) -> (Vec<usize>, Unclear) {
+        let mut new = self.made_since(asked, point).await;
+        new.retain(|one| unsure.remove(one).is_some());
         (new, unsure)
     }
 

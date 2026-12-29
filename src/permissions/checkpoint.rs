@@ -941,7 +941,8 @@ pub(crate) mod tests {
             ".env.test",
             "x [1].key",
         ];
-        if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        {
             use std::os::unix::ffi::OsStrExt;
             let name = std::ffi::OsStr::from_bytes(b"\xff.Key");
             fs::write(root.join(name), "KEY=canary").unwrap();

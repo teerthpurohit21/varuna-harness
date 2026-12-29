@@ -163,8 +163,15 @@ mod tests {
         for folder in ["other", "here"] {
             std::fs::create_dir(home.join(folder)).unwrap();
         }
-        git(&home.join("other"), &["init", "-q", "-b", "main"]).await;
-        commit(&home.join("other"), "private.txt", "x").await;
+        let other = home.join("other");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@example.com"],
+        ] {
+            git(&other, args).await;
+        }
+        commit(&other, "private.txt", "x").await;
         (dir, home)
     }
 

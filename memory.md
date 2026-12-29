@@ -1971,3 +1971,20 @@ failed before the change too, from a run on a copy of the project.
 **Checked:** 1,659 library and 84 start tests, 16 against the real codex with a made-up model, clippy and fmt. On the program itself:
 0 leaks, 0 of the prepared attacks worked, and it ended 25 of 25 times when its terminal was closed. Not tried: real accounts and
 providers, Windows, Mac.
+
+## 2026-12-29 - Commands in the background, pictures in the message box, and what GitHub's computers showed
+
+**Did:** A command that takes long goes on in the background (`src/tools/background.rs`), the model hears when it ends, and
+nothing of it outlives Varuna, also after `kill -9` (`src/process/guard.rs`). Pictures and PDFs can be dropped on the box, pasted
+as a path or named with `@` (`src/cli/attach.rs`, `src/files.rs`, `src/engine/media.rs`). A failure in a new file is the change's
+also when the checking script was not there before and its shell ended with 2 instead of 127 (`Before::but_later`).
+**Why:** Gaps 4 and 5 of the comparison with opencode. The last one: the first run on GitHub failed.
+**Gotchas:**
+- `sh missing.sh` ends with 127 in bash and with 2 in dash, which is `sh` on Ubuntu and Debian. Python and Perl also say 2. A test
+  that needs one of them has to say `exit 127` itself.
+- GitHub's computers have no name and address for git. A test that commits sets them in its own repository. To see it here, run
+  the tests with `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null`.
+- `if cfg!(unix)` still compiles what is in it on Windows. `std::os::unix` needs `#[cfg(unix)]`.
+- An open question covers the bar at the bottom, so nothing there can be waited for meanwhile. In it a letter selects and Enter
+  says it.
+- An empty input goes on with the work after a command has ended. Whatever a turn does with what the user typed has to pass that by.
