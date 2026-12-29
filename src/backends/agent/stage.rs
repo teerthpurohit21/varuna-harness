@@ -123,12 +123,14 @@ impl Stage {
         )
     }
 
-    /// All that the stand-in heard from us, the first greeting of the version check included.
+    /// All that the stand-in heard from us, the first greeting of the version check included. Without the line
+    /// that it is writing down at this moment.
     pub fn heard(&self) -> Vec<Value> {
         let heard = self.agent.program.with_extension("heard");
         let heard = std::fs::read_to_string(heard).unwrap_or_default();
-        let lines = heard.lines();
-        lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+        let lines = heard.split_inclusive('\n');
+        let whole = lines.filter(|line| line.ends_with('\n'));
+        whole.map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     /// Our answer to its question with this number.
@@ -207,4 +209,12 @@ impl Talk {
 
 pub fn all<T>(events: &mut UnboundedReceiver<T>) -> Vec<T> {
     std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+#[test]
+fn a_line_that_is_still_being_written_was_not_heard_yet() {
+    let stage = Stage::of("codex", "", &[]);
+    let log = stage.agent.program.with_extension("heard");
+    std::fs::write(log, "{\"id\":1}\n{\"id\":2,\"resu").unwrap();
+    assert_eq!(stage.heard(), [serde_json::json!({"id": 1})]);
 }
