@@ -12,7 +12,7 @@ use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{bool_arg, bounded, int_arg, opt_str, spec, str_arg};
 use crate::permissions::{is_secret, kept_from, literal_brackets};
 use crate::protocol::ToolSpec;
-use crate::workspace::{STATE_DIR, Workspace};
+use crate::workspace::{STATE_DIR, Workspace, elsewhere};
 use crate::{Error, Result};
 
 const MAX_ENTRIES: usize = 500;
@@ -144,7 +144,9 @@ impl Tool for Ls {
             for entry in walk(&dir, Some(1)) {
                 total += 1;
                 if lines.len() < MAX_ENTRIES {
-                    let slash = if entry.path().is_dir() { "/" } else { "" };
+                    let is_folder =
+                        elsewhere(entry.path(), &dir).is_none() && entry.path().is_dir();
+                    let slash = if is_folder { "/" } else { "" };
                     lines.push(format!("{}{slash}", entry.file_name().to_string_lossy()));
                 }
             }

@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::{plain, shell, word_paths};
 use crate::extend::frontmatter;
+use crate::workspace::elsewhere;
 
 /// Rules, and the checks that run the tests of the project. Both name files that are no part of the config.
 const OTHERS: [&str; 2] = ["permissions", "verify"];
@@ -66,7 +67,7 @@ pub(super) fn programs(file: &Path, content: &[u8], root: &Path) -> Vec<PathBuf>
     }
     let programs = commands.iter().flat_map(|command| files_in(command, root));
     let folders = folders.iter().map(|folder| shell::place(root, folder));
-    let folders = folders.filter(|folder| folder.is_dir());
+    let folders = folders.filter(|folder| elsewhere(folder, root).is_none() && folder.is_dir());
     let all = programs.chain(folders);
     all.filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf()))
         .filter(|path| path.file_name().is_some())
@@ -98,13 +99,14 @@ fn files_in(command: &str, root: &Path) -> Vec<PathBuf> {
             named.extend(places.iter().map(|place| (place.clone(), word.to_owned())));
         }
     }
-    let real = named.iter().map(|(place, word)| {
+    let real = named.iter().filter_map(|(place, word)| {
         // `$CLAUDE_PROJECT_DIR/a.sh` and `${workspaceFolder}/a.sh` are in the project.
         let path = match word.split_once('/') {
             Some((start, rest)) if start.contains(['$', '%']) => root.join(rest),
             _ => shell::place(place, word),
         };
-        plain(&path)
+        let is_here = elsewhere(&path, root).is_none();
+        is_here.then(|| plain(&path))
     });
     real.filter(|path| path.is_file()).collect()
 }

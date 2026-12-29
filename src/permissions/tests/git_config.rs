@@ -27,6 +27,19 @@ fn change(file: PathBuf) {
     std::fs::write(&file, other).unwrap();
 }
 
+/// Windows would sign in there only to see whether it is a file.
+#[cfg(unix)]
+#[test]
+fn a_setting_that_names_another_computer_is_a_question() {
+    let p = Planted::new();
+    git(p.root(), &["config", "core.attributesFile", "//tmp/gone/a"]);
+    let policy = policy(Mode::Ask, &[], &[], &[]);
+    let decide = || exec(&policy, &p.f.ws, "git status");
+    assert_eq!(decide(), Decision::Allow, "git finds nothing there either");
+    crate::workspace::AS_ON_WINDOWS.set(true);
+    assert!(asks(&decide()));
+}
+
 /// A repository with one commit and one change, and a program that leaves a mark.
 struct Planted {
     f: Fixture,

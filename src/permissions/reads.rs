@@ -13,7 +13,7 @@ use regex::Regex;
 
 use super::shell::{self, Link, Segment, program, unwrap};
 use super::{git_files, is_secret, literal_brackets};
-use crate::workspace::{Workspace, is_repository, real_path};
+use crate::workspace::{Workspace, elsewhere, is_repository, real_path};
 
 /// A search through more files than this is not looked at first.
 const MAX_FOUND: usize = 300_000;
@@ -21,6 +21,8 @@ const MAX_FOUND: usize = 300_000;
 /// Why it cannot be told what a command reads, as the user gets to see it.
 const TOO_MANY: &str = "which reads more files than can be checked for secrets first";
 pub(super) const UNKNOWN: &str = "and it does not show beforehand which files that reads";
+
+const ELSEWHERE: &str = "and a link on the way leads to another computer";
 
 /// Flags as getopt writes them: `k:` takes a value, `u::` only one that is glued to it. Long ones
 /// have `=` and `?` for the same.
@@ -549,6 +551,9 @@ fn expand(pattern: &str, place: &Path, left: &mut usize) -> Result<Vec<String>, 
         let mut next = Vec::new();
         for start in starts {
             let folder = shell::place(place, if start.is_empty() { "." } else { &start });
+            if elsewhere(&folder, place).is_some() {
+                return Err(ELSEWHERE);
+            }
             let Ok(entries) = std::fs::read_dir(folder) else {
                 continue;
             };
@@ -562,6 +567,10 @@ fn expand(pattern: &str, place: &Path, left: &mut usize) -> Result<Vec<String>, 
             }
         }
         found = next;
+    }
+    let paths = || found.iter().map(|path| shell::place(place, path));
+    if paths().any(|path| elsewhere(&path, place).is_some()) {
+        return Err(ELSEWHERE);
     }
     found.retain(|path| shell::place(place, path).symlink_metadata().is_ok());
     Ok(found)
