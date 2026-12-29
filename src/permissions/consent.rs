@@ -42,6 +42,13 @@ pub struct Consent {
     pub live: LiveSink,
 }
 
+impl std::fmt::Debug for Consent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Consent");
+        shown.field("who", &self.who).finish_non_exhaustive()
+    }
+}
+
 impl Consent {
     /// For somebody who works beside others, on a copy of these files.
     pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {

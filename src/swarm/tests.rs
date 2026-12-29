@@ -106,6 +106,7 @@ impl AgentBackend for Fake {
             }),
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -1307,6 +1308,7 @@ impl AgentBackend for Speaker {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }

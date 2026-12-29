@@ -697,6 +697,7 @@ impl Swarm {
             resume: work.record.session(),
             started: None,
             tools: None,
+            consent: None,
             messages: None,
         };
         let agent = Arc::clone(&work.agent);
@@ -973,6 +974,7 @@ impl Swarm {
             resume: None,
             started: None,
             tools: None,
+            consent: None,
             messages: None,
         };
         let result = self

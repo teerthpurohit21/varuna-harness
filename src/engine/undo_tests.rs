@@ -409,6 +409,7 @@ impl AgentBackend for Agent {
             status: DelegateStatus::Completed,
             summary: format!("answer {}", tasks.len()),
             session_ref: Some(format!("s{}", tasks.len())),
+            lost: false,
             usage: None,
             exit_code: Some(0),
             trace_path: None,

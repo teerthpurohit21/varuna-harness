@@ -387,6 +387,39 @@ async fn the_question_before_a_team_says_what_a_yes_lets_each_agent_do() {
     );
 }
 
+#[test]
+fn an_agent_with_a_sandbox_is_described_as_one_that_asks_only_for_more() {
+    use team::Work;
+    let says = |starting: &[(&str, Work, Asks)], mode| team::says(starting, mode);
+    let alone = [("codex", Work::InCopies, Asks::Itself)];
+    assert_eq!(
+        says(&alone, Mode::Ask),
+        "codex wants to start. It changes files in its own copy of the project, and the result comes into your files. It runs commands in a sandbox where they change only its copy, and asks before one that needs more"
+    );
+    let both = [
+        ("claude", Work::InCopies, Asks::Tool),
+        ("codex", Work::InCopies, Asks::Itself),
+        ("agy", Work::InCopies, Asks::No),
+    ];
+    let both = says(&both, Mode::Ask);
+    for part in [
+        "claude still asks before every command that is not an ordinary build or test",
+        "codex runs commands in a sandbox where they change only its copy",
+        "agy cannot ask, so it runs commands without asking",
+    ] {
+        assert!(both.contains(part), "{part}\n{both}");
+    }
+    let leads = [("codex", Work::Here { asks: true }, Asks::Itself)];
+    assert_eq!(
+        says(&leads, Mode::Ask),
+        "codex wants to start. It asks before each change"
+    );
+    assert_eq!(
+        says(&leads, Mode::AcceptEdits),
+        "codex wants to start. It changes your files without asking, runs commands in a sandbox where they change only this project, and asks before one that needs more"
+    );
+}
+
 #[tokio::test]
 async fn no_rule_about_starting_it_changes_what_a_leading_agent_that_asks_may_do() {
     let dir = repo().await;
@@ -426,7 +459,7 @@ async fn an_agent_of_a_team_that_a_rule_started_still_asks_before_a_command() {
     assert!(asked.lock().unwrap().is_empty());
     let claude = Asking {
         id: "claude",
-        asks: true,
+        asks: Asks::Tool,
         wants: vec![("Bash", json!({"command": "npm install"}))],
     };
     assert_eq!(answers_of(&engine, vec![claude]).await, ["allow"]);
@@ -1078,6 +1111,7 @@ async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
         resume: None,
         started: None,
         tools: None,
+        consent: None,
         messages: None,
     };
     let done = worker.work(inner, task, &CancellationToken::new()).await;
@@ -1244,7 +1278,7 @@ async fn a_team_can_be_stopped_while_it_waits_for_an_answer() {
 /// Another vendor's agent: asks about each of these and answers with what it was told.
 struct Asking {
     id: &'static str,
-    asks: bool,
+    asks: Asks,
     wants: Vec<(&'static str, Value)>,
 }
 
@@ -1259,7 +1293,7 @@ impl AgentBackend for Asking {
     fn available(&self) -> bool {
         true
     }
-    fn asks(&self) -> bool {
+    async fn asks(&self) -> Asks {
         self.asks
     }
     async fn run(
@@ -1285,6 +1319,7 @@ impl AgentBackend for Asking {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -1330,7 +1365,7 @@ async fn an_agent_of_a_team_asks_in_the_chat_from_its_own_copy() {
     let users = |file: &str| engine.workspace.root().join(file);
     let claude = Asking {
         id: "claude",
-        asks: true,
+        asks: Asks::Tool,
         wants: vec![
             ("Bash", json!({"command": "npm install"})),
             ("Read", json!({"file_path": users("a.html")})),
@@ -1346,7 +1381,7 @@ async fn an_agent_of_a_team_asks_in_the_chat_from_its_own_copy() {
     };
     let mute = Asking {
         id: "agy",
-        asks: false,
+        asks: Asks::No,
         wants: vec![("Bash", json!({"command": "npm install"}))],
     };
     let told = answers_of(&engine, vec![claude, mute]).await;

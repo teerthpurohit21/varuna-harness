@@ -7,6 +7,10 @@ mod os;
 #[path = "process/windows.rs"]
 mod os;
 
+// Only for codex on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod placeholders;
+
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -15,12 +19,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use os::{Group, at_work_in, find, guard, kill_all, program, shell, signal};
+pub(crate) use os::{Group, at_work_in, find, guard, program, shell, signal};
+pub(crate) use placeholders::{Placeholders, clear_unowned};
 
 /// Longest stdout line kept; longer ones are dropped whole.
 const MAX_LINE: usize = 8 << 20;
@@ -45,6 +51,27 @@ pub(crate) enum End {
 pub(crate) enum Pipe {
     Out,
     Err,
+}
+
+/// What a child reads on its stdin.
+pub(crate) enum Input {
+    None,
+    /// All of it, and then the end.
+    All(Vec<u8>),
+    /// A conversation, one piece after the other. It ends when the sender is dropped.
+    Lines(UnboundedReceiver<Vec<u8>>),
+}
+
+impl From<Option<Vec<u8>>> for Input {
+    fn from(all: Option<Vec<u8>>) -> Self {
+        all.map_or(Self::None, Self::All)
+    }
+}
+
+impl From<UnboundedReceiver<Vec<u8>>> for Input {
+    fn from(lines: UnboundedReceiver<Vec<u8>>) -> Self {
+        Self::Lines(lines)
+    }
 }
 
 pub(crate) struct Limits<'a> {
@@ -234,30 +261,30 @@ pub(crate) fn detach(command: &mut Command) {
 /// reaped and its group killed on return. Every other way to run a child here is built on this one.
 pub(crate) async fn stream(
     mut command: Command,
-    input: Option<Vec<u8>>,
+    input: impl Into<Input>,
     limits: Limits<'_>,
     cancel: &CancellationToken,
     mut on_output: impl FnMut(Pipe, &[u8]) + Send,
 ) -> std::io::Result<(End, ExitStatus)> {
+    let input = input.into();
+    // It works on its own for long, and what it starts must not be left when it dies.
+    let converses = matches!(input, Input::Lines(_));
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+        .stdin(match input {
+            Input::None => Stdio::null(),
+            Input::All(_) | Input::Lines(_) => Stdio::piped(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     detach(&mut command);
     let mut child = command.spawn()?;
-    let group = Group::of(&child);
+    let mut group = Group::of(&child);
     let _entered = limits.family.map(|family| family.enter(&group));
 
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+    if let Some(stdin) = child.stdin.take() {
         // A child that never reads must not block the output loop.
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&input).await;
-        });
+        tokio::spawn(feed(stdin, input));
     }
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let (mut out_chunk, mut err_chunk) = (vec![0; 16 << 10], vec![0; 4 << 10]);
@@ -275,6 +302,9 @@ pub(crate) async fn stream(
             _ = tick.tick(), if !exited => {
                 if (limits.busy)() {
                     deadline += TICK;
+                }
+                if converses {
+                    group.look();
                 }
             }
             () = sleep_until(deadline) => break if exited { End::Exited } else { End::TimedOut },
@@ -316,6 +346,23 @@ pub(crate) async fn stream(
     Ok((end, child.wait().await?))
 }
 
+/// Writes until there is no more, or until the child stops reading, which its exit will explain.
+async fn feed(mut stdin: ChildStdin, input: Input) {
+    match input {
+        Input::None => {}
+        Input::All(all) => {
+            let _ = stdin.write_all(&all).await;
+        }
+        Input::Lines(mut lines) => {
+            while let Some(line) = lines.recv().await {
+                if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The next piece of a pipe. At its end the pipe is gone, and a pipe that is gone says nothing.
 async fn next(
     pipe: &mut Option<impl AsyncRead + Unpin>,
@@ -331,10 +378,17 @@ async fn next(
     Ok(n)
 }
 
+/// For an exit that runs no destructors: nothing Varuna started may go on without it, or leave its folders
+/// in the project.
+pub(crate) fn kill_all() {
+    os::kill_all();
+    placeholders::clear_all();
+}
+
 /// `stream`, with stdout as whole lines.
 pub(crate) async fn lines(
     command: Command,
-    input: Option<Vec<u8>>,
+    input: impl Into<Input>,
     limits: Limits<'_>,
     cancel: &CancellationToken,
     mut on_line: impl FnMut(&[u8]) + Send,
@@ -633,16 +687,96 @@ mod tests {
         assert_eq!(ends.text(), "abc\n[... 3 bytes omitted ...]\nghi");
     }
 
+    #[tokio::test]
+    async fn a_child_can_be_answered_until_we_have_nothing_more_to_say() {
+        let script = "while read -r line; do echo \"got $line\"; done; echo closed";
+        let (say, input) = tokio::sync::mpsc::unbounded_channel();
+        say.send(b"one\n".to_vec()).unwrap();
+        let mut say = Some(say);
+        let mut heard = Vec::new();
+        let command = shell("sh", script).unwrap();
+        let never = CancellationToken::new();
+        let done = lines(command, input, Limits::total(LIMIT), &never, |line| {
+            let line = String::from_utf8_lossy(line).into_owned();
+            match line.as_str() {
+                "got one" => say.as_ref().unwrap().send(b"two\n".to_vec()).unwrap(),
+                "got two" => say = None,
+                _ => {}
+            }
+            heard.push(line);
+        });
+        assert_eq!(done.await.unwrap().end, End::Exited);
+        assert_eq!(heard, ["got one", "got two", "closed"]);
+    }
+
+    /// As when a vendor's program is killed: the command it had started runs in a session of its own, and
+    /// nobody is left who knows whose it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_outlived_the_program_that_started_it_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let helper = crate::extend::SLEEP_IN_OWN_SESSION;
+        // The one in the middle ends when it is told to, and its helper stays.
+        let script = format!(
+            "sh -c '{} > pid & read -r _'; exit 0",
+            helper.replace('\'', "'\\''")
+        );
+        let mut command = shell("sh", &script).unwrap();
+        command.current_dir(dir.path());
+        let (say, input) = tokio::sync::mpsc::unbounded_channel();
+        let never = CancellationToken::new();
+        let run = lines(command, input, Limits::total(LIMIT), &never, |_| {});
+        let end = async {
+            while std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // It is looked for at each tick.
+            tokio::time::sleep(TICK * 2).await;
+            say.send(b"end\n".to_vec()).unwrap();
+        };
+        let (done, ()) = tokio::join!(run, end);
+        assert_eq!(done.unwrap().end, End::Exited);
+        let pid = std::fs::read_to_string(&file).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::extend::process_gone(pid.trim()) {
+            assert!(Instant::now() < deadline, "process {pid} survived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     // Windows has jobs for this and for the next one.
     #[cfg(unix)]
     #[test]
     fn descendants_are_found_from_ps_output() {
-        let macos =
-            "  PID  PPID\n    1     0\n  501     1\n  777   501\n  778   777\n  900     1\n";
+        let macos = "  PID  PPID STARTED\n    1     0 Mon Dec 28 09:00:00 2026\n  501     1 Tue Dec 29 01:02:03 2026\n  777   501 Tue Dec 29 01:02:04 2026\n  778   777 Tue Dec 29 01:02:05 2026\n  900     1 Tue Dec 29 01:02:06 2026\n";
         let table = os::parse_ps(macos);
         assert_eq!(table.len(), 5, "the header is not a process");
+        assert_eq!(table[4].started, "Tue Dec 29 01:02:06 2026");
         assert_eq!(os::below(501, &table), [777, 778]);
         assert!(os::below(900, &table).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_number_that_now_belongs_to_somebody_else_is_left_alone() {
+        let process = |pid, parent, started: &str| os::Process {
+            pid,
+            parent,
+            started: started.into(),
+        };
+        let seen = [process(777, 501, "a"), process(778, 777, "b")];
+        // 777 has ended and its number was given away. 778 lost its parent, and has a child since.
+        let now = [
+            process(777, 1, "z"),
+            process(778, 1, "b"),
+            process(779, 778, "c"),
+        ];
+        assert_eq!(os::left_of(&seen, &now), [778, 779]);
     }
 
     #[cfg(unix)]

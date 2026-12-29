@@ -15,8 +15,10 @@ pub use consent::{Consent, Request};
 pub use replaced::Replaced;
 pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
+pub(crate) use shell::script_of;
 use shell::{Segment, program, unwrap};
 pub(crate) use state::{Place, State};
+pub(crate) use trust::executable_config;
 
 pub mod checkpoint;
 mod consent;
@@ -168,6 +170,10 @@ impl Approver for DenyAll {
         false
     }
 }
+
+/// A `Subject::External` for what another agent asks and we do not know. No rule allows it, not even one
+/// for all that a tool does, so it is asked every time.
+pub const NO_RULE: &str = "more than a rule can allow";
 
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -362,6 +368,7 @@ impl Policy {
                 };
                 exec_allowed(&allow, tool, command, harmless)
             }
+            Subject::External(what) if what == NO_RULE => false,
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
@@ -582,7 +589,11 @@ fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
         Subject::Exec(command) => format!("{tool}: run `{command}`"),
         Subject::Network(url) => format!("{tool}: fetch {url}"),
         Subject::Internal => tool.to_string(),
-        Subject::External(name) => format!("{tool}: use {name}"),
+        Subject::External(name) => match split_rule(name) {
+            // What is in the brackets is what it wants, in words.
+            (_, Some(what)) => format!("{tool}: {what}"),
+            _ => format!("{tool}: use {name}"),
+        },
     }
 }
 

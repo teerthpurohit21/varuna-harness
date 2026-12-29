@@ -317,6 +317,7 @@ impl AgentBackend for Agent {
             status: DelegateStatus::Completed,
             summary: format!("I was told: {told}"),
             session_ref: None,
+            lost: false,
             usage: None,
             exit_code: Some(0),
             trace_path: None,

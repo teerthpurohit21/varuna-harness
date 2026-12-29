@@ -1625,6 +1625,33 @@ fn reading_outside_the_project_is_asked_also_through_a_link() {
 }
 
 #[test]
+fn a_script_is_taken_out_of_its_shell_only_when_there_is_nothing_else() {
+    let quoted = r#"/usr/bin/bash -lc 'echo "a b" > x && '"'"'c'"'"''"#;
+    assert_eq!(
+        script_of(quoted).as_deref(),
+        Some(r#"echo "a b" > x && 'c'"#)
+    );
+    assert_eq!(script_of("sh -c ls").as_deref(), Some("ls"));
+    for whole in [
+        "ls",
+        // Programs of the project with a well-known name.
+        "./bash -lc ls",
+        "/work/bin/bash -lc ls",
+        "/usr/bin/bash -lc ls; rm -r x",
+        "/usr/bin/bash -lc ls x",
+        "/usr/bin/bash --rcfile x -lc ls",
+        "/usr/bin/bash -lc ls > x",
+        "/usr/bin/bash -lc \"$X\"",
+        "/usr/bin/bash -lc *",
+        "X=1 /usr/bin/bash -lc ls",
+        "sudo bash -c ls",
+        "/usr/bin/bash -lc 'ls",
+    ] {
+        assert_eq!(script_of(whole), None, "{whole}");
+    }
+}
+
+#[test]
 fn a_command_in_a_copy_may_only_look_at_the_users_own_files() {
     let project = tempfile::tempdir().unwrap();
     let project = Workspace::at(project.path()).unwrap();

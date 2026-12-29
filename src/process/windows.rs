@@ -221,6 +221,9 @@ impl Group {
         self.child.map(|child| Kin { child, job })
     }
 
+    /// The job knows them all.
+    pub(super) fn look(&mut self) {}
+
     pub(crate) fn kill(&self) {
         if let Some(job) = &self.job {
             // SAFETY: the handle is open. An empty job is no error.

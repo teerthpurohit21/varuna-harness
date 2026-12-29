@@ -8,7 +8,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::account;
+use crate::backends::agent::{self, account};
 use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
@@ -413,6 +413,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         // Reading stdin cannot be interrupted, so the runtime would wait for the agent to close it.
         std::process::exit(0);
     }
+    // Before the project is looked for, and before anybody sees them there.
+    agent::clear_leftovers();
     let context = match cli.command {
         // Must work when the config is what is broken.
         Some(Command::Doctor) => {
