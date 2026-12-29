@@ -106,6 +106,9 @@ impl Engine {
                 self.live.send(LiveEvent::ToolEnd {
                     result: answer.result.clone(),
                 });
+                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
+                    self.add_instructions(call, &mut answer, &answers)?;
+                }
                 answers.push(answer);
             }
             self.hooks

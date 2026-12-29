@@ -116,6 +116,9 @@ pub struct Config {
     pub verify: VerifyConfig,
     pub mcp: BTreeMap<String, McpServerConfig>,
     pub research: ResearchConfig,
+    /// More files with instructions for the model, after the `AGENTS.md` files: paths and patterns from the
+    /// project, `~/…`, or web addresses.
+    pub instructions: Vec<String>,
     /// Extra directories that hold `<name>/SKILL.md`.
     pub skill_dirs: Vec<String>,
     /// Verify failures allowed on one step before a stronger model is tried.
@@ -144,6 +147,7 @@ impl Default for Config {
             verify: VerifyConfig::default(),
             mcp: BTreeMap::new(),
             research: ResearchConfig::default(),
+            instructions: Vec::new(),
             skill_dirs: Vec::new(),
             escalate_after: 2,
             max_steps: 100,
@@ -165,8 +169,8 @@ pub struct Loaded {
 /// Read-only: creates nothing. `overrides` are `key=value` pairs from the command line.
 /// `trusted` is false for a project the user has not trusted: then its files may only tighten
 /// (`permissions.deny` and `ask` are added, a stricter `mode`, `require_plan = true`). Everything
-/// else, including `mcp`, `providers`, `permissions.allow`, `verify`, `skill_dirs`, `model` and
-/// budgets, is ignored with an `ignored.<field>` note in `provenance`.
+/// else, including `mcp`, `providers`, `permissions.allow`, `verify`, `instructions`, `skill_dirs`,
+/// `model` and budgets, is ignored with an `ignored.<field>` note in `provenance`.
 pub fn load(workspace: &Workspace, overrides: &[String], trusted: bool) -> Result<Loaded> {
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -424,24 +428,32 @@ fn nest(path: &[String], value: toml::Value) -> toml::Table {
     table
 }
 
-/// Rules that restrict. Every layer adds to them, because replacing would drop the user's own.
-const ADDED: [&str; 2] = ["permissions.deny", "permissions.ask"];
+/// Every layer adds to these. Replacing them would drop the user's own rules and instructions.
+const ADDED: [&str; 3] = ["permissions.deny", "permissions.ask", "instructions"];
 
 fn put(table: &mut toml::Table, path: &[String], value: toml::Value) {
     let dotted = path.join(".");
-    let rules = (path.last())
-        .filter(|_| ADDED.contains(&dotted.as_str()))
-        .and_then(|list| table.get_mut("permissions")?.get_mut(list)?.as_array_mut());
-    match (rules, value) {
-        (Some(rules), toml::Value::Array(more)) => {
-            for rule in more {
-                if !rules.contains(&rule) {
-                    rules.push(rule);
+    let list = match ADDED.contains(&dotted.as_str()) {
+        true => find(table, path).and_then(toml::Value::as_array_mut),
+        false => None,
+    };
+    match (list, value) {
+        (Some(list), toml::Value::Array(more)) => {
+            for one in more {
+                if !list.contains(&one) {
+                    list.push(one);
                 }
             }
         }
         (_, value) => set(table, path, value),
     }
+}
+
+fn find<'a>(table: &'a mut toml::Table, path: &[String]) -> Option<&'a mut toml::Value> {
+    let (name, tables) = path.split_last()?;
+    let mut tables = tables.iter();
+    let table = tables.try_fold(table, |table, name| table.get_mut(name)?.as_table_mut())?;
+    table.get_mut(name)
 }
 
 /// Lists and scalars replace; an empty table never wipes an existing one.
@@ -875,6 +887,20 @@ mod tests {
         let untrusted = dirs.load(&[], &[], false).unwrap().config.permissions;
         assert_eq!(untrusted.deny, ["all", "user", "shared", "local"]);
         assert_eq!(untrusted.allow, ["user"]);
+    }
+
+    #[test]
+    fn listed_instructions_add_up_and_only_a_trusted_project_can_list_some() {
+        let dirs = Dirs::new(
+            "instructions = ['~/mine.md']",
+            "instructions = ['docs/*.md']",
+            "",
+        );
+        let trusted = dirs.load(&[], &[], true).unwrap().config.instructions;
+        assert_eq!(trusted, ["~/mine.md", "docs/*.md"]);
+        let untrusted = dirs.load(&[], &[], false).unwrap();
+        assert_eq!(untrusted.config.instructions, ["~/mine.md"]);
+        assert!(untrusted.provenance.contains_key("ignored.instructions"));
     }
 
     #[test]

@@ -17,7 +17,9 @@ pub(super) struct Past {
 
 impl Past {
     pub fn of(events: &[Event]) -> Self {
-        let now = Now::of(events);
+        let mut now = Now::of(events);
+        // Whoever goes on is told anew what is different from the beginning of the chat now.
+        now.events.retain(|event| !instructions::is_news(event));
         let mut past = Self {
             messages: rebuild(&now.events),
             agent_sessions: agent_sessions(&now.events),
@@ -79,6 +81,7 @@ impl Engine {
     pub(super) fn begin_from(&mut self, past: Past) {
         self.messages = past.messages;
         self.measured = None;
+        self.instructions.forget();
         self.agent_sessions = past.agent_sessions;
         self.agent_skills = past.agent_skills;
         self.agents_seen = past.agents_seen;

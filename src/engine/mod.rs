@@ -31,6 +31,7 @@ pub mod context;
 mod delegate;
 mod graph_tool;
 mod history;
+mod instructions;
 mod lead;
 mod media;
 mod mention;
@@ -52,6 +53,7 @@ pub mod undo;
 mod worker;
 
 pub(crate) use delegate::installed;
+use instructions::Instructions;
 pub use lead::Starts;
 use router::Router;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
@@ -129,6 +131,7 @@ pub struct Engine {
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
     prompt: prompt::Prompt,
+    instructions: Instructions,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
     /// By model, the most pictures and PDFs it took in one request after it had refused more.
@@ -272,8 +275,12 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
+        let places = instructions::Places::from_env();
         let warn = |warning| live.notice(warning);
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
+        let listed = &config.instructions;
+        let instructions = Instructions::open(&workspace, places, listed, &policy, warn).await;
+        let told = instructions.block();
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, told);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
@@ -286,6 +293,7 @@ impl Engine {
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
+            instructions,
             policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             before: Before::new(workspace.clone(), live.clone()),
