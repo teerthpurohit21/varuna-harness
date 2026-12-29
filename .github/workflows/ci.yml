@@ -22,5 +22,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       # Also after a complaint above, so that one run shows everything.
       - if: "!cancelled()"
-        timeout-minutes: 12
+        # Windows needs about 20. When it is cut off, no failure says why.
+        timeout-minutes: 40
         run: cargo test --no-fail-fast
