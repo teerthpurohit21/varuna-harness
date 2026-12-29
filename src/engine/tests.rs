@@ -10,6 +10,7 @@ use super::delegate::Order;
 use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::{DenyAll, Holds, Wish};
+use crate::tools::Subject;
 
 pub(super) type Script = Vec<Result<BackendEvent>>;
 
@@ -693,6 +694,86 @@ impl Approver for SaysYes {
         self.0.lock().unwrap().push(wish.call.arguments);
         crate::permissions::Approval::Once
     }
+}
+
+/// The user picks another mode while the model works. It holds from the next step on.
+struct Picks(Policy);
+
+#[async_trait]
+impl tools::Tool for Picks {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "pick".into(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn subjects(&self, _: &Value, _: &Workspace) -> Result<Vec<Subject>> {
+        Ok(vec![Subject::Internal])
+    }
+    async fn run(&self, _: Value, _: &tools::ToolCtx) -> Result<tools::ToolOutput> {
+        self.0.set_mode(self.0.mode().next());
+        Ok(tools::ToolOutput::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn plan_only_stops_the_next_change_of_work_that_runs() {
+    let write = |text: &str| call("write", json!({"path": "b.txt", "content": text}));
+    let script = vec![
+        write("before"),
+        call("pick", json!({})),
+        write("after"),
+        say("ok"),
+    ];
+    let mut b = bench(test_config(), script, vec![]).await;
+    let picks = Arc::new(Picks(b.engine.policy.clone()));
+    b.engine.registry.register(picks);
+    let never = CancellationToken::new();
+    b.engine.turn("change it", &never).await.unwrap();
+    assert_eq!(b.engine.policy.mode(), Mode::Plan);
+    assert_eq!(
+        std::fs::read_to_string(b.dir.path().join("b.txt")).unwrap(),
+        "before"
+    );
+    let mut results = b.engine.session.events().iter();
+    let last = results.rfind(|e| e.kind == "tool_result_recorded").unwrap();
+    let why = last.payload["content"].as_str().unwrap();
+    assert!(why.contains("only reading is allowed now"), "{why}");
+}
+
+#[tokio::test]
+async fn work_that_began_as_a_plan_is_checked_and_is_no_plan() {
+    let write = |text: &str| call("write", json!({"path": "b.txt", "content": text}));
+    let pick = || call("pick", json!({}));
+    let script = vec![
+        write("too early"),
+        pick(),
+        pick(),
+        write("bad"),
+        say("done"),
+        write("good"),
+        say("now it is done"),
+    ];
+    let mut config = test_config();
+    config.mode = Mode::Plan;
+    config.verify.test = Some("grep -q good b.txt".into());
+    let mut b = bench(config, script, vec![]).await;
+    let picks = Arc::new(Picks(b.engine.policy.clone()));
+    b.engine.registry.register(picks);
+    let never = CancellationToken::new();
+    let done = b.engine.turn("change it", &never).await.unwrap();
+    assert_eq!(
+        (done.text.as_str(), done.checks),
+        ("now it is done", Status::Passed)
+    );
+    let ended = b
+        .engine
+        .session
+        .events()
+        .iter()
+        .rfind(|e| e.kind == "turn_ended");
+    assert_eq!(ended.unwrap().payload["planned"], false);
 }
 
 #[tokio::test]

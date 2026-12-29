@@ -226,7 +226,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
             session.engine.rescan_skills();
             rename(&mut chat, &session.engine, &session.cx);
         }
-        chat.mode = session.engine.policy.mode;
+        chat.mode = session.engine.policy.mode();
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
         let paint = chat.paint;
@@ -240,7 +240,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     Did::Sent(message) => message,
                     Did::Leave => break,
                     Did::NextMode => {
-                        session.next_mode();
+                        session.engine.set_mode(session.engine.policy.mode().next());
                         continue;
                     }
                     _ => continue,
@@ -509,6 +509,7 @@ impl Session {
         let begun = self.engine.session.events().len();
         chat.begin_turn(begun);
         self.engine.typed(line);
+        let planning = self.engine.policy.only_reads();
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
             Order::Written(text) => {
@@ -547,7 +548,7 @@ impl Session {
         if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
             chat.answer(&outcome.text);
         }
-        let planning = self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending;
+        let planning = planning && self.engine.policy.only_reads();
         let planned = outcome.stop == Stop::Done && !outcome.text.trim().is_empty();
         if planning && planned {
             self.last_plan = Some(outcome.text.clone());
@@ -619,7 +620,7 @@ impl Session {
     }
 
     async fn plan(&mut self, chat: &mut Chat, task: &str) -> Result<()> {
-        let before = self.engine.policy.mode;
+        let before = self.engine.policy.mode();
         self.set_mode(chat, Mode::Plan);
         let mut task = task.to_owned();
         let agreed = loop {
@@ -628,7 +629,7 @@ impl Session {
             let talked = self.talk(chat, &line, Order::Typed(&task)).await;
             if talked.is_err() || self.last_plan.is_none() || chat.leaving {
                 self.last_plan = self.last_plan.take().or(earlier);
-                self.set_mode(chat, before);
+                self.stop_planning(chat, before);
                 return talked.map(drop);
             }
             let choices = vec![
@@ -644,12 +645,19 @@ impl Session {
                 answer => break answer == Some(Reply::Picked(0)),
             }
         };
-        self.set_mode(chat, before);
+        self.stop_planning(chat, before);
         if agreed {
             return self.approve(chat).await;
         }
         chat.say(&chat.paint.dim("  /approve carries it out later"));
         Ok(())
+    }
+
+    /// The mode from before the plan again, unless the user has picked another one meanwhile.
+    fn stop_planning(&mut self, chat: &mut Chat, before: Mode) {
+        if self.engine.policy.mode() == Mode::Plan {
+            self.set_mode(chat, before);
+        }
     }
 
     async fn approve(&mut self, chat: &mut Chat) -> Result<()> {
@@ -658,7 +666,7 @@ impl Session {
             .take()
             .ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
         self.engine.approve_plan(&text)?;
-        if self.engine.policy.mode == Mode::Plan {
+        if self.engine.policy.mode() == Mode::Plan {
             self.set_mode(chat, Mode::Ask);
         }
         let order = format!("The plan is approved. Carry it out.\n\n{text}");
@@ -825,7 +833,7 @@ impl Session {
     }
 
     async fn restart(&mut self, chat: &mut Chat, mut global: super::Global) -> Result<()> {
-        let mode = self.engine.policy.mode;
+        let mode = self.engine.policy.mode();
         // It was for the start. By now it is part of the model's name, if the user kept it.
         global.effort = None;
         let mut cx = Context::load(global)?;
@@ -903,14 +911,6 @@ impl Session {
                 names.join(", ")
             ),
         }))
-    }
-
-    fn next_mode(&mut self) {
-        self.engine.set_mode(match self.engine.policy.mode {
-            Mode::Ask => Mode::AcceptEdits,
-            Mode::AcceptEdits => Mode::Plan,
-            Mode::Plan => Mode::Ask,
-        });
     }
 
     fn trouble(&mut self, chat: &mut Chat, line: &str, error: &Error) {

@@ -45,6 +45,8 @@ const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const YOUR_TURN: &str = "now you can answer, your message waits in the box";
+/// An agent gets its rights once, when it starts.
+const BOUND: &str = "an agent that works already keeps what it may do, all others follow this now";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
 const STOP_ALL: &str = "esc again stops all the agents";
 /// How often something that moves is drawn again.
@@ -375,7 +377,7 @@ impl Chat {
                         cancel.cancel();
                         self.hint("stopping, ctrl-c again to quit now");
                     }
-                    Did::NextMode => self.hint("change the mode when this is done"),
+                    Did::NextMode => self.next_mode(),
                     Did::Picked(_) | Did::Told(_) => {}
                 },
             }
@@ -395,6 +397,20 @@ impl Chat {
         self.held = !self.pending.is_empty() && (self.held || cancel.is_cancelled());
         self.turn = self.turn.filter(|_| self.undo_next);
         result
+    }
+
+    /// The next mode in the middle of a turn.
+    fn next_mode(&mut self) {
+        let Some(gate) = &self.gate else {
+            return;
+        };
+        let policy = gate.policy();
+        policy.set_mode(policy.mode().next());
+        self.mode = policy.mode();
+        // One that may still write is named as long as it does.
+        if policy.is_bound() && !policy.leaves_a_writer() {
+            self.hint(BOUND);
+        }
     }
 
     /// `/permissions` in the middle of a turn. A yes that is taken back must not hold until the end of it.
@@ -944,7 +960,11 @@ impl Chat {
                 self.page.go_to_end();
                 return None;
             }
-            KeyCode::BackTab => return Some(Did::NextMode),
+            KeyCode::BackTab => {
+                // It would cover the name of the new mode.
+                self.hint = None;
+                return Some(Did::NextMode);
+            }
             _ => {}
         }
         let typed = self.input.key(key);

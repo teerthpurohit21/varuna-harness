@@ -124,7 +124,11 @@ impl AgentBackend for Attended {
         cancel: CancellationToken,
     ) -> Result<DelegationResult> {
         let consent = self.consent.for_helper(&task.workdir, &live)?;
-        match self.agent.asks().await {
+        let asks = self.agent.asks().await;
+        let writes = task.access == DelegateAccess::WorkspaceWrite;
+        let _bound = (asks == Asks::No || task.access != DelegateAccess::Ask)
+            .then(|| self.consent.policy.bind(writes));
+        match asks {
             Asks::No => return self.agent.run(task, live, cancel).await,
             Asks::Itself => {
                 task.consent = Some(with_access(consent, task.access));
@@ -148,20 +152,16 @@ impl AgentBackend for Attended {
 
 /// For the questions of an agent that was given this access.
 pub(super) fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
-    consent.policy.mode = mode_for(access, consent.policy.mode);
-    if access == DelegateAccess::WorkspaceWrite {
-        consent.policy.rules.allow.extend(agent::builds());
-    }
+    consent.policy = match access {
+        DelegateAccess::ReadOnly => consent.policy.in_mode(Mode::Plan),
+        // It asks each time, so it goes by the mode of that moment.
+        DelegateAccess::Ask => consent.policy,
+        DelegateAccess::WorkspaceWrite => {
+            consent.policy.rules.allow.extend(agent::builds());
+            consent.policy.in_mode(Mode::AcceptEdits)
+        }
+    };
     consent
-}
-
-/// How the rules look at an agent that was given this access.
-fn mode_for(access: DelegateAccess, chat: Mode) -> Mode {
-    match access {
-        DelegateAccess::ReadOnly => Mode::Plan,
-        DelegateAccess::Ask => chat,
-        DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
-    }
 }
 
 /// What the ledger needs from a finished team, as the tool's data.
@@ -243,7 +243,7 @@ impl Gate {
             return self.access(&names, work, cancel).await;
         }
         self.may_start(&names, work, cancel).await?;
-        Ok(match self.consent.policy.mode {
+        Ok(match self.consent.policy.mode() {
             Mode::AcceptEdits => DelegateAccess::WorkspaceWrite,
             Mode::Ask => DelegateAccess::Ask,
             Mode::Plan => DelegateAccess::ReadOnly,
@@ -269,7 +269,7 @@ impl Gate {
         let wanted = each(names, work);
         Ok(match self.ask(&wanted, By::Name, cancel).await? {
             Some(No { who, .. }) => {
-                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode) {
+                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode()) {
                     (true, _) => " this time.",
                     (false, Mode::Ask) => {
                         ", because nobody can be asked here. `--mode accept-edits` lets them change files."
@@ -327,8 +327,13 @@ impl Gate {
         Err(refused)
     }
 
+    /// Its mode holds at once, also in the middle of a turn.
+    pub fn policy(&self) -> &Policy {
+        &self.consent.policy
+    }
+
     fn only_reading(&self) -> bool {
-        self.consent.policy.plan_pending || self.consent.policy.mode == Mode::Plan
+        self.consent.policy.only_reads()
     }
 
     /// Those that need a question first, each once. A denied one is an error.
@@ -359,12 +364,12 @@ impl Gate {
             return policy.clone();
         }
         let asks_later = matches!(work, Work::Reading | Work::Here { asks: true });
-        let mut rules = match asks_later || policy.mode != Mode::Ask {
+        let mut rules = match asks_later || policy.mode() != Mode::Ask {
             // Then only a rule that says to ask is a reason for a question.
             true => policy.with(NAME.into()),
             false => policy.clone(),
         };
-        rules.mode = Mode::AcceptEdits;
+        rules = rules.in_mode(Mode::AcceptEdits);
         // An agent may still look, or it could never make the plan.
         rules.plan_pending = false;
         rules
@@ -451,7 +456,7 @@ impl Gate {
             }
             ways.push((id.as_str(), *work, asks));
         }
-        let reason = says(&ways, self.consent.policy.mode);
+        let reason = says(&ways, self.consent.policy.mode());
         let for_later = |rule: &String| {
             let subject = Subject::External(rule.clone());
             self.consent.is_for_later(rule, &call, &[subject])

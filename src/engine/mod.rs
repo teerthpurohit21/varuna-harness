@@ -376,6 +376,7 @@ impl Engine {
     async fn turn_with(
         &mut self,
         input: &str,
+        files: &str,
         jobs: Result<Vec<Job>>,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
@@ -414,7 +415,7 @@ impl Engine {
             Some(context) => text.to_owned() + &context_block(context),
             None => text.to_string(),
         };
-        let input = with_context(input);
+        let input = with_context(input) + files;
         let outcome = match jobs {
             Err(error) => Err(error),
             Ok(mut jobs) => match &mut jobs[..] {
@@ -459,8 +460,10 @@ impl Engine {
         let outcome = self.reports.close(&mut self.session).and(outcome);
         match &outcome {
             Ok(done) => {
-                let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
-                let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
+                let planned = planning
+                    && self.policy.only_reads()
+                    && done.stop == Stop::Done
+                    && !done.text.trim().is_empty();
                 let changed = done
                     .changed
                     .iter()

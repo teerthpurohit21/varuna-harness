@@ -25,6 +25,17 @@ pub enum Mode {
     AcceptEdits,
 }
 
+impl Mode {
+    /// The one that shift-tab goes to.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ask => Self::AcceptEdits,
+            Self::AcceptEdits => Self::Plan,
+            Self::Plan => Self::Ask,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionConfig {

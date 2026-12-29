@@ -12,7 +12,7 @@ use super::reports_tests::{again, live};
 use super::tests::{assert_ledger_closed, call, paid, say, start, test_config, warned};
 use super::*;
 use crate::config::ProviderConfig;
-use crate::permissions::{Approval, Wish};
+use crate::permissions::{Approval, Decision, Wish};
 use crate::tools::Subject;
 use crate::vcs::git::tests::repo;
 
@@ -648,7 +648,7 @@ async fn no_rule_about_starting_it_changes_what_a_leading_agent_that_asks_may_do
         if in_config {
             config.permissions.allow = rule();
         }
-        let mut engine = chat(dir.path(), config, vec![]).await;
+        let engine = chat(dir.path(), config, vec![]).await;
         if saved {
             engine.policy.set_saved(rule());
         }
@@ -1322,21 +1322,7 @@ async fn helpers_pay_from_the_purse_of_the_turn_that_started_them() {
     let worker = worker::ModelWorker::new("fake/main", &engine.config, purse, engine.consent());
     let mut inner = chat(dir.path(), test_config(), vec![]).await;
     inner.router.insert("fake/main", paid(false));
-    let task = Delegation {
-        objective: "look".into(),
-        inputs: vec![],
-        scope: vec![],
-        deny: vec![],
-        workdir: dir.path().into(),
-        access: DelegateAccess::ReadOnly,
-        timeout: Duration::from_secs(60),
-        model: None,
-        resume: None,
-        started: None,
-        tools: None,
-        consent: None,
-        messages: None,
-    };
+    let task = delegation(dir.path(), DelegateAccess::ReadOnly);
     let done = worker.work(inner, task, &CancellationToken::new()).await;
     let done = done.unwrap();
     assert_eq!(done.status, DelegateStatus::OverBudget);
@@ -1560,6 +1546,24 @@ async fn a_team_can_be_stopped_while_it_waits_for_an_answer() {
     assert!(undone.left.is_empty() && engine.messages.is_empty());
 }
 
+fn delegation(workdir: &Path, access: DelegateAccess) -> Delegation {
+    Delegation {
+        objective: "look".into(),
+        inputs: vec![],
+        scope: vec![],
+        deny: vec![],
+        workdir: workdir.into(),
+        access,
+        timeout: Duration::from_secs(60),
+        model: None,
+        resume: None,
+        started: None,
+        tools: None,
+        consent: None,
+        messages: None,
+    }
+}
+
 /// Another vendor's agent: asks about each of these and answers with what it was told.
 struct Asking {
     id: &'static str,
@@ -1606,6 +1610,66 @@ impl AgentBackend for Asking {
             trace_path: None,
             lost: false,
         })
+    }
+}
+
+/// The user goes to plan only while it works. It answers whether they are told that it still writes.
+struct Outlives(Policy);
+
+#[async_trait]
+impl AgentBackend for Outlives {
+    fn id(&self) -> &str {
+        "codex"
+    }
+    fn family(&self) -> &str {
+        "openai"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    async fn run(
+        &self,
+        task: Delegation,
+        _: LiveSink,
+        _: CancellationToken,
+    ) -> Result<DelegationResult> {
+        self.0.set_mode(Mode::Plan);
+        Ok(DelegationResult {
+            agent: "codex".into(),
+            status: DelegateStatus::Completed,
+            summary: format!("{:?} {}", task.access, self.0.leaves_a_writer()),
+            session_ref: None,
+            usage: None,
+            exit_code: Some(0),
+            trace_path: None,
+            lost: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn plan_only_holds_an_agent_that_asks_and_names_one_that_was_told_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = chat(dir.path(), test_config(), vec![]).await;
+    let consent = engine.consent();
+    let asks = team::with_access(engine.consent(), DelegateAccess::Ask);
+    engine.set_mode(Mode::Plan);
+    let write = [Subject::Write(engine.workspace.root().join("a.txt"))];
+    let held = asks.policy.decide("edit", &write, &engine.workspace);
+    assert!(matches!(held, Decision::Deny(_)), "{held:?}");
+
+    let agent = team::attended(Arc::new(Outlives(engine.policy.clone())), &consent);
+    for (access, told) in [
+        (DelegateAccess::WorkspaceWrite, "WorkspaceWrite true"),
+        (DelegateAccess::ReadOnly, "ReadOnly false"),
+    ] {
+        engine.set_mode(Mode::AcceptEdits);
+        let task = delegation(dir.path(), access);
+        let done = agent
+            .run(task, LiveSink::null(), CancellationToken::new())
+            .await;
+        assert_eq!(done.unwrap().summary, told);
+        assert!(!engine.policy.leaves_a_writer(), "it is over");
     }
 }
 

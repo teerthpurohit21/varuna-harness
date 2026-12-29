@@ -28,6 +28,8 @@ const MIN_PAGE: usize = 3;
 /// A window with fewer rows leaves all of them to a question.
 const SMALL: usize = 24;
 const KEYS: &str = "shift-tab mode   / commands   @ agents";
+/// Behind the mode that only reads. An agent gets its rights when it starts, and nothing here can take them.
+const STILL_WRITES: &str = ", but an agent that began before still changes files";
 const TEAM_KEYS: &str = "↓ open an agent   shift-tab mode   / commands";
 
 /// The logo and what stands beside it, until there is a conversation.
@@ -396,9 +398,18 @@ impl Chat {
         let left = match &self.hint {
             Some((hint, _)) => paint.yellow(hint),
             None => format!(
-                "{} {}",
+                "{} {}{}",
                 self.mode.tint(paint, "●"),
-                paint.dim(self.mode.name())
+                paint.dim(self.mode.name()),
+                if self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.policy().leaves_a_writer())
+                {
+                    paint.yellow(STILL_WRITES)
+                } else {
+                    String::new()
+                }
             ),
         };
         let team = self.busy && self.view.team.size() > 0;

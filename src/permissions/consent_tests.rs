@@ -315,6 +315,30 @@ async fn an_exact_command_that_changes_such_config_counts_for_this_chat_only() {
 }
 
 #[tokio::test]
+async fn a_new_mode_leaves_an_open_question_open_and_settles_those_behind_it() {
+    let user = User::new(&[Approval::Deny("not that one".into())]);
+    let desk = Desk::new(Arc::new(Asks(user.clone())), PermissionConfig::default());
+    let write = |file: &str| {
+        let file = desk.consent.workspace.root().join(file);
+        wants(&desk.consent, "edit", Subject::Write(file))
+    };
+    let behind = async {
+        user.was_asked.notified().await;
+        desk.consent.policy.set_mode(Mode::AcceptEdits);
+        let answer = async {
+            tokio::task::yield_now().await;
+            assert_eq!(user.open.load(SeqCst), 1);
+            user.may_answer.add_permits(1);
+        };
+        tokio::join!(write("b.rs"), answer).0
+    };
+    let (open, behind) = tokio::join!(write("a.rs"), behind);
+    assert_eq!(open, Err("not that one".into()));
+    assert_eq!(behind, Ok(()));
+    assert_eq!(user.asked().len(), 1);
+}
+
+#[tokio::test]
 async fn a_question_waits_for_the_one_before_it_and_that_answer_can_settle_it() {
     let user = User::new(&[always("bash(make*)"), Approval::Once]);
     let desk = Desk::new(Arc::new(Asks(user.clone())), PermissionConfig::default());

@@ -63,7 +63,7 @@ impl Engine {
         self.show_skills(id, &new);
         skills.extend(new.into_iter().map(String::from));
         skills.extend(prompt::typed_skill(&self.goal).0.map(String::from));
-        if self.policy.mode == crate::config::Mode::Plan || self.policy.plan_pending {
+        if self.policy.only_reads() {
             inputs.push(PLAN_ONLY.into());
         }
         // For when the vendor has lost its side of the conversation.
@@ -123,6 +123,8 @@ impl Engine {
                 consent: (asks == Asks::Itself).then(|| with_access(self.consent(), access)),
                 messages: inbox,
             };
+            let writes = access == DelegateAccess::WorkspaceWrite;
+            let _bound = (access != DelegateAccess::Ask).then(|| self.policy.bind(writes));
             let started = std::time::Instant::now();
             let live = self.reports.listen(&self.live);
             let mut run = agent.run(task, live.clone(), cancel.clone());

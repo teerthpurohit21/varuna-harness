@@ -51,7 +51,7 @@ impl Engine {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
-        let role = if self.policy.mode == Mode::Plan {
+        let role = if self.policy.mode() == Mode::Plan {
             Role::Plan
         } else {
             Role::Edit
@@ -179,7 +179,10 @@ impl Engine {
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
             changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
-            if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
+            // The user may have changed the mode on the way, and then something was written after all.
+            let only_planned =
+                role == Role::Plan && self.policy.mode() == Mode::Plan && wrote.is_empty();
+            if (changed.is_empty() && !self.unsnapshotted) || only_planned {
                 return self.finish(done, text, Status::Skipped).await;
             }
             let evidence = self.check_all(&changed, cancel).await?;
