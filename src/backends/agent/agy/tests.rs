@@ -612,6 +612,10 @@ async fn a_version_without_a_conversation_works_the_old_way_and_says_so() {
     let stage = Stage::of("agy", &script, &[]);
     assert_eq!(stage.agent.asks().await, Asks::No);
     assert!(!stage.agent.takes_messages());
+    // It gets its prompt as an argument, and the `.cmd` file that stands in for it takes no line ends.
+    if cfg!(windows) {
+        return;
+    }
     let (result, events) = stage.run().await;
     assert_eq!(result.status, DelegateStatus::Completed, "{result:?}");
     let notices = notices(&events).join("\n");

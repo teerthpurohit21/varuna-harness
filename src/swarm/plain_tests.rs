@@ -148,8 +148,8 @@ async fn work_that_no_longer_fits_is_laid_out_in_a_folder() {
     assert_eq!(read(&root, "a.txt"), "typed meanwhile\n");
     assert!(!root.join("b.txt").exists(), "all or nothing");
     let kept = report.kept.unwrap();
-    let run = root.join(".varuna/worktrees").join(&report.swarm.id);
-    let finished = run.join("finished");
+    let runs = root.join(".varuna").join("worktrees");
+    let finished = runs.join(&report.swarm.id).join("finished");
     assert!(
         kept.contains(&format!("It is in {}.", finished.display())),
         "{kept}"

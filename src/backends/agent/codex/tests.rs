@@ -1288,6 +1288,11 @@ fn every_place_that_codex_knows_is_asked_for_in_plain_words() {
     };
     let special = |value: Value| json!({"type": "special", "value": value});
     let root = "on this computer, files with secrets too";
+    // There it is a link.
+    let tmp = match cfg!(target_os = "macos") {
+        true => "/private/tmp",
+        false => "/tmp",
+    };
     for (access, path, words, is_for_always) in [
         (
             "write",
@@ -1334,7 +1339,7 @@ fn every_place_that_codex_knows_is_asked_for_in_plain_words() {
         (
             "write",
             special(json!({"kind": "slash_tmp"})),
-            "change anything in /tmp".into(),
+            format!("change anything in {tmp}"),
             true,
         ),
         (

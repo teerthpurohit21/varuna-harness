@@ -391,7 +391,8 @@ fn trust_that_cannot_be_saved_allows_nothing_and_says_why() {
     folder.nothing_is_allowed();
     let shown = seen(&mut sure);
     assert!(
-        shown.contains("trusted.json") && shown.contains("[Until this chat ends]"),
+        // The path before it can be so long that it is broken anywhere.
+        shown.contains("corrupt") && shown.contains("[Until this chat ends]"),
         "{shown}"
     );
 }
