@@ -2032,3 +2032,19 @@ files get the same fingerprint however they were named (`src/verify/untracked.rs
 - `Past::of` must not strip `instructions::is_news` events before `replay`: `context_reset`'s `kept` counts from the end of `messages`, so `replay` keeps empty placeholders until after `context_reset` and then removes them while shifting `measured.messages` via `earlier_by`.
 - `attached_before` excludes files already in `stays`; in `what_the_user_attached_goes_on_as_far_as_there_is_room_and_can_be_seen_again`, reading `second.pdf` back puts it in `stays` until another turn scrolls it out.
 **Checked:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and 123 tests across `engine::shorten_tests`, `engine::media`, `engine::context`, `engine::instructions`, `engine::aside`, `engine::steer`, and `cli::recall` — all passing with 0 failures.
+
+## 2026-12-29 - What kept 0.4.0 from its release: a pipe, `ps` on a Mac, and tests that knew one computer
+
+**Did:** The guard of a check on a copy opens what is around the copy with `libc::open` (`name` in `src/verify/guard.rs`). On a Mac the
+list of processes comes from the system (`src/process/mac.rs`) and no longer from `ps`. Undo names its files in order. Tests no longer read
+the skills of whoever runs them (`SkillSet::discover`), and expect the paths of Windows and of a Mac.
+**Why:** The static Linux program that npm gets hung in every check on a copy, and `ci` was red on every system.
+**Gotchas:**
+- With musl `O_ACCMODE` has `O_PATH` in it, and `OpenOptions::custom_flags` takes `O_ACCMODE` out. So `custom_flags(O_PATH)` opens the file
+  itself there, and a named pipe waits for its other end for ever. GitHub's computers have such pipes in `/tmp`, this one has not. To see it
+  here: `mkfifo` in a folder, and that folder as `TMPDIR` for the musl tests.
+- `group.look()` runs four times a second in the loop that carries a conversation, so it must not start a program or wait for one.
+- The size of the prompt depends on which agents are installed. A test about how full the window is needs room for that: run it also
+  with `env -i HOME=<empty folder> PATH=/usr/bin:/bin`. That home must not be in `/tmp`, or `/tmp` counts as the user's own folder.
+- A test that hangs hides why the others failed: GitHub ends the step before the reasons are printed.
+- GitHub often has no Mac. A job that gets none within 15 minutes is "cancelled", which says nothing about the code.
