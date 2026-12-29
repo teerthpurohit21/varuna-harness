@@ -203,6 +203,7 @@ impl Default for Config {
             permissions: PermissionConfig::default(),
             providers: BTreeMap::new(),
             verify: VerifyConfig::default(),
+            format: FormatConfig::default(),
             mcp: BTreeMap::new(),
             research: ResearchConfig::default(),
             instructions: Vec::new(),

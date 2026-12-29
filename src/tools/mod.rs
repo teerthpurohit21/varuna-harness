@@ -89,7 +89,7 @@ pub struct SharedState {
     /// SHA-256 of each file as the model last saw it. An edit to a changed file is refused.
     pub seen: HashMap<PathBuf, String>,
     /// The formatter of each file that was changed.
-    formatters: HashMap<PathBuf, String>,
+    pub(crate) formatters: HashMap<PathBuf, String>,
     pub todos: Vec<Todo>,
 }
 
