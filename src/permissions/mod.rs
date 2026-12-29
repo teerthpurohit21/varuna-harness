@@ -344,6 +344,20 @@ impl Policy {
                     "{what}, which cannot be checked against the deny rule `{rule}`"
                 ));
             }
+            match reads::recorded(command, base) {
+                Ok(None) => {}
+                Ok(Some(file)) => {
+                    let file = ws.relative(&file).display().to_string();
+                    return Decision::Ask(format!(
+                        "{what}, which would record {file}, and that holds secrets. A line for it in .gitignore leaves it out"
+                    ));
+                }
+                Err(_) => {
+                    return Decision::Ask(format!(
+                        "{what}, and it does not show beforehand whether that records a file with secrets"
+                    ));
+                }
+            }
             if let Some(file) = found.secret {
                 return Decision::Ask(format!(
                     "{what}, which also reads {file}, and that holds secrets. The `grep` tool leaves such files out"

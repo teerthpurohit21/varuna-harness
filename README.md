@@ -243,7 +243,8 @@ does reach them, because tests and the network need it.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
-when it cannot tell which files a git command prints, as with `git archive`.
+when it cannot tell which files a git command prints, as with `git archive`, and
+before `git add .` records such a file because `.gitignore` does not name it.
 
 An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
 part of a swarm. `allow = ["agent(claude)"]` lets Claude start in a team without
