@@ -5,6 +5,7 @@ mod exec;
 mod journal;
 mod leftover;
 mod planner;
+mod source;
 mod team;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,7 @@ use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
-pub(crate) use exec::check_repo;
+pub(crate) use source::can_copy;
 pub use team::{Audience, Job, TeamReport, names, team};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

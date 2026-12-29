@@ -14,6 +14,8 @@ use crate::workspace::slashed;
 
 #[path = "loss_tests.rs"]
 mod loss;
+#[path = "plain_tests.rs"]
+mod plain;
 
 type Script = Box<dyn Fn(&Delegation, usize) -> DelegateStatus + Send + Sync>;
 
@@ -480,7 +482,7 @@ async fn no_change_leaves_nothing_behind_and_bad_setups_are_refused() {
     };
     let config = Config::default();
     // The second round is a repository with no commit.
-    for missing in ["need a git repository", "needs one commit"] {
+    for missing in ["needs a git repository", "needs one commit"] {
         let refused = run(
             plan.clone(),
             &workspace,

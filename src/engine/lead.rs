@@ -10,8 +10,7 @@ use super::team::Work;
 use super::{Engine, TurnOutcome};
 use crate::backends::split;
 use crate::protocol::{AgentBackend, Asks};
-use crate::swarm::{Job, check_repo};
-use crate::vcs::git;
+use crate::swarm::{Job, can_copy};
 use crate::{Error, Result};
 
 /// The agents that start with a message. Models do not count: they bring no program of their own.
@@ -30,7 +29,7 @@ impl Engine {
             [] => self.leader(),
             [job] if is_model(&job.agent) => Starts::Nobody,
             [job] => Starts::One(job.agent.clone()),
-            _ if check_repo(self.workspace.root()).await.is_err() => Starts::Nobody,
+            _ if can_copy(&self.workspace).await.is_err() => Starts::Nobody,
             _ => Starts::Several,
         }
     }
@@ -92,9 +91,9 @@ impl Engine {
     }
 
     /// Whether an agent that is named alone works on the user's own files, as the agent of a chat does.
-    /// One that cannot ask gets a copy instead, where git can make one.
+    /// One that cannot ask gets a copy instead, where one can be made.
     pub(super) async fn leads(&self, agent: &dyn AgentBackend) -> bool {
-        agent.asks().await != Asks::No || !git::is_repo(self.workspace.root()).await
+        agent.asks().await != Asks::No || can_copy(&self.workspace).await.is_err()
     }
 
     fn trusted_agent(&self, name: &str) -> Result<Arc<dyn AgentBackend>> {
