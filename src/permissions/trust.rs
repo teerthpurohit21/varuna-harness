@@ -255,7 +255,7 @@ fn without_ignored(root: &Path, mut programs: Vec<PathBuf>) -> Vec<PathBuf> {
     question.extend(["--exclude-standard", "--"]);
     question.extend(names.iter().map(String::as_str));
     // When git does not say, all of them count.
-    if let Ok(ignored) = git::run_now(root, &question, IGNORED_LIMIT) {
+    if let Ok(ignored) = git::run_untrusted_now(root, &question, IGNORED_LIMIT) {
         programs.retain(|program| !ignored.split('\0').any(|name| Path::new(name) == program));
     }
     programs
