@@ -609,6 +609,24 @@ fn output_that_arrives_in_pieces_is_shown_in_whole_lines() {
 }
 
 #[test]
+fn a_command_of_the_user_shows_what_it_printed() {
+    for is_live in [true, false] {
+        let mut turn = Turn::new();
+        let mut call = call("bash", json!({"command": "git status"}));
+        call.id = "own-4".into();
+        let mut result = result(Outcome::Success, "one\ntwo", None);
+        result.call_id = call.id.clone();
+        turn.send(&LiveEvent::ToolStart { call });
+        if is_live {
+            let (call_id, chunk) = (result.call_id.clone(), "one\ntwo\n".into());
+            turn.send(&LiveEvent::ToolOutput { call_id, chunk });
+        }
+        turn.send(&LiveEvent::ToolEnd { result });
+        assert_eq!(turn.end(), "╭ $ git status\n│ one\n│ two\n╰ 0.0s\n");
+    }
+}
+
+#[test]
 fn details_also_show_what_another_program_printed() {
     let mut turn = Turn::new();
     turn.view.details = true;

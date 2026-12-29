@@ -11,14 +11,15 @@ use futures::stream::FuturesUnordered;
 
 use super::chat::{Chat, Did};
 use super::dropped;
-use super::input::Typed;
+use super::editor;
+use super::input::{Typed, path_of};
 use super::line::{Line, Lines};
 use super::login;
 use super::reply::MARGIN;
 use super::text::{self, Row};
 use super::ui::{Paint, plain};
 use crate::engine::Gate;
-use crate::media::Media;
+use crate::media::{self, Media};
 use crate::protocol::Attachment;
 
 /// So many files are listed below the box.
@@ -97,6 +98,10 @@ impl Chat {
     /// Text that was pasted into the box, or typed there by a terminal on which a file was dropped.
     pub(super) fn paste(&mut self, text: &str) {
         let pasted = self.input.paste(text);
+        if self.input.is_for_shell() {
+            // The command opens the file itself, by its path.
+            return;
+        }
         let paths = dropped::paths(&pasted, cfg!(windows));
         self.read_files(pasted.trim(), paths);
     }
@@ -126,16 +131,27 @@ impl Chat {
 
     /// The same for a name from the list, which can have blanks in it.
     pub(super) fn read_mention(&mut self, word: &str) {
-        let path = word.strip_prefix('@').filter(|path| dropped::is_ours(path));
-        if let Some(path) = path.filter(|_| !self.reading.is_known(word)) {
+        let path = path_of(word);
+        if media::is_ours(path) && !self.reading.is_known(word) {
             self.read_files(word, vec![vec![path.into()]]);
         }
+    }
+
+    fn refused(&mut self, text: &str, why: &str) {
+        self.reading.other.push(text.into());
+        self.reading.send = None;
+        let line = format!("{MARGIN}not attached, so it stays text: {why}");
+        self.say(&self.paint.yellow(&line));
     }
 
     /// Send what is in the box, or keep it for after what runs now. `None` when there is nothing to send
     /// yet: a file is still being read, or the box is empty.
     pub(super) fn send(&mut self, kept: bool) -> Option<Did> {
         self.popup = None;
+        if self.input.is_for_shell() {
+            // What was pasted before the user began a command.
+            self.stop_reading();
+        }
         self.read_mentions(true);
         if !self.reading.texts.is_empty() {
             self.reading.send = Some(kept);
@@ -148,6 +164,9 @@ impl Chat {
         self.reading.other.clear();
         if kept {
             return Some(Did::Kept(message));
+        }
+        if let Some(words) = editor::asked(&message) {
+            return Some(Did::Edit(Some(words)));
         }
         if !self.busy {
             self.pending.passed();
@@ -178,7 +197,9 @@ impl Chat {
         }
         match found {
             // The user may have deleted it meanwhile.
-            Found::Files(files) if self.input.text().contains(text) => {
+            Found::Files(files)
+                if self.input.text().contains(text) && !self.input.is_for_shell() =>
+            {
                 let held = &self.input.files;
                 let labels = files.into_iter().map(|(path, file)| held.add(file, &path));
                 let labels: Vec<String> = labels.map(|label| format!("[{label}]")).collect();
@@ -190,12 +211,7 @@ impl Chat {
             }
             Found::Files(_) => {}
             Found::Nothing => self.reading.other.push(text.into()),
-            Found::Refused(why) => {
-                self.reading.other.push(text.into());
-                self.reading.send = None;
-                let line = format!("{MARGIN}not attached, so it stays text: {why}");
-                self.say(&self.paint.yellow(&line));
-            }
+            Found::Refused(why) => self.refused(text, &why),
         }
         if !self.reading.texts.is_empty() {
             return None;
@@ -205,7 +221,10 @@ impl Chat {
 
     /// Below the box: the files that go along with what is in it.
     pub(super) fn file_rows(&self, wide: usize, most: usize) -> Vec<Row> {
-        let held = self.input.files.named_in(self.input.text());
+        let held = match self.input.is_for_shell() {
+            true => Vec::new(),
+            false => self.input.files.named_in(self.input.text()),
+        };
         let held = held.iter().map(|held| facts(&held.file));
         let reading = self.reading.texts.iter();
         let reading = reading.map(|(_, what)| format!("reading {what}"));

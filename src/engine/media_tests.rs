@@ -175,7 +175,7 @@ async fn an_agent_is_told_where_our_copy_is() {
     std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
     let never = CancellationToken::new();
     b.engine.attach_files(&[picture], &never).await.unwrap();
-    let line = media::attached_lines(&b.engine.attached, None, Some(&b.engine.session));
+    let line = media::attached_lines(&b.engine.attached, None, Some(b.engine.session.store()));
     let path = line.split_once("It is this file: ").unwrap().1;
     assert!(std::path::Path::new(path).is_absolute());
     assert!(crate::picture::is_picture(&std::fs::read(path).unwrap()));

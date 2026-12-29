@@ -28,6 +28,8 @@ use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
 mod allowed;
+mod aside;
+mod attached;
 pub mod context;
 mod delegate;
 mod graph_tool;
@@ -39,6 +41,7 @@ mod media;
 mod mention;
 mod model;
 mod old;
+mod own;
 mod past;
 mod patience;
 mod pipeline;
@@ -54,11 +57,14 @@ mod team;
 pub mod undo;
 mod worker;
 
+pub use aside::Aside;
 pub(crate) use delegate::installed;
 use held::Uncovered;
 use instructions::Instructions;
 pub use lead::Starts;
+pub use own::is_own;
 use router::Router;
+use steer::Said;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -185,7 +191,7 @@ pub struct Engine {
     /// What the user writes meanwhile. The chat puts it in.
     pub(crate) pending: Pending,
     /// What was read of it and has no answer yet.
-    unanswered: Vec<steer::Said>,
+    unanswered: Vec<Said>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -377,7 +383,9 @@ impl Engine {
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         let jobs = self.jobs(input);
         self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(input, jobs, cancel).await
+        let brought = self.contents_for(input, cancel).await;
+        self.attached.extend(brought.media);
+        self.turn_with(input, &brought.text, jobs, cancel).await
     }
 
     /// What each agent that the message names has to do.
@@ -388,13 +396,15 @@ impl Engine {
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(text, Ok(Vec::new()), cancel).await
+        self.turn_with(text, "", Ok(Vec::new()), cancel).await
     }
 
-    /// Does not fill the purse: a helper gets here with that of the turn it belongs to.
+    /// Does not fill the purse: a helper gets here with that of the turn it belongs to. `contents` is what the
+    /// files say that the message names.
     async fn turn_with(
         &mut self,
         input: &str,
+        contents: &str,
         jobs: Result<Vec<Job>>,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
@@ -408,6 +418,8 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        // What began as work is no plan, whatever the mode is at its end.
+        let planning = self.policy.only_reads();
         self.own.clear();
         self.old = old::Old::NotAsked;
         self.before.release();
@@ -431,7 +443,7 @@ impl Engine {
             self.given_context.clone_from(&context);
         }
         let typed = self.typed.get_or_insert_with(|| input.to_string());
-        let files = media::named_in(typed, &self.files, &self.session);
+        let files = media::named_in(typed, &self.files, self.session.store());
         let mut jobs = files.map(|files| self.attached.extend(files)).and(jobs);
         let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
         let to_agent = match &*named {
@@ -440,7 +452,7 @@ impl Engine {
             [job] => !router::is_model(&job.agent),
             _ => true,
         };
-        let place = to_agent.then_some(&self.session);
+        let place = to_agent.then_some(self.session.store());
         for job in named {
             let files = media::attached_lines(&self.attached, Some(&job.task), place);
             job.task += &files;
@@ -450,7 +462,7 @@ impl Engine {
             None => text.to_string(),
         };
         let files = media::attached_lines(&self.attached, None, place);
-        let input = with_context(&(input.to_owned() + &files));
+        let input = with_context(&(input.to_owned() + &files)) + contents;
         let attached = self.attached.len();
         let outcome = match jobs {
             Err(error) => Err(error),
@@ -503,8 +515,10 @@ impl Engine {
         let outcome = self.reports.close(&mut self.session).and(outcome);
         match &outcome {
             Ok(done) => {
-                let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
-                let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
+                let planned = planning
+                    && self.policy.only_reads()
+                    && done.stop == Stop::Done
+                    && !done.text.trim().is_empty();
                 let changed = done
                     .changed
                     .iter()
@@ -560,8 +574,8 @@ impl Engine {
         owed.try_for_each(|cost| self.session.record_cost(&cost))
     }
 
-    pub fn set_mode(&mut self, mode: Mode) {
-        self.policy.mode = mode;
+    pub fn set_mode(&self, mode: Mode) {
+        self.policy.set_mode(mode);
     }
 
     /// The user's yes to a plan, which is what `require_plan` waits for. It holds for this session, also

@@ -645,12 +645,7 @@ async fn exit_works_in_the_middle_of_a_turn() {
     assert!(chat.leaving);
 }
 
-#[tokio::test]
-async fn an_always_is_taken_back_while_agents_still_work() {
-    let [project, data] = [(); 2].map(|()| tempfile::tempdir().unwrap());
-    let workspace = Workspace::at(project.path()).unwrap();
-    let saved = Saved::in_folder(data.path(), &workspace, true);
-    saved.add("bash(touch k.txt)").unwrap();
+pub async fn engine_in(workspace: &Workspace, saved: Option<Saved>) -> Engine {
     let engine = Engine::new(Options {
         workspace: workspace.clone(),
         config: Config {
@@ -661,10 +656,19 @@ async fn an_always_is_taken_back_while_agents_still_work() {
         store: SessionStore::new(workspace.state_dir(), Vec::new()),
         resume: None,
         approver: Arc::new(DenyAll),
-        saved: Some(saved.clone()),
+        saved,
         live: LiveSink::null(),
     });
-    let engine = engine.await.unwrap();
+    engine.await.unwrap()
+}
+
+#[tokio::test]
+async fn an_always_is_taken_back_while_agents_still_work() {
+    let [project, data] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let workspace = Workspace::at(project.path()).unwrap();
+    let saved = Saved::in_folder(data.path(), &workspace, true);
+    saved.add("bash(touch k.txt)").unwrap();
+    let engine = engine_in(&workspace, Some(saved.clone())).await;
     engine.policy.set_saved(saved.rules().unwrap());
     // What an agent of the running turn decides by.
     let agents = engine.policy.clone();
@@ -687,6 +691,54 @@ async fn an_always_is_taken_back_while_agents_still_work() {
     assert_eq!(chat.waiting(), None, "it is not done a second time");
     assert!(seen(&mut chat).contains("removed: bash(touch k.txt)"));
     assert!(saved.rules().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_mode_can_be_changed_while_something_runs() {
+    let project = tempfile::tempdir().unwrap();
+    let engine = engine_in(&Workspace::at(project.path()).unwrap(), None).await;
+    let policy = engine.policy.clone();
+    let (mut chat, keys) = chat();
+    chat.gate = Some(engine.gate());
+    press(&keys, KeyCode::BackTab);
+    let work = async {
+        while policy.mode() == Mode::Ask {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let cancel = CancellationToken::new();
+    let done = tokio::time::timeout(Duration::from_secs(5), chat.during(&cancel, work)).await;
+    assert!(done.is_ok(), "it waited for the end of the turn");
+    assert_eq!(
+        (policy.mode(), chat.mode),
+        (Mode::AcceptEdits, Mode::AcceptEdits)
+    );
+
+    // In an open question this key goes to the choice before, and the question stays.
+    let asked = ask(&chat);
+    catch_up(&mut chat).await;
+    press(&keys, KeyCode::BackTab);
+    catch_up(&mut chat).await;
+    assert_eq!(policy.mode(), Mode::AcceptEdits);
+    assert!(!asked.is_finished() && matches!(chat.seat, Seat::Asked(_)));
+    chat.seat = Seat::Typing;
+
+    // It is said as long as it is so, because nothing here can stop that agent from writing.
+    let writer = policy.bind(true);
+    let next = |chat: &mut Chat| {
+        let did = chat.key(&KeyEvent::from(KeyCode::BackTab), Duration::ZERO);
+        assert_eq!(did, Some(Did::NextMode));
+        chat.next_mode();
+    };
+    next(&mut chat);
+    let warning = "plan only, but an agent that began before still changes files";
+    assert!(seen(&mut chat).contains(warning), "{}", seen(&mut chat));
+    drop(writer);
+    assert!(!seen(&mut chat).contains(warning));
+
+    let _reader = policy.bind(false);
+    next(&mut chat);
+    assert!(seen(&mut chat).contains("keeps what it may do"));
 }
 
 #[tokio::test]
@@ -730,6 +782,30 @@ async fn names_complete_and_escape_keeps_the_list_away() {
     press(&keys, Esc);
     press(&keys, Enter);
     assert_eq!(catch_up(&mut chat).await, Some(Did::Sent("@cl".into())));
+}
+
+#[tokio::test]
+async fn a_file_is_completed_from_any_part_and_a_folder_opens() {
+    let (mut chat, keys) = chat();
+    chat.files = ["src/", "src/main.rs", "my notes.md"]
+        .map(String::from)
+        .into();
+    write(&keys, "see @main#3");
+    press(&keys, Enter);
+    write(&keys, "and @sr");
+    press(&keys, Tab);
+    catch_up(&mut chat).await;
+    assert_eq!(chat.input.text(), "see @src/main.rs#3 and @src/");
+    assert!(
+        seen(&mut chat).contains("@src/main.rs"),
+        "what is in it is offered"
+    );
+    press(&keys, Tab);
+    write(&keys, "@notes");
+    press(&keys, Tab);
+    catch_up(&mut chat).await;
+    let all = "see @src/main.rs#3 and @src/ @\"my notes.md\" ";
+    assert_eq!(chat.input.text(), all);
 }
 
 #[tokio::test]

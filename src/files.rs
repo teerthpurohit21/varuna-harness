@@ -49,9 +49,8 @@ impl Files {
         let label = file.label.clone();
         list.push(Held {
             line: format!("[{label} is {}{}]", file.name, media.size()),
-            // A name with blanks in it does not end where it should after an `@`.
             name: match path.contains(char::is_whitespace) {
-                true => path.into(),
+                true => format!("@\"{path}\""),
                 false => format!("@{path}"),
             },
             file,
@@ -173,7 +172,7 @@ mod tests {
         files.add(media("b c.pdf", b"b", pdf::MIME), "/tmp/b c.pdf");
         assert_eq!(
             files.unlabelled("see [Image 1] and [PDF 1], not [Image 2]"),
-            "see @shots/a.png and /tmp/b c.pdf, not [Image 2]"
+            "see @shots/a.png and @\"/tmp/b c.pdf\", not [Image 2]"
         );
     }
 }

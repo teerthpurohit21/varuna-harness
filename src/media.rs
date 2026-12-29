@@ -4,6 +4,7 @@ use crate::{pdf, picture};
 
 /// A file from outside may be this large.
 pub const MAX_FILE: u64 = 20_000_000;
+const ENDINGS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "pdf"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Media {
@@ -43,6 +44,16 @@ impl Media {
         let (now, high) = (self.width, self.height);
         format!(", {width}x{height}, shown as {now}x{high}")
     }
+}
+
+/// By its ending, because a message must not open every file it names.
+pub fn is_ours(path: &str) -> bool {
+    let ending = path.rsplit_once('.').map(|(_, ending)| ending);
+    ending.is_some_and(|ending| {
+        ENDINGS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ending))
+    })
 }
 
 /// Told by the content, because a name can say anything.

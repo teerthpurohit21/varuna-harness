@@ -102,7 +102,7 @@ struct Left {
 pub(super) enum Reading {
     Passed,
     Failed {
-        findings: Findings,
+        findings: Box<Findings>,
         exit_code: Option<i32>,
         /// Why it may name something that was not wrong then.
         doubt: Option<String>,
@@ -493,7 +493,7 @@ impl Before {
                     said.or_else(|| self.reading(asked, point))
                 });
                 let findings = last.and_then(|reading| match reading {
-                    Reading::Failed { findings, .. } => Some(findings.clone()),
+                    Reading::Failed { findings, .. } => Some(Findings::clone(findings)),
                     _ => None,
                 });
                 return (trail, findings);
@@ -772,7 +772,7 @@ impl Before {
             return Moved::anywhere(dir);
         };
         let state = self.state(point);
-        let both = (findings, asked.now);
+        let both = (&**findings, asked.now);
         let moved = Moved::since(&state, &self.workspace, asked.place, dir, both).await;
         // Then only the same line in the same place is the same.
         moved.unwrap_or_else(|_| Moved::unknown(dir))
@@ -972,7 +972,7 @@ impl Asked<'_> {
             unclear: trail.unclear.clone(),
             reading: match evidence.status {
                 Status::Failed => Reading::Failed {
-                    findings,
+                    findings: Box::new(findings),
                     exit_code: evidence.exit_code,
                     doubt: None,
                 },
@@ -995,10 +995,10 @@ pub(super) fn read(ran: &Ran, job: &Job, folders: &[PathBuf], doubt: Option<Stri
         // Nothing to run is nothing that failed.
         Status::Passed | Status::Skipped => Reading::Passed,
         Status::Failed | Status::FailedBefore => Reading::Failed {
-            findings: ran.findings(
+            findings: Box::new(ran.findings(
                 job,
                 &folders.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
-            ),
+            )),
             exit_code: ran.evidence.exit_code,
             doubt,
         },

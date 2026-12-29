@@ -65,7 +65,7 @@ async fn turn(chat: &mut Chat, engine: &mut Engine, message: &str) {
         chat.paint,
         &engine.workspace,
         &done.unwrap(),
-        Some(undoes(1)),
+        Some(1),
         chat.view.unchecked(),
     ) {
         chat.say(&line);

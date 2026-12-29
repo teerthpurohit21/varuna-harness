@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use super::own;
 use super::reports::REPORT;
 use super::undo::typed;
 use super::{TurnOutcome, attachments};
@@ -130,6 +131,10 @@ fn read(event: &Event, asked: &HashSet<String>) -> Vec<Shown> {
                     }))
                 }
                 (Some("user"), Some(text)) => vec![Shown::Asked(text, files)],
+                (Some(own::OWN), _) => {
+                    let steps = own::shown(payload).into_iter().flatten();
+                    steps.map(Shown::Live).collect()
+                }
                 _ => Vec::new(),
             }
         }

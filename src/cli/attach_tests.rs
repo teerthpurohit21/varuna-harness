@@ -122,6 +122,26 @@ async fn text_that_names_no_picture_goes_out_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_command_for_the_shell_gets_the_path_and_no_picture() {
+    let project = project();
+    let (mut chat, keys) = chat_in(project.path(), "").await;
+    write(&keys, "!identify ");
+    drop_on(&keys, "shot.png");
+    write(&keys, " @shot.png ");
+    assert_eq!(settle(&mut chat).await, None);
+    assert!(chat.input.is_for_shell());
+    assert_eq!(chat.input.text(), "identify shot.png @shot.png ");
+    assert!(!seen(&mut chat).contains("40×30"));
+    press(&keys, Enter);
+    let sent = settle(&mut chat).await;
+    let command = "!identify shot.png @shot.png";
+    assert!(
+        matches!(&sent, Some(Did::Sent(text)) if text.trim_end() == command),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_named_picture_is_taken_when_the_word_is_finished() {
     let project = project();
     let (mut chat, keys) = chat_in(project.path(), "").await;

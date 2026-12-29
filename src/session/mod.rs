@@ -289,8 +289,19 @@ impl SessionStore {
         Some(self.media_path(attachment))
     }
 
-    fn media_path(&self, attachment: &Attachment) -> PathBuf {
+    pub(crate) fn media_path(&self, attachment: &Attachment) -> PathBuf {
         self.root.join(BLOBS).join(&attachment.file)
+    }
+
+    /// Store a picture or a PDF as it is, because hiding a secret in it would break it.
+    pub(crate) fn put_media(&self, media: &Media) -> Result<Attachment> {
+        let one = attachment(media);
+        self.put(&one.file, &media.bytes)?;
+        Ok(one)
+    }
+
+    pub(crate) fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
+        self.kept(&attachment.file, attachment.bytes)
     }
 
     /// What is stored under a name, if it is what the name says.
@@ -491,16 +502,18 @@ impl Session {
         Ok(name)
     }
 
-    /// Store a picture or a PDF as it is, because hiding a secret in it would break it.
     pub fn put_media(&self, media: &Media) -> Result<Attachment> {
-        let one = attachment(media);
-        self.store.put(&one.file, &media.bytes)?;
-        Ok(one)
+        self.store.put_media(media)
+    }
+
+    /// Where it is kept.
+    pub fn store(&self) -> &SessionStore {
+        &self.store
     }
 
     /// The content of a stored picture or PDF. `None` when it is gone, or is not what was stored.
     pub fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
-        self.store.kept(&attachment.file, attachment.bytes)
+        self.store.media(attachment)
     }
 
     /// Where other programs find it.

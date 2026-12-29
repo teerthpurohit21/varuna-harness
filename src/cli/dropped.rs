@@ -1,9 +1,10 @@
 //! Paths in what was pasted. A terminal types the path of a file that is dropped on it, quoted or escaped in
 //! its own way. Translated from opencode's `packages/cli-rs/crates/ui/src/prompt_input/attach.rs` (MIT).
 
+use crate::media::is_ours;
+
 /// More at once is no drop, but a list that somebody copied.
 const MOST: usize = 32;
-const ENDINGS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "pdf"];
 
 /// The pictures and PDFs that a paste may name, if it can be read as nothing else: as one path, and as
 /// several. Only a look at the disk tells which of the two it is.
@@ -13,16 +14,6 @@ pub fn paths(text: &str, windows: bool) -> Vec<Vec<String>> {
     let readings = [one, several(pasted, windows)];
     let is_drop = |paths: &Vec<String>| !paths.is_empty() && paths.iter().all(|path| is_ours(path));
     readings.into_iter().filter(is_drop).collect()
-}
-
-/// By its ending, because a paste must not open every file it names.
-pub fn is_ours(path: &str) -> bool {
-    let ending = path.rsplit_once('.').map(|(_, ending)| ending);
-    ending.is_some_and(|ending| {
-        ENDINGS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(ending))
-    })
 }
 
 /// The whole text as one path, which may have blanks in it.

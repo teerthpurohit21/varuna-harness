@@ -16,7 +16,7 @@ use crate::files::Files;
 use crate::media::{self, Media};
 use crate::permissions::{Decision, Policy};
 use crate::protocol::{Attachment, Message, Takes};
-use crate::session::{Session, SessionStore};
+use crate::session::SessionStore;
 use crate::tools::Subject;
 use crate::workspace::{Workspace, real_path};
 use crate::{Error, Result, pdf};
@@ -169,12 +169,12 @@ fn left_out(sizes: &[usize], room: usize, most: usize) -> usize {
 pub(super) fn named_in(
     text: &str,
     files: &Files,
-    session: &Session,
+    store: &SessionStore,
 ) -> Result<Vec<(String, Attachment)>> {
     let held = files.named_in(text).into_iter();
     held.map(|held| {
         if let Some(content) = &held.content {
-            session.put_media(content)?;
+            store.put_media(content)?;
             files.is_stored(&held.file.label);
         }
         Ok((held.line, held.file))
@@ -183,20 +183,20 @@ pub(super) fn named_in(
 }
 
 /// They end the text of the message that the files go with, or of the `task` that has their labels in it.
-/// An agent of another vendor is given the place of our copy in `session`, which it can open itself.
+/// An agent of another vendor is given the place of our copy in `store`, which it can open itself.
 pub(super) fn attached_lines(
     attached: &[(String, Attachment)],
     task: Option<&str>,
-    session: Option<&Session>,
+    store: Option<&SessionStore>,
 ) -> String {
     let is_its = |one: &Attachment| {
         one.label.is_empty() || task.is_none_or(|task| task.contains(&one.mark()))
     };
     let its = attached.iter().filter(|(_, one)| is_its(one));
-    let lines = its.map(|(line, one)| match session {
-        Some(session) => format!(
+    let lines = its.map(|(line, one)| match store {
+        Some(store) => format!(
             "\n\n{line}\nLook at it first. It is this file: {}",
-            session.media_path(one).display()
+            store.media_path(one).display()
         ),
         None => format!("\n\n{line}"),
     });
@@ -277,8 +277,19 @@ impl Engine {
 
     /// A text for agents that are started without this engine: with the places of the files in it.
     pub fn with_files(&self, text: &str) -> Result<String> {
-        let files = named_in(text, &self.files, &self.session)?;
-        Ok(text.to_owned() + &attached_lines(&files, None, Some(&self.session)))
+        let files = named_in(text, &self.files, self.session.store())?;
+        Ok(text.to_owned() + &attached_lines(&files, None, Some(self.session.store())))
+    }
+
+    /// The inner error says why it cannot go along.
+    pub(super) async fn open_media(
+        &self,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<std::result::Result<Media, String>> {
+        let one = open(self.policy.clone(), self.workspace.clone(), path.to_owned());
+        let one = cancel.run_until_cancelled(one).await;
+        one.ok_or(Error::Cancelled)
     }
 
     /// Files for the next message of the user. An error names the first one that cannot go along, and
@@ -290,9 +301,7 @@ impl Engine {
     ) -> Result<()> {
         let mut made = Vec::new();
         for path in paths {
-            let one = open(self.policy.clone(), self.workspace.clone(), path.to_owned());
-            let one = cancel.run_until_cancelled(one).await;
-            let one = one.ok_or(Error::Cancelled)?;
+            let one = self.open_media(path, cancel).await?;
             made.push(one.map_err(|why| Error::Attached(format!("{}: {why}", path.display())))?);
         }
         let kept = made.iter().map(|one| {
