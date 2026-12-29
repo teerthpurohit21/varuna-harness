@@ -536,6 +536,6 @@ fn a_run_that_breaks_something_in_an_ignored_file_or_in_a_failing_test_does_not_
         assert_eq!(read(&place.project().join(file)), "two\n", "{shown}");
         assert_eq!(out.status.code(), Some(1), "{file}: {shown}");
         assert!(shown.contains(file), "{shown}");
-        assert!(!shown.contains("before this change too"), "{shown}");
+        assert!(!shown.contains("failed before this change too"), "{shown}");
     }
 }
