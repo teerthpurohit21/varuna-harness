@@ -17,7 +17,7 @@ use super::recall::recall;
 use super::start::{open, opening_words};
 use super::ui::{Format, Paint, plain};
 use super::window::Opening;
-use super::{Context, back, choose, login};
+use super::{Context, back, choose, login, newer};
 use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
@@ -219,6 +219,8 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     let root = session.cx.workspace.root().to_path_buf();
     let mut late = Some(tokio::spawn(late_names(root, session.cx.config.clone())));
     let mut here = place(session.cx.workspace.root()).await;
+    let config = session.cx.config.clone();
+    let mut newer = Some(tokio::spawn(async move { newer::notice(&config).await }));
 
     while !chat.leaving {
         if account != account::current() {
@@ -248,6 +250,13 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                 found = async { late.as_mut().expect("checked").await }, if late.is_some() => {
                     late = None;
                     chat.names.extend(found.unwrap_or_default());
+                    continue;
+                }
+                line = async { newer.as_mut().expect("checked").await }, if newer.is_some() => {
+                    newer = None;
+                    if let Ok(Some(line)) = line {
+                        chat.say(&chat.paint.dim(&line));
+                    }
                     continue;
                 }
             },

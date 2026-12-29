@@ -21,6 +21,11 @@ varuna doctor                   # what is installed, signed in and ready
 
 From the source, with Rust 1.91 or newer: `cargo install --path . --root ~/.local`.
 
+When a newer version is out, the chat says so and names the command for it. It never
+installs one by itself. For that, a Varuna that a package manager installed asks npm at
+most once a day, with only the name of the package in the request. `update_check = false`
+in your settings turns this off, and so does `CI` in the environment.
+
 Then start `varuna` in a project. If nothing on your computer can work yet, it
 lists the ways to begin, and what works right now stands first: your ChatGPT
 account, a free model, a key of one of 22 providers, or a model on this

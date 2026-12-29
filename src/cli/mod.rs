@@ -40,6 +40,7 @@ mod logo;
 mod markdown;
 mod menu;
 mod mouse;
+mod newer;
 mod notice;
 mod page;
 mod panel;

@@ -132,6 +132,8 @@ pub struct Config {
     pub instructions: Vec<String>,
     /// Extra directories that hold `<name>/SKILL.md`.
     pub skill_dirs: Vec<String>,
+    /// Ask npm at most once a day whether there is a newer Varuna, and say so. Nothing is installed.
+    pub update_check: bool,
     /// Verify failures allowed on one step before a stronger model is tried.
     pub escalate_after: u32,
     pub max_steps: u32,
@@ -160,6 +162,7 @@ impl Default for Config {
             research: ResearchConfig::default(),
             instructions: Vec::new(),
             skill_dirs: Vec::new(),
+            update_check: true,
             escalate_after: 2,
             max_steps: 100,
             max_turn_usd: 5.0,
@@ -265,7 +268,7 @@ pub fn remembered_claude() -> Option<PathBuf> {
 }
 
 /// Environment variables that map onto a field. Other `VARUNA_*` names are noted and ignored.
-const ENV_FIELDS: [&str; 9] = [
+const ENV_FIELDS: [&str; 10] = [
     "model",
     "mode",
     "require_plan",
@@ -275,6 +278,7 @@ const ENV_FIELDS: [&str; 9] = [
     "max_wait_secs",
     "swarm_parallel",
     "swarm_review",
+    "update_check",
 ];
 
 fn load_from(
