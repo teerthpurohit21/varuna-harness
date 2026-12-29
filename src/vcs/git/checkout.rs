@@ -271,7 +271,9 @@ mod tests {
             here.join("own/config.worktree"),
             "[core]\n\tworktree = ..\n",
         );
-        run(&here, &["log"]).await.unwrap();
+        // Git itself goes along with it, and so must be kept from it.
+        git(&here, &["log"]).await;
+        run(&here, &["log"]).await.unwrap_err();
         refused(&here).await;
         write(here.join(".git"), "gitdir: ../gone\n");
         refused(&here).await;
