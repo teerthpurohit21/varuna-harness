@@ -37,8 +37,10 @@ mod patience;
 mod pipeline;
 pub mod prompt;
 mod purse;
+mod reports;
 pub mod review;
 pub mod router;
+pub mod shown;
 mod spoken;
 mod steer;
 mod team;
@@ -59,7 +61,7 @@ const MAX_CHAT: usize = 16_000;
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 const PLAN_APPROVED: &str = "plan_approved";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     Done,
@@ -110,6 +112,8 @@ pub struct Engine {
     consent: Consent,
     /// What was asked and answered, until the session has it.
     decided: UnboundedReceiver<Value>,
+    /// The same for what agents do.
+    reports: reports::Reports,
     hooks: Hooks,
     ladder: Ladder,
     before: Before,
@@ -229,6 +233,8 @@ impl Engine {
         let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
         let (records, decided) = unbounded_channel();
+        let reports = reports::Reports::default();
+        let live = reports.listen_for_notices(&live);
         let consent = Consent {
             policy: policy.clone(),
             workspace: workspace.clone(),
@@ -237,7 +243,7 @@ impl Engine {
             saved,
             turn: Arc::default(),
             records,
-            live: live.clone(),
+            live: reports.listen(&live),
         };
         let purse = purse::Purse::default();
         if trusted {
@@ -291,6 +297,7 @@ impl Engine {
             registry,
             consent,
             decided,
+            reports,
             hooks,
             live,
             messages: past.messages,
@@ -417,14 +424,20 @@ impl Engine {
         let outcome = self.note_changes().await.and(outcome);
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
+        let outcome = self.reports.close(&mut self.session).and(outcome);
         match &outcome {
             Ok(done) => {
                 let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
                 let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
-                self.session.append(
-                    "turn_ended",
-                    json!({"stop": done.stop, "checks": done.checks, "planned": planned}),
-                )?;
+                let changed = done
+                    .changed
+                    .iter()
+                    .map(|path| self.workspace.relative(path));
+                let ended = json!({
+                    "stop": done.stop, "checks": done.checks, "planned": planned,
+                    "changed": changed.collect::<Vec<_>>(),
+                });
+                self.session.append("turn_ended", ended)?;
             }
             Err(error) => {
                 // Before anything that needs a session which can still be written.
@@ -519,10 +532,11 @@ impl Engine {
     }
 
     /// An answer that did not come from a model step. Kept so whoever is next knows what happened.
-    fn push_answer(&mut self, text: &str) -> Result<()> {
+    /// `shown` is what of it the reports do not have, to show the chat again.
+    fn push_answer(&mut self, text: &str, shown: &str) -> Result<()> {
         self.session.append(
             "assistant_message",
-            json!({"text": text, "calls": [], "native": null}),
+            json!({"text": text, "shown": shown, "calls": [], "native": null}),
         )?;
         self.messages.push(Message::Assistant {
             text: text.into(),
@@ -1064,6 +1078,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod reports_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

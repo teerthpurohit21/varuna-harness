@@ -23,13 +23,14 @@ use crate::cli::{
     ui::{helpers, plain},
 };
 use crate::config::{self, McpServerConfig};
+use crate::engine::shown::{Shown, shown};
 use crate::engine::{Engine, Options, Stop};
 use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
 use crate::permissions::{Approval, Approver, Replaced, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
-use crate::session::{Event, SessionStore};
+use crate::session::SessionStore;
 use crate::vcs::forge::untrusted;
 use crate::verify::{Evidence, Status};
 use crate::workspace::Workspace;
@@ -427,8 +428,8 @@ impl Agent {
         let id = engine.session.id().to_owned();
         if resume.is_some() {
             let mut view = View::new(engine.workspace.root());
-            for event in engine.session.now().events {
-                if let Some(update) = view.replay(event) {
+            for moment in shown(&engine.session.now().events) {
+                if let Some(update) = view.replay(moment.what) {
                     self.update(&id, update);
                 }
             }
@@ -786,26 +787,12 @@ impl View {
         })
     }
 
-    /// The same updates from the durable record, for `session/load`.
-    fn replay(&mut self, event: &Event) -> Option<Value> {
-        let payload = &event.payload;
-        let text = payload["text"].as_str().unwrap_or_default();
-        match event.kind.as_str() {
-            // Other sources are notes from Varuna to the model.
-            "user_message" if payload["source"] == "user" => {
-                let typed = payload["typed"].as_str().unwrap_or(text);
-                Some(chunk("user_message_chunk", typed))
-            }
-            "assistant_message" if !text.is_empty() => Some(chunk("agent_message_chunk", text)),
-            "tool_call_emitted" => {
-                let call = serde_json::from_value(payload.clone()).ok()?;
-                self.show(LiveEvent::ToolStart { call })
-            }
-            "tool_result_recorded" => {
-                let result = serde_json::from_value(payload.clone()).ok()?;
-                self.show(LiveEvent::ToolEnd { result })
-            }
-            _ => None,
+    /// The same updates for a chat that is opened again, for `session/load`.
+    fn replay(&mut self, what: Shown) -> Option<Value> {
+        match what {
+            Shown::Asked(text) => Some(chunk("user_message_chunk", &text)),
+            Shown::Live(event) => self.show(event),
+            Shown::Answered { .. } | Shown::Ended(_) => None,
         }
     }
 
@@ -1441,6 +1428,50 @@ mod tests {
         editor.prompt(5, &session, "hello?").await;
         let reply = editor.until(5).await.pop().unwrap();
         assert_eq!(reply["result"]["stopReason"], "end_turn");
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_editor_sees_the_steps_of_an_agent_again_and_none_as_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path()).unwrap();
+        std::fs::create_dir_all(workspace.state_dir()).unwrap();
+        let store = SessionStore::new(workspace.state_dir(), Vec::new());
+        let mut open = store.create().unwrap();
+        let start = |id: &str| {
+            let call = json!({"id": id, "name": "Bash", "arguments": {"command": "make"}});
+            json!({"type": "tool_start", "call": call})
+        };
+        let result = json!({"call_id": "1", "outcome": "success", "content": "made", "diff": null, "data": null});
+        for (kind, payload) in [
+            ("user_message", json!({"text": "make it", "source": "user"})),
+            ("agent_report", start("1")),
+            (
+                "agent_report",
+                json!({"type": "tool_end", "result": result}),
+            ),
+            ("agent_report", start("2")),
+        ] {
+            open.append(kind, payload).unwrap();
+        }
+        let session = open.id().to_owned();
+        drop(open);
+
+        let mut editor = Editor::start(vec![]).await;
+        let seen = editor.load(4, dir.path(), &session).await;
+        let steps: Vec<Value> = seen
+            .iter()
+            .map(|message| &message["params"]["update"])
+            .filter(|update| !update["toolCallId"].is_null())
+            .map(|update| json!([update["toolCallId"], update["status"]]))
+            .collect();
+        let all = json!([
+            ["1", "pending"],
+            ["1", "completed"],
+            ["2", "pending"],
+            ["2", "failed"]
+        ]);
+        assert_eq!(json!(steps), all);
         editor.leave().await.unwrap();
     }
 

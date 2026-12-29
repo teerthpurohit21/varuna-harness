@@ -42,6 +42,7 @@ mod notice;
 mod page;
 mod panel;
 mod question;
+mod recall;
 mod repl;
 mod reply;
 mod screen;

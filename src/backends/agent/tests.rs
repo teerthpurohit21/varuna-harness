@@ -694,6 +694,35 @@ fn an_effort_becomes_each_programs_own_flag() {
 }
 
 #[test]
+fn a_long_output_keeps_both_ends_and_says_how_much_is_missing_and_where_it_is() {
+    let output = format!("FIRST\n{}LAST", "x\n".repeat(40_000));
+    let change = json!({
+        "filePath": "a.txt", "type": "create", "structuredPatch": [], "content": output,
+    });
+    let done = json!({
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": output}]},
+        "tool_use_result": change,
+    });
+    let (_, events) = replay("claude", &done.to_string());
+    let [LiveEvent::ToolEnd { result }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    let diff = result.diff.as_deref().unwrap();
+    for text in [result.content.as_str(), diff] {
+        assert!(
+            text.len() <= crate::tools::MAX_OUTPUT_BYTES,
+            "{}",
+            text.len()
+        );
+        assert!(text.contains("FIRST") && text.contains("LAST"));
+        assert!(text.contains(" bytes omitted ..."));
+    }
+    let end = result.content.lines().last().unwrap();
+    assert_eq!(end, "[cut; `varuna trace` has all of it]");
+}
+
+#[test]
 fn an_edit_by_claude_comes_with_its_diff() {
     let diff = |report: serde_json::Value| {
         let content = json!([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]);

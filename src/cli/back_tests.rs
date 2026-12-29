@@ -45,6 +45,8 @@ fn turn(chat: &mut Chat, engine: &mut Engine, message: &str) {
         name: "todo".into(),
         arguments: json!({"todos": todos}),
     };
+    let asked = json!({"text": "", "calls": [call], "native": null});
+    engine.session.append("assistant_message", asked).unwrap();
     engine.session.emit_call(&call).unwrap();
     let result = ToolResult {
         call_id: call.id,
@@ -54,7 +56,10 @@ fn turn(chat: &mut Chat, engine: &mut Engine, message: &str) {
         data: json!({"todos": todos}),
     };
     engine.session.record_result(&result).unwrap();
-    chat.view.todos = Todos::of(engine.session.now().events);
+    chat.view.todos = Todos::of(&engine.session.now().events);
+    let used = engine.session.events().len();
+    let size = json!({"used": used, "window": 100});
+    engine.session.append("context", size).unwrap();
     let answer = format!("answer to {message}");
     chat.answer(&answer);
     let said = json!({"text": answer, "calls": [], "native": null});
@@ -67,6 +72,7 @@ async fn the_window_shows_the_conversation_as_it_is_after_going_back() {
     let mut engine = engine(dir.path(), None).await;
     let (mut chat, _keys) = chat();
     turn(&mut chat, &mut engine, "first");
+    let size = context(&engine.session.now().events);
     turn(&mut chat, &mut engine, "second");
     let whole = seen(&mut chat);
 
@@ -86,6 +92,7 @@ async fn the_window_shows_the_conversation_as_it_is_after_going_back() {
         "{now}"
     );
     assert_eq!(chat.input.text(), "second");
+    assert!(size.is_some() && chat.view.context == size);
 
     chat.input.set("");
     chat.echo("/undo");

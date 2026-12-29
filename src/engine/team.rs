@@ -924,6 +924,7 @@ impl Engine {
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    Some(done) = self.reports.next() => self.reports.write(&done, &mut self.session)?,
                 }
             }
         };
@@ -943,7 +944,7 @@ impl Engine {
         })?;
         self.bill_runs(&data)?;
         // The chat goes on from here, whoever answers next.
-        self.push_answer(&text)?;
+        self.push_answer(&text, report.kept.as_deref().unwrap_or_default())?;
         if let Some(text) = report.kept {
             self.live.send(LiveEvent::Text { text });
         }

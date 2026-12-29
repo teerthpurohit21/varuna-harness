@@ -287,7 +287,10 @@ impl Engine {
             let answer = request.max_tokens;
             let mut reply = Reply::default();
             let live = self.live.clone();
-            let error = match self.ask(tier, request, &live, cancel, &mut reply).await {
+            let asked = self.ask(tier, request, &live, cancel, &mut reply).await;
+            // Whatever the user was told before the answer stands above it.
+            self.record_decided()?;
+            let error = match asked {
                 Ok(stop) => {
                     self.unique_ids(&mut reply.calls);
                     let Usage {
@@ -298,10 +301,11 @@ impl Engine {
                     } = reply.usage;
                     let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
                     self.measured = (size > 0).then_some((self.messages.len(), size));
-                    self.live.send(LiveEvent::Context {
-                        used: self.context_size() as u64,
-                        window: tier.backend.capabilities().context_window.into(),
-                    });
+                    let used = self.context_size() as u64;
+                    let window = tier.backend.capabilities().context_window.into();
+                    let size = json!({"used": used, "window": window});
+                    self.session.append("context", size)?;
+                    self.live.send(LiveEvent::Context { used, window });
                     return Ok(Some((reply, stop)));
                 }
                 Err(error) => error,
