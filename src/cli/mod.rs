@@ -91,11 +91,20 @@ struct Global {
     /// Continue a session: an id, or the latest one when no id is given
     #[arg(short, long, global = true, value_name = "SESSION", num_args = 0..=1, default_missing_value = "latest")]
     resume: Option<String>,
+    /// Continue the latest session of this folder
+    #[arg(long = "continue", global = true, conflicts_with = "resume")]
+    latest: bool,
     #[arg(long, global = true, value_enum, default_value = "text")]
     output_format: Format,
 }
 
 impl Global {
+    /// The session to go on with: an id, or `latest`.
+    fn resumes(&self) -> Option<String> {
+        let latest = self.latest.then(|| "latest".into());
+        self.resume.clone().or(latest)
+    }
+
     fn overrides(&self) -> Vec<String> {
         let mut overrides = self.set.clone();
         overrides.extend(self.model.iter().map(|m| format!("model={m}")));
@@ -384,13 +393,19 @@ fn prepare_for_crashes() {
 pub async fn main() -> ExitCode {
     crate::process::guard();
     prepare_for_crashes();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.global.resume = cli.global.resumes();
     if account::named_outside().is_none() {
         account::choose(config::remembered_claude().map(account::Home::At));
     }
+    let is_run = matches!(cli.command, Some(Command::Run { .. }));
+    let for_script = is_run && cli.global.output_format == Format::Json;
     match dispatch(cli).await {
         Ok(code) => code,
         Err(error) => {
+            if for_script {
+                println!("{}", commands::failed(&error, None));
+            }
             eprintln!("{}", ui::plain(&error.to_string()));
             ExitCode::from(error.exit_code())
         }
@@ -522,5 +537,21 @@ mod tests {
         assert_eq!(latest.global.resume.as_deref(), Some("latest"));
         let one = Cli::parse_from(["varuna", "run", "hi", "--resume", "abc"]);
         assert_eq!(one.global.resume.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn continue_is_another_word_for_the_latest_session() {
+        for args in [
+            &["varuna", "--continue"][..],
+            &["varuna", "run", "hi", "--continue"],
+        ] {
+            assert_eq!(
+                Cli::parse_from(args).global.resumes().as_deref(),
+                Some("latest")
+            );
+        }
+        assert_eq!(Cli::parse_from(["varuna"]).global.resumes(), None);
+        let both = Cli::try_parse_from(["varuna", "--continue", "--resume", "abc"]);
+        assert!(both.is_err());
     }
 }

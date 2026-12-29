@@ -127,6 +127,10 @@ impl Menu {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = self.shown().len();
         match key.code {
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.at = 0;
+            }
             KeyCode::Esc => return Answer::Closed,
             KeyCode::Char('c' | 'd') if control => return Answer::Closed,
             KeyCode::Enter => return self.current().map_or(Answer::Open, Answer::Picked),
@@ -244,6 +248,14 @@ mod tests {
         assert_eq!(menu.current(), Some(2));
         press(&mut menu, KeyCode::Down);
         assert_eq!(menu.current(), Some(0));
+        assert_eq!(press(&mut menu, KeyCode::Esc), Answer::Closed);
+    }
+
+    #[test]
+    fn escape_leaves_the_search_before_it_leaves_the_list() {
+        let mut menu = menu(&["alpha", "beta"]).searching("bet");
+        assert_eq!(press(&mut menu, KeyCode::Esc), Answer::Open);
+        assert_eq!((menu.filter(), menu.rows(Paint::none(), 9).len()), ("", 2));
         assert_eq!(press(&mut menu, KeyCode::Esc), Answer::Closed);
     }
 

@@ -51,7 +51,7 @@ pub async fn redo(chat: &mut Chat, engine: &mut Engine) -> Result<()> {
     refresh(chat, engine);
     tell(chat, &undone);
     if !engine.session.now().open.is_empty() {
-        chat.say(&chat.paint.dim("  /redo brings back what went before that"));
+        chat.say(&chat.paint.dim("  /redo again brings back the next message"));
     }
     Ok(())
 }

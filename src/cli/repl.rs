@@ -294,6 +294,15 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
+/// What one `/undo` does after a turn with these events.
+fn undoes(events: &[Event]) -> &'static str {
+    let written = |e: &&Event| e.kind == "user_message" && e.payload["source"] == "user";
+    match events.iter().filter(written).count() {
+        ..=1 => "/undo puts them back",
+        _ => "/undo goes back one message at a time",
+    }
+}
+
 /// Every agent and model that worked in this chat, also for another one.
 fn workers(events: &[Event]) -> Vec<String> {
     // Work that was taken back in the chat only can still be in the files.
@@ -534,7 +543,8 @@ impl Session {
         self.engine.pending = chat.pending.clone();
         // Before the turn, which a second ctrl-c or a crash can end at any time.
         chat.parting = Some(self.way_back(chat.paint));
-        chat.begin_turn(self.engine.session.events().len());
+        let begun = self.engine.session.events().len();
+        chat.begin_turn(begun);
         self.engine.typed(line);
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
@@ -582,7 +592,9 @@ impl Session {
             self.last_plan = Some(outcome.text.clone());
             chat.hint("/approve carries out this plan");
         }
-        if let Some(line) = ending(chat.paint, &self.cx, &outcome, true) {
+        let turn = self.engine.session.events().get(begun..);
+        let undo = undoes(turn.unwrap_or_default());
+        if let Some(line) = ending(chat.paint, &self.cx, &outcome, Some(undo)) {
             chat.say(&line);
         }
         let changed = &outcome.changed;
@@ -1091,6 +1103,27 @@ mod tests {
                 payload,
             }
         }
+    }
+
+    #[test]
+    fn the_last_line_says_what_one_undo_takes_back() {
+        let mut event = numbered();
+        let mut events = vec![
+            event(
+                "user_message",
+                json!({"text": "paint it", "source": "user"}),
+            ),
+            event(
+                "user_message",
+                json!({"text": "a check failed", "source": "verify"}),
+            ),
+        ];
+        assert_eq!(undoes(&events), "/undo puts them back");
+        events.push(event(
+            "user_message",
+            json!({"text": "blue", "source": "user"}),
+        ));
+        assert_eq!(undoes(&events), "/undo goes back one message at a time");
     }
 
     #[test]

@@ -578,6 +578,9 @@ impl View {
                 Kind::Run => self.work(&joined(&[&head, &paint.dim(&time)])),
             };
         }
+        if kind == Kind::Todo && !self.details {
+            return self.work(&paint.dim("the list of tasks stays as it was"));
+        }
         let how = match result.outcome {
             // It never ran, so the time is only how long the user took to say so.
             Outcome::Denied => "not allowed".into(),

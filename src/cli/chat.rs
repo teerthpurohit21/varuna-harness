@@ -915,7 +915,12 @@ impl Chat {
             self.suggest();
         }
         match typed {
-            Typed::Send(message) => Some(Did::Sent(message)),
+            Typed::Send(message) => {
+                if !self.busy {
+                    self.pending.passed();
+                }
+                Some(Did::Sent(message))
+            }
             _ => None,
         }
     }

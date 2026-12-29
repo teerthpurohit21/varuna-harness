@@ -19,6 +19,8 @@ const MAX_MENU: usize = 12;
 /// Every built-in command fits.
 pub(super) const MAX_COMMANDS: usize = 14;
 const MAX_BOX: usize = 8;
+/// So many rows it needs before one of them can say how much more there is.
+const MIN_MARKED: usize = 3;
 /// The sign before the first row in the box, and the blank after it.
 const SIGN: usize = 2;
 /// Rows of the conversation that stay in view, whatever else wants room.
@@ -338,9 +340,21 @@ impl Chat {
         let room = wide.saturating_sub(SIDES + SIGN).max(1);
         let most = high.saturating_sub(SIGN + 1).clamp(1, MAX_BOX);
         let (rows, (row, column)) = Input::rows(&self.input, room);
-        let from = (row + 1).saturating_sub(most);
+        let part = in_view(rows.len(), row, most);
+        let from = part.start;
         let tint = |text: &str| self.mode.tint(self.paint, text);
-        let mut shown: Vec<String> = rows.into_iter().skip(from).take(most).collect();
+        let mut shown = rows.get(part.clone()).unwrap_or_default().to_vec();
+        if most >= MIN_MARKED {
+            let more =
+                |count: usize, side: &str| self.paint.dim(&format!("… {count} more lines {side}"));
+            let below = rows.len() - part.end;
+            if let Some(first) = shown.first_mut().filter(|_| from > 0) {
+                *first = more(from + 1, "above");
+            }
+            if let Some(last) = shown.last_mut().filter(|_| below > 0) {
+                *last = more(below + 1, "below");
+            }
+        }
         if self.input.text().is_empty() {
             shown = vec![self.paint.dim(&text::cut(empty, room))];
         }
@@ -398,6 +412,13 @@ impl Chat {
     }
 }
 
+/// Which rows of a long message are shown: the one with the cursor, and a row on each side that can say how
+/// many more there are.
+fn in_view(rows: usize, cursor: usize, most: usize) -> Range<usize> {
+    let end = (cursor + 2).min(rows).max(most.min(rows));
+    end.saturating_sub(most)..end
+}
+
 /// The name of an agent and the line below it, above its page.
 const HEAD: usize = 2;
 
@@ -405,7 +426,11 @@ fn list(title: &str, menu: &Menu, paint: Paint, wide: usize, high: usize) -> Vec
     let (title, hints) = title.split_once("   ").unwrap_or((title, ""));
     let beside = match menu.filter() {
         "" => paint.keys(hints),
-        typed => format!("{} {typed}", paint.dim("search:")),
+        typed => format!(
+            "{} {typed}   {}",
+            paint.dim("search:"),
+            paint.keys("esc clears it")
+        ),
     };
     let title = format!("{MARGIN}{}   {beside}", paint.bold(title));
     let rows = menu.rows(paint, MAX_MENU.min(high.saturating_sub(MIN_PAGE)).max(1));
