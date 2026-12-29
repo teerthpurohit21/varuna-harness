@@ -613,6 +613,46 @@ fn a_step_the_user_said_no_to_is_not_reported_again() {
     assert_eq!(turn.end(), "");
 }
 
+/// The last line may be the harmful one. This is a chat that is opened again, or a rule that said no.
+#[test]
+fn all_of_a_command_that_was_not_allowed_is_shown() {
+    let long = format!("echo {}; rm -r private", "a".repeat(120));
+    for (command, rows) in [
+        (
+            "echo 1\n\n  echo 2\nrm -r private",
+            "echo 1\n│   echo 2\n│ rm -r private",
+        ),
+        (long.as_str(), long.as_str()),
+    ] {
+        let mut turn = Turn::new();
+        turn.width = 200;
+        let run = json!({ "command": command });
+        turn.step("bash", run, Outcome::Denied, "The user said no.");
+        let card = format!("╭ $ {rows}\n│ The user said no.\n╰ not allowed\n");
+        assert_eq!(turn.end(), card);
+    }
+}
+
+#[test]
+fn a_flood_of_a_command_that_was_not_allowed_says_what_is_missing() {
+    let mut turn = Turn::new();
+    let run = json!({ "command": "echo\n".repeat(MAX_OUTPUT + 6) });
+    turn.step("bash", run, Outcome::Denied, "The user said no.");
+    let shown = turn.end();
+    assert!(
+        shown.ends_with("╰ not allowed  5 more lines, ctrl-o shows them\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_command_of_several_lines_says_how_many_are_not_shown() {
+    let mut turn = Turn::new();
+    let run = json!({"command": "\ncargo build\n\ncargo test\nls\n"});
+    turn.step("bash", run, Outcome::Success, "");
+    assert_eq!(turn.end(), "  $ cargo build  +2 lines  0.0s\n");
+}
+
 #[test]
 fn a_step_that_failed_for_one_reason_is_one_line() {
     let mut turn = Turn::new();

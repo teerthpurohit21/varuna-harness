@@ -642,6 +642,9 @@ impl View {
             return [rest, vec![self.close_frame(rail, foot)]].concat();
         }
         let content = result.content.trim_end();
+        if kind == Kind::Run && result.outcome == Outcome::Denied {
+            return self.refused(&running.call, content, foot);
+        }
         if content.is_empty() {
             return self.work(&joined(&[&head, foot]));
         }
@@ -657,6 +660,25 @@ impl View {
         };
         let foot = self.close_frame(rail, &joined(&[foot, &more]));
         [out, body, vec![foot]].concat()
+    }
+
+    /// All of a command that never ran: what was wrong with it can stand in its last line.
+    fn refused(&mut self, call: &ToolCall, why: &str, foot: &str) -> Lines {
+        let command = &about(call);
+        let mut lines = command.lines().filter(|line| !line.trim().is_empty());
+        let first = self.fitted(lines.next().unwrap_or_default(), command);
+        let mut out = self.open_frame(Rail::Failed, &format!("$ {}", first.trim_start()));
+        for line in lines.by_ref().take(MAX_OUTPUT) {
+            let line = self.fitted(line, command);
+            out.push(self.railed(Rail::Failed, &line));
+        }
+        let more = match lines.count() {
+            0 => String::new(),
+            left_out => self.shorten(command, left_out),
+        };
+        out.extend(self.body(Rail::Failed, why, MAX_REASON).0);
+        out.push(self.close_frame(Rail::Failed, &joined(&[foot, &more])));
+        out
     }
 
     /// The end of what a command or a test run printed, and a word on what was left out before it.
@@ -1043,37 +1065,26 @@ impl View {
     fn head(&self, call: &ToolCall) -> String {
         let what = self.headline(call);
         match Kind::of(call) {
-            Kind::Run => format!("$ {what}"),
+            Kind::Run => {
+                let command = about(call);
+                let lines = command.lines().filter(|line| !line.trim().is_empty());
+                let more = match lines.count() {
+                    0 | 1 => String::new(),
+                    2 => "+1 line".into(),
+                    n => format!("+{} lines", n - 1),
+                };
+                joined(&[&format!("$ {what}"), &self.paint.dim(&more)])
+            }
             Kind::Change => format!("± {what}"),
             _ => format!("{} {what}", plain(&call.name).to_lowercase()),
         }
     }
 
-    /// The one argument that says what a call is about, with paths as the user knows them.
+    /// What a call is about on one line, with paths as the user knows them.
     fn headline(&self, call: &ToolCall) -> String {
-        let args = &call.arguments;
-        let keys = [
-            "file_path",
-            "path",
-            "command",
-            "pattern",
-            "query",
-            "question",
-            "url",
-            "objective",
-            "name",
-        ];
-        let main = keys.iter().find_map(|key| args.get(*key)?.as_str());
-        let main = main.map(String::from).or_else(|| helpers(call));
-        let main = main.unwrap_or_else(|| match args {
-            // Another vendor's tool. Its first words say more than all its fields.
-            Value::Object(fields) => {
-                let mut texts = fields.values().filter_map(Value::as_str);
-                texts.next().unwrap_or_default().into()
-            }
-            _ => String::new(),
-        });
-        let line = plain(main.lines().next().unwrap_or_default());
+        let main = about(call);
+        let first = main.lines().find(|line| !line.trim().is_empty());
+        let line = plain(first.unwrap_or_default().trim_start());
         let line = without_root(&line, &self.root);
         // Agents that work at the same time each have a copy of the project.
         let line = match line.strip_prefix(".varuna/worktrees/") {
@@ -1082,6 +1093,32 @@ impl View {
         };
         text::cut(&line, ONE_LINE)
     }
+}
+
+/// The one argument that says what a call is about.
+fn about(call: &ToolCall) -> String {
+    let args = &call.arguments;
+    let keys = [
+        "file_path",
+        "path",
+        "command",
+        "pattern",
+        "query",
+        "question",
+        "url",
+        "objective",
+        "name",
+    ];
+    let main = keys.iter().find_map(|key| args.get(*key)?.as_str());
+    let main = main.map(String::from).or_else(|| helpers(call));
+    main.unwrap_or_else(|| match args {
+        // Another vendor's tool. Its first words say more than all its fields.
+        Value::Object(fields) => {
+            let mut texts = fields.values().filter_map(Value::as_str);
+            texts.next().unwrap_or_default().into()
+        }
+        _ => String::new(),
+    })
 }
 
 /// The parts that are not empty, with some room between them.
