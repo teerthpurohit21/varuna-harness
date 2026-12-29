@@ -138,8 +138,12 @@ work it is different: nobody can tell a file that you changed or made from one
 that a command did, so `/undo` puts that back too, and removes the new ones.
 Varuna names them when the work ends, before you undo anything, and `/redo`
 brings them back. If you and the agent change the same file during the work,
-undo takes both changes back, and Varuna cannot warn you of that. What the work
-cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+undo takes both changes back, and Varuna cannot warn you of that. Files that git
+ignores go back too when Varuna's own tools changed them, or an agent that says
+which files it edits. What a command changed in them stays, and so do files that
+may hold secrets, because Varuna keeps no copy of those, and new files over 2 MB.
+It names them when the work ends, as "not covered by undo", and again when you
+undo. What the work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
 same for the last one here.
 
 A model can look at pictures and PDFs in the project: say "look at shot.png". It

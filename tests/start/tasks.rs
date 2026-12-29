@@ -515,3 +515,27 @@ fn a_run_with_a_failed_check_ends_well_only_when_that_is_old_for_certain() {
         assert!(shown.contains(says), "{test}: {shown}");
     }
 }
+
+#[test]
+fn a_run_that_breaks_something_in_an_ignored_file_or_in_a_failing_test_does_not_end_well() {
+    let moved = "read w < word; echo 'not ok 1 - both'; [ $w = one ] && echo 'error: the first is wrong' || echo 'error: the second is wrong'; exit 1";
+    let ignored = "read w < local.json; [ $w = one ] || { echo 'not ok 1 - value'; exit 1; }";
+    for (test, file) in [(moved, "word"), (ignored, "local.json")] {
+        let place = Place::new().trusted();
+        place.config(&format!("[verify]\ntest = {test:?}\n"));
+        place.write(".gitignore", "local.json\n");
+        place.write(file, "one\n");
+        let model = Model::saying(vec![
+            call("read", json!({"path": file})),
+            call("write", json!({"path": file, "content": "two\n"})),
+            json!({"content": "All done."}),
+        ]);
+        let out = model.run(&place, &["--mode", "accept-edits"]).output();
+        let out = out.unwrap();
+        let shown = said(&out.stderr);
+        assert_eq!(read(&place.project().join(file)), "two\n", "{shown}");
+        assert_eq!(out.status.code(), Some(1), "{file}: {shown}");
+        assert!(shown.contains(file), "{shown}");
+        assert!(!shown.contains("before this change too"), "{shown}");
+    }
+}

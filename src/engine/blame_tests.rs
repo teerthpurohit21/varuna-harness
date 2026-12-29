@@ -159,14 +159,122 @@ async fn what_the_user_broke_or_what_was_wrong_at_first_is_old_in_every_turn() {
     assert_eq!(note(&mut b).await, Status::FailedBefore);
 }
 
+/// As with `git stash` or `git switch`, one more turn, and `git stash pop`.
 #[tokio::test]
-async fn a_failure_of_the_chat_that_was_repaired_once_can_come_from_the_user() {
+async fn a_failure_of_the_chat_that_the_user_took_away_and_brought_back_is_the_chats() {
+    for ends in [true, false] {
+        for reopens in [true, false] {
+            let mut b = chat("good\n").await;
+            assert_eq!(note(&mut b).await, Status::Passed);
+            match ends {
+                true => assert_eq!(finished(&mut b, "bad\n").await, Status::Failed),
+                false => stopped(&mut b, "bad\n").await,
+            }
+            put(&b, "b.txt", "good\n");
+            assert_eq!(note(&mut b).await, Status::Passed);
+            put(&b, "b.txt", "bad\n");
+            put(&b, "mine.txt", "my own\n");
+            if reopens {
+                b = reopened(b).await;
+            }
+            for _ in 0..2 {
+                assert_eq!(note(&mut b).await, Status::Failed, "{ends} {reopens}");
+                let said = last_test(&b);
+                assert!(said.starts_with("From an earlier change"), "{said}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failure_of_the_chat_that_came_back_in_other_files_is_unclear() {
     let mut b = chat("good\n").await;
     assert_eq!(finished(&mut b, "bad\n").await, Status::Failed);
-    put(&b, "b.txt", "good again\n");
-    assert_eq!(note(&mut b).await, Status::Passed);
-    put(&b, "b.txt", "bad\n");
+    assert_eq!(finished(&mut b, "good\n").await, Status::Passed);
+    put(&b, "b.txt", "bad\nin my own way\n");
+    assert_eq!(note(&mut b).await, Status::Inconclusive);
+    // Unclear it stays, for everyone who looks later.
+    put(&b, "mine.txt", "my own\n");
+    assert_eq!(note(&mut b).await, Status::Inconclusive);
+}
+
+#[tokio::test]
+async fn a_failure_that_only_the_user_ever_brought_is_old_however_often_it_comes() {
+    let mut b = chat("bad\n").await;
     assert_eq!(note(&mut b).await, Status::FailedBefore);
+    for _ in 0..2 {
+        put(&b, "b.txt", "good\n");
+        assert_eq!(note(&mut b).await, Status::Passed);
+        put(&b, "b.txt", "bad\n");
+        assert_eq!(note(&mut b).await, Status::FailedBefore);
+    }
+}
+
+/// `b.txt` and `c.txt` are read apart.
+const TWO_TESTS: &str = "bad=0; for one in b c; do \
+    if grep -q bad $one.txt; then echo \"not ok 1 - $one\"; echo \"  error: $one is bad\"; bad=1; fi; \
+    done; exit $bad";
+
+#[tokio::test]
+async fn it_is_said_which_change_of_the_chat_brought_a_failure() {
+    let mut b = chat("good\n").await;
+    put(&b, "c.txt", "good\n");
+    b.engine.config.verify.test = Some(TWO_TESTS.into());
+    b.engine.ladder = Ladder::new(b.engine.workspace.clone(), b.engine.config.verify.clone());
+    let begins = |b: &Bench, with: &str| {
+        let said = last_test(b);
+        assert!(said.starts_with(with), "{with}\n{said}");
+    };
+    assert_eq!(note(&mut b).await, Status::Passed);
+    assert_eq!(finished(&mut b, "bad\n").await, Status::Failed);
+    begins(&b, "not ok 1 - b");
+    // One more, by another turn.
+    let read = call("read", json!({"path": "c.txt"}));
+    says(&mut b, vec![read, write("c.txt", "bad\n"), say("done")]);
+    assert_eq!(turn(&mut b, "change c").await, Status::Failed);
+    begins(&b, "From this change and an earlier one in this chat:");
+    assert_eq!(note(&mut b).await, Status::Failed);
+    begins(&b, "From an earlier change in this chat:");
+
+    // Nobody has looked at how the turn before had left the files.
+    let mut b = chat("good\n").await;
+    stopped(&mut b, "bad\n").await;
+    assert_eq!(note(&mut b).await, Status::Failed);
+    begins(
+        &b,
+        "From a change in this chat, this one or an earlier one:",
+    );
+}
+
+/// In the words of Node: a file of tests that cannot be loaded is named in the place of its tests.
+const LOADS: &str = "if ! grep -q added b.txt; then \
+    echo '✖ sum.test.js (4ms)'; echo '  SyntaxError: no export named added'; exit 1; fi; \
+    echo '✖ vat (1ms)'; echo '  AssertionError: 20 is not 19'; \
+    echo '      at TestContext.<anonymous> (sum.test.js:9:3)'; exit 1";
+
+#[tokio::test]
+async fn a_test_that_could_not_run_before_is_not_called_broken_by_its_repair() {
+    let mut b = chat("missing\n").await;
+    b.engine.config.verify.test = Some(LOADS.into());
+    b.engine.ladder = Ladder::new(b.engine.workspace.clone(), b.engine.config.verify.clone());
+    assert_eq!(finished(&mut b, "added\n").await, Status::Inconclusive);
+    let said = last_test(&b);
+    assert!(said.contains("could not run"), "{said}");
+}
+
+#[tokio::test]
+async fn a_check_that_says_nothing_about_the_cause_proves_nothing() {
+    let swap = "if grep -q bad b.txt || ! grep -q bad b.txt && ! [ -e fine ]; then \
+        echo 'something is wrong'; exit 1; fi";
+    for (words, expected) in [
+        ("something is wrong", Status::Inconclusive),
+        ("error: the lamp is broken", Status::FailedBefore),
+    ] {
+        let mut b = chat("bad\n").await;
+        b.engine.config.verify.test = Some(swap.replace("something is wrong", words));
+        b.engine.ladder = Ladder::new(b.engine.workspace.clone(), b.engine.config.verify.clone());
+        assert_eq!(finished(&mut b, "good\n").await, expected, "{words}");
+    }
 }
 
 #[tokio::test]
@@ -323,6 +431,17 @@ async fn team_works(
     let done = team_tests::meanwhile(&mut b.engine, server, TEAM, edit).await;
     assert_eq!(done.changed, [dir.canonicalize().unwrap().join("one.txt")]);
     done.checks
+}
+
+/// What the last run of the tests said.
+fn last_test(b: &Bench) -> String {
+    let events = b.engine.session.events().iter();
+    let mut all = events.filter(|event| event.kind == "verification");
+    let all = all
+        .by_ref()
+        .flat_map(|event| event.payload["evidence"].as_array().unwrap());
+    let tests = all.filter(|one| one["rung"] == "test");
+    tests.last().unwrap()["output"].as_str().unwrap().to_owned()
 }
 
 fn last_checks(b: &Bench) -> String {

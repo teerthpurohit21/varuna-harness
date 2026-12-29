@@ -25,6 +25,7 @@ pub mod checkpoint;
 mod consent;
 mod git_config;
 mod git_files;
+pub mod held;
 mod named;
 mod reads;
 mod replaced;

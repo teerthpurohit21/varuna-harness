@@ -72,6 +72,16 @@ impl Job {
         }
     }
 
+    /// Whether the command that failed may have kept others from running: `a && b`.
+    fn is_chain(&self) -> bool {
+        let commands = self.script().unwrap_or_default().split("&&");
+        let prepares = |command: &&str| {
+            let first = command.split_whitespace().next();
+            matches!(first, Some("cd" | "export" | "source" | "."))
+        };
+        commands.filter(|command| !prepares(command)).count() > 1
+    }
+
     pub fn evidence(&self, status: Status, output: impl Into<String>) -> Evidence {
         Evidence {
             rung: self.rung,
@@ -116,6 +126,7 @@ impl Ran {
             text: &self.text,
             errors: self.errors,
             cut: self.cut,
+            is_chain: job.is_chain(),
         };
         let folders = [&[job.dir.as_path()], folders].concat();
         Findings::read(&output, job.rung, &folders, job.output_fails)
