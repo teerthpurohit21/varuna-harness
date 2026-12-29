@@ -1,11 +1,15 @@
-//! Wrapped vendor agents: `claude -p`, `codex app-server` or `codex exec`, `agy -p`.
+//! Wrapped vendor agents: `claude -p`, `codex app-server` or `codex exec`, `agy acp` or `agy -p`.
 
 pub mod account;
+mod agy;
 mod approve;
 mod codex;
 mod deny;
 mod parse;
+mod question;
 mod rpc;
+#[cfg(test)]
+mod stage;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -20,15 +24,17 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::{effort, install};
+use crate::config::{Mode, PermissionConfig};
+use crate::permissions::{Consent, DenyAll, Policy};
 use crate::process::{self, End, Finished, Limits, Placeholders, clip};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
+use crate::workspace::Workspace;
 use crate::{Error, Result};
 pub use approve::Approve;
-pub(crate) use codex::clear_leftovers;
 use parse::Parsed;
-use rpc::Peer;
+use rpc::{Peer, Version as Rpc};
 
 /// Linux takes 128 KiB in one argument, and Windows 32 KiB in all of them.
 const MAX_ARGUMENT: usize = if cfg!(windows) { 24 << 10 } else { 100 << 10 };
@@ -73,9 +79,55 @@ pub fn asks_at_best(id: &str) -> Asks {
 }
 
 /// `BUILDS` as rules of ours.
-pub fn builds() -> impl Iterator<Item = String> {
+fn builds() -> impl Iterator<Item = String> {
     let rules = |build| [format!("bash({build})"), format!("bash({build} *)")];
     BUILDS.into_iter().flat_map(rules)
+}
+
+/// For the questions of an agent that was given this access.
+pub fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
+    consent.policy.mode = mode_for(access, consent.policy.mode);
+    if access == DelegateAccess::WorkspaceWrite {
+        consent.policy.rules.allow.extend(builds());
+    }
+    consent
+}
+
+/// How the rules look at an agent that was given this access.
+fn mode_for(access: DelegateAccess, chat: Mode) -> Mode {
+    match access {
+        DelegateAccess::ReadOnly => Mode::Plan,
+        DelegateAccess::Ask => chat,
+        DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
+    }
+}
+
+/// For an agent that asks although nobody can answer. What its access does not cover is a no.
+fn unattended(task: &Delegation) -> Result<Consent> {
+    let rules = PermissionConfig {
+        deny: task.deny.clone(),
+        ..PermissionConfig::default()
+    };
+    let consent = Consent {
+        policy: Policy::new(Mode::Ask, rules, false),
+        workspace: Workspace::at(&task.workdir)?,
+        who: None,
+        approver: Arc::new(DenyAll),
+        saved: None,
+        turn: Arc::default(),
+        // There is no chat that would keep them.
+        records: tokio::sync::mpsc::unbounded_channel().0,
+        live: LiveSink::null(),
+    };
+    Ok(with_access(consent, task.access))
+}
+
+/// What vendors' programs left because Varuna was killed in the middle of their work.
+pub(crate) fn clear_leftovers() {
+    codex::clear_leftovers();
+    if let Some(home) = dirs::home_dir() {
+        agy::clear_leftovers(&home);
+    }
 }
 
 struct Cli {
@@ -113,7 +165,7 @@ static CLIS: [Cli; 3] = [
         id: "agy",
         family: "google",
         login: "`agy login`",
-        asks: Asks::No,
+        asks: Asks::Itself,
         args: agy_args,
         stdin_prompt: false,
         parse: parse::agy,
@@ -191,7 +243,8 @@ fn agy_args(task: &Delegation) -> Vec<OsString> {
     args.into_iter().map(Into::into).collect()
 }
 
-fn prompt(cli: &Cli, task: &Delegation) -> String {
+/// `converses` when it takes a conversation, in which it asks before it acts.
+fn prompt(cli: &Cli, task: &Delegation, converses: bool) -> String {
     let mut prompt = task.objective.clone();
     if !task.inputs.is_empty() {
         prompt.push_str("\n\nContext:");
@@ -205,6 +258,13 @@ fn prompt(cli: &Cli, task: &Delegation) -> String {
             "\n\nStay inside these paths: {}",
             task.scope.join(", ")
         ));
+    }
+    if cli.id == "agy" && converses {
+        // It has heard this when the conversation goes on.
+        if task.resume.is_none() {
+            prompt.push_str(agy::HINT);
+        }
+        return prompt;
     }
     // agy's plan mode otherwise writes a plan file and waits for an approval nobody can give.
     if cli.id == "agy" && task.access != DelegateAccess::WorkspaceWrite {
@@ -225,6 +285,8 @@ struct CliAgent {
     idle: Duration,
     /// The user signs codex in with `CODEX_KEY`.
     by_key: bool,
+    /// Where agy keeps its settings.
+    home: Option<PathBuf>,
 }
 
 pub fn all() -> Vec<Arc<dyn AgentBackend>> {
@@ -235,6 +297,7 @@ pub fn all() -> Vec<Arc<dyn AgentBackend>> {
                 program: cli.id.into(),
                 idle: IDLE_LIMIT,
                 by_key: cli.id == "codex" && std::env::var_os(CODEX_KEY).is_some(),
+                home: dirs::home_dir(),
             }) as Arc<dyn AgentBackend>
         })
         .collect()
@@ -460,8 +523,10 @@ impl AgentBackend for CliAgent {
     fn available(&self) -> bool {
         install::located(&self.program).is_some()
     }
+
     fn prompt_limit(&self) -> usize {
-        if self.cli.stdin_prompt {
+        // In a conversation the prompt is no argument.
+        if self.cli.stdin_prompt || self.takes_messages() {
             usize::MAX
         } else {
             MAX_ARGUMENT
@@ -497,16 +562,20 @@ impl AgentBackend for CliAgent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let prompt = prompt(self.cli, &task);
-        if !self.cli.stdin_prompt && prompt.len() > MAX_ARGUMENT + FRAME {
+        let converses = self.asks().await == Asks::Itself;
+        let prompt = prompt(self.cli, &task, converses);
+        if !(self.cli.stdin_prompt || converses) && prompt.len() > MAX_ARGUMENT + FRAME {
             return Err(Error::Other(format!(
                 "This task is too long for {id}: {} KiB, and it takes {}. Name files instead of quoting them, split the task, or give it to claude or codex.",
                 prompt.len() >> 10,
                 MAX_ARGUMENT >> 10
             )));
         }
-        let converses = self.asks().await == Asks::Itself;
-        let untold = deny::untold(id, &task.deny, &task.workdir);
+        let untold = match id {
+            // It asks about everything then, and each question goes by all the rules.
+            "agy" if converses => Vec::new(),
+            _ => deny::untold(id, &task.deny, &task.workdir),
+        };
         // A conversation that goes on has been through this.
         if task.resume.is_none() {
             if !untold.is_empty() {
@@ -575,9 +644,15 @@ impl CliAgent {
         if conversing().contains(&program) {
             return true;
         }
-        let mut command = vendor(self.cli.id, &self.program);
-        command.arg("app-server").current_dir(std::env::temp_dir());
-        let converses = codex::greets(command, ASK_LIMIT).await;
+        let start = || {
+            let mut command = vendor(self.cli.id, &self.program);
+            command.current_dir(std::env::temp_dir());
+            command
+        };
+        let converses = match self.cli.id {
+            "agy" => agy::greets(start, ASK_LIMIT).await,
+            _ => codex::greets(start(), ASK_LIMIT).await,
+        };
         if converses {
             conversing().push(program);
         }
@@ -593,7 +668,11 @@ impl CliAgent {
                 self.cli.login
             )
         } else {
-            format!("This {id} cannot ask before it acts. {}", codex::UPDATE)
+            let update = match id {
+                "agy" => agy::UPDATE,
+                _ => codex::UPDATE,
+            };
+            format!("This {id} cannot ask before it acts. {update}")
         }
     }
 }
@@ -657,22 +736,48 @@ impl Run<'_> {
     }
 
     /// The program and we answer each other until it is done.
-    async fn converse(&self, prompt: String, mut trace: Trace) -> std::io::Result<(Ended, Parsed)> {
-        let Self { agent, task, .. } = self;
+    async fn converse(&self, prompt: String, trace: Trace) -> std::io::Result<(Ended, Parsed)> {
+        let Self {
+            agent,
+            task,
+            live,
+            cancel,
+        } = self;
         let mut command = vendor(agent.cli.id, &agent.program);
-        command
-            .args(codex::server_args(task))
-            .current_dir(&task.workdir);
-        // Dropped after the program has ended, also when this is given up.
-        let mut left = codex::set_apart(&mut command, task)?;
+        command.current_dir(&task.workdir);
         let waiting = self.waiting();
-        let busy = || waiting.load(Relaxed) > 0;
+        if agent.cli.id == "agy" {
+            let home = agent.home.as_deref();
+            let home = home.ok_or_else(|| std::io::Error::other("there is no home folder"))?;
+            // Dropped after the program has ended, also when this is given up.
+            let folder = agy::Folder::new(home, task.access)?;
+            command.args(agy::server_args(&folder));
+            let turn = async |peer: &mut Peer| {
+                agy::talk(peer, task, prompt, live, &waiting, &folder, cancel).await
+            };
+            return self.talked(command, Rpc::Said, trace, &waiting, turn).await;
+        }
+        command.args(codex::server_args(task));
+        // As with the folder above.
+        let mut left = codex::set_apart(&mut command, task)?;
         let turn = async |peer: &mut Peer| {
-            let live = self.live;
-            codex::talk(peer, task, prompt, live, &waiting, &mut left, self.cancel).await
+            codex::talk(peer, task, prompt, live, &waiting, &mut left, cancel).await
         };
+        self.talked(command, Rpc::Unsaid, trace, &waiting, turn)
+            .await
+    }
+
+    async fn talked(
+        &self,
+        command: Command,
+        version: Rpc,
+        mut trace: Trace,
+        waiting: &AtomicUsize,
+        turn: impl AsyncFnOnce(&mut Peer) -> Parsed,
+    ) -> std::io::Result<(Ended, Parsed)> {
+        let busy = || waiting.load(Relaxed) > 0;
         let limits = self.limits(&busy);
-        let talked = rpc::converse(command, limits, |line| trace.add(line), turn).await;
+        let talked = rpc::converse(command, version, limits, |line| trace.add(line), turn).await;
         let (finished, parsed) = talked?;
         let how = match finished.end {
             _ if parsed.cancelled => End::Cancelled,

@@ -19,14 +19,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::parse::{Parsed, text};
-use super::rpc::{self, Fault, Message, Peer};
+use super::question::{BARE_NO, Question, Reply, answered, next_message};
+use super::rpc::{self, Fault, Message, Peer, Version};
 use crate::backends::effort;
 use crate::permissions::Consent;
 use crate::process::{self, Placeholders};
-use crate::protocol::{Delegation, Inbox, LiveSink, Running};
-pub(crate) use apart::clear_leftovers;
-pub(super) use apart::set_apart;
-use ask::{Question, Reply};
+use crate::protocol::{Delegation, Inbox, LiveSink};
+pub(super) use apart::{clear_leftovers, set_apart};
 use limits::Limits;
 use news::News;
 
@@ -59,7 +58,7 @@ pub(super) async fn greets(command: Command, limit: Duration) -> bool {
     };
     // It has to be waited for: codex leaves without an answer when its input ends too early.
     let greet = async |peer: &mut Peer| peer.ask("initialize", about_us(), limit).await.is_ok();
-    let talked = rpc::converse(command, limits, |_| {}, greet).await;
+    let talked = rpc::converse(command, Version::Unsaid, limits, |_| {}, greet).await;
     talked.is_ok_and(|(_, greeted)| greeted)
 }
 
@@ -139,7 +138,7 @@ async fn start<'a>(
     peer.ask("initialize", about_us(), ANSWER_LIMIT)
         .await
         .map_err(|fault| not_started(fault, "It did not answer the first message."))?;
-    peer.tell("initialized");
+    peer.tell("initialized", Value::Null);
     let account = json!({"refreshToken": false});
     let account = peer.ask("account/read", account, ANSWER_LIMIT).await;
     let account =
@@ -161,7 +160,9 @@ async fn start<'a>(
         peer.ask("thread/start", params, ANSWER_LIMIT).await
     };
     let opened = opened.map_err(|fault| match fault {
-        Fault::Refused(why) if task.resume.is_some() && LOST.iter().any(|l| why.contains(l)) => {
+        Fault::Refused { why, .. }
+            if task.resume.is_some() && LOST.iter().any(|l| why.contains(l)) =>
+        {
             Box::new(Parsed {
                 lost: true,
                 ..*failed(why)
@@ -219,7 +220,7 @@ fn failed(why: String) -> Box<Parsed> {
 
 fn not_started(fault: Fault, what: &str) -> Box<Parsed> {
     match fault {
-        Fault::Refused(why) => failed(format!("codex: {why}. {what} Nothing was started.")),
+        Fault::Refused { why, .. } => failed(format!("codex: {why}. {what} Nothing was started.")),
         Fault::Silent(limit) => failed(format!(
             "codex said nothing for {} seconds. {what} Nothing was started. {UPDATE}",
             limit.as_secs()
@@ -426,33 +427,6 @@ impl Turn<'_, '_> {
         // One that does not listen is ended by the caller.
         let _ = timeout(STOP_LIMIT, last_words).await;
     }
-}
-
-async fn next_message(inbox: Option<&Inbox>) -> String {
-    match inbox {
-        Some(inbox) => inbox.next().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// How a no without words arrives from the user.
-const BARE_NO: &str = "The user said no.";
-
-/// The answer to one question, or nothing when codex took it back.
-async fn answered(
-    id: String,
-    question: Question,
-    consent: &Consent,
-    waiting: &AtomicUsize,
-    withdrawn: CancellationToken,
-) -> (String, Option<Reply>) {
-    let _waits = Running::new(waiting);
-    let reply = tokio::select! {
-        biased;
-        () = withdrawn.cancelled() => None,
-        reply = question.put(consent) => Some(reply),
-    };
-    (id, reply)
 }
 
 #[cfg(test)]

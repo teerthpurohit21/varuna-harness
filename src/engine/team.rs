@@ -19,7 +19,7 @@ use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
 use crate::backends::{
     self,
-    agent::{self, Approve},
+    agent::{Approve, with_access},
     split,
 };
 use crate::config::{Config, Mode};
@@ -138,24 +138,6 @@ impl AgentBackend for Attended {
             server.close().await;
         }
         result
-    }
-}
-
-/// For the questions of an agent that was given this access.
-pub(super) fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
-    consent.policy.mode = mode_for(access, consent.policy.mode);
-    if access == DelegateAccess::WorkspaceWrite {
-        consent.policy.rules.allow.extend(agent::builds());
-    }
-    consent
-}
-
-/// How the rules look at an agent that was given this access.
-fn mode_for(access: DelegateAccess, chat: Mode) -> Mode {
-    match access {
-        DelegateAccess::ReadOnly => Mode::Plan,
-        DelegateAccess::Ask => chat,
-        DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
     }
 }
 

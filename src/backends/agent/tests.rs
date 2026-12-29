@@ -548,6 +548,7 @@ pub(super) fn fake(dir: &Path, script: &str) -> CliAgent {
         program,
         idle: IDLE_LIMIT,
         by_key: false,
+        home: Some(dir.join("home")),
     }
 }
 

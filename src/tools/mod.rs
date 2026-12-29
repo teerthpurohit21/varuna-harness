@@ -22,6 +22,8 @@ mod search;
 mod todo;
 mod web_search;
 
+pub(crate) use edit::diff;
+
 /// Longest text a tool returns to the model. Longer output is cut in the middle with a note.
 pub const MAX_OUTPUT_BYTES: usize = 30_000;
 
