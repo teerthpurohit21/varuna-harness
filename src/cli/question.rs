@@ -20,7 +20,7 @@ use crate::protocol::Asks;
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
 /// question on screen, means they have seen it.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 /// Stands before each row of an agent's own words.
 const QUOTE: &str = "┃ ";
 const NOT_NEEDED: &str = "not needed any more";
