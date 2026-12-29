@@ -685,6 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
     async fn a_reviewer_hears_what_failed_before_the_change() {
         let dir = repo().await;
         let workspace = Workspace::at(dir.path()).unwrap();

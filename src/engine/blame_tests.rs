@@ -92,6 +92,7 @@ async fn turn(b: &mut Bench, message: &str) -> Status {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_of_a_turn_that_was_stopped_is_the_chats_in_the_next_one() {
     let mut b = chat("good\n").await;
     stopped(&mut b, "bad\n").await;
@@ -100,6 +101,7 @@ async fn a_failure_of_a_turn_that_was_stopped_is_the_chats_in_the_next_one() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_of_a_turn_that_ended_with_an_error_is_the_chats_in_the_next_one() {
     let mut b = chat("good\n").await;
     changes_b(&mut b, "bad\n", fails(BackendErrorKind::InvalidRequest));
@@ -109,6 +111,7 @@ async fn a_failure_of_a_turn_that_ended_with_an_error_is_the_chats_in_the_next_o
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_edit_of_the_user_elsewhere_makes_no_failure_of_the_chat_old() {
     let mut b = chat("good\n").await;
     assert_eq!(finished(&mut b, "bad\n").await, Status::Failed);
@@ -122,6 +125,7 @@ async fn an_edit_of_the_user_elsewhere_makes_no_failure_of_the_chat_old() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_of_the_chat_is_still_its_own_when_the_session_is_opened_again() {
     for ends in [true, false] {
         for edits in [true, false] {
@@ -140,6 +144,7 @@ async fn a_failure_of_the_chat_is_still_its_own_when_the_session_is_opened_again
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_the_user_broke_or_what_was_wrong_at_first_is_old_in_every_turn() {
     // Wrong before the chat.
     let mut b = chat("bad\n").await;
@@ -161,6 +166,7 @@ async fn what_the_user_broke_or_what_was_wrong_at_first_is_old_in_every_turn() {
 
 /// As with `git stash` or `git switch`, one more turn, and `git stash pop`.
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_of_the_chat_that_the_user_took_away_and_brought_back_is_the_chats() {
     for ends in [true, false] {
         for reopens in [true, false] {
@@ -187,6 +193,7 @@ async fn a_failure_of_the_chat_that_the_user_took_away_and_brought_back_is_the_c
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_of_the_chat_that_came_back_in_other_files_is_unclear() {
     let mut b = chat("good\n").await;
     assert_eq!(finished(&mut b, "bad\n").await, Status::Failed);
@@ -199,6 +206,7 @@ async fn a_failure_of_the_chat_that_came_back_in_other_files_is_unclear() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_that_only_the_user_ever_brought_is_old_however_often_it_comes() {
     let mut b = chat("bad\n").await;
     assert_eq!(note(&mut b).await, Status::FailedBefore);
@@ -216,6 +224,7 @@ const TWO_TESTS: &str = "bad=0; for one in b c; do \
     done; exit $bad";
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn it_is_said_which_change_of_the_chat_brought_a_failure() {
     let mut b = chat("good\n").await;
     put(&b, "c.txt", "good\n");
@@ -253,6 +262,7 @@ const LOADS: &str = "if ! grep -q added b.txt; then \
     echo '      at TestContext.<anonymous> (sum.test.js:9:3)'; exit 1";
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_test_that_could_not_run_before_is_not_called_broken_by_its_repair() {
     let mut b = chat("missing\n").await;
     b.engine.config.verify.test = Some(LOADS.into());
@@ -263,6 +273,7 @@ async fn a_test_that_could_not_run_before_is_not_called_broken_by_its_repair() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_check_that_says_nothing_about_the_cause_proves_nothing() {
     let swap = "if grep -q bad b.txt || ! grep -q bad b.txt && ! [ -e fine ]; then \
         echo 'something is wrong'; exit 1; fi";
@@ -278,6 +289,7 @@ async fn a_check_that_says_nothing_about_the_cause_proves_nothing() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_old_failure_that_the_chat_repaired_and_brought_back_is_its_own() {
     let mut b = chat("bad\n").await;
     assert_eq!(finished(&mut b, "good\n").await, Status::Passed);
@@ -287,6 +299,7 @@ async fn an_old_failure_that_the_chat_repaired_and_brought_back_is_its_own() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn after_undo_a_failure_is_no_longer_the_chats() {
     for ends in [true, false] {
         for goes_on in [true, false] {
@@ -309,6 +322,7 @@ async fn after_undo_a_failure_is_no_longer_the_chats() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn after_going_back_to_a_checkpoint_a_failure_is_no_longer_the_chats() {
     let mut b = chat("good\n").await;
     assert_eq!(finished(&mut b, "bad\n").await, Status::Failed);
@@ -346,6 +360,7 @@ async fn what_undo_could_put_back_only_in_part_is_unclear() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_change_that_undo_left_in_the_files_is_still_the_chats() {
     let mut b = chat("good\n").await;
     stopped(&mut b, "bad\n").await;
@@ -357,6 +372,7 @@ async fn a_change_that_undo_left_in_the_files_is_still_the_chats() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_change_that_undo_brought_back_is_the_chats_again() {
     let mut b = chat("good\n").await;
     stopped(&mut b, "bad\n").await;
@@ -460,6 +476,7 @@ async fn with_team_reopened(b: Bench, server: &wiremock::MockServer, test: &str)
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_team_broke_is_the_chats_in_the_next_turns_as_well() {
     let (mut b, server) = with_team(Some(TEAM_TEST)).await;
     assert_eq!(team_works(&mut b, &server, &[]).await, Status::Failed);
@@ -475,6 +492,7 @@ async fn what_a_team_broke_is_the_chats_in_the_next_turns_as_well() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_team_broke_is_the_chats_also_when_nothing_was_checked_after_it() {
     let (mut b, server) = with_team(None).await;
     team_works(&mut b, &server, &[]).await;
@@ -484,6 +502,7 @@ async fn what_a_team_broke_is_the_chats_also_when_nothing_was_checked_after_it()
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_file_of_a_team_that_git_ignores_by_now_was_not_there_before() {
     let (mut b, server) = with_team(Some(TEAM_TEST)).await;
     let users = [(".gitignore", "*.log\n.varuna/\none.txt\n")];
@@ -493,6 +512,7 @@ async fn a_file_of_a_team_that_git_ignores_by_now_was_not_there_before() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_the_user_broke_while_a_team_worked_is_the_users() {
     let of_users = TEAM_TEST.replace("one.txt", "never.txt");
     for file in ["b.txt", "c.log"] {
@@ -506,6 +526,7 @@ async fn what_the_user_broke_while_a_team_worked_is_the_users() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_team_and_the_user_broke_at_the_same_time_is_told_apart() {
     let (mut b, server) = with_team(Some(TEAM_TEST)).await;
     let users = [("b.txt", "bad\n"), ("c.log", "bad\n")];

@@ -10,6 +10,7 @@ use super::*;
 use crate::config::{Mode, PermissionConfig};
 use crate::permissions::{DenyAll, ForGood};
 use crate::protocol::LiveEvent;
+use crate::workspace::slashed;
 
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -428,7 +429,7 @@ impl Helper {
 
     /// `~` in it is the user's own folder.
     async fn run(&self, command: &str) -> Result<(), String> {
-        let command = command.replace('~', &self.users.display().to_string());
+        let command = command.replace('~', &slashed(&self.users));
         run(&self.consent, &command).await
     }
 

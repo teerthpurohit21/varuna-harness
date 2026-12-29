@@ -17,7 +17,7 @@ use crate::permissions::{Approval, DenyAll};
 use crate::picture;
 use crate::protocol::{Attachment, LiveEvent, LiveSink};
 use crate::session::SessionStore;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, real_path, slashed};
 
 const REPORT: &[u8] = include_bytes!("../../tests/pdf/plain.pdf");
 
@@ -91,10 +91,33 @@ async fn a_dropped_picture_becomes_a_label_and_is_listed_below_the_box() {
 }
 
 #[tokio::test]
+async fn a_file_on_another_computer_is_not_looked_at() {
+    crate::workspace::AS_ON_WINDOWS.set(true);
+    let project = project();
+    let (mut chat, keys) = chat_in(project.path(), "").await;
+    // Also with one of this computer before it, and named by the user.
+    for text in [
+        "//elsewhere/share/a.png",
+        "shot.png //elsewhere/share/a.png",
+    ] {
+        drop_on(&keys, text);
+        settle(&mut chat).await;
+        assert_eq!(chat.input.text().trim(), text);
+        let window = seen(&mut chat);
+        assert!(
+            window.contains("it stays text: a.png: it is on another computer"),
+            "{window}"
+        );
+        press(&keys, Esc);
+        chat.input.set("");
+    }
+}
+
+#[tokio::test]
 async fn enter_waits_until_every_file_was_read() {
     let project = project();
     let (mut chat, keys) = chat_in(project.path(), "").await;
-    drop_on(&keys, r"shot.png a\ report.pdf");
+    drop_on(&keys, "shot.png 'a report.pdf'");
     write(&keys, "compare");
     press(&keys, Enter);
     let sent = settle(&mut chat).await;
@@ -183,7 +206,8 @@ async fn backspace_takes_a_label_away_whole_and_the_picture_with_it() {
 #[tokio::test]
 async fn a_file_that_cannot_go_along_stays_text_and_nothing_is_sent() {
     let project = project();
-    let rule = format!("read({}/shot.png)", project.path().display());
+    let folder = real_path(project.path()).unwrap();
+    let rule = format!("read({}/shot.png)", slashed(&folder));
     let (mut chat, keys) = chat_in(project.path(), &rule).await;
     for (file, why) in [("broken.png", "it is damaged"), ("shot.png", "rule")] {
         write(&keys, &format!("look at @{file}"));

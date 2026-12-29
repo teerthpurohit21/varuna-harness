@@ -97,7 +97,8 @@ fn of_address(text: &str) -> Option<String> {
     let address = text
         .starts_with("file://")
         .then(|| reqwest::Url::parse(text))?;
-    let address = address.ok()?;
+    // With a host it is on another computer.
+    let address = address.ok().filter(|address| !address.has_host())?;
     let path = address.path().to_ascii_lowercase();
     if path.contains("%2f") || path.contains("%5c") {
         return None;

@@ -822,6 +822,7 @@ pub(crate) mod tests {
             &["config", "user.name", "T"],
             &["config", "commit.gpgsign", "false"],
             &["config", "core.hooksPath", "/dev/null"],
+            &["config", "core.autocrlf", "false"],
         ] {
             run(dir.path(), args).await.unwrap();
         }

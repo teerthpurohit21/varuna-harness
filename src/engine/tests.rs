@@ -969,6 +969,7 @@ async fn tests_still_run_when_no_snapshot_could_be_taken() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_turn_broke_is_blamed_on_it_in_the_next_one_too() {
     let script = vec![
         write("b.txt", "bad"),
@@ -1599,6 +1600,7 @@ fn only_the_unread_part_of_a_message_is_taken_back() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failed_check_is_not_forgotten_when_the_model_says_done() {
     let script = vec![write("b.txt", "bad"), say("All good."), say("Really.")];
     let mut config = test_config();

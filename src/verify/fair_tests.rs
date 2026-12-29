@@ -86,6 +86,7 @@ impl Project {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_folder_that_is_only_called_a_cache_is_there_for_the_earlier_files() {
     let test = "cat fixture_cache/x && grep good a.txt || { echo 'not ok 1 - a'; exit 1; }";
     let mut project = Project::new(test);
@@ -150,6 +151,7 @@ async fn a_check_that_reaches_the_present_files_in_a_hidden_way_is_unclear() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn another_reason_or_more_failures_are_not_the_old_ones() {
     let minitest = "n=0; for name in $(cat a.txt); do n=$((n+1)); printf '  %s) Failure:\\nTestCart#test_%s [t.rb:6]:\\nExpected: 3\\n' $n $name; done; echo \"3 runs, $n failures\"; exit 1";
     for (test, old, new) in [
@@ -218,6 +220,7 @@ grep good dist/app.js || { echo 'not ok 1 - app'; echo '  error: not good'; exit
 ";
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_check_builds_from_the_earlier_files_stays_out_of_the_project() {
     let mut project = Project::new("sh build.sh");
     project.put("build.sh", BUILDS_FIRST);
@@ -265,6 +268,7 @@ async fn a_check_cannot_write_into_the_project_by_any_way() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn nothing_is_put_or_removed_behind_a_link_in_the_copy() {
     if !can_link() {
         return;
@@ -305,6 +309,7 @@ async fn what_the_change_removed_from_an_ignored_folder_is_not_an_old_failure() 
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn output_that_only_differs_in_times_places_and_order_is_the_same_failure() {
     let test = "for word in $(ls order); do echo \"error: $word\"; done; echo \"ran in $(date +%N)ms at $PWD\"; echo \"pid $$\"; exit 1";
     let mut project = Project::new(test);
@@ -315,6 +320,7 @@ async fn output_that_only_differs_in_times_places_and_order_is_the_same_failure(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn nothing_is_left_of_the_copies() {
     let mut project = Project::new("");
     project.put_outside("log", "");
@@ -343,6 +349,7 @@ fn large(path: &Path, size: u64) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_copy_has_a_limit_and_what_is_beyond_it_can_still_be_read() {
     if !can_link() {
         return;
@@ -377,6 +384,7 @@ async fn a_copy_has_a_limit_and_what_is_beyond_it_can_still_be_read() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_project_that_is_too_large_for_a_copy_is_said_to_be() {
     let mut project = Project::new("echo 'error: always'; exit 1");
     for number in 0..45 {
@@ -414,6 +422,7 @@ async fn an_environment_of_python_is_used_where_it_is() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_new_failure_is_shown_with_its_reason() {
     let minitest = "n=0; for name in $(cat a.txt); do n=$((n+1)); printf '  %s) Failure:\\nTestCart#test_%s [t.rb:6]:\\nExpected: %s\\n\\n' $n $name $name-3; done; echo \"3 runs, $n failures\"; exit 1";
     let mut project = Project::new(minitest);
@@ -424,6 +433,7 @@ async fn a_new_failure_is_shown_with_its_reason() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_no_commit_holds_is_not_taken_for_old() {
     // What it reads, its earlier and its present text, and whether the failure is certainly old.
     for (test, file, old, new, is_old) in [
@@ -477,6 +487,7 @@ const CHECKER: &str = "awk '/WRONG/ { printf \"%s(%d,5): error TS2322: Type \\04
     FILENAME, FNR; bad = 1 } END { exit bad }' src/*.ts";
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_checkers_complaint_about_another_line_is_new_and_a_moved_one_is_old() {
     for (old, new, status, named) in [
         // One repaired, and another caused.
@@ -523,6 +534,7 @@ async fn a_checkers_complaint_about_another_line_is_new_and_a_moved_one_is_old()
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_complaint_goes_with_its_line_into_a_renamed_file() {
     for (new, expected) in [
         ("a\nb\nx WRONG\n", Status::FailedBefore),
@@ -539,6 +551,7 @@ async fn a_complaint_goes_with_its_line_into_a_renamed_file() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn of_two_alike_complaints_the_chats_own_is_known_by_its_line() {
     let mut project = Project::new("true");
     project.put("src/a.ts", "a\nold WRONG\n");
@@ -570,6 +583,7 @@ async fn of_two_alike_complaints_the_chats_own_is_known_by_its_line() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_moved_complaint_is_unclear_when_the_earlier_files_are_lost() {
     for (now, expected) in [
         ("a\nold WRONG\n", Status::FailedBefore),
@@ -599,6 +613,7 @@ async fn a_moved_complaint_is_unclear_when_the_earlier_files_are_lost() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_line_in_a_file_that_no_snapshot_holds_is_only_known_by_its_number() {
     let test = "n=$(cat line); echo 'not ok 1 - cart'; echo \"  at dist/cart.js:$n:3\"; exit 1";
     for (now, expected) in [("7", Status::FailedBefore), ("9", Status::Inconclusive)] {
@@ -610,6 +625,7 @@ async fn a_line_in_a_file_that_no_snapshot_holds_is_only_known_by_its_number() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_test_that_comes_another_way_to_the_same_line_is_unclear() {
     let test = "n=$(cat from); echo 'not ok 1 - cart'; \
         echo '  at check (cart.js:1:3)'; echo \"  at cart (cart.js:$n:3)\"; exit 1";
@@ -629,6 +645,7 @@ fn runner(words: &str) -> String {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_test_that_fails_on_another_line_is_unclear_and_on_a_moved_one_old() {
     let node = "✖ cart (0.5ms)\\n\\n✖ failing tests:\\n\\n✖ cart (0.5ms)\\n  Error: no\\n      at Context.<anonymous> (shop/cart_test.x:%d:10)\\n";
     let cargo = "test cart ... FAILED\\n\\nfailures:\\n\\n---- cart stdout ----\\n\\nthread 'cart' (7) panicked at shop/cart_test.x:%d:9:\\nno\\n\\nfailures:\\n    cart\\n";
@@ -659,6 +676,7 @@ async fn a_test_that_fails_on_another_line_is_unclear_and_on_a_moved_one_old() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn the_second_assertion_of_a_node_test_is_not_taken_for_the_first() {
     // Only where Node is there: the test above has its words.
     if std::process::Command::new("node")

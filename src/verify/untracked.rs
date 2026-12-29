@@ -184,7 +184,7 @@ impl Untracked {
             own.peek()?;
             let mut hash = Sha256::new();
             for (path, stamp) in own {
-                hash.update(format!("{}\0{}\n", path.display(), stamp.text()));
+                hash.update(format!("{}\0{}\n", slashed(path), stamp.text()));
             }
             let hash = hash.finalize();
             let number = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();

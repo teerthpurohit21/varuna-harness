@@ -12,7 +12,7 @@ use crate::Result;
 use crate::permissions::{Consent, NO_RULE, Request};
 use crate::protocol::{Running, ToolCall, ToolSpec};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput};
-use crate::workspace::{Workspace, elsewhere};
+use crate::workspace::{Workspace, elsewhere, on_windows};
 
 /// The agent's program calls it; its model never sees it.
 const NAME: &str = "approve";
@@ -46,6 +46,14 @@ fn searched(place: PathBuf, only: Vec<String>, workspace: &Workspace) -> Subject
             folder: place,
             only,
         },
+    }
+}
+
+/// Windows takes `a\*` for `a/*`. Elsewhere a backslash is no way into a folder.
+fn one_way(pattern: &str) -> String {
+    match on_windows() {
+        true => pattern.replace('\\', "/"),
+        false => pattern.to_owned(),
     }
 }
 
@@ -127,7 +135,8 @@ fn ours(
             ("read", json!({"path": path}), vec![Subject::Read(file)])
         }
         "Glob" => {
-            let (folder, rest) = fixed_part(text("pattern"));
+            let pattern = one_way(text("pattern"));
+            let (folder, rest) = fixed_part(&pattern);
             let start = workspace.place(Path::new(text("path")).join(folder));
             let subject = match rest {
                 "" => Subject::Read(start),
@@ -137,7 +146,7 @@ fn ours(
         }
         "Grep" => {
             let start = workspace.place(text("path"));
-            let subject = searched(start, separate(text("glob")), workspace);
+            let subject = searched(start, separate(&one_way(text("glob"))), workspace);
             ("grep", input.clone(), vec![subject])
         }
         _ => (name, input.clone(), vec![Subject::External(name.into())]),
@@ -219,6 +228,7 @@ mod tests {
     use super::*;
     use crate::config::{Mode, PermissionConfig};
     use crate::permissions::{Decision, Policy};
+    use crate::workspace::slashed;
 
     #[test]
     fn rules_reach_the_tools_of_another_agent() {
@@ -257,6 +267,28 @@ mod tests {
         assert!(matches!(subjects()[..], [Subject::Read(_)]));
         crate::workspace::AS_ON_WINDOWS.set(true);
         assert!(matches!(subjects()[..], [Subject::Search { .. }]));
+    }
+
+    #[test]
+    fn a_pattern_with_backslashes_is_the_same_search_on_windows() {
+        crate::workspace::AS_ON_WINDOWS.set(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path()).unwrap();
+        let subject = |tool: &str, input: Value| {
+            let subjects = ours(tool, &input, &ws).unwrap().1;
+            let [Subject::Search { folder, only }] = &subjects[..] else {
+                panic!("{subjects:?}");
+            };
+            (folder.clone(), only.clone())
+        };
+        let root = slashed(ws.root()).replace('/', r"\");
+        for pattern in [r"private\*.txt".into(), format!(r"{root}\private\*.txt")] {
+            let found = subject("Glob", json!({"pattern": pattern}));
+            let expected = (ws.root().join("private"), vec!["*.txt".into()]);
+            assert_eq!(found, expected, "{pattern}");
+        }
+        let (_, only) = subject("Grep", json!({"pattern": "x", "glob": r"private\**"}));
+        assert_eq!(only, ["private/**"]);
     }
 
     #[test]

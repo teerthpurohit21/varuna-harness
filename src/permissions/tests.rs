@@ -1858,7 +1858,7 @@ fn a_command_in_a_copy_may_only_look_at_the_users_own_files() {
     let project = Workspace::at(project.path()).unwrap();
     let copy = project.state_dir().join("worktrees/x/claude");
     std::fs::create_dir_all(&copy).unwrap();
-    let root = project.root().display();
+    let root = slashed(project.root());
     for file in ["a.txt", ".env", ".varuna/other.txt"] {
         std::fs::write(project.root().join(file), "x\n").unwrap();
     }

@@ -45,7 +45,26 @@ fn put(b: &Bench, name: &str, text: &str) {
     std::fs::write(b.dir.path().join(name), text).unwrap();
 }
 
+/// Nothing keeps a check on the earlier files from writing into the project there, so none is run.
+#[cfg(windows)]
 #[tokio::test]
+async fn on_windows_a_failure_goes_back_once_and_nobody_knows_whether_it_is_old() {
+    let script = vec![
+        write("b.txt", "fine"),
+        say("I made b."),
+        say("The tests are not part of it."),
+    ];
+    let mut b = bench(tested(OLD), script, vec![]).await;
+    let outcome = turn(&mut b, "make b").await;
+    let ended = (outcome.stop, outcome.checks);
+    assert_eq!(ended, (Stop::Done, Status::Inconclusive), "that is no pass");
+    assert_eq!(requests(&b), 3, "it was asked once");
+    let asked = told(&b, 2);
+    assert!(asked.contains("nobody knows whether it did"), "{asked}");
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_old_failure_goes_back_once_and_is_blamed_on_nobody_when_nothing_follows() {
     let script = vec![
         write("b.txt", "fine"),
@@ -110,6 +129,7 @@ async fn a_repair_with_a_command_counts_as_going_on() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_command_that_changes_nothing_is_no_repair() {
     let look = call("bash", json!({"command": "ls"}));
     let script = vec![write("b.txt", "fine"), say("done"), look, say("Not mine.")];
@@ -167,6 +187,7 @@ async fn a_turn_without_a_change_is_not_asked_about_old_failures() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn new_failures_are_the_models_and_the_old_ones_beside_them_are_named() {
     let list = |text: &str| call("write", json!({"path": "list.txt", "content": text}));
     let script = vec![
@@ -194,6 +215,7 @@ async fn new_failures_are_the_models_and_the_old_ones_beside_them_are_named() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_model_repaired_of_the_old_failures_is_said_beside_what_is_left() {
     let list = |text: &str| call("write", json!({"path": "list.txt", "content": text}));
     let script = |more: Vec<super::tests::Script>| {
@@ -240,6 +262,7 @@ async fn what_a_model_repaired_of_the_old_failures_is_said_beside_what_is_left()
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn work_that_was_done_stays_done_when_the_question_fails() {
     for broken in [
         fails(BackendErrorKind::InvalidRequest),
@@ -262,6 +285,7 @@ async fn work_that_was_done_stays_done_when_the_question_fails() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn no_step_is_left_for_the_question_at_the_step_limit() {
     let script = vec![write("b.txt", "fine"), say("I made b.")];
     let config = Config {
@@ -396,6 +420,7 @@ fn writes(dir: &Path, text: &str) -> DelegateStatus {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_agent_alone_is_asked_about_old_failures_in_the_same_way() {
     let nothing: fn(&Path) -> DelegateStatus = |_| DelegateStatus::Completed;
     let (_, outcome, asked) = alone(OLD, vec![|d| writes(d, "1"), nothing]).await;

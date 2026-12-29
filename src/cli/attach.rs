@@ -21,6 +21,7 @@ use super::ui::{Paint, plain};
 use crate::engine::Gate;
 use crate::media::{self, Media};
 use crate::protocol::Attachment;
+use crate::workspace::elsewhere;
 
 /// So many files are listed below the box.
 const MAX_LISTED: usize = 4;
@@ -64,6 +65,11 @@ impl Reading {
 /// Each reading of a text is a list of paths. The first one that names only files counts.
 async fn read(gate: Gate, readings: Vec<Vec<String>>) -> Found {
     for paths in readings {
+        let is_away = |path: &&String| elsewhere(Path::new(path), gate.root()).is_some();
+        if let Some(path) = paths.iter().find(is_away) {
+            let why = "it is on another computer. Copy it to this one first";
+            return Found::Refused(format!("{}: {why}", name(path)));
+        }
         if !are_files(&gate, &paths).await {
             continue;
         }

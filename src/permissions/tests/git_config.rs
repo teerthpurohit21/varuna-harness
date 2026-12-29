@@ -40,6 +40,19 @@ fn a_setting_that_names_another_computer_is_a_question() {
     assert!(asks(&decide()));
 }
 
+/// Git for Windows looks for it in the folder that git is installed in.
+#[test]
+fn a_setting_that_begins_at_the_top_is_a_question_on_windows() {
+    crate::workspace::AS_ON_WINDOWS.set(true);
+    let p = Planted::new();
+    let policy = policy(Mode::Ask, &[], &[], &[]);
+    let decide = || exec(&policy, &p.f.ws, "git blame a.txt");
+    set(p.root(), "core.hooksPath", "/dev/null");
+    assert_eq!(decide(), Decision::Allow, "nothing is there");
+    set(p.root(), "blame.ignoreRevsFile", "/gone/a");
+    assert!(asks(&decide()));
+}
+
 /// A repository with one commit and one change, and a program that leaves a mark.
 struct Planted {
     f: Fixture,

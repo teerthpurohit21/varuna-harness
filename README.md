@@ -199,7 +199,10 @@ What you will see that other harnesses do not show:
   them" and an agent works on the old ones; from then on they count as its own.
   A failure is the same one when it is on the same line of code, wherever that
   line is now. When nobody can tell whose it is, that is what you read, and
-  `varuna run` ends with an error code.
+  `varuna run` ends with an error code. On Windows that is so for every check that
+  could write files, such as your tests: nothing there keeps it out of your project
+  while it runs on the earlier files. The model is asked once to look at the
+  failure, and no stronger model is called for it.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it

@@ -1988,3 +1988,19 @@ also when the checking script was not there before and its shell ended with 2 in
 - An open question covers the bar at the bottom, so nothing there can be waited for meanwhile. In it a letter selects and Enter
   says it.
 - An empty input goes on with the work after a command has ended. Whatever a turn does with what the user typed has to pass that by.
+
+## 2026-12-29 - Windows: two holes closed, and what 105 failed tests were about
+
+**Did:** On Windows, a search of Claude with `\` in its pattern is judged by the folder that it reads (`one_way` in
+`src/backends/agent/approve.rs`), a dropped or named file on another computer is never looked at (`src/cli/attach.rs`,
+`src/cli/dropped.rs`), a git setting that begins with `/` is a question (`place` in `src/permissions/git_config.rs`), and the same
+files get the same fingerprint however they were named (`src/verify/untracked.rs`).
+**Why:** The build of 0.4.0 stopped at its tests on Windows. Most failures were tests that expect the paths of Linux.
+**Gotchas:**
+- Windows has no guard for a check on a copy (`src/verify/guard.rs`), so a failed check is "unclear" there and never `Failed`: the
+  model is asked once, and nothing escalates. 80 tests that need the guard are ignored there with that reason. A guard for Windows
+  would bring them back.
+- `canonicalize()` gives `\\?\C:\...` and GitHub's temporary folder has a short name (`RUNNER~1`): tests take `real_path`, and
+  `slashed` for whatever goes into a command or a rule.
+- A check that nothing on another computer is touched has to come before the first look at the path (`workspace::elsewhere`).
+- `AS_ON_WINDOWS` lets a test on Linux take the rules of Windows. It changes the rules, not the separators of `Path`.

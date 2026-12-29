@@ -95,6 +95,7 @@ fn save(engine: &mut Engine, kind: &str, payload: serde_json::Value) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn it_shows_the_steps_the_changes_and_the_checks_as_it_did_before() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();

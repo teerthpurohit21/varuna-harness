@@ -317,7 +317,7 @@ fn behind_a_link(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn on_windows() -> bool {
+pub(crate) fn on_windows() -> bool {
     #[cfg(test)]
     if AS_ON_WINDOWS.get() {
         return true;
@@ -346,7 +346,9 @@ pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::
     return std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
     {
-        let (target, link) = (target.as_ref(), link.as_ref());
+        // Windows does not follow a link that was written with `/`.
+        let target = PathBuf::from(target.as_ref().to_string_lossy().replace('/', "\\"));
+        let (target, link) = (target.as_path(), link.as_ref());
         if link.parent().unwrap_or(link).join(target).is_dir() {
             std::os::windows::fs::symlink_dir(target, link)
         } else {
@@ -481,7 +483,7 @@ mod tests {
     #[test]
     fn a_copy_of_the_project_begins_in_the_same_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = real_path(dir.path()).unwrap();
         for folder in ["app/.varuna", "app/pkg/src", "copy"] {
             std::fs::create_dir_all(top.join(folder)).unwrap();
         }
@@ -605,7 +607,7 @@ mod tests {
     #[test]
     fn a_git_folder_that_is_no_repository_is_passed_by_as_git_does() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = real_path(dir.path()).unwrap();
         let below = top.join("pkg/src");
         std::fs::create_dir_all(&below).unwrap();
         std::fs::create_dir(top.join(".git")).unwrap();

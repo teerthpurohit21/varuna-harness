@@ -944,9 +944,12 @@ async fn an_agents_changes_go_through_the_same_rules_and_the_same_question() {
         "nobody was asked about those"
     );
     may(&lead, "Read", json!({"file_path": "/usr/include/stdio.h"})).await;
-    assert_eq!(
-        asked.lock().unwrap()[2],
-        "read: read /usr/include/stdio.h, which is outside the project"
+    // Windows puts the drive before it.
+    let third = asked.lock().unwrap()[2].clone();
+    let outside = "/usr/include/stdio.h, which is outside the project";
+    assert!(
+        third.starts_with("read: read ") && third.ends_with(outside),
+        "{third}"
     );
     assert_eq!(lead.offered.running.load(Relaxed), 0);
 
@@ -1784,6 +1787,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_failed_before_a_teams_work_is_blamed_on_nobody() {
     let (dir, server) = (repo().await, workers().await);
     let mut config = config(&server);
@@ -1803,6 +1807,7 @@ async fn what_failed_before_a_teams_work_is_blamed_on_nobody() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_team_broke_is_blamed_on_it() {
     let (dir, server) = (repo().await, workers().await);
     let mut config = config(&server);

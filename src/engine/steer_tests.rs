@@ -255,6 +255,7 @@ async fn it_is_still_known_after_the_conversation_was_shortened() {
 
 /// Only the answer about them says whether they are this turn's own.
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn nothing_new_is_read_while_the_model_is_asked_about_old_failures() {
     let mut config = test_config();
     config.verify.test = Some("echo old trouble; exit 1".into());

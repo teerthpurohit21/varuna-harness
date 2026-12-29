@@ -17,7 +17,7 @@ use crate::permissions::{Approval, Approver, Lasts, Policy, Saved, Wish};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, DelegationResult, LiveEvent, Outcome,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, real_path, slashed};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -1122,6 +1122,23 @@ fn a_turn_that_failed_says_why() {
     assert!(!ended(json!({"message": "x", "codexErrorInfo": status(500)})).auth_failed);
 }
 
+/// Without the drive and the backslashes of Windows, which `{:?}` writes twice.
+fn as_on_linux(told: String, root: &str) -> String {
+    if cfg!(not(windows)) {
+        return told.replace(root, "/work");
+    }
+    let drive = &root[..2];
+    let told = told.replace(&root.replace('\\', r"\\"), "/work");
+    let told = told.replace(&slashed(Path::new(root)), "/work");
+    let told = told.replace(&format!("{drive}/"), "/");
+    let told = told.replace(&format!(r#""{drive}\\""#), r#""/""#);
+    let in_quotes = told.split('"').map(|part| match part.starts_with("/work") {
+        true => part.replace(r"\\", "/"),
+        false => part.to_owned(),
+    });
+    in_quotes.collect::<Vec<_>>().join("\"")
+}
+
 /// How a request looks to the user and to the rules: the call, what it touches, and what is said beside it.
 fn shown(workspace: &Workspace, method: &str, params: Value, changes: Value) -> String {
     let live = LiveSink::null();
@@ -1146,7 +1163,7 @@ fn shown(workspace: &Workspace, method: &str, params: Value, changes: Value) -> 
                 "{} {}\n{subjects:?}\n{}|{}",
                 call.name, call.arguments, act.more, act.says
             );
-            told.replace(&root, "/work")
+            as_on_linux(told, &root)
         }
     }
 }
@@ -1566,7 +1583,7 @@ impl Folders {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.home.path().canonicalize().unwrap().join(name)
+        real_path(self.home.path()).unwrap().join(name)
     }
 
     fn consent(&self, project: &str, access: DelegateAccess) -> Consent {
@@ -1589,7 +1606,7 @@ impl Folders {
 
     fn asked(&self) -> Vec<String> {
         let mut asked = self.user.asked.lock().unwrap();
-        let home = self.path("").display().to_string();
+        let home = slashed(&self.path(""));
         let told = asked.drain(..).map(|wish| wish.told().replace(&home, "~/"));
         told.collect()
     }
@@ -1606,7 +1623,7 @@ async fn a_folder_is_opened_without_its_files_that_hold_secrets() {
     let entries = got["entries"].as_array().unwrap();
     let path = |path: &Path| json!({"type": "path", "path": path});
     assert_eq!(entries[0], json!({"access": "read", "path": path(&other)}));
-    let env = format!("{}/**/.env", other.display());
+    let env = format!("{}/**/.env", slashed(&other));
     let env = json!({"access": "deny", "path": {"type": "glob_pattern", "pattern": env}});
     assert!(entries.contains(&env), "{got}");
     // Codex tells its model what it got.
@@ -1875,7 +1892,7 @@ async fn an_always_for_a_folder_stays_with_the_project() {
         consent
     };
     let answer = |answer: Approval| folders.user.answers.lock().unwrap().push_back(answer);
-    let rule = format!("read({})", folders.path("other").display());
+    let rule = format!("read({})", slashed(&folders.path("other")));
     answer(Approval::Always(rule.clone()));
     folders.wish(&chat("one"), wish.clone()).await.unwrap();
     let asked = folders.user.asked.lock().unwrap().pop().unwrap();

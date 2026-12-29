@@ -167,6 +167,7 @@ async fn an_ignored_file_that_was_there_is_never_deleted_by_undo() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_wrong_value_in_an_ignored_file_is_a_failure_of_the_chat() {
     let mut config = test_config();
     config.verify.test = Some(

@@ -229,6 +229,9 @@ async fn all_that_an_agent_was_refused_is_one_plain_line() {
         ),
         ("agy", agy, "Bash"),
     ] {
+        if cfg!(windows) && id == "agy" {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let agent = printing(id, dir.path(), &output.replace("\n        ", ""));

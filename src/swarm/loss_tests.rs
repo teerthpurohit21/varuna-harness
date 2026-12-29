@@ -383,6 +383,7 @@ async fn a_parser_alone_does_not_make_work_verified() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_task_answers_only_for_what_it_broke() {
     let dir = repo().await;
     let root = dir.path();
@@ -647,6 +648,7 @@ async fn asked_about_old(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_agent_is_asked_once_about_what_failed_before_and_may_leave_it() {
     for status in [DelegateStatus::Completed, DelegateStatus::Failed] {
         let (report, calls, _dir) = asked_about_old(move |_| status).await;

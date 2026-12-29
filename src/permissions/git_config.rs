@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::shell::{self, Segment, program, unwrap};
 use super::{git_files, is_secret};
 use crate::vcs::git;
-use crate::workspace::{elsewhere, real_path};
+use crate::workspace::{elsewhere, on_windows, real_path};
 
 /// How long all the looking may take.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -362,7 +362,10 @@ fn place(value: &str, base: &Path) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("~/") {
         return Some(dirs::home_dir()?.join(rest));
     }
-    let place = (!value.starts_with(['~', '%'])).then(|| base.join(value))?;
+    // Git for Windows looks for `/x` in the folder that it is installed in.
+    let is_below_git = on_windows() && value.starts_with('/') && value != "/dev/null";
+    let is_gits_own = is_below_git || value.starts_with(['~', '%']);
+    let place = (!is_gits_own).then(|| base.join(value))?;
     elsewhere(&place, base).is_none().then_some(place)
 }
 

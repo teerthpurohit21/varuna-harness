@@ -41,7 +41,7 @@ async fn look(home: &Path, project: &Path, deny: &[&str]) -> (Value, Files) {
 fn names(files: &Value, home: &Path, may: &str) -> Vec<String> {
     let files = files.as_object().unwrap().iter();
     let names = files.filter(|(_, is)| **is == may);
-    let home = home.display().to_string();
+    let home = slashed(home);
     let names = names.map(|(name, _)| name.replace(&home, "~"));
     let mut names: Vec<_> = names.filter(|name| name != ":slash_tmp").collect();
     names.sort();
@@ -268,7 +268,7 @@ async fn what_belongs_to_the_project_outside_its_folder_is_open() {
     // Without the rest git would call all of it deleted.
     let (part, _) = files(&home, &main.join("pkg"), &[]).await;
     assert!(is_open(&part, &home, "main/root.txt") && is_open(&part, &home, "main/.git/HEAD"));
-    let env = format!("{}/**/.env", main.display());
+    let env = format!("{}/**/.env", slashed(&main));
     assert_eq!(part[env.as_str()], "deny");
 
     let (beside, _) = files(&home, &home.join("beside"), &[]).await;

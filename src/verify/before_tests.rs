@@ -118,6 +118,7 @@ fn kept(noted: Noted) -> Noted {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn an_old_failure_is_not_the_changes_and_hides_no_later_check() {
     let mut project = Project::linted();
     project.ladder.config.check = Some("echo types; exit 0".into());
@@ -141,6 +142,7 @@ async fn an_old_failure_is_not_the_changes_and_hides_no_later_check() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_new_problem_in_a_file_with_old_ones_is_the_changes() {
     let mut project = Project::linted();
     project.put("a.py", "# bad old\n");
@@ -156,6 +158,7 @@ async fn a_new_problem_in_a_file_with_old_ones_is_the_changes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_problem_that_only_moved_is_not_new() {
     let mut project = Project::linted();
     project.put("a.py", "# bad\n");
@@ -172,6 +175,7 @@ async fn a_problem_that_only_moved_is_not_new() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_the_user_had_not_committed_is_not_the_changes() {
     let mut project = Project::linted();
     let root = project.dir.path().to_path_buf();
@@ -232,6 +236,7 @@ async fn everything_in_a_new_project_is_the_changes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_check_that_starts_to_hang_is_the_changes() {
     let mut project = Project::tested("cat *.txt; if grep -q hang a.txt; then sleep 60; fi");
     project.ladder.config.timeout_secs = Some(1);
@@ -281,6 +286,7 @@ async fn an_old_syntax_error_in_the_next_file_is_old_too() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn failures_that_are_taken_on_are_the_changes_until_it_is_over() {
     let mut project = Project::linted();
     project.put("a.py", "# bad one\n# bad two\n");
@@ -342,6 +348,7 @@ fn counted(log: &Path, check: &str) -> String {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
     let outside = tempfile::tempdir().unwrap();
     let log = outside.path().join("log");
@@ -390,6 +397,7 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_turn_broke_stays_its_own_until_it_is_repaired() {
     let mut project = Project::linted();
     project.put("old.py", "# bad old\n");
@@ -451,6 +459,7 @@ async fn what_a_turn_broke_stays_its_own_until_it_is_repaired() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn one_look_is_enough_when_only_the_chat_changed_files() {
     let outside = tempfile::tempdir().unwrap();
     let log = outside.path().join("log");
@@ -474,6 +483,7 @@ async fn one_look_is_enough_when_only_the_chat_changed_files() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn looking_back_ends_when_it_takes_longer_than_the_check_may() {
     let outside = tempfile::tempdir().unwrap();
     let log = outside.path().join("log");
@@ -499,6 +509,7 @@ async fn looking_back_ends_when_it_takes_longer_than_the_check_may() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn looking_back_ends_where_nothing_earlier_can_say_more() {
     let outside = tempfile::tempdir().unwrap();
     let log = outside.path().join("log");
@@ -525,6 +536,7 @@ async fn looking_back_ends_where_nothing_earlier_can_say_more() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_check_that_passed_during_a_turn_was_right_then() {
     let mut project = Project::tested("! grep bad a.txt");
     project.put("a.txt", "bad\n");
@@ -541,6 +553,7 @@ async fn a_check_that_passed_during_a_turn_was_right_then() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_check_that_the_chat_made_hang_is_its_own_until_it_ends() {
     let mut project = Project::tested("cat *.txt; if grep -q hang a.txt; then sleep 60; fi");
     project.ladder.config.timeout_secs = Some(1);
@@ -577,6 +590,7 @@ async fn what_is_unclear_stays_so_in_the_next_turns() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_a_check_said_of_files_that_were_changed_afterwards_is_not_kept() {
     let mut project = Project::tested("if grep bad a.txt; then echo 'error: broken'; exit 1; fi");
     project.put("a.txt", "good\n");
@@ -598,6 +612,7 @@ async fn what_a_check_said_of_files_that_were_changed_afterwards_is_not_kept() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_that_the_chat_or_the_user_may_have_brought_is_unclear() {
     let test = "if grep -q hang a.txt; then sleep 60; fi; \
         if grep -q bad a.txt; then echo 'error: broken'; exit 1; fi";
@@ -617,6 +632,7 @@ async fn a_failure_that_the_chat_or_the_user_may_have_brought_is_unclear() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn what_an_earlier_turn_did_to_files_that_no_snapshot_holds_is_never_called_old() {
     for reopens in [false, true] {
         let mut project = Project::tested("cat data/x; grep -q good data/x");
@@ -638,6 +654,7 @@ async fn what_an_earlier_turn_did_to_files_that_no_snapshot_holds_is_never_calle
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn files_that_no_snapshot_holds_do_not_matter_when_the_check_does_not_need_them() {
     let mut project = Project::tested("! grep bad a.txt");
     project.put("data/x", "1");
@@ -655,6 +672,7 @@ async fn files_that_no_snapshot_holds_do_not_matter_when_the_check_does_not_need
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn the_earlier_files_are_gone_after_the_check_and_the_present_ones_untouched() {
     let outside = tempfile::tempdir().unwrap();
     let place = outside.path().join("place");
@@ -685,6 +703,7 @@ async fn the_earlier_files_are_gone_after_the_check_and_the_present_ones_untouch
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_check_on_the_earlier_files_writes_to_its_own() {
     let command = "case $PWD in */varuna-before-*) echo old > data/out;; esac; ! grep bad a.py";
     let mut project = Project::tested(command);
@@ -704,6 +723,7 @@ if [ -e \"$d/rules\" ]; then echo 'a.py:1:1: error: against the rules'; exit 1; 
 ";
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn rules_that_came_with_the_change_are_not_the_earlier_ones() {
     let mut project = Project::linted();
     project.put("check.sh", SEARCHES_UPWARDS);
@@ -714,6 +734,7 @@ async fn rules_that_came_with_the_change_are_not_the_earlier_ones() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_project_that_is_a_folder_of_a_repository_finds_what_is_around_it() {
     let repo = crate::vcs::git::tests::repo().await;
     let root = repo.path().join("apps/web");
@@ -748,6 +769,7 @@ async fn a_project_that_is_a_folder_of_a_repository_finds_what_is_around_it() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_build_of_the_earlier_files_is_not_taken_for_the_present_one() {
     let mut project = Project::new(VerifyConfig {
         timeout_secs: Some(120),
@@ -785,6 +807,7 @@ async fn a_build_of_the_earlier_files_is_not_taken_for_the_present_one() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_package_that_is_a_folder_of_the_project_is_the_earlier_one() {
     if !crate::workspace::can_link() {
         return;
@@ -803,6 +826,7 @@ async fn a_package_that_is_a_folder_of_the_project_is_the_earlier_one() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "Windows has no guard for a check on a copy")]
 async fn a_failure_is_unknown_when_something_changed_that_no_snapshot_holds() {
     if !crate::workspace::can_link() {
         return;
