@@ -473,7 +473,7 @@ impl Engine {
                     .map(|path| self.workspace.relative(path));
                 let ended = json!({
                     "stop": done.stop, "checks": done.checks, "planned": planned,
-                    "changed": changed.collect::<Vec<_>>(),
+                    "changed": changed.collect::<Vec<_>>(), "unclear": done.unclear,
                 });
                 self.session.append("turn_ended", ended)?;
             }
