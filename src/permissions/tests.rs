@@ -1648,3 +1648,40 @@ fn a_script_is_taken_out_of_its_shell_only_when_there_is_nothing_else() {
         assert_eq!(script_of(whole), None, "{whole}");
     }
 }
+
+#[test]
+fn a_command_in_a_copy_may_only_look_at_the_users_own_files() {
+    let project = tempfile::tempdir().unwrap();
+    let project = Workspace::at(project.path()).unwrap();
+    let copy = project.state_dir().join("worktrees/x/claude");
+    std::fs::create_dir_all(&copy).unwrap();
+    let root = project.root().display();
+    for file in ["a.txt", ".env", ".varuna/other.txt"] {
+        std::fs::write(project.root().join(file), "x\n").unwrap();
+    }
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    let copy = project.copied_to(copy).unwrap();
+    let decide = |mode, command: String| {
+        let policy = Policy::new(mode, PermissionConfig::default(), false);
+        policy.decide("bash", &[Subject::Exec(command)], &copy)
+    };
+    for mode in [Mode::Plan, Mode::Ask] {
+        for command in [
+            format!("cat {root}/a.txt"),
+            "cat ../../../../a.txt".into(),
+            format!("grep -n x {root}/a.txt | head -5"),
+        ] {
+            assert_eq!(decide(mode, command.clone()), Decision::Allow, "{command}");
+        }
+        for command in [
+            format!("cat {root}/.env"),
+            // What other agents do is not the project.
+            format!("cat {root}/.varuna/other.txt"),
+            format!("cat {}", elsewhere.path().display()),
+            format!("cp a.txt {root}/a.txt"),
+            format!("cat a.txt > {root}/a.txt"),
+        ] {
+            assert_ne!(decide(mode, command.clone()), Decision::Allow, "{command}");
+        }
+    }
+}

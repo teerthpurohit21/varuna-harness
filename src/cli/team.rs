@@ -146,7 +146,7 @@ impl Team {
             let time = clock(member.time(now));
             let name = text::pad(&member.name, wide);
             let room = columns.saturating_sub(text::width(&name) + time.len() + 8);
-            let doing = text::cut(&member.doing(), room);
+            let doing = text::cut(&member.doing(now), room);
             let name = match member.done {
                 Some(_) if !here => paint.dim(&name),
                 _ => paint.agent(&name, &name),
@@ -272,7 +272,7 @@ impl Member {
         self.view.open()
     }
 
-    pub fn doing(&self) -> String {
+    pub fn doing(&self, now: Instant) -> String {
         match self.done {
             Some(_) if self.stopped => return "stopped".into(),
             Some(_) if self.failed => return "failed".into(),
@@ -281,11 +281,14 @@ impl Member {
             None if self.started => return "starting".into(),
             None => return "waiting".into(),
         }
-        let doing = self.view.doing();
-        if doing.is_empty() {
-            return "thinking".into();
+        let doing = match self.view.doing(now) {
+            doing if doing.is_empty() => "thinking".into(),
+            doing => doing,
+        };
+        match self.view.todos.progress() {
+            Some(progress) => format!("{progress} · {doing}"),
+            None => doing,
         }
-        doing
     }
 
     pub fn time(&self, now: Instant) -> Duration {
@@ -338,7 +341,8 @@ impl Member {
         let mark = paint.agent(&self.name, "●");
         let mut name = format!("{mark} {}", paint.agent(&self.name, &self.name));
         if self.stopped || self.failed {
-            name += &paint.red(&format!("  {}", self.doing()));
+            let how = if self.stopped { "stopped" } else { "failed" };
+            name += &paint.red(&format!("  {how}"));
         } else if self.done.is_some() && !self.answered {
             name += &paint.dim("  done");
         }

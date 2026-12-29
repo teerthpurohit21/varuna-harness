@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use super::consent::{self, Why};
 use super::line::{Line, Lines};
 use super::panel::{Choice, Panel, Reply};
 use super::text;
 use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
 use crate::backends;
-use crate::permissions::Approval;
+use crate::permissions::trust::Seen;
+use crate::permissions::{Approval, Lasts};
 use crate::protocol::Asks;
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
@@ -33,9 +35,9 @@ pub struct Asked {
 /// Who gets the answer.
 enum To {
     Approver {
-        question: Question,
+        question: Box<Question>,
         who: String,
-        sure: bool,
+        step: Step,
     },
     Model {
         lines: Lines,
@@ -43,6 +45,16 @@ enum To {
         answer: oneshot::Sender<String>,
     },
     Caller,
+}
+
+/// How far the user has come with a permission.
+enum Step {
+    /// Whether it may.
+    May,
+    /// What an "always" would allow, and until when.
+    Always,
+    /// Whether they trust the folder, which has to be so before a yes can be kept for it.
+    Trust(Seen),
 }
 
 /// What an answer leads to.
@@ -54,6 +66,8 @@ pub enum After {
         lines: Lines,
         /// The call it was about, and whether that may run.
         call: Option<(String, bool)>,
+        /// The user has trusted the folder on the way.
+        trusted: bool,
     },
     /// Whoever called gets the answer.
     Told(Option<Reply>),
@@ -80,9 +94,9 @@ impl Asked {
     pub fn permission(question: Question, who: &str, careful: bool, paint: Paint) -> Self {
         let panel = permission(&question, who, careful, paint);
         let to = To::Approver {
-            question,
+            question: Box::new(question),
             who: who.into(),
-            sure: false,
+            step: Step::May,
         };
         Self {
             careful,
@@ -135,6 +149,12 @@ impl Asked {
         self.since.get_or_insert_with(Instant::now);
     }
 
+    /// The user comes back to it from another window. The click or key that brought them is no answer.
+    pub fn seen_anew(&mut self) {
+        self.since = Some(Instant::now());
+        self.ready = false;
+    }
+
     /// Whether the user has seen it: a pause this long came after it was on screen.
     pub fn settled(&mut self, quiet: Duration) -> bool {
         let seen = self.since.is_some_and(|since| since.elapsed() >= SETTLE);
@@ -174,13 +194,14 @@ impl Asked {
             To::Model { .. } => After::Done {
                 lines: self.dropped(paint),
                 call: None,
+                trusted: false,
             },
             To::Caller => After::Told(None),
         }
     }
 
-    pub fn answered(mut self, reply: Reply, paint: Paint) -> After {
-        match &mut self.to {
+    pub fn answered(self, reply: Reply, paint: Paint) -> After {
+        match &self.to {
             To::Caller => After::Told((reply != Reply::Back).then_some(reply)),
             To::Model { options, .. } => {
                 let reply = match reply {
@@ -204,58 +225,97 @@ impl Asked {
                 After::Done {
                     lines: card(paint, lines, &told),
                     call: Some((String::new(), true)),
+                    trusted: false,
                 }
             }
-            To::Approver {
-                question,
-                who,
-                sure,
-            } => match (reply, *sure) {
-                (Reply::Said(why), _) => self.denied(&why, paint),
-                (Reply::Picked(0), false) => self.allowed(Approval::Once, paint),
-                (Reply::Picked(0), true) => {
-                    let rule = question.wish.rule.clone();
-                    self.allowed(Approval::Session(rule), paint)
-                }
-                (Reply::Picked(1), false) => {
-                    // This says something new, so it has to be seen first as well.
-                    let panel = always(question, who, paint);
-                    *sure = true;
-                    After::Open(Box::new(Self {
-                        panel,
-                        since: None,
-                        ready: false,
-                        ..self
-                    }))
-                }
-                _ => {
-                    let panel = permission(question, who, self.careful, paint);
-                    *sure = false;
-                    After::Open(Box::new(Self { panel, ..self }))
-                }
-            },
+            To::Approver { .. } => self.decided(reply, paint),
         }
+    }
+
+    fn decided(mut self, reply: Reply, paint: Paint) -> After {
+        let To::Approver {
+            question,
+            who,
+            step,
+        } = &mut self.to
+        else {
+            return After::Told(None);
+        };
+        let wish = &question.wish;
+        let mut trouble = None;
+        let next = match (reply, std::mem::replace(step, Step::May), &wish.lasts) {
+            (Reply::Said(why), ..) => return self.denied(&why, paint),
+            (Reply::Picked(0), Step::May, _) => return self.allowed(Approval::Once, paint),
+            (Reply::Picked(1), Step::May, _) if !wish.rule.is_empty() => Step::Always,
+            (Reply::Picked(0), Step::Always, _) => {
+                let always = wish.always();
+                return self.allowed(always, paint);
+            }
+            (Reply::Picked(1), Step::Always, Lasts::OnceTrusted(project)) => {
+                Step::Trust(project.look())
+            }
+            (Reply::Picked(0), Step::Trust(seen), Lasts::OnceTrusted(project)) => {
+                match project.trust(seen) {
+                    Ok(true) => {
+                        let always = Approval::Always(wish.rule.clone());
+                        return self.allowed(always, paint);
+                    }
+                    // Its files changed while the question was open, and the yes was not for that.
+                    Ok(false) => Step::Trust(project.look()),
+                    Err(error) => {
+                        trouble = Some(error.to_string());
+                        Step::Always
+                    }
+                }
+            }
+            (_, Step::Trust(_), _) => Step::Always,
+            _ => Step::May,
+        };
+        let panel = match (&next, &wish.lasts) {
+            (Step::Trust(seen), Lasts::OnceTrusted(project)) => {
+                consent::panel(paint, project.folder(), &Why::Kept, seen)
+            }
+            (Step::Always, _) => always(question, who, trouble.as_deref(), paint),
+            _ => permission(question, who, self.careful, paint),
+        };
+        *step = next;
+        // Each step says something of its own, so each has to be seen first. That also keeps a second
+        // Enter after a no from being a yes to the step before.
+        After::Open(Box::new(Self {
+            panel,
+            since: None,
+            ready: false,
+            ..self
+        }))
     }
 
     fn allowed(self, approval: Approval, paint: Paint) -> After {
         let To::Approver { question, who, .. } = self.to else {
             return After::Told(None);
         };
-        let told = match &approval {
-            Approval::Session(rule) => {
-                let what = in_short(&visible(rule));
-                let how_long = how_long(&question);
-                paint.green(&format!("yes, and always {how_long}: {what}"))
+        let what = in_short(&visible(&question.wish.rule));
+        let mut trusted = false;
+        let told = match (&approval, &question.wish.lasts) {
+            (Approval::Always(_), Lasts::ForGood) => {
+                format!("yes, and always in this project: {what}")
             }
-            _ => paint.green("yes, once"),
+            (Approval::Always(_), Lasts::OnceTrusted(_)) => {
+                trusted = true;
+                format!("yes, and always in this project, which you trust now: {what}")
+            }
+            (Approval::Always(_) | Approval::Session(_), _) => {
+                format!("yes, until this chat ends: {what}")
+            }
+            _ => "yes, once".into(),
         };
-        let lines = card(paint, about(&question, &who, paint), &told);
+        let lines = card(paint, about(&question, &who, paint), &paint.green(&told));
         let id = question.wish.call.id.clone();
         // Nobody waits any more when the task was stopped meanwhile, and then nothing runs.
         let allowed = question.answer.send(approval).is_ok();
         After::Done {
             lines,
             call: Some((id, allowed)),
+            trusted,
         }
     }
 
@@ -277,44 +337,72 @@ impl Asked {
         After::Done {
             lines,
             call: Some((id, false)),
+            trusted: false,
         }
     }
 }
 
 fn permission(question: &Question, who: &str, careful: bool, paint: Paint) -> Panel {
-    let choices = vec![
+    let mut choices = vec![
         Choice::new("Allow once", "y yes"),
         Choice::new("Always allow", "a always"),
         Choice::new("Reject", "n no").or_say("what should it do instead? enter alone only says no"),
     ];
+    let every_time = question.wish.rule.is_empty().then(|| {
+        choices.remove(1);
+        Line::words(paint.dim("This is asked every time."))
+    });
+    let reject = choices.len() - 1;
     let sentence = wish(question);
     // The command says it all.
     let sentence = (sentence != "run this command").then(|| Line::said(&paint.bold(&sentence)));
-    let lines = sentence.into_iter().chain(subject(question, paint));
+    let lines = sentence
+        .into_iter()
+        .chain(subject(question, paint))
+        .chain(every_time);
     Panel::new("△ Permission required", choices)
         .from(who)
         .about(lines.collect())
         .at((!careful).then_some(0))
-        .escaping_to(2)
+        .escaping_to(reject)
 }
 
-fn always(question: &Question, who: &str, paint: Paint) -> Panel {
-    let choices = vec![
-        Choice::new("Confirm", "y yes"),
-        Choice::new("Cancel", "n no"),
-    ];
+/// `trouble` is why the last answer to it did not work.
+fn always(question: &Question, who: &str, trouble: Option<&str>, paint: Paint) -> Panel {
+    let cancel = Choice::new("Cancel", "n no");
+    let lasts = &question.wish.lasts;
+    let (choices, more) = match lasts {
+        Lasts::OnceTrusted(_) => (
+            vec![
+                Choice::new("Until this chat ends", "y yes"),
+                Choice::new("Keep it for this project", "k keep"),
+                cancel,
+            ],
+            Some("To keep it, you have to trust this folder. That is asked next."),
+        ),
+        Lasts::ThisChat | Lasts::ForGood => (vec![Choice::new("Confirm", "y yes"), cancel], None),
+    };
+    let trouble = trouble.map(|why| Line::words(paint.red(&plain(why))));
+    let lines = trouble
+        .into_iter()
+        .chain(from_now_on(question, lasts, paint));
+    let lines = lines.chain(more.map(Line::words));
     Panel::new("△ Always allow?", choices)
         .from(who)
-        .about(from_now_on(question, paint))
+        .about(lines.collect())
 }
 
-/// Exactly what would be allowed for good.
-pub fn from_now_on(question: &Question, paint: Paint) -> Lines {
+/// Exactly what would be allowed, and how long. Where that is still open, the choices say it.
+pub fn from_now_on(question: &Question, lasts: &Lasts, paint: Paint) -> Lines {
     let rule = visible(&question.wish.rule);
-    let how_long = how_long(question);
-    let first = match question.wish.call.name.as_str() {
-        "agent" => format!("From now on {how_long}, without asking:"),
-        _ => format!("From now on this runs {how_long} without asking:"),
+    let is_agent = question.wish.call.name == "agent";
+    let first = match (lasts, is_agent) {
+        (Lasts::ForGood, true) => "From now on, in this project and without asking:",
+        (Lasts::ForGood, false) => "From now on, this runs in this project without asking:",
+        (Lasts::ThisChat, true) => "Until this chat ends, without asking:",
+        (Lasts::ThisChat, false) => "Until this chat ends, this runs without asking:",
+        (Lasts::OnceTrusted(_), true) => "How long does this hold, without asking?",
+        (Lasts::OnceTrusted(_), false) => "How long may this run without asking?",
     };
     let mut lines = vec![Line::words(first), Line::blank()];
     lines.extend(meaning(&rule).into_iter().map(|line| match line {
@@ -328,24 +416,15 @@ pub fn from_now_on(question: &Question, paint: Paint) -> Lines {
         ));
     }
     lines.push(Line::blank());
-    let saved = if question.wish.lasts {
-        "Saved as the rule"
-    } else {
-        "This is the rule"
+    let saved = match lasts {
+        Lasts::ForGood => "Saved as the rule",
+        Lasts::ThisChat | Lasts::OnceTrusted(_) => "This is the rule",
     };
     lines.push(Line::words(paint.dim(&format!(
         "{saved} {}. A rule that forbids something still wins.",
         one_line(&rule)
     ))));
     lines
-}
-
-/// Where an "always" holds.
-pub fn how_long(question: &Question) -> &'static str {
-    match question.wish.lasts {
-        true => "in this project",
-        false => "until this chat ends",
-    }
 }
 
 enum Meaning {

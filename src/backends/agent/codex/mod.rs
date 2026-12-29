@@ -54,6 +54,7 @@ pub(super) async fn greets(command: Command, limit: Duration) -> bool {
         total: limit,
         idle: None,
         busy: &|| false,
+        family: None,
     };
     // It has to be waited for: codex leaves without an answer when its input ends too early.
     let greet = async |peer: &mut Peer| peer.ask("initialize", about_us(), limit).await.is_ok();

@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Result;
 use crate::permissions::Consent;
+use crate::process::Family;
 use crate::verify::Evidence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +225,8 @@ pub struct OfferedTools {
     pub approves: bool,
     /// Calls being worked on. The agent is silent meanwhile, but not stuck.
     pub running: Arc<AtomicUsize>,
+    /// The agent, once it runs. Only its own processes are answered.
+    pub family: Family,
 }
 
 /// One more of those calls, until this is dropped.
@@ -251,6 +254,8 @@ pub enum DelegateStatus {
     TimedOut,
     /// It spent as much as one task may. Another try would spend the same again.
     OverBudget,
+    /// It gave up after its own waiting for its provider. Another try would wait as long again.
+    Unreachable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +354,7 @@ pub enum LiveEvent {
     Routing {
         role: Role,
         backend: String,
+        /// `env:` and a variable when only the key found there speaks for this model.
         trigger: String,
     },
     /// A swarm task has started or ended.
@@ -365,6 +371,13 @@ pub enum LiveEvent {
     },
     Recovery {
         action: String,
+    },
+    /// Nothing is lost: the same request goes out again in `seconds`, 0 when an agent does not say
+    /// when. `attempt` counts these waits since the last answer. Any other event ends the wait.
+    Waiting {
+        reason: String,
+        seconds: u64,
+        attempt: u32,
     },
     Notice {
         text: String,

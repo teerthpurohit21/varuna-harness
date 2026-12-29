@@ -185,7 +185,10 @@ impl Engine {
             match result.status {
                 DelegateStatus::Completed => {}
                 DelegateStatus::Cancelled => return Err(Error::Cancelled),
-                DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
+                DelegateStatus::Failed
+                | DelegateStatus::TimedOut
+                | DelegateStatus::OverBudget
+                | DelegateStatus::Unreachable => {
                     self.live.send(LiveEvent::Error { message: why });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
@@ -275,9 +278,15 @@ impl Engine {
 
     /// The skills this agent's conversation has already, and those that the user's message calls for on top.
     pub(super) fn skills_for(&self, id: &str) -> (BTreeSet<String>, Vec<&'static str>) {
-        let known = self.agent_sessions.get(id).and(self.agent_skills.get(id));
-        let known = known.cloned().unwrap_or_default();
+        let mut known = self.agent_skills.get(id).cloned().unwrap_or_default();
         let mut new = prompt::skills_for(&self.goal);
+        // One that starts anew has lost them, and they are for the whole chat.
+        if !self.agent_sessions.contains_key(id) {
+            let lost = std::mem::take(&mut known);
+            let all = builtin::SKILLS.iter().map(|(name, _)| *name);
+            let lost = all.filter(|name| lost.contains(*name) && !new.contains(name));
+            new = lost.chain(new.iter().copied()).collect();
+        }
         new.retain(|name| !known.contains(*name));
         (known, new)
     }
@@ -341,8 +350,9 @@ fn outcome(status: DelegateStatus) -> Outcome {
     match status {
         DelegateStatus::Completed => Outcome::Success,
         DelegateStatus::Cancelled => Outcome::Cancelled,
-        DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
-            Outcome::Error
-        }
+        DelegateStatus::Failed
+        | DelegateStatus::TimedOut
+        | DelegateStatus::OverBudget
+        | DelegateStatus::Unreachable => Outcome::Error,
     }
 }

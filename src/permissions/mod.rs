@@ -28,6 +28,7 @@ mod secrets;
 mod shell;
 mod state;
 mod store;
+pub mod take_back;
 pub mod trust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +42,21 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Once,
-    /// Also allow this exact rule from now on: for how long, `Approver::lasts` says.
+    /// Also allow this exact rule from now on, until the chat ends.
     Session(String),
+    /// In later chats of this project too, wherever `Wish::lasts` says that this is possible.
+    Always(String),
     Deny(String),
+}
+
+/// How long an "always" can hold.
+#[derive(Debug, Clone)]
+pub enum Lasts {
+    ThisChat,
+    /// In later chats of this project too.
+    ForGood,
+    /// The same, as soon as the user trusts this project.
+    OnceTrusted(Saved),
 }
 
 /// A call that needs a yes.
@@ -54,10 +67,20 @@ pub struct Wish {
     pub call: ToolCall,
     /// `run x`, or a whole sentence.
     pub reason: String,
-    /// What "always" would allow.
+    /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
-    /// Whether that is for later chats too.
-    pub lasts: bool,
+    pub lasts: Lasts,
+}
+
+impl Wish {
+    /// What an "always" means as long as nobody was asked to trust the project.
+    pub fn always(&self) -> Approval {
+        let rule = self.rule.clone();
+        match self.lasts {
+            Lasts::OnceTrusted(_) => Approval::Session(rule),
+            Lasts::ThisChat | Lasts::ForGood => Approval::Always(rule),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -69,7 +92,7 @@ impl Wish {
             call: call.clone(),
             reason: reason.into(),
             rule: rule.into(),
-            lasts: true,
+            lasts: Lasts::ForGood,
         }
     }
 }
@@ -89,10 +112,15 @@ pub trait Approver: Send + Sync {
         None
     }
 
-    /// Whether it asks about "always" as something for good in this project. Otherwise the user only
-    /// said yes for one session, and nothing may outlive that.
+    /// Whether it can ask about "always" as something for good in this project. Otherwise the user only
+    /// says yes for one session, and nothing may outlive that.
     fn lasts(&self) -> bool {
         false
+    }
+
+    /// Somebody sees what happens and can stop it.
+    fn attended(&self) -> bool {
+        true
     }
 }
 
@@ -104,7 +132,10 @@ pub struct ForGood<A>(pub A);
 #[async_trait]
 impl<A: Approver> Approver for ForGood<A> {
     async fn approve(&self, wish: Wish) -> Approval {
-        self.0.approve(wish).await
+        match self.0.approve(wish).await {
+            Approval::Session(rule) => Approval::Always(rule),
+            other => other,
+        }
     }
 
     async fn question(&self, who: Option<&str>, text: &str, options: &[String]) -> Option<String> {
@@ -122,11 +153,21 @@ pub struct DenyAll;
 #[async_trait]
 impl Approver for DenyAll {
     async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
-        Approval::Deny(format!(
-            "{reason}. This run cannot ask; allow it with permissions.allow = [\"{rule}\"]"
-        ))
+        let way_out = match rule.as_str() {
+            "" => String::new(),
+            rule => format!("; allow it with permissions.allow = [\"{rule}\"]"),
+        };
+        Approval::Deny(format!("{reason}. This run cannot ask{way_out}"))
+    }
+
+    fn attended(&self) -> bool {
+        false
     }
 }
+
+/// A `Subject::External` for what another agent asks and we do not know. No rule allows it, not even one
+/// for all that a tool does, so it is asked every time.
+pub const NO_RULE: &str = "more than a rule can allow";
 
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -306,6 +347,7 @@ impl Policy {
                 };
                 exec_allowed(&allow, tool, command, harmless)
             }
+            Subject::External(what) if what == NO_RULE => false,
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
@@ -357,7 +399,7 @@ impl Policy {
             if found.secret.is_none() && is_secret(&ws.relative(&path)) {
                 found.secret = Some(shown());
             }
-            if found.outside.is_none() && !path.starts_with(ws.root()) {
+            if found.outside.is_none() && !path.starts_with(ws.root()) && !ws.has(&path) {
                 found.outside = Some(shown());
             }
             found.denied.is_none()
@@ -415,6 +457,19 @@ impl Policy {
             allowed: Arc::new(Mutex::new(allowed)),
             ..self.clone()
         }
+    }
+
+    /// `suggest_rule`, unless this call is asked about all the same: an `ask` rule, for one, stands
+    /// above every `allow`.
+    pub fn useful_rule(
+        &self,
+        tool: &str,
+        subjects: &[Subject],
+        workspace: &Workspace,
+    ) -> Option<String> {
+        let rule = self.suggest_rule(tool, subjects, workspace);
+        let then = self.with(rule.clone()).decide(tool, subjects, workspace);
+        (then == Decision::Allow).then_some(rule)
     }
 
     /// The narrowest rule that would allow this call next time, e.g. `bash(cargo test*)`.

@@ -41,10 +41,17 @@ const ANSWER_MARGIN: usize = 100;
 const VERIFY_TIMEOUT_SECS: u64 = 600;
 const MAX_ATTEMPTS: u32 = 2;
 
+/// What the checks said, and which failures among that nobody can blame on the work.
+#[derive(Default)]
+pub(super) struct Checked {
+    evidence: Vec<Evidence>,
+    old: Vec<Evidence>,
+}
+
 /// The project's own checks, used by tasks without a `verify` command: in this folder, for what has
-/// changed there since this commit.
+/// changed there since this commit. Without a commit every failure counts.
 pub(super) type ProjectChecks = Arc<
-    dyn Fn(PathBuf, String, CancellationToken) -> BoxFuture<'static, Vec<Evidence>> + Send + Sync,
+    dyn Fn(PathBuf, Option<String>, CancellationToken) -> BoxFuture<'static, Checked> + Send + Sync,
 >;
 
 pub(super) fn project_ladder(config: VerifyConfig) -> ProjectChecks {
@@ -52,11 +59,15 @@ pub(super) fn project_ladder(config: VerifyConfig) -> ProjectChecks {
         let config = config.clone();
         Box::pin(async move {
             let Ok(workspace) = Workspace::at(&dir) else {
-                return Vec::new();
+                return Checked::default();
             };
-            let mut before = Before::commit(workspace.clone(), LiveSink::null(), &since);
+            let commit = |id: String| Before::commit(workspace.clone(), LiveSink::null(), &id);
+            let mut before = since.map(commit);
             let ladder = Ladder::new(workspace, config);
-            ladder.full(Some(&mut before), &cancel).await
+            Checked {
+                evidence: ladder.full(before.as_mut(), &cancel).await,
+                old: before.map_or_else(Vec::new, |before| before.unclaimed()),
+            }
         })
     })
 }
@@ -90,15 +101,14 @@ fn proof(evidence: &[Evidence]) -> String {
     };
     let passed = |e: &Evidence| e.status == Status::Passed;
     let is_old = |e: &Evidence| e.status == Status::FailedBefore;
-    let is_unclear = |e: &Evidence| e.status == Status::Inconclusive && e.exit_code.is_some();
     let found = [
         rungs("passed", &passed).or(Some("passed: nothing".into())),
         rungs("failed before as well", &is_old),
-        rungs("failed, maybe before as well", &is_unclear),
+        rungs("failed, maybe before as well", &Evidence::is_unclear),
         match evidence {
             [] => Some("did not run: any check".into()),
             _ => rungs("did not run", &|e| {
-                !passed(e) && !is_old(e) && !is_unclear(e)
+                !passed(e) && !is_old(e) && !e.is_unclear()
             }),
         },
     ];
@@ -157,6 +167,16 @@ struct Work {
     from_checks: BTreeSet<String>,
     /// In a chat, the agents it waited for and what they answered.
     answers: Vec<(String, String)>,
+    old: Old,
+}
+
+/// What became of the checks that failed before the task.
+#[derive(Clone, Copy, PartialEq)]
+enum Old {
+    NotAsked,
+    LeftAlone,
+    /// The agent went on when it was asked about them, so they are its own to repair.
+    Taken,
 }
 
 enum Attempt {
@@ -396,6 +416,7 @@ impl Swarm {
                 tries: 0,
                 from_checks: BTreeSet::new(),
                 answers: Vec::new(),
+                old: Old::NotAsked,
                 record,
             });
         }
@@ -528,15 +549,19 @@ impl Swarm {
     }
 
     /// A command of the task's own says when it is done, so it counts whatever it said before.
-    async fn check(&self, task: &Task, dir: &Path, since: &str) -> Vec<Evidence> {
-        match (&task.verify, &self.purpose) {
-            (Some(command), _) => {
-                vec![verify::command(command, dir, self.check_timeout, &self.cancel).await]
-            }
+    async fn check(&self, work: &Work, dir: &Path, since: &str) -> Checked {
+        match (&work.record.task.verify, &self.purpose) {
+            (Some(command), _) => Checked {
+                evidence: vec![
+                    verify::command(command, dir, self.check_timeout, &self.cancel).await,
+                ],
+                old: Vec::new(),
+            },
             (None, Purpose::Branch(project)) => {
-                project(dir.to_path_buf(), since.into(), self.cancel.clone()).await
+                let since = (work.old != Old::Taken).then(|| since.to_owned());
+                project(dir.to_path_buf(), since, self.cancel.clone()).await
             }
-            (None, Purpose::Chat { .. }) => Vec::new(),
+            (None, Purpose::Chat { .. }) => Checked::default(),
         }
     }
 
@@ -622,8 +647,13 @@ impl Swarm {
         result
     }
 
-    /// The task's own agent. `None` when it completed.
-    async fn implement(&self, work: &mut Work) -> Result<Option<Attempt>> {
+    /// The task's own agent, which gets `question` when it is asked about its finished work. `None`
+    /// when it completed.
+    async fn implement(
+        &self,
+        work: &mut Work,
+        question: Option<String>,
+    ) -> Result<Option<Attempt>> {
         let read_only = work.record.task.read_only;
         let mut inputs = vec![
             if read_only {
@@ -636,15 +666,16 @@ impl Swarm {
         inputs.extend(work.record.task.context.clone());
         let verify = work.record.task.verify.iter();
         inputs.extend(verify.map(|v| format!("This command must succeed when you are done: {v}")));
-        match &work.record.feedback {
-            Some(why) => inputs.push(format!(
+        match (question, &work.record.feedback) {
+            (Some(question), _) => inputs.push(question),
+            (None, Some(why)) => inputs.push(format!(
                 "A previous attempt was rejected. Fix this:\n{why}"
             )),
-            None if !work.record.report.attempts.is_empty() => inputs.push(
+            (None, None) if !work.record.report.attempts.is_empty() => inputs.push(
                 "An earlier run of this task was interrupted. Continue from the files as they are now."
                     .into(),
             ),
-            None => {}
+            (None, None) => {}
         }
         let taken = inputs.iter().map(String::len).sum::<usize>() + ANSWERS.len();
         let taken = taken + work.record.task.objective.len() + ANSWER_MARGIN;
@@ -693,15 +724,18 @@ impl Swarm {
                 None
             }
             DelegateStatus::Cancelled => Some(failed(TaskState::Cancelled, "cancelled", false)),
-            DelegateStatus::Failed | DelegateStatus::TimedOut | DelegateStatus::OverBudget => {
+            DelegateStatus::Failed
+            | DelegateStatus::TimedOut
+            | DelegateStatus::OverBudget
+            | DelegateStatus::Unreachable => {
                 let why = format!("agent {status:?}: {summary}");
-                let retry = status != DelegateStatus::OverBudget;
+                let final_ones = [DelegateStatus::OverBudget, DelegateStatus::Unreachable];
+                let retry = !final_ones.contains(&status);
                 Some(failed(TaskState::AgentFailed, why, retry))
             }
         })
     }
 
-    /// What the agents that `work` waited for said, in at most `room` bytes.
     /// What the user knows it by.
     fn name(&self, work: &Work) -> String {
         let id = &work.record.task.id;
@@ -711,6 +745,7 @@ impl Swarm {
         }
     }
 
+    /// What the agents that `work` waited for said, in at most `room` bytes.
     fn answers(&self, work: &Work, mut room: usize) -> Option<String> {
         let mut out = ANSWERS.to_owned();
         for (at, (agent, answer)) in work.answers.iter().enumerate() {
@@ -733,7 +768,7 @@ impl Swarm {
         std::fs::create_dir_all(&work.workdir)?;
         // An agent that had finished before an interruption is not paid for twice.
         if !work.record.agent_done()
-            && let Some(failure) = self.implement(work).await?
+            && let Some(failure) = self.implement(work, None).await?
         {
             return Ok(failure);
         }
@@ -741,40 +776,23 @@ impl Swarm {
             tidy(&work.worktree, &work.branch).await?;
             return Ok(Attempt::Ready { changed: false });
         }
-        commit_all(work).await?;
         let range = format!("{integration_head}...HEAD");
-        let files = git::differing(&work.worktree, &[&range]).await?;
-        if let Some(why) = self.forbidden(work, &files)? {
-            return Ok(failed(TaskState::VerifyFailed, why, true));
-        }
+        let files = loop {
+            let (files, old) = match self.checked(work, integration_head, &range).await? {
+                Ok(checked) => checked,
+                Err(refusal) => return Ok(refusal),
+            };
+            if old.is_empty() || work.old != Old::NotAsked {
+                break files;
+            }
+            if let Some(stopped) = self.ask_about_old(work, &old).await? {
+                return Ok(stopped);
+            }
+            if work.old != Old::Taken {
+                break files;
+            }
+        };
         let changed = !files.is_empty();
-        // Before the checks, which leave things of their own.
-        let made = unrecorded(&work.worktree, &range).await?;
-        work.record.report.unrecorded = made.difference(&work.from_checks).cloned().collect();
-        // With no change and no explicit command there is nothing to prove.
-        if changed || work.record.task.verify.is_some() {
-            let evidence = self
-                .check(&work.record.task, &work.workdir, integration_head)
-                .await;
-            tidy(&work.worktree, &work.branch).await?;
-            if self.cancel.is_cancelled() {
-                return Ok(failed(
-                    TaskState::Cancelled,
-                    "cancelled during verification",
-                    false,
-                ));
-            }
-            let now = unrecorded(&work.worktree, &range).await?;
-            work.from_checks.extend(now.difference(&made).cloned());
-            let verdict = evidence
-                .iter()
-                .any(Evidence::rejects)
-                .then(|| failures(&evidence));
-            self.record(work, evidence);
-            if let Some(why) = verdict {
-                return Ok(failed(TaskState::VerifyFailed, why, true));
-            }
-        }
         if changed
             && self.reviewers.is_some()
             && let Some(refusal) = self.review(work, &range, &files).await?
@@ -782,6 +800,86 @@ impl Swarm {
             return Ok(refusal);
         }
         Ok(Attempt::Ready { changed })
+    }
+
+    /// Commit what the agent did and check it. The files it changed and the failures that nobody can
+    /// blame on it, or why it cannot be taken like this.
+    async fn checked(
+        &self,
+        work: &mut Work,
+        integration_head: &str,
+        range: &str,
+    ) -> Result<std::result::Result<(Vec<PathBuf>, Vec<Evidence>), Attempt>> {
+        commit_all(work).await?;
+        let files = git::differing(&work.worktree, &[range]).await?;
+        if let Some(why) = self.forbidden(work, &files)? {
+            return Ok(Err(failed(TaskState::VerifyFailed, why, true)));
+        }
+        // Before the checks, which leave things of their own.
+        let made = unrecorded(&work.worktree, range).await?;
+        work.record.report.unrecorded = made.difference(&work.from_checks).cloned().collect();
+        // With no change and no explicit command there is nothing to prove.
+        if files.is_empty() && work.record.task.verify.is_none() {
+            return Ok(Ok((files, Vec::new())));
+        }
+        let Checked { evidence, old } = self.check(work, &work.workdir, integration_head).await;
+        tidy(&work.worktree, &work.branch).await?;
+        if self.cancel.is_cancelled() {
+            let why = "cancelled during verification";
+            return Ok(Err(failed(TaskState::Cancelled, why, false)));
+        }
+        let now = unrecorded(&work.worktree, range).await?;
+        work.from_checks.extend(now.difference(&made).cloned());
+        let rejected = evidence.iter().any(Evidence::rejects);
+        let why = rejected.then(|| failures(&evidence));
+        self.record(work, evidence);
+        Ok(match why {
+            Some(why) => {
+                if work.old == Old::Taken {
+                    // Its repair was the second try.
+                    work.tries += 1;
+                }
+                Err(failed(TaskState::VerifyFailed, why, true))
+            }
+            None => Ok((files, old)),
+        })
+    }
+
+    /// Ask the agent once whether what failed before is part of its task. When it then changes files,
+    /// it is; otherwise its work stands as it was, however the question went. `Some` when it was stopped.
+    async fn ask_about_old(&self, work: &mut Work, old: &[Evidence]) -> Result<Option<Attempt>> {
+        work.old = Old::LeftAlone;
+        self.live.notice(format!(
+            "Task {} is asked about checks that failed before it too",
+            work.record.task.id
+        ));
+        let then = git::run(&work.worktree, &["rev-parse", "HEAD"]).await?;
+        let first = work.record.report.result.clone();
+        let failure = self.implement(work, Some(verify::question(old))).await?;
+        if let Some(Attempt::Failed {
+            state: TaskState::Cancelled,
+            ..
+        }) = failure
+        {
+            return Ok(failure);
+        }
+        commit_all(work).await?;
+        let since = git::differing(&work.worktree, &[&then, "HEAD"]).await?;
+        if !since.is_empty() {
+            work.old = Old::Taken;
+        } else if let Some(mut first) = first {
+            if let Some(second) = work
+                .record
+                .report
+                .result
+                .take()
+                .filter(|_| failure.is_none())
+            {
+                first.summary += &format!("\n\n{}", second.summary);
+            }
+            work.record.report.result = Some(first);
+        }
+        Ok(None)
     }
 
     /// Why an attempt cannot be taken: it changed files that a rule keeps from every agent.
@@ -999,7 +1097,7 @@ impl Swarm {
         }
         let dir = self.integration.join(&self.prefix);
         std::fs::create_dir_all(&dir)?;
-        let evidence = self.check(&work.record.task, &dir, before).await;
+        let evidence = self.check(work, &dir, before).await.evidence;
         tidy(&self.integration, &self.branch).await?;
         let why = evidence
             .iter()

@@ -396,7 +396,8 @@ impl Panel {
         }
         let place = format!("{} to {last} of {all}", first + 1);
         if told {
-            inside.push(Row::new(self.position(paint, &place, room)));
+            let rest = (first > 0, last < all);
+            inside.push(Row::new(self.position(paint, &place, rest, room)));
         }
         inside.extend((blank > 0).then(Row::default));
         let down = 1 + inside.len();
@@ -434,11 +435,15 @@ impl Panel {
         }
     }
 
-    /// Which part of a long text is in view.
-    fn position(&self, paint: Paint, place: &str, room: usize) -> String {
-        let keys = match self.listed || self.line.is_some() {
-            true => "pgup/pgdn",
-            false => "↑/↓",
+    /// Which part of a long text is in view. `rest`: whether there is more above it, and below it.
+    fn position(&self, paint: Paint, place: &str, rest: (bool, bool), room: usize) -> String {
+        let keys = match (self.listed || self.line.is_some(), rest) {
+            (true, (true, true)) => "pgup/pgdn",
+            (true, (true, false)) => "pgup",
+            (true, _) => "pgdn",
+            (false, (true, true)) => "↑/↓",
+            (false, (true, false)) => "↑",
+            (false, _) => "↓",
         };
         let text = format!("rows {place}, {keys} shows the rest");
         text::cut(&paint.yellow(&text), room)

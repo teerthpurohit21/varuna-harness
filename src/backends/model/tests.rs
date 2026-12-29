@@ -14,6 +14,9 @@ use crate::BackendErrorKind;
 use crate::auth::Secret;
 use crate::protocol::{BackendEvent, Message, StopReason, ToolCall};
 
+mod formats;
+mod keys;
+
 const STALL: Duration = Duration::from_secs(10);
 
 fn key(secret: &str) -> Candidate {
@@ -164,43 +167,69 @@ async fn both_wire_formats_give_the_same_tool_call() {
             BackendEvent::Usage(usage),
             BackendEvent::Stop(StopReason::ToolUse),
         ];
-        assert_eq!(tail, expected, "{}", adapter.provider);
+        assert_eq!(tail, expected, "{}", adapter.target.provider);
     }
 }
 
 #[test]
-fn only_newer_openai_models_use_the_responses_api() {
-    let url = |spec: &str, base_url: Option<&str>| {
+fn openai_itself_is_asked_through_responses_and_a_gateway_through_chat() {
+    let api = |spec: &str, base_url: Option<&str>| {
         let settings = ProviderConfig {
             base_url: base_url.map(Into::into),
             ..ProviderConfig::default()
         };
         let adapter = adapter(spec, &settings, Vec::new(), None, "").unwrap();
-        assert_eq!(
-            adapter.responses,
-            adapter.endpoint.url.ends_with("/responses")
-        );
-        adapter.endpoint.url
+        (adapter.target.api, adapter.endpoint.base)
     };
-    for model in [
-        "gpt-6.2-sol",
-        "gpt-6.3-astra",
-        "gpt-6-astra",
-        "gpt-5.1-codex",
-        "gpt-5.4-pro",
-    ] {
+    for model in ["gpt-6-sol", "gpt-6.2-sol:low", "gpt-5.1-codex", "gpt-9"] {
         assert_eq!(
-            url(&format!("openai/{model}"), None),
-            "https://api.openai.com/v1/responses"
+            api(&format!("openai/{model}"), None),
+            ("responses", "https://api.openai.com/v1".into())
         );
     }
+    let proxy = Some("http://proxy.test/v1/");
     for (spec, base_url) in [
-        ("openai/gpt-6-sol", None),
-        ("openai/gpt-5.5", None),
-        ("openai/gpt-6.2-sol", Some("http://proxy.test/v1")),
+        ("openai/gpt-6.2-sol", proxy),
+        ("gemini/gemini-4-neon", proxy),
         ("openrouter/openai/gpt-6.2-sol", None),
     ] {
-        assert!(url(spec, base_url).ends_with("/chat/completions"), "{spec}");
+        assert_eq!(api(spec, base_url).0, "chat-completions", "{spec}");
+    }
+    assert_eq!(api("lan/m", proxy).1, "http://proxy.test/v1");
+}
+
+#[tokio::test]
+async fn behind_another_address_every_provider_but_anthropic_is_asked_through_chat() {
+    let answer =
+        json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]});
+    for provider in providers::ALL {
+        let server = serve(sse(std::slice::from_ref(&answer))).await;
+        let spec = format!("{}/{}", provider.id, provider.default);
+        let adapter = at(&spec, &format!("{}/v1", server.uri()), &["k"], STALL);
+        let events = adapter.stream(with_tools()).await.unwrap();
+        let events: Result<Vec<_>> = events.try_collect().await;
+        let sent = server.received_requests().await.unwrap().remove(0);
+        if provider.id == "anthropic" {
+            assert_eq!(sent.url.path(), "/v1/messages");
+            continue;
+        }
+        assert_eq!(sent.url.path(), "/v1/chat/completions", "{spec}");
+        assert_eq!(sent.headers["authorization"], "Bearer k", "{spec}");
+        let body: serde_json::Value = sent.body_json().unwrap();
+        // Plain, or as a block that OpenRouter can keep in its cache.
+        let content = body["messages"][1]["content"].to_string();
+        assert!(content.contains("\"hi\""), "{spec}: {body}");
+        assert_eq!(body["tools"][0]["type"], "function", "{spec}: {body}");
+        assert_eq!(
+            events.unwrap()[0],
+            BackendEvent::Text("hi".into()),
+            "{spec}"
+        );
+        // Some of its models have another format of their own.
+        for model in catalog::ids(provider.id) {
+            let api = Target::new(provider.id, model, None, false).api;
+            assert_eq!(api, "chat-completions", "{}/{model}", provider.id);
+        }
     }
 }
 
@@ -208,13 +237,10 @@ fn only_newer_openai_models_use_the_responses_api() {
 async fn the_responses_api_streams_and_fails_like_the_others() {
     let through = async |events: &[serde_json::Value]| {
         let server = serve(sse(events)).await;
-        let mut adapter = at("openai/gpt-6.2-sol", &server.uri(), &["k"], STALL);
-        adapter.responses = true;
-        collect(&adapter).await
+        collect(&openai("openai/gpt-6.2-sol", &server, vec![key("k")])).await
     };
-    let done = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 3, "output_tokens": 1}}});
-    let text = json!({"type": "response.output_text.delta", "delta": "hi"});
-    let events = through(&[text, done.clone()]).await.unwrap();
+    let [item, text, done] = responses_answer("hi");
+    let events = through(&[item, text, done.clone()]).await.unwrap();
     assert_eq!(events[0], BackendEvent::Text("hi".into()));
     assert_eq!(
         events.last(),
@@ -291,8 +317,9 @@ async fn a_later_credential_is_read_only_when_its_turn_comes() {
     let with = |first: Candidate| {
         let mut adapter = at("openai/gpt-6-sol", &server.uri(), &[], STALL);
         let limits = adapter.endpoint.limits;
+        let base = adapter.endpoint.base;
         adapter.endpoint =
-            http::Endpoint::new("openai", adapter.endpoint.url, vec![first, unread()]).unwrap();
+            http::Endpoint::new("openai", &base, AUTHORIZATION, vec![first, unread()]).unwrap();
         adapter.endpoint.limits = limits;
         adapter
     };
@@ -345,12 +372,16 @@ fn login(access: &str, valid_for: i64) -> Candidate {
 fn openai(model: &str, server: &MockServer, credentials: Vec<Candidate>) -> Adapter {
     let settings = ProviderConfig::default();
     let mut adapter = adapter(model, &settings, credentials, None, "").unwrap();
-    let path = adapter
-        .endpoint
-        .url
-        .strip_prefix("https://api.openai.com/v1");
-    adapter.endpoint.url = format!("{}{}", server.uri(), path.unwrap());
+    assert_eq!(adapter.endpoint.base, "https://api.openai.com/v1");
+    adapter.endpoint.base = server.uri();
     adapter
+}
+
+/// What a request to a ChatGPT plan says once it is unpacked.
+fn unpacked(sent: &wiremock::Request) -> serde_json::Value {
+    assert_eq!(sent.headers["content-encoding"], "zstd");
+    let body = zstd::decode_all(sent.body.as_slice()).unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 fn with_tools() -> Request {
@@ -366,11 +397,18 @@ fn with_tools() -> Request {
     }
 }
 
-fn plan_answer() -> ResponseTemplate {
-    sse(&[
-        json!({"type": "response.output_text.delta", "delta": "from the plan"}),
+fn responses_answer(text: &str) -> [serde_json::Value; 3] {
+    [
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "delta": text}),
         json!({"type": "response.completed", "response": {"usage": {"input_tokens": 3, "output_tokens": 1}}}),
-    ])
+    ]
+}
+
+fn plan_answer() -> ResponseTemplate {
+    sse(&responses_answer("from the plan"))
 }
 
 #[tokio::test]
@@ -391,15 +429,15 @@ async fn a_chatgpt_plan_gets_only_what_it_accepts_whatever_the_model() {
         let sent = &server.received_requests().await.unwrap()[0];
         assert_eq!(sent.url.path(), "/responses");
         assert_eq!(sent.headers["authorization"], "Bearer access");
-        let body: serde_json::Value = sent.body_json().unwrap();
+        let body = unpacked(sent);
         let tools = json!([{"type": "function", "name": "read", "description": "d",
             "parameters": {"type": "object"}, "strict": false}]);
         let want = json!({
             "model": model.strip_prefix("openai/"),
             "input": [
                 {"type": "additional_tools", "role": "developer", "tools": tools},
-                {"role": "developer", "content": "Be brief."},
-                {"role": "user", "content": "hi"},
+                {"type": "message", "role": "developer", "content": "Be brief."},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
             ],
             "stream": true,
             "store": false,
@@ -416,15 +454,14 @@ async fn a_chatgpt_plan_gets_the_effort_too() {
     let adapter = openai("openai/gpt-6-sol:high", &server, plan);
     drop(adapter.stream(hello()).await.unwrap());
     let sent = &server.received_requests().await.unwrap()[0];
-    let body: serde_json::Value = sent.body_json().unwrap();
-    assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    assert_eq!(unpacked(sent)["reasoning"], json!({"effort": "high"}));
 }
 
 #[tokio::test]
 async fn a_key_and_a_plan_each_get_their_own_request_in_the_order_given() {
     let refused = || ResponseTemplate::new(401).set_body_json(json!({"detail": "not accepted"}));
-    let chat = || sse(&openai_answer());
-    for (first, second, plan, metered, text, on_plan) in [
+    let metered = || sse(&responses_answer("from the key"));
+    for (first, second, plan, key_answer, text, on_plan) in [
         (
             key("sk"),
             login("access", 3600),
@@ -437,8 +474,8 @@ async fn a_key_and_a_plan_each_get_their_own_request_in_the_order_given() {
             login("access", 3600),
             key("sk"),
             refused(),
-            chat(),
-            "नमस्ते",
+            metered(),
+            "from the key",
             false,
         ),
     ] {
@@ -449,9 +486,9 @@ async fn a_key_and_a_plan_each_get_their_own_request_in_the_order_given() {
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(path("/chat/completions"))
+        Mock::given(path("/responses"))
             .and(header("authorization", "Bearer sk"))
-            .respond_with(metered)
+            .respond_with(key_answer)
             .expect(1)
             .mount(&server)
             .await;
@@ -480,7 +517,7 @@ async fn a_login_that_runs_out_during_a_session_is_renewed_once() {
 
 #[tokio::test]
 async fn a_login_that_cannot_be_renewed_is_a_credential_error_or_the_next_credential() {
-    let server = serve(sse(&openai_answer())).await;
+    let server = serve(sse(&responses_answer("hi"))).await;
     for (others, answers) in [(vec![], false), (vec![key("sk")], true)] {
         let credentials = [vec![login("old", 0)], others].concat();
         let mut adapter = openai("openai/gpt-6-sol", &server, credentials);
@@ -499,7 +536,7 @@ async fn a_key_that_pays_instead_of_a_login_is_announced_once() {
     let refused = json!({"error": {"message": "token revoked"}});
     for (secret, response) in [
         ("access", ResponseTemplate::new(401).set_body_json(refused)),
-        ("sk", sse(&openai_answer())),
+        ("sk", sse(&responses_answer("hi"))),
         ("renewed", plan_answer()),
     ] {
         Mock::given(header("authorization", format!("Bearer {secret}").as_str()))
@@ -537,6 +574,37 @@ async fn a_key_that_pays_instead_of_a_login_is_announced_once() {
     }
 }
 
+#[tokio::test]
+async fn an_account_that_may_not_use_the_model_makes_way_for_the_next() {
+    let server = MockServer::start().await;
+    let error = json!({"error": {"code": "model_not_found", "type": "invalid_request_error",
+        "message": "Project `p` does not have access to model `gpt-6-sol`"}});
+    for secret in ["sk-work", "plan-token"] {
+        Mock::given(header("authorization", format!("Bearer {secret}").as_str()))
+            .respond_with(ResponseTemplate::new(403).set_body_json(&error))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(header("authorization", "Bearer sk-own"))
+        .respond_with(plan_answer())
+        .mount(&server)
+        .await;
+    let with = |credentials| openai("openai/gpt-6-sol", &server, credentials);
+
+    collect(&with(vec![key("sk-work"), key("sk-own")]))
+        .await
+        .unwrap();
+    // The key costs money, so its owner has to hear why it is used.
+    let adapter = with(vec![login("plan-token", 3600), key("sk-own")]);
+    collect(&adapter).await.unwrap();
+    let told = adapter.notice().unwrap();
+    assert!(told.contains("access to model"), "{told}");
+
+    let (kind, message, _) = failure(collect(&with(vec![key("sk-work")])).await);
+    assert_eq!(kind, BackendErrorKind::NoAccess);
+    assert!(!message.contains("Reconnect"), "{message}");
+}
+
 #[test]
 fn a_login_is_never_sent_to_a_proxy() {
     let settings = ProviderConfig {
@@ -568,7 +636,7 @@ async fn a_plan_that_says_no_is_told_apart() {
             503,
             "subscription_sharing_usage_unavailable",
             Transport,
-            "Retry",
+            "x (",
         ),
         (
             400,
@@ -600,6 +668,26 @@ async fn a_plan_that_says_no_is_told_apart() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_plan_that_opens_again_says_when() {
+    let error = json!({"code": "subscription_sharing_usage_limit_exceeded", "message": "x",
+        "resets_in_seconds": 7200});
+    let refused = ResponseTemplate::new(429).set_body_json(json!({"error": error}));
+    let server = serve(refused).await;
+    let adapter = openai("openai/gpt-6.2-sol", &server, vec![login("access", 3600)]);
+    let (kind, message, after) = failure(collect(&adapter).await);
+    assert_eq!(
+        kind,
+        BackendErrorKind::RateLimit,
+        "it is waited for if that is soon"
+    );
+    assert_eq!(after, Some(Duration::from_secs(7200)));
+    assert!(
+        message.contains("opens again in 2 h") && message.contains("chatgpt.com/settings/usage"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -1070,28 +1158,73 @@ async fn specs_split_at_the_first_slash() {
     );
 }
 
+/// A credential from the keyring, or from a variable when `source` names one.
+fn held(provider: &str, source: &str) -> CredentialSummary {
+    CredentialSummary {
+        provider: provider.into(),
+        source: source.into(),
+        ..key("k").summary
+    }
+}
+
 #[test]
 fn usable_puts_accounts_first_and_local_models_last() {
-    let saved = |provider: &str| CredentialSummary {
-        provider: provider.into(),
-        ..key("k").summary
-    };
-    let saved = [
-        saved("openrouter"),
-        saved("gemini"),
-        saved("gemini"),
-        saved("custom"),
-    ];
+    let saved = ["openrouter", "gemini", "gemini", "custom"].map(|id| held(id, "keyring"));
     assert_eq!(
-        rank(&saved, vec!["qwen3:8b".into()]),
+        rank(&saved, vec!["qwen3:8b".into()]).0,
         [
             "gemini/gemini-4-neon",
             "openrouter/anthropic/claude-opus-5.6",
             "ollama/qwen3:8b"
         ]
     );
-    assert_eq!(rank(&[], vec!["qwen3:8b".into()]), ["ollama/qwen3:8b"]);
-    assert!(rank(&[], Vec::new()).is_empty());
+    assert_eq!(rank(&[], vec!["qwen3:8b".into()]).0, ["ollama/qwen3:8b"]);
+    assert!(rank(&[], Vec::new()).0.is_empty());
+}
+
+#[test]
+fn a_variable_that_happens_to_be_set_does_not_choose_the_first_model() {
+    let local = || vec!["qwen3:8b".to_owned()];
+    // The five variables of before, in the order of before.
+    let five = STARTS.map(|source| {
+        let provider = source["env:".len()..].strip_suffix("_API_KEY").unwrap();
+        held(&provider.to_lowercase(), source)
+    });
+    let (chosen, stray) = rank(&five, local());
+    let order: Vec<_> = chosen.iter().map(|spec| split(spec).unwrap().0).collect();
+    assert_eq!(
+        order,
+        [
+            "anthropic",
+            "openai",
+            "gemini",
+            "deepseek",
+            "openrouter",
+            "ollama"
+        ]
+    );
+    assert_eq!(stray, []);
+
+    // Any other one comes after what runs on this machine, whatever its provider.
+    for (provider, source) in [
+        ("groq", "env:GROQ_API_KEY"),
+        ("gemini", "env:GOOGLE_API_KEY"),
+    ] {
+        let default = providers::find(provider).unwrap().default;
+        let spec = format!("{provider}/{default}");
+        let from_env = held(provider, source);
+        let (chosen, stray) = rank(std::slice::from_ref(&from_env), local());
+        assert_eq!(
+            (chosen, stray),
+            (
+                local().iter().map(|id| format!("ollama/{id}")).collect(),
+                vec![(spec.clone(), source["env:".len()..].to_owned())]
+            )
+        );
+        // One that the user saved is a choice.
+        let saved = [from_env, held(provider, "keyring")];
+        assert_eq!(rank(&saved, Vec::new()), (vec![spec], vec![]));
+    }
 }
 
 #[test]
@@ -1121,6 +1254,8 @@ fn settings_override_known_limits() {
         (read(&settings).context_window, read(&settings).max_output),
         (1_000_000, 128_000)
     );
+    settings.max_output = Some(400_000);
+    assert_eq!(read(&settings).max_output, 400_000);
     settings.context_window = Some(50_000);
     assert_eq!(
         (read(&settings).context_window, read(&settings).max_output),
@@ -1128,6 +1263,25 @@ fn settings_override_known_limits() {
     );
     settings.max_output = Some(9);
     assert_eq!(read(&settings).max_output, 9);
+}
+
+#[test]
+fn the_listed_limit_of_an_answer_counts_unless_it_is_most_of_the_window() {
+    for (provider, model, want) in [
+        ("anthropic", "claude-opus-5-6", 128_000),
+        ("gemini", "gemini-4-neon", 65_536),
+        // 262,144 of 262,144.
+        ("mistral", "mistral-medium-latest", 32_000),
+        // 393,216 of 1,048,576.
+        ("deepseek", "deepseek-v4-pro", 256_000),
+    ] {
+        let read = capabilities(provider, model, &ProviderConfig::default(), None);
+        assert_eq!(read.max_output, want, "{provider}/{model}");
+    }
+    assert_eq!(longest_answer(20_000, 10_000), 10_000);
+    assert_eq!(longest_answer(100_000, 50_000), 50_000, "half is a limit");
+    assert_eq!(longest_answer(100_000, 50_001), 32_000);
+    assert_eq!(longest_answer(8_192, 8_192), 8_192);
 }
 
 #[tokio::test]
@@ -1151,16 +1305,4 @@ async fn an_effort_goes_out_in_each_providers_own_field() {
         assert_eq!(body[field], value, "{spec}");
         assert!(!body["model"].as_str().unwrap().contains("high"), "{spec}");
     }
-}
-
-#[test]
-fn an_openai_model_with_an_effort_uses_the_responses_api() {
-    let build = |spec| adapter(spec, &ProviderConfig::default(), vec![key("k")], None, "").unwrap();
-    assert!(!build("openai/gpt-6-sol").responses);
-    let mut body = json!({});
-    let adapter = build("openai/gpt-6-sol:low");
-    adapter.set_effort(&mut body);
-    assert!(adapter.responses);
-    assert_eq!(adapter.model, "gpt-6-sol");
-    assert_eq!(body, json!({"reasoning": {"effort": "low"}}));
 }

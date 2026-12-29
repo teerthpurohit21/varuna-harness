@@ -262,11 +262,38 @@ async fn nothing_left_names_the_exact_fix_and_an_empty_variable_counts_as_absent
         text.contains("run `varuna auth add deepseek` or set DEEPSEEK_API_KEY"),
         "{text}"
     );
-    let text = store.resolve("groq", None).await.unwrap_err().to_string();
-    assert!(text.ends_with("run `varuna auth add groq`"), "{text}");
+    let text = store.resolve("lan", None).await.unwrap_err().to_string();
+    assert!(text.ends_with("run `varuna auth add lan`"), "{text}");
     assert!(
         !missing.exists(),
         "reading must not create the data directory"
+    );
+}
+
+#[test]
+fn every_variable_of_a_provider_is_read_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [
+        ("GEMINI_API_KEY", "one"),
+        ("GOOGLE_API_KEY", "two"),
+        ("CO_API_KEY", "three"),
+        ("MODEL_API_KEY", "for whom?"),
+        ("ANTHROPIC_AUTH_TOKEN", "for a gateway"),
+        ("DIGITALOCEAN_ACCESS_TOKEN", "a whole account"),
+        ("VERCEL_OIDC_TOKEN", "a project"),
+    ];
+    let found = store(dir.path(), &Memory::default(), &env).list().unwrap();
+    let found = found
+        .iter()
+        .map(|one| (one.provider.as_str(), one.label.as_str()));
+    assert_eq!(
+        found.collect::<std::collections::BTreeSet<_>>(),
+        [
+            ("cohere", "CO_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("gemini", "GOOGLE_API_KEY"),
+        ]
+        .into()
     );
 }
 
@@ -305,6 +332,23 @@ async fn a_login_that_gives_way_says_why() {
         why.contains("openai/sub") && why.contains("revoked"),
         "{why}"
     );
+}
+
+#[tokio::test]
+async fn a_login_that_cannot_be_renewed_without_a_network_does_not_give_way_to_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let offline: Refresh = Box::new(|_, _| {
+        let error = Error::backend("openai", BackendErrorKind::Offline, "no network");
+        Box::pin(async { Err(error) })
+    });
+    let env = [("OPENAI_API_KEY", "from-env")];
+    let store = build(dir.path(), &Memory::default(), &env, offline);
+    store.save("openai", "sub", oauth("old", -10)).unwrap();
+    let found = store.candidates("openai", Some("sub")).await.unwrap();
+    let order: Vec<_> = found.usable.iter().map(|c| c.summary.id.as_str()).collect();
+    assert_eq!(order, ["openai/sub", "env:OPENAI_API_KEY"]);
+    assert!(found.usable[0].secret.is_none(), "renewed when it is used");
+    assert!(found.lost_login.is_none(), "nothing is wrong with it");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -393,7 +437,9 @@ async fn a_dead_login_is_asked_about_once_and_only_loses_its_refresh_token() {
     });
     let store = build(dir.path(), &memory, &[], refresh);
     store.save("openai", "sub", oauth("old", -10)).unwrap();
-    for (problem, asked) in [("no network", 1), ("revoked", 2), ("expired", 2)] {
+    let error = store.resolve("openai", None).await.unwrap_err();
+    assert_eq!(error.to_string(), "openai: no network");
+    for (problem, asked) in [("revoked", 2), ("expired", 2)] {
         let error = store.resolve("openai", None).await.unwrap_err();
         assert!(matches!(error, Error::Credential(_)));
         let text = error.to_string();

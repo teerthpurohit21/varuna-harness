@@ -5,15 +5,17 @@ use std::io::{Error, ErrorKind, Result};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::process::{Child, Command};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION,
+};
 
 /// What a program's file may end with, in the order they are tried.
 const ENDINGS: [&str; 3] = ["exe", "cmd", "bat"];
@@ -133,6 +135,7 @@ pub(super) fn own_session(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
+#[derive(Debug)]
 struct Job(OwnedHandle);
 
 impl Job {
@@ -171,28 +174,58 @@ impl Job {
         }
         Ok(())
     }
+
+    fn has(&self, pid: u32) -> bool {
+        // SAFETY: it returns null or a handle that is ours to close.
+        let process = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            OwnedHandle::from_raw_handle(handle)
+        };
+        let mut is_in = 0;
+        // SAFETY: both handles are open for the whole call, and `is_in` outlives it.
+        let asked = unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.0.as_raw_handle(),
+                &raw mut is_in,
+            )
+        };
+        asked != 0 && is_in != 0
+    }
 }
 
 /// A child started after `detach`. Dropping it kills everything the child left running.
 // shortcut: what a child starts before `of` returns is missed until Varuna ends (`guard`); start
 // children suspended if that ever happens in practice.
-pub(crate) struct Group(Option<Job>);
+pub(crate) struct Group {
+    job: Option<Arc<Job>>,
+    child: Option<u32>,
+}
 
 impl Group {
     pub(crate) fn of(child: &Child) -> Self {
         let job = child.raw_handle().and_then(|process| {
             let job = Job::new().ok()?;
             job.add(process).ok()?;
-            Some(job)
+            Some(Arc::new(job))
         });
-        Self(job)
+        let child = child.id();
+        Self { job, child }
+    }
+
+    pub(super) fn kin(&self) -> Option<Kin> {
+        let job = self.job.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        self.child.map(|child| Kin { child, job })
     }
 
     /// The job knows them all.
     pub(super) fn look(&mut self) {}
 
     pub(crate) fn kill(&self) {
-        if let Some(job) = &self.0 {
+        if let Some(job) = &self.job {
             // SAFETY: the handle is open. An empty job is no error.
             unsafe { TerminateJobObject(job.0.as_raw_handle(), 1) };
         }
@@ -207,6 +240,25 @@ impl Group {
     pub(super) async fn stop(self, child: &mut Child) {
         self.kill();
         let _ = child.kill().await;
+    }
+}
+
+/// How a child and what it started are recognised. It keeps nothing alive.
+#[derive(Debug, Clone)]
+pub(super) struct Kin {
+    child: u32,
+    job: Weak<Job>,
+}
+
+impl Kin {
+    #[cfg(test)]
+    pub(super) fn of(child: u32) -> Self {
+        let job = Weak::new();
+        Self { child, job }
+    }
+
+    pub(super) fn has(&self, pid: u32) -> bool {
+        pid == self.child || self.job.upgrade().is_some_and(|job| job.has(pid))
     }
 }
 
@@ -302,5 +354,28 @@ echo "C:\Users\x" @y"#;
             .await
             .expect("ping is still there")
             .unwrap();
+    }
+    #[tokio::test]
+    async fn a_program_belongs_to_the_job_that_it_was_started_in() {
+        let start = || {
+            let mut command = Command::new("ping");
+            command
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null());
+            own_session(&mut command);
+            command.kill_on_drop(true).spawn().unwrap()
+        };
+        let (one, two) = (start(), start());
+        let (group, _other) = (Group::of(&one), Group::of(&two));
+        // Without the number of the child itself, only the job can tell.
+        let kin = Kin {
+            child: 0,
+            ..group.kin().unwrap()
+        };
+        assert!(kin.has(one.id().unwrap()));
+        assert!(!kin.has(two.id().unwrap()));
+        assert!(!kin.has(std::process::id()));
+        drop(group);
+        assert!(!kin.has(one.id().unwrap()), "it keeps nothing alive");
     }
 }

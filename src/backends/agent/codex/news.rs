@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::backends::agent::parse::{MAX_TOOL_OUTPUT, Parsed, clipped_diff, count, start, text};
+use crate::backends::agent::parse::{
+    MAX_TOOL_OUTPUT, Parsed, clipped_diff, count, start, text, waiting,
+};
 use crate::permissions::script_of;
 use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolResult, Usage};
@@ -141,6 +143,9 @@ impl<'a> News<'a> {
         // A helper that codex started has a conversation of its own.
         let ours = params["threadId"] == *self.thread;
         let item = &params["item"];
+        if method.starts_with("item/") {
+            self.parsed.waits = 0;
+        }
         match method {
             "item/agentMessage/delta" if ours => {
                 self.say(text(params, "itemId"), text(params, "delta"));
@@ -163,10 +168,11 @@ impl<'a> News<'a> {
             "thread/tokenUsage/updated" => self.count(params, ours),
             "turn/plan/updated" if ours => self.plan(&params["plan"]),
             "error" if params["willRetry"] == true => {
-                let why = clip(text(&params["error"], "message"), MAX_TOOL_OUTPUT);
-                self.live.send(LiveEvent::Recovery {
-                    action: format!("codex tries again: {why}"),
-                });
+                let error = &params["error"];
+                // "Reconnecting... 2/5" says less than what is beside it.
+                let why = error["additionalDetails"].as_str();
+                let why = why.unwrap_or_else(|| text(error, "message"));
+                waiting(&mut self.parsed, self.live, &format!("codex: {why}"), 0);
             }
             "error" if ours => self.fail(&params["error"]),
             "warning" | "guardianWarning" => self.notice(text(params, "message")),
@@ -346,16 +352,18 @@ impl<'a> News<'a> {
     }
 
     fn plan(&mut self, plan: &Value) {
-        let steps: Vec<&Value> = plan.as_array().into_iter().flatten().collect();
-        let done = steps.iter().filter(|step| step["status"] == "completed");
-        let done = done.count();
-        let now = steps.iter().find(|step| step["status"] == "inProgress");
-        let now = now.map(|step| format!(", now: {}", text(step, "step")));
-        self.notice(&format!(
-            "{done} of {} steps done{}",
-            steps.len(),
-            now.unwrap_or_default()
-        ));
+        let todos = plan.as_array().into_iter().flatten().map(|step| {
+            let status = match text(step, "status") {
+                "completed" => "done",
+                "inProgress" => "in_progress",
+                _ => "pending",
+            };
+            json!({"text": step["step"], "status": status})
+        });
+        let todos: Vec<Value> = todos.collect();
+        let id = "plan";
+        self.open(id, "todo", json!({ "todos": todos }));
+        self.close(id, Outcome::Success, "");
     }
 
     fn fail(&mut self, error: &Value) {

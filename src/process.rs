@@ -15,11 +15,13 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +80,8 @@ pub(crate) struct Limits<'a> {
     pub idle: Option<Duration>,
     /// The child waits for us. It may be silent then, and the time does not count.
     pub busy: &'a (dyn Fn() -> bool + Sync),
+    /// Learns which child this is.
+    pub family: Option<&'a Family>,
 }
 
 impl Limits<'_> {
@@ -86,7 +90,49 @@ impl Limits<'_> {
             total,
             idle: None,
             busy: &|| false,
+            family: None,
         }
+    }
+}
+
+/// A child while it runs, with everything it starts.
+#[derive(Debug, Clone, Default)]
+pub struct Family(Arc<watch::Sender<Option<os::Kin>>>);
+
+impl Family {
+    fn enter(&self, group: &Group) -> Entered<'_> {
+        self.0.send_replace(group.kin());
+        Entered(self)
+    }
+
+    /// Whether a process belongs to it. Waits for the child to start.
+    pub(crate) async fn has(&self, pid: u32) -> bool {
+        let mut started = self.0.subscribe();
+        let Ok(kin) = started
+            .wait_for(Option::is_some)
+            .await
+            .map(|kin| kin.clone())
+        else {
+            return false;
+        };
+        // On macOS this can start a program.
+        let has = move || kin.is_some_and(|kin| kin.has(pid));
+        tokio::task::spawn_blocking(has).await.unwrap_or(false)
+    }
+
+    /// A test is no child that we started.
+    #[cfg(test)]
+    pub(crate) fn set(&self, child: u32) {
+        self.0.send_replace(Some(os::Kin::of(child)));
+    }
+}
+
+/// The number of a child that has ended may soon be another process's.
+struct Entered<'a>(&'a Family);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_replace(None);
     }
 }
 
@@ -143,9 +189,17 @@ pub(crate) fn withheld() -> Vec<String> {
     names
 }
 
-/// The provider keys are never passed on: an agent would leave the user's plan and bill the key.
+/// With one of these, an agent would leave the user's plan and bill the key.
+const NEVER_PASSED: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+];
+
 fn never_passes(name: &str) -> bool {
-    is_session_var(name) || crate::auth::ENV_KEYS.iter().any(|(_, key)| *key == name)
+    is_session_var(name) || NEVER_PASSED.contains(&name)
 }
 
 fn is_private(name: &str, passed: &str) -> bool {
@@ -226,6 +280,7 @@ pub(crate) async fn stream(
     detach(&mut command);
     let mut child = command.spawn()?;
     let mut group = Group::of(&child);
+    let _entered = limits.family.map(|family| family.enter(&group));
 
     if let Some(stdin) = child.stdin.take() {
         // A child that never reads must not block the output loop.
@@ -506,10 +561,61 @@ mod tests {
 
     #[test]
     fn provider_keys_and_session_variables_are_never_passed_on() {
-        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_SESSION_ID", "GIT_DIR"] {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+            "CLAUDE_CODE_SESSION_ID",
+            "GIT_DIR",
+        ] {
             assert!(is_private(name, name), "{name}");
         }
         assert!(!is_private("CLAUDE_CODE_USE_BEDROCK", ""));
+    }
+
+    /// What a command sees of these variables, asked in a process that has them all: tests must not
+    /// change their own environment.
+    #[cfg(unix)]
+    fn seen_by_a_command(names: &[&str], passed: &str) -> Vec<String> {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::print_environment"])
+            .args(["--ignored", "--nocapture"])
+            .envs(names.iter().map(|name| (name, "sentinel")))
+            .env(PASS_ENV, passed)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(output.contains("VARUNA_ASKED=yes"), "{output}");
+        let seen = |name: &&str| output.contains(&format!("{name}=sentinel"));
+        names.iter().copied().filter(seen).map(Into::into).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "run by the tests that need another environment"]
+    async fn print_environment() {
+        let output = sh("VARUNA_ASKED=yes env", 1_000_000).await;
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_gets_a_provider_key_only_when_the_user_lists_it_and_no_agent_would_bill_it() {
+        let providers = crate::auth::providers::PROVIDERS;
+        let keys = providers.iter().flat_map(|one| one.env);
+        let keys: Vec<&str> = keys
+            .chain(&crate::auth::providers::NOT_READ)
+            .copied()
+            .collect();
+        assert_eq!(seen_by_a_command(&keys, ""), [""; 0]);
+        let listed = keys.iter().copied();
+        let listed: Vec<_> = listed.filter(|key| !NEVER_PASSED.contains(key)).collect();
+        assert!(listed.contains(&"GROQ_API_KEY"));
+        assert_eq!(keys.len() - listed.len(), 5);
+        assert_eq!(seen_by_a_command(&keys, &keys.join(",")), listed);
     }
 
     #[test]
@@ -679,6 +785,41 @@ mod tests {
         let macos = "p1\nfcwd\nn/\np501\nfcwd\nn/work/a b/src\np502\nfcwd\nn/work/a bc\np503\nfcwd\nn/work/a b\n";
         let found = os::working_in(std::path::Path::new("/work/a b"), macos);
         assert_eq!(found, [501, 503]);
+    }
+
+    #[tokio::test]
+    async fn what_a_child_starts_belongs_to_it_and_to_nobody_else() {
+        // The shell of Git for Windows counts its programs in its own way.
+        let number = "cat /proc/$$/winpid 2>/dev/null || echo $$";
+        let script = format!("sh -c '{number}; sleep 30'; true");
+        let stop = CancellationToken::new();
+        let start = |family: Family| {
+            let (command, stop) = (shell("sh", &script).unwrap(), stop.clone());
+            let (heard, mut number) = tokio::sync::mpsc::unbounded_channel();
+            let child = tokio::spawn(async move {
+                let limits = Limits {
+                    family: Some(&family),
+                    ..Limits::total(Duration::from_secs(30))
+                };
+                let hear = |_, said: &[u8]| {
+                    if let Ok(number) = String::from_utf8_lossy(said).trim().parse() {
+                        heard.send(number).unwrap();
+                    }
+                };
+                stream(command, None, limits, &stop, hear).await.unwrap()
+            });
+            async move { (child, number.recv().await.unwrap()) }
+        };
+        let (one, two) = (Family::default(), Family::default());
+        let ((child, below_one), (other, below_two)) =
+            tokio::join!(start(one.clone()), start(two.clone()));
+        assert!(one.has(below_one).await && two.has(below_two).await);
+        assert!(!one.has(below_two).await && !two.has(below_one).await);
+        assert!(!one.has(std::process::id()).await);
+        stop.cancel();
+        child.await.unwrap();
+        other.await.unwrap();
+        assert!(one.0.borrow().is_none(), "its number is free again");
     }
 
     #[tokio::test]

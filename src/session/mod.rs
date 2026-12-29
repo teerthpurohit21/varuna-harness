@@ -16,6 +16,7 @@ use crate::redaction::{redact_text, redact_value};
 use crate::workspace::FileLock;
 use crate::{Error, Result};
 
+pub mod back;
 pub mod projection;
 
 /// One immutable line. `sequence` orders a session; time is informational.
@@ -510,18 +511,18 @@ fn summarize(path: &Path, id: &str) -> Option<SessionSummary> {
     // A writer may be mid-line; only complete lines count here.
     let complete = raw.iter().rposition(|b| *b == b'\n')? + 1;
     let events = replay(&raw[..complete], path, id).ok()?;
-    let title = events
-        .iter()
-        .find_map(|e| {
-            let user = e.kind.starts_with("user") || e.payload["role"] == "user";
-            let text = if user {
-                &e.payload["text"]
-            } else {
-                &e.payload["goal"]
-            };
-            text.as_str()
-        })
-        .unwrap_or_default();
+    let words = |e: &Event| {
+        let user = e.kind.starts_with("user") || e.payload["role"] == "user";
+        let keys: &[&str] = if user { &["typed", "text"] } else { &["goal"] };
+        let mut words = keys.iter().filter_map(|key| e.payload[*key].as_str());
+        words.next().map(String::from)
+    };
+    // What was taken back still says what the chat was about, when nothing else does.
+    let mut now = back::Now::of(&events).events.into_iter();
+    let title = now
+        .find_map(words)
+        .or_else(|| events.iter().find_map(words));
+    let title = title.unwrap_or_default();
     Some(SessionSummary {
         id: id.to_owned(),
         started_at: events.first()?.recorded_at,

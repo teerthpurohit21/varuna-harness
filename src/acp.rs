@@ -24,6 +24,7 @@ use crate::cli::{
 };
 use crate::config::{self, McpServerConfig};
 use crate::engine::{Engine, Options, Stop};
+use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
 use crate::permissions::{Approval, Approver, Saved, Wish, trust};
@@ -426,7 +427,7 @@ impl Agent {
         let id = engine.session.id().to_owned();
         if resume.is_some() {
             let mut view = View::new(engine.workspace.root());
-            for event in engine.session.events() {
+            for event in engine.session.now().events {
                 if let Some(update) = view.replay(event) {
                     self.update(&id, update);
                 }
@@ -538,11 +539,15 @@ impl Agent {
         let mut card = view.card(&call);
         card["status"] = json!("pending");
         card["content"] = view.preview(&call, &reason);
-        let options = json!([
-            {"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"},
-            {"optionId": ALLOW_SESSION, "name": format!("Allow for this session: {}", plain(&rule)), "kind": "allow_always"},
-            {"optionId": REJECT, "name": "Reject", "kind": "reject_once"},
-        ]);
+        let always = format!("Allow for this session: {}", plain(&rule));
+        let always = json!({"optionId": ALLOW_SESSION, "name": always, "kind": "allow_always"});
+        let mut options = vec![
+            json!({"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"}),
+            json!({"optionId": REJECT, "name": "Reject", "kind": "reject_once"}),
+        ];
+        if !rule.is_empty() {
+            options.insert(1, always);
+        }
         let asked = Asked {
             session: session.into(),
             call_id: call.id,
@@ -570,7 +575,7 @@ impl Agent {
         let approval = match choice {
             Some(ALLOW_ONCE) => Approval::Once,
             // The rule comes from us, never from the message.
-            Some(ALLOW_SESSION) => Approval::Session(asked.rule),
+            Some(ALLOW_SESSION) if !asked.rule.is_empty() => Approval::Session(asked.rule),
             Some(REJECT) => Approval::Deny("The user said no.".into()),
             _ => Approval::Deny("The question was not answered.".into()),
         };
@@ -694,6 +699,8 @@ struct View {
     output: HashMap<String, String>,
     /// Some reply text was streamed.
     spoke: bool,
+    /// Why the model is being waited for. A long wait asks many times and is told once.
+    waiting: Option<String>,
 }
 
 impl View {
@@ -702,11 +709,22 @@ impl View {
             root: root.to_path_buf(),
             output: HashMap::new(),
             spoke: false,
+            waiting: None,
         }
     }
 
     fn show(&mut self, event: LiveEvent) -> Option<Value> {
+        let waited = self.waiting.take();
         Some(match event {
+            LiveEvent::Waiting {
+                reason, seconds, ..
+            } => {
+                let known = waited.as_ref() == Some(&reason);
+                let next = format!("Trying again by itself, next in {seconds}s.");
+                let told = thought(&sentences(&reason, &next));
+                self.waiting = Some(reason);
+                return (!known).then_some(told);
+            }
             LiveEvent::Text { text } => {
                 self.spoke = true;
                 chunk("agent_message_chunk", &text)
@@ -741,10 +759,13 @@ impl View {
             // Changes of model and failed checks must be seen, and there is no update kind for them.
             LiveEvent::Routing {
                 backend, trigger, ..
-            } if trigger != "default" => thought(&format!(
-                "Now using {backend} ({})",
-                trigger.replace('_', " ")
-            )),
+            } if trigger != "default" => {
+                let why = match trigger.strip_prefix("env:") {
+                    Some(variable) => format!("because {variable} is set"),
+                    None => format!("({})", trigger.replace('_', " ")),
+                };
+                thought(&format!("Now using {backend} {why}"))
+            }
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
@@ -773,7 +794,8 @@ impl View {
         match event.kind.as_str() {
             // Other sources are notes from Varuna to the model.
             "user_message" if payload["source"] == "user" => {
-                Some(chunk("user_message_chunk", text))
+                let typed = payload["typed"].as_str().unwrap_or(text);
+                Some(chunk("user_message_chunk", typed))
             }
             "assistant_message" if !text.is_empty() => Some(chunk("agent_message_chunk", text)),
             "tool_call_emitted" => {
@@ -886,13 +908,15 @@ fn check(evidence: &Evidence) -> Option<String> {
             Some(format!("{rung}: FAILED ({})\n{output}", evidence.command))
         }
         Status::FailedBefore => Some(format!(
-            "{rung}: fails as it did before this change ({})",
+            "{rung}: failed before this change too ({})",
             evidence.command
         )),
-        // It ran and failed, only not whether that is new.
-        Status::Inconclusive if evidence.exit_code.is_some() => {
+        Status::Inconclusive if evidence.is_unclear() => {
             let output = clip(&evidence.output, 2_000);
-            Some(format!("{rung}: unclear ({})\n{output}", evidence.command))
+            Some(format!(
+                "{rung}: fails, unclear whether before this change too ({})\n{output}",
+                evidence.command
+            ))
         }
         other => Some(format!(
             "{rung}: not checked ({other:?}: {})",
@@ -1119,6 +1143,21 @@ mod tests {
             reply["result"]["sessionId"].as_str().unwrap().to_owned()
         }
 
+        async fn load(&mut self, id: u64, cwd: &Path, session: &str) -> Vec<Value> {
+            let params = json!({"cwd": cwd, "sessionId": session, "mcpServers": []});
+            // A child another test is just starting can hold a copy of the session lock for a moment.
+            let mut seen = Vec::new();
+            for _ in 0..200 {
+                self.request(id, "session/load", params.clone()).await;
+                seen = self.until(id).await;
+                if seen.last().unwrap()["error"].is_null() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            seen
+        }
+
         async fn leave(self) -> Result<()> {
             drop((self.write, self.lines));
             tokio::time::timeout(Duration::from_secs(20), self.server)
@@ -1269,6 +1308,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_asked_every_time_is_not_offered_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::start(vec![write(".mcp.json"), say("ok")]).await;
+        let session = editor.session(dir.path()).await;
+        editor.prompt(2, &session, "add a server").await;
+        let (_, question) = editor.until_question().await;
+        let options = question["params"]["options"].as_array().unwrap();
+        let ids: Vec<&Value> = options.iter().map(|option| &option["optionId"]).collect();
+        assert_eq!(ids, [ALLOW_ONCE, REJECT]);
+        editor.answer(&question, picked(ALLOW_SESSION)).await;
+        editor.until(2).await;
+        assert!(!dir.path().join(".mcp.json").exists());
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn allow_for_the_session_asks_once() {
         let dir = tempfile::tempdir().unwrap();
         let run = || call("bash", json!({"command": "touch made"}));
@@ -1339,17 +1394,7 @@ mod tests {
         assert!(!dir.path().join("a.txt").exists());
 
         let mut editor = Editor::start(vec![say("Still here.")]).await;
-        let params = json!({"cwd": dir.path(), "sessionId": session, "mcpServers": []});
-        // A child another test is just starting can hold a copy of the session lock for a moment.
-        let mut seen = Vec::new();
-        for _ in 0..200 {
-            editor.request(4, "session/load", params.clone()).await;
-            seen = editor.until(4).await;
-            if seen.last().unwrap()["error"].is_null() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let seen = editor.load(4, dir.path(), &session).await;
         assert_eq!(seen.last().unwrap()["result"], json!({}));
         let kinds: Vec<&str> = seen
             .iter()
@@ -1366,6 +1411,37 @@ mod tests {
         editor.prompt(5, &session, "hello?").await;
         let reply = editor.until(5).await.pop().unwrap();
         assert_eq!(reply["result"]["stopReason"], "end_turn");
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_editor_is_not_shown_what_the_user_took_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::start(vec![say("One."), say("Two.")]).await;
+        let session = editor.session(dir.path()).await;
+        for (id, text) in [(2, "first"), (3, "second")] {
+            editor.prompt(id, &session, text).await;
+            editor.until(id).await;
+        }
+        editor.leave().await.unwrap();
+
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let store = SessionStore::new(workspace.state_dir(), Vec::new());
+        let mut open = store.resume(&session);
+        for _ in 0..200 {
+            if open.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            open = store.resume(&session);
+        }
+        let undone = crate::engine::undo::undo(&workspace, &mut open.unwrap(), None).await;
+        assert_eq!(undone.unwrap().message.unwrap().said, "second");
+
+        let mut editor = Editor::start(vec![]).await;
+        let seen = json!(editor.load(4, dir.path(), &session).await).to_string();
+        assert!(seen.contains("first") && seen.contains("One."), "{seen}");
+        assert!(!seen.contains("second") && !seen.contains("Two."), "{seen}");
         editor.leave().await.unwrap();
     }
 
@@ -1446,6 +1522,30 @@ mod tests {
         assert_eq!(send("two"), "one two");
         let long = send(&"é".repeat(LIVE_OUTPUT));
         assert!(long.len() <= LIVE_OUTPUT && long.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn a_long_wait_is_said_once() {
+        let mut view = View::new(Path::new("/w"));
+        let mut wait = |reason: &str, attempt| {
+            let update = view.show(LiveEvent::Waiting {
+                reason: reason.into(),
+                seconds: 4,
+                attempt,
+            });
+            Some(update?["content"]["text"].as_str().unwrap().to_owned())
+        };
+        let told = wait("no network", 1).unwrap();
+        assert!(told.contains("no network") && told.contains("4s"), "{told}");
+        assert_eq!(wait("no network", 2), None);
+        assert!(wait("too busy", 3).unwrap().contains("too busy"));
+        let _ = view.show(LiveEvent::Text { text: "hi".into() });
+        let event = LiveEvent::Waiting {
+            reason: "too busy".into(),
+            seconds: 4,
+            attempt: 1,
+        };
+        assert!(view.show(event).is_some(), "a new wait");
     }
 
     #[test]

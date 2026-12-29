@@ -882,7 +882,7 @@ fn every_question_shows_all_that_would_happen() {
     let asked = json!({"itemId": "call1", "reason": "to look", "permissions": {"network": {"enabled": true}, "fileSystem": null}, "forEver": true});
     assert_eq!(
         show(permissions, asked),
-        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\")]\n until it has answered, with forEver: true. It says: to look"
+        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true. It says: to look"
     );
     assert_eq!(show(permissions, json!({"permissions": {}})), "refused: ");
 
@@ -981,6 +981,79 @@ async fn an_always_for_a_command_does_not_cover_what_it_asks_for_beside_it() {
         "{}",
         asked[1].reason
     );
+}
+
+#[tokio::test]
+async fn an_always_does_not_cover_a_field_that_this_varuna_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = "item/commandExecution/requestApproval";
+    let rights = "item/permissions/requestApproval";
+    let poke = json!({"codex_approval_kind": "mcp_tool_call", "tool_name": "poke"});
+    let network = json!({"network": {"enabled": true}});
+    for (method, known) in [
+        (command, json!({"command": "make x"})),
+        (rights, json!({ "permissions": network })),
+        (
+            "mcpServer/elicitation/request",
+            json!({"serverName": "x", "_meta": poke}),
+        ),
+    ] {
+        let asked = user(&[]);
+        let consent = consent(dir.path(), DelegateAccess::Ask, &asked);
+        let ask = async |answer: Approval, params: &Value| {
+            asked.answers.lock().unwrap().push_back(answer);
+            let question = ask::read(method, params, None, &consent.workspace).unwrap();
+            assert!(matches!(question.put(&consent).await, Reply::Yes { .. }));
+            std::mem::take(&mut *asked.asked.lock().unwrap())
+        };
+        let rule = ask(Approval::Once, &known).await.remove(0).rule;
+        assert!(!rule.is_empty(), "{method}");
+        ask(Approval::Session(rule), &known).await;
+        assert!(ask(Approval::Once, &known).await.is_empty(), "{method}");
+        for (field, value) in [("asRoot", json!(true)), ("environmentId", json!("server"))] {
+            let mut newer = known.clone();
+            newer[field] = value;
+            let wishes = ask(Approval::Once, &newer).await;
+            let [wish] = &wishes[..] else {
+                panic!("{method} {field}: {wishes:?}");
+            };
+            assert!(wish.reason.contains(field), "{method}: {}", wish.reason);
+            // And then no "always" is offered, because there would be none.
+            assert_eq!(wish.rule, "", "{method} {field}");
+        }
+    }
+    let input = json!({"kind": "writeStdin", "command": "rm -r x\n"});
+    let asked = user(&[Approval::Once]);
+    let consent = consent(dir.path(), DelegateAccess::Ask, &asked);
+    let question = ask::read(command, &input, None, &consent.workspace).unwrap();
+    assert!(matches!(question.put(&consent).await, Reply::Yes { .. }));
+    assert_eq!(asked.asked.lock().unwrap()[0].rule, "");
+}
+
+#[tokio::test]
+async fn an_always_that_is_taken_back_during_the_turn_does_not_hold_for_the_next_question() {
+    let script = r#"
+wants 7 'make x'; hear
+wants 8 'make x'; hear
+while [ ! -e "$0.back" ]; do sleep 0.01; done
+wants 9 'make x'; hear
+says done; ends completed
+"#;
+    let always = Approval::Session("bash(make x)".into());
+    let stage = Stage::working(script, &[always, Approval::Once]);
+    let task = stage.task(DelegateAccess::Ask);
+    let policy = task.consent.as_ref().unwrap().policy.clone();
+    let taken_back = async {
+        while stage.answer(8).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(stage.asked().len(), 1);
+        policy.forget("bash(make x)");
+        std::fs::write(stage.agent.program.with_extension("back"), "").unwrap();
+    };
+    let ((result, _), ()) = tokio::join!(stage.try_run(task), taken_back);
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    assert_eq!(stage.asked().len(), 2);
 }
 
 #[tokio::test]

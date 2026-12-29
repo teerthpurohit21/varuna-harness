@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::news::{Change, Kind, card};
 use crate::Result;
 use crate::backends::agent::parse::text;
-use crate::permissions::{Consent, Request, script_of};
+use crate::permissions::{Consent, NO_RULE, Request, script_of};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
 use crate::workspace::Workspace;
@@ -157,6 +157,14 @@ impl Question {
 }
 
 impl Act {
+    /// What is unknown here is in the question, and no rule and no earlier yes says anything about it.
+    fn add_unknown(&mut self, fields: &str) {
+        if !fields.is_empty() {
+            self.more += fields;
+            self.subjects.push(Subject::External(NO_RULE.into()));
+        }
+    }
+
     fn opens(&self) -> Vec<PathBuf> {
         let written = self.subjects.iter().filter_map(|subject| match subject {
             Subject::Write(path) => Some(path.clone()),
@@ -216,8 +224,10 @@ fn act(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Valu
 /// Fields that a question does not show otherwise. A newer codex may add one that matters.
 fn unshown(params: &Value, known: &[&str]) -> String {
     let fields = params.as_object().into_iter().flatten();
+    let says_nothing =
+        |key: &str, value: &Value| value.is_null() || key == "environmentId" && value == "local";
     fields
-        .filter(|(key, value)| !value.is_null() && !known.contains(&key.as_str()))
+        .filter(|(key, value)| !says_nothing(key, value) && !known.contains(&key.as_str()))
         .map(|(key, value)| format!(", with {key}: {value}"))
         .collect()
 }
@@ -247,9 +257,11 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
             "wanted to run a command without saying which, so it was refused".into(),
         ));
     } else if !["", "command"].contains(&text(params, "kind")) {
-        // Text for a program that runs already. What that does with it, nobody can tell from the text.
+        // Text for a program that runs already. What that does with it, nobody can tell from the text, and
+        // a shell among them would do anything.
         let name = "codex_input";
-        let subjects = vec![Subject::External(name.into())];
+        let subjects = [name, NO_RULE].map(|what| Subject::External(what.into()));
+        let subjects = subjects.to_vec();
         act(id, name, json!({"input": line}), subjects, accept)
     } else {
         let script = script_of(line).unwrap_or_else(|| line.to_owned());
@@ -289,11 +301,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         "proposedNetworkPolicyAmendments",
         "availableDecisions",
     ];
-    if params["environmentId"] == "local" {
-        act.more += &unshown(params, &[&known[..], &["environmentId"]].concat());
-    } else {
-        act.more += &unshown(params, &known);
-    }
+    act.add_unknown(&unshown(params, &known));
     act.more += &reason(params);
     Question::May(Box::new(act))
 }
@@ -365,13 +373,13 @@ fn permissions(params: &Value, workspace: &Workspace) -> Question {
         "turnId",
         "itemId",
         "startedAtMs",
-        "environmentId",
         "cwd",
         "permissions",
         "reason",
     ];
-    let hidden = unshown(params, &known);
-    act.more = format!(" until it has answered{hidden}{}", reason(params));
+    act.more = " until it has answered".into();
+    act.add_unknown(&unshown(params, &known));
+    act.more += &reason(params);
     Question::May(Box::new(act))
 }
 
@@ -439,12 +447,12 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
         "reason",
         "grantRoot",
     ];
-    more += &unshown(params, &known);
-    more += &reason(params);
     let id = card(text(params, "itemId"), 0);
     let yes = json!({"decision": "accept"});
     let mut act = act(&id, name, arguments, subjects, yes);
     act.more = more;
+    act.add_unknown(&unshown(params, &known));
+    act.more += &reason(params);
     Ok(Question::May(Box::new(act)))
 }
 
@@ -502,19 +510,18 @@ fn mcp(params: &Value) -> Question {
             "tool_params",
             "tool_params_display",
         ];
-        act.more = unshown(about, &known);
+        act.add_unknown(&unshown(about, &known));
         let known = [
             "threadId",
             "turnId",
             "serverName",
-            "environmentId",
             "mode",
             "_meta",
             // The same as the call, in the words of the server.
             "message",
             "requestedSchema",
         ];
-        act.more += &unshown(params, &known);
+        act.add_unknown(&unshown(params, &known));
         return Question::May(Box::new(act));
     }
     let asked = text(params, "message");

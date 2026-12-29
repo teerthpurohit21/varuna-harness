@@ -319,6 +319,8 @@ enum Stop {
 #[ignore = "needs codex, see the top of this file"]
 async fn real_codex_leaves_no_folders_behind_however_it_ends() {
     for way in [Way::Server, Way::Exec] {
+        // On a busy computer the start alone takes seconds.
+        let mut whole_run = Duration::ZERO;
         for stop in [Stop::ByItself, Stop::Cancel, Stop::TimeOut, Stop::Drop] {
             let command = match stop {
                 Stop::ByItself => "ls -A > seen",
@@ -342,7 +344,7 @@ async fn real_codex_leaves_no_folders_behind_however_it_ends() {
             // The deny rule names what is not there.
             task.deny = vec!["read(plans.txt)".into(), "read(old/plans.txt)".into()];
             if matches!(stop, Stop::TimeOut) {
-                task.timeout = Duration::from_secs(4);
+                task.timeout = 2 * whole_run.max(Duration::from_secs(2));
             }
             let works = async {
                 while std::fs::read_to_string(project.join("seen"))
@@ -352,9 +354,13 @@ async fn real_codex_leaves_no_folders_behind_however_it_ends() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
+            let began = std::time::Instant::now();
             let run = real.stage.try_run(task);
             match stop {
-                Stop::ByItself | Stop::TimeOut => drop(run.await),
+                Stop::ByItself | Stop::TimeOut => {
+                    drop(run.await);
+                    whole_run = began.elapsed();
+                }
                 Stop::Cancel => {
                     let stop = async {
                         works.await;
@@ -368,7 +374,8 @@ async fn real_codex_leaves_no_folders_behind_however_it_ends() {
                     () = works => {}
                 },
             }
-            let seen = std::fs::read_to_string(project.join("seen")).unwrap();
+            let seen = std::fs::read_to_string(project.join("seen"));
+            let seen = seen.unwrap_or_else(|e| panic!("{way:?} {stop:?}: {e}"));
             // Its sandbox did make them, so this test looks at the right thing.
             assert!(seen.contains(".git\n") && seen.contains(".aws\n"), "{seen}");
             assert!(
@@ -464,15 +471,33 @@ async fn real_codex_leaves_no_folders_where_the_user_let_it_write_later() {
 async fn real_codex_keeps_the_users_own_servers_beside_ours() {
     for way in [Way::Server, Way::Exec] {
         let real = Real::new(way, &[], &[]).await;
-        let started = real.home.path().join("our-server-started");
-        let mut task = real.stage.task(DelegateAccess::WorkspaceWrite);
-        task.tools = Some(OfferedTools {
-            command: "touch".into(),
-            args: vec![started.display().to_string()],
+        let (number, known) = (real.home.path().join("pid"), real.home.path().join("known"));
+        let ours = format!(
+            "echo $$ > '{0}.new' && mv '{0}.new' '{0}'; while [ ! -e '{1}' ]; do sleep 0.02; done",
+            number.display(),
+            known.display()
+        );
+        let tools = OfferedTools {
+            command: "sh".into(),
+            args: vec!["-c".into(), ours],
             ..offered(0, false)
-        });
-        real.run(task).await;
-        assert!(started.exists(), "{way:?}");
+        };
+        let family = tools.family.clone();
+        let mut task = real.stage.task(DelegateAccess::WorkspaceWrite);
+        task.tools = Some(tools);
+        // Only what this codex started may ask in its name.
+        let checked = async {
+            let pid = loop {
+                match std::fs::read_to_string(&number) {
+                    Ok(pid) => break pid.trim().parse().unwrap(),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            assert!(family.has(pid).await, "{way:?}");
+            assert!(!family.has(std::process::id()).await, "{way:?}");
+            std::fs::write(&known, "").unwrap();
+        };
+        tokio::join!(real.run(task), checked);
         assert!(
             real.home.path().join("their-server-started").exists(),
             "{way:?}"
