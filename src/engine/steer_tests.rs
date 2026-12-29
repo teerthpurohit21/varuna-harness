@@ -243,7 +243,7 @@ async fn it_is_still_known_after_the_conversation_was_shortened() {
     let script: Vec<(Act, Script)> = vec![
         (|p, _| next_step(p, "keep the old names"), read()),
         (NOTHING, fails(BackendErrorKind::ContextOverflow)),
-        (NOTHING, say("## Goal\nlook at a.txt")),
+        (NOTHING, say("## Objective\nlook at a.txt")),
         (NOTHING, say("Done.")),
     ];
     let turn = turn(test_config(), script, vec![]).await;

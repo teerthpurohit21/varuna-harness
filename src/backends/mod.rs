@@ -99,5 +99,6 @@ pub fn agent_cost(name: &str, usage: Usage, took: Duration) -> CostRecord {
         latency_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
         cost_usd: None,
         billing: billing.into(),
+        purpose: None,
     }
 }

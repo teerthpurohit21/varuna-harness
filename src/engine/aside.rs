@@ -63,7 +63,7 @@ impl Engine {
     }
 
     /// Writes down what side questions have cost since the last turn.
-    pub fn settle(&mut self) -> Result<()> {
+    pub(super) fn settle_aside(&mut self) -> Result<()> {
         self.record_owed()
     }
 }
@@ -138,7 +138,14 @@ impl Aside {
         };
         let mut reply = Reply::default();
         let started = Instant::now();
-        let stop = stream_reply(&backend, request, &LiveSink::null(), cancel, &mut reply).await;
+        let stop = stream_reply(
+            backend.provider(),
+            backend.stream(request),
+            &LiveSink::null(),
+            cancel,
+            &mut reply,
+        )
+        .await;
         if stop.is_ok() || reply.usage != Usage::default() {
             let took = started.elapsed();
             self.owe(backends::request_cost(

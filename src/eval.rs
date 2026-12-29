@@ -1301,6 +1301,7 @@ pub(crate) mod tests {
             latency_ms: 1,
             cost_usd: usd.map(String::from),
             billing: billing.into(),
+            purpose: None,
         };
         event(1, "cost_recorded", json!(record))
     }

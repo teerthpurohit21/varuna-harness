@@ -38,6 +38,7 @@ fn cost(amount: Option<&str>) -> CostRecord {
         latency_ms: 5,
         cost_usd: amount.map(str::to_owned),
         billing: "metered".into(),
+        purpose: None,
     }
 }
 

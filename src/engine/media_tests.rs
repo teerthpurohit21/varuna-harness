@@ -189,7 +189,7 @@ async fn an_agent_is_told_where_our_copy_is() {
 async fn the_file_of_the_user_outlives_a_summary() {
     // The first answer fills the window, so the second question is asked after a summary.
     let long = "word ".repeat(80_000);
-    let script = vec![say(&long), say("## Goal\nx"), say("Seen.")];
+    let script = vec![say(&long), say("## Objective\nx"), say("Seen.")];
     let mut b = bench(test_config(), script, vec![]).await;
     let never = CancellationToken::new();
     b.engine.turn("write", &never).await.unwrap();

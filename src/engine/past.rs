@@ -2,11 +2,11 @@
 //! opened again, and when the user went back in it.
 
 use super::*;
-use crate::session::Origin;
 use crate::session::back::Now;
 
 pub(super) struct Past {
     pub messages: Vec<Message>,
+    pub measured: Option<Measured>,
     /// Vendor session to continue, per agent.
     pub agent_sessions: HashMap<String, String>,
     pub agent_skills: HashMap<String, BTreeSet<String>>,
@@ -24,8 +24,10 @@ impl Past {
         let ours: Vec<&Event> = ours.filter(|e| session.is_ours(e)).collect();
         // Whoever goes on is told anew what is different from the beginning of the chat now.
         now.events.retain(|event| !instructions::is_news(event));
+        let (messages, measured) = replay(&now.events);
         let mut past = Self {
-            messages: rebuild(&now.events),
+            messages,
+            measured,
             agent_sessions: agent_sessions(&ours),
             agent_skills: agent_skills(&now.events),
             agents_seen: agents_seen(&now.events),
@@ -93,8 +95,10 @@ impl Engine {
 
     /// The conversation is another one now, because the user went back in it or forward again.
     pub(super) fn begin_from(&mut self, past: Past) {
+        // It covers what may be gone. A session that cannot be written says so at the next message.
+        let _ = self.forget_ahead();
         self.messages = past.messages;
-        self.measured = None;
+        self.measured = past.measured;
         self.instructions.forget();
         self.agent_sessions = past.agent_sessions;
         self.agent_skills = past.agent_skills;

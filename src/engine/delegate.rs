@@ -22,7 +22,7 @@ use crate::verify::{Status, verdict};
 use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
-const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// What claude says when it is to go on with a conversation it does not have. Codex's driver says it by
 /// `DelegationResult::lost`.
 const LOST: &str = "No conversation found";
@@ -41,6 +41,17 @@ pub(super) struct Order<'a> {
     pub task: &'a str,
     /// Why it is this agent.
     pub trigger: &'a str,
+}
+
+impl Engine {
+    pub(super) fn may_start(&self, id: &str) -> Result<()> {
+        if !self.trusted {
+            return Err(Error::Trust(format!(
+                "{id} loads this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it"
+            )));
+        }
+        still_trusted(&self.workspace)
+    }
 }
 
 impl Engine {

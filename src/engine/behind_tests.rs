@@ -184,6 +184,7 @@ async fn no_turn_begins_by_itself_without_money_or_for_an_agent() {
         latency_ms: 1,
         cost_usd: Some("2".into()),
         billing: "metered".into(),
+        purpose: None,
     };
     b.engine.purse.refill(1.0);
     b.engine.purse.pay(&spent, &LiveSink::null());

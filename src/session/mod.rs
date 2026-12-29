@@ -85,6 +85,9 @@ pub struct CostRecord {
     pub cost_usd: Option<String>,
     /// "metered", "subscription", "local" or "unknown".
     pub billing: String,
+    /// What it was for, when it was no step of the work: "summary".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
 }
 
 const SCHEMA_VERSION: u32 = 1;
@@ -563,6 +566,13 @@ impl Session {
     /// Exact metered total. Unknown amounts are not counted as zero-cost silently; see `CostRecord`.
     pub fn total_cost_usd(&self) -> String {
         total(&self.events)
+    }
+
+    /// How much of that was for something else than the work. `None` when nothing was.
+    pub fn cost_of(&self, purpose: &str) -> Option<String> {
+        let of = |e: &&Event| e.kind == COST && e.payload["purpose"] == purpose;
+        let events: Vec<Event> = self.events.iter().filter(of).cloned().collect();
+        (!events.is_empty()).then(|| total(&events))
     }
 
     pub fn unpriced(&self) -> usize {

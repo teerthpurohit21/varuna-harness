@@ -486,6 +486,11 @@ pub trait AgentBackend: Send + Sync {
     fn takes_messages(&self) -> bool {
         false
     }
+    /// Whether the user can tell it to shorten its conversation. Its `run` then gets `/compact`, with what
+    /// the user said about it, as the whole task and the session to do it in.
+    fn shortens(&self) -> bool {
+        false
+    }
     /// Cancelling kills and reaps the whole process group before returning.
     async fn run(
         &self,

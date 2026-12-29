@@ -28,12 +28,14 @@ use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
+mod ahead;
 mod allowed;
 mod aside;
 mod attached;
 mod behind;
 pub mod context;
 mod delegate;
+mod facts;
 mod graph_tool;
 mod held;
 mod history;
@@ -52,9 +54,12 @@ mod purse;
 mod reports;
 pub mod review;
 pub mod router;
+mod shorten;
 pub mod shown;
+mod size;
 mod spoken;
 mod steer;
+mod summary;
 mod team;
 pub mod undo;
 mod worker;
@@ -67,7 +72,10 @@ use instructions::Instructions;
 pub use lead::Starts;
 pub use own::is_own;
 use router::Router;
+pub use shorten::Compacted;
+use size::Measured;
 use steer::Said;
+pub use summary::PURPOSE as SUMMARY;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -201,8 +209,9 @@ pub struct Engine {
     failed_tests: Vec<Evidence>,
     /// Tokens every request carries besides the messages: instructions and tool schemas.
     overhead: usize,
-    /// Real size of the last request: how many messages it had, and its tokens.
-    measured: Option<(usize, usize)>,
+    measured: Option<Measured>,
+    /// The summary that is written before it is needed.
+    ahead: ahead::Ahead,
     /// The model last written to the log, so a resumed session keeps using it.
     logged_model: String,
     purse: purse::Purse,
@@ -348,7 +357,8 @@ impl Engine {
             unanswered: Vec::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
-            measured: None,
+            measured: past.measured,
+            ahead: ahead::Ahead::default(),
             logged_model: String::new(),
             purse,
             helper: false,
@@ -400,10 +410,17 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Writes down what background summaries and side questions have cost since the last turn.
+    pub fn settle(&mut self) -> Result<()> {
+        self.settle_ahead()?;
+        self.settle_aside()
+    }
+
     /// Run one user request to an end state. Always leaves the ledger closed.
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         let jobs = self.jobs(input);
+        self.settle()?;
         self.purse.refill(self.config.max_turn_usd);
         let brought = self.contents_for(input, cancel).await;
         self.attached.extend(brought.media);
@@ -417,6 +434,7 @@ impl Engine {
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.settle()?;
         self.purse.refill(self.config.max_turn_usd);
         self.turn_with(text, "", Ok(Vec::new()), cancel).await
     }
@@ -543,6 +561,10 @@ impl Engine {
             let uncovered = self.unsaved.changed.iter().map(|path| root.join(path));
             done.uncovered = uncovered.collect();
         }
+        if cancel.is_cancelled() || !self.consent.approver.attended() {
+            outcome = self.stop_unfinished().and(outcome);
+        }
+        let outcome = self.settle().and(outcome);
         self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
@@ -593,8 +615,7 @@ impl Engine {
     fn close_interrupted(&mut self) -> Result<()> {
         if close_dangling(&mut self.messages) || !self.session.pending_calls().is_empty() {
             self.session.close_interrupted()?;
-            self.messages = rebuild(&self.session.now().events);
-            self.measured = None;
+            (self.messages, self.measured) = replay(&self.session.now().events);
         }
         Ok(())
     }
@@ -1143,14 +1164,33 @@ fn attachments(payload: &Value) -> Vec<Attachment> {
     let known = known.and_then(|all| serde_json::from_value(all).ok());
     known.unwrap_or_default()
 }
-
-/// Conversation state from durable events only.
 fn rebuild(events: &[&Event]) -> Vec<Message> {
+    replay(events).0
+}
+
+/// What a request of ours had, if this is the bill for it.
+fn asked_with(event: &Event) -> Option<Usage> {
+    // A wrapped agent has a conversation of its own.
+    let backend = event.payload["backend"].as_str();
+    let is_step = backend.is_some_and(|name| name.contains('/'));
+    is_step.then(|| serde_json::from_value(event.payload["usage"].clone()).ok())?
+}
+
+/// Conversation state from durable events only, and how large it was when a provider last counted it.
+fn replay(events: &[&Event]) -> (Vec<Message>, Option<Measured>) {
     let mut messages: Vec<Message> = Vec::new();
+    let mut measured = None;
+    let mut asked = None;
     for event in events {
         let payload = &event.payload;
+        if event.kind == "cost_recorded" && payload["purpose"] == SUMMARY {
+            continue;
+        }
         match event.kind.as_str() {
+            "cost_recorded" => asked = asked_with(event),
             "user_message" => {
+                // Whatever was asked before it has no answer.
+                asked = None;
                 let said = text(payload, "text").unwrap_or_default();
                 push_user(&mut messages, &said, attachments(payload));
             }
@@ -1160,6 +1200,9 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
                 take_back(&mut messages, &said, usize::try_from(attached).unwrap_or(0));
             }
             "assistant_message" => {
+                if let Some(usage) = asked.take() {
+                    measured = Measured::next(measured, messages.len(), usage);
+                }
                 let calls = payload
                     .get("calls")
                     .cloned()
@@ -1200,18 +1243,27 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
                     result.content.push_str(&format!("\n\n{note}"));
                 }
             }
-            "context_evicted" => drop(context::evict(&mut messages)),
+            "context_evicted" => {
+                let calls: Vec<String> =
+                    serde_json::from_value(payload["calls"].clone()).unwrap_or_default();
+                let saved = context::drop_outputs(&mut messages, &calls);
+                measured = measured.map(|measured: Measured| measured.without(saved));
+            }
             "context_reset" => {
-                messages = vec![Message::User {
-                    text: text(payload, "packet").unwrap_or_default(),
-                    attachments: attachments(payload),
-                }];
+                // It was closed when that happened, and what stayed is counted from the end.
+                close_dangling(&mut messages);
+                let packet = text(payload, "packet").unwrap_or_default();
+                let kept: context::Kept =
+                    serde_json::from_value(payload["kept"].clone()).unwrap_or_default();
+                context::replace(&mut messages, &packet, &kept, attachments(payload));
+                let tokens = payload["tokens"].as_u64().and_then(|n| n.try_into().ok());
+                measured = tokens.map(|tokens| Measured::anew(messages.len(), tokens));
             }
             _ => {}
         }
     }
     close_dangling(&mut messages);
-    messages
+    (messages, measured)
 }
 
 fn agent_skills(events: &[&Event]) -> HashMap<String, BTreeSet<String>> {
@@ -1332,8 +1384,11 @@ mod media_tests;
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+
 #[cfg(test)]
 mod reports_tests;
+#[cfg(test)]
+mod shorten_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

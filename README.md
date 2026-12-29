@@ -187,6 +187,18 @@ itself is left out, and you hear it. Claude Code and Codex get your pictures as 
 are. For your PDFs, and for everything with the other agents, they are told where our
 copy is and open it themselves.
 
+`/compact` shortens what the model has to read: a summary takes the place of the
+older part, and the newest part, about 15,000 tokens, stays word for word. You can
+say what it must not lose: `/compact keep the names of the endpoints`. The same
+happens by itself before the model's window is full. Your own messages, what you
+refused, the plan, the task list and the names of the files are not left to the
+summary, they come from the chat as it was. `/undo` past it brings the whole
+conversation back. With a large window the summary is written beside the work, so
+that you do not wait for it. A line then says that it is ready and what it cost,
+and `/cost` names that part. It is not begun when what is left of `max_turn_usd`
+would not pay for it, and it stops when you stop the work or leave. An agent such
+as Claude Code or Codex keeps the chat on its own side and shortens it itself.
+
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
 `/login` opens the list of all ways in. With several Claude accounts on one

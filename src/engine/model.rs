@@ -8,20 +8,18 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::media::{self, LeftOut, too_long};
+use super::media::{self, LeftOut};
 use super::patience::Patience;
+use super::size::{Density, Measured};
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
+use crate::session::CostRecord;
 use crate::verify::{Evidence, Status, verdict};
 use crate::{BackendErrorKind, Error, Result, backends};
 
 /// Never ask for a shorter answer than this many tokens.
 const MIN_ANSWER: u32 = 1_024;
-/// Start freeing context at this share of the window.
-const FULL_PERCENT: usize = 80;
-/// Kept free for the reply. Some models allow far more output than any step needs.
-const REPLY_ROOM: u32 = 32_768;
 const MAX_CONTINUES: u32 = 3;
 
 /// What has arrived of a reply. It is filled in as it comes, so one that breaks off is not lost.
@@ -34,6 +32,7 @@ pub(super) struct Reply {
 }
 
 /// The model in use for this turn.
+#[derive(Clone)]
 pub(super) struct Tier {
     pub(super) spec: String,
     pub(super) backend: Arc<dyn ModelBackend>,
@@ -228,7 +227,7 @@ impl Engine {
             };
             let packet = escalation_packet(&task, &attempts);
             self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.whole_cost_usd()}))?;
-            self.reset_context(&packet)?;
+            self.reset_context(&packet, &Vec::new(), None)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
             tier = Tier { spec, backend };
             escalated = true;
@@ -283,10 +282,11 @@ impl Engine {
         let mut shorter = None;
         let mut fewer = None;
         loop {
+            self.settle()?;
             if self.purse.is_empty() {
                 return Ok(None);
             }
-            self.make_room(tier, false, cancel).await?;
+            self.make_room(tier, role, false, cancel).await?;
             let known = self.media_limits.get(&tier.spec).copied();
             let (mut request, left) = self.request(tier, role, fewer.or(known));
             self.tell_left_out(&tier.spec, &left);
@@ -299,6 +299,7 @@ impl Engine {
             let answer = request.max_tokens;
             let mut reply = Reply::default();
             let live = self.live.clone();
+            let begun = Instant::now();
             let asked = self.ask(tier, request, &live, cancel, &mut reply).await;
             // Whatever the user was told before the answer stands above it.
             self.record_decided()?;
@@ -308,19 +309,11 @@ impl Engine {
                         self.media_limits.insert(tier.spec.clone(), limit);
                     }
                     self.unique_ids(&mut reply.calls);
-                    let Usage {
-                        input_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        ..
-                    } = reply.usage;
-                    let size = (input_tokens + cache_read_tokens + cache_write_tokens) as usize;
-                    self.measured = (size > 0).then_some((self.messages.len(), size));
-                    let used = self.context_size() as u64;
-                    let window = tier.backend.capabilities().context_window.into();
-                    let size = json!({"used": used, "window": window});
-                    self.session.append("context", size)?;
-                    self.live.send(LiveEvent::Context { used, window });
+                    self.measured = Measured::next(self.measured, self.messages.len(), reply.usage);
+                    self.tell_size(tier, self.context_size())?;
+                    let is_last = reply.calls.is_empty();
+                    self.look_ahead(tier, role, reply.usage, begun, is_last, cancel)
+                        .await;
                     return Ok(Some((reply, stop)));
                 }
                 Err(error) => error,
@@ -383,7 +376,7 @@ impl Engine {
                     compactions += 1;
                     shorter = None;
                     self.recovery("the conversation is too long for the model; making room")?;
-                    self.make_room(tier, true, cancel).await?;
+                    self.make_room(tier, role, true, cancel).await?;
                 }
                 _ => {
                     let asked = tier.spec.clone();
@@ -398,7 +391,7 @@ impl Engine {
         }
     }
 
-    fn patience(&self) -> Patience {
+    pub(super) fn patience(&self) -> Patience {
         Patience::new(Duration::from_secs(
             self.config.max_wait_secs.unwrap_or_default(),
         ))
@@ -436,7 +429,7 @@ impl Engine {
 
     /// Returns when the same model may be asked again, or the error when waiting does not help. This is
     /// no failed attempt: nothing is learned from it and no stronger model is called.
-    async fn wait_out(
+    pub(super) async fn wait_out(
         &mut self,
         error: Error,
         patience: &mut Patience,
@@ -466,7 +459,12 @@ impl Engine {
 
     /// With at most `files` attached, when it is known that the model takes no more. Also says what stayed
     /// behind.
-    fn request(&self, tier: &Tier, role: Role, files: Option<usize>) -> (Request, LeftOut) {
+    pub(super) fn request(
+        &self,
+        tier: &Tier,
+        role: Role,
+        files: Option<usize>,
+    ) -> (Request, LeftOut) {
         let note = match (role, self.policy.plan_pending) {
             (Role::Plan, _) if self.helper => {
                 "You can only read here. Do the task and give your answer; do not try to change anything."
@@ -501,18 +499,20 @@ impl Engine {
     }
 
     /// Tokens the next request will carry.
-    fn context_size(&self) -> usize {
+    pub(super) fn context_size(&self) -> usize {
         let (measured, estimated) = self.prompt_size();
         measured + estimated
     }
 
     /// What the provider told us about the next request, and our estimate of the rest.
     fn prompt_size(&self) -> (usize, usize) {
-        match self.measured {
-            Some((count, size)) if count <= self.messages.len() => {
-                (size, context::estimate(&self.messages[count..]))
+        let since = |m: Measured| Some((m.tokens, self.messages.get(m.messages..)?));
+        match self.measured.and_then(since) {
+            Some((tokens, new)) => (tokens, Density::DENSE.tokens(context::bytes(new))),
+            None => {
+                let tokens = Density::PLAIN.tokens(context::bytes(&self.messages));
+                (0, self.overhead + tokens)
             }
-            _ => (0, self.overhead + context::estimate(&self.messages)),
         }
     }
 
@@ -541,20 +541,16 @@ impl Engine {
             .into_iter()
             .for_each(|text| self.live.notice(text));
         let started = Instant::now();
-        let stop = stream_reply(&tier.backend, request, live, cancel, reply).await;
+        let backend = &tier.backend;
+        let stream = backend.stream(request);
+        let stop = stream_reply(backend.provider(), stream, live, cancel, reply).await;
         if stop.is_ok() || reply.usage != Usage::default() {
             if let Some(text) = tier.backend.notice() {
                 self.live.notice(text);
             }
             let (usage, took) = (reply.usage, started.elapsed());
             let cost = backends::request_cost(&tier.spec, tier.backend.as_ref(), usage, took);
-            self.purse.pay(&cost, &self.live);
-            if self.helper {
-                self.purse.owe(cost.clone());
-            }
-            self.session.record_cost(&cost)?;
-            let cost_usd = cost.cost_usd;
-            self.live.send(LiveEvent::Usage { usage, cost_usd });
+            self.charge(&cost)?;
         }
         stop
     }
@@ -563,11 +559,12 @@ impl Engine {
     async fn make_room(
         &mut self,
         tier: &Tier,
+        role: Role,
         force: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let before = media::count(&self.messages);
-        self.free_context(tier, force, cancel).await?;
+        self.free_context(tier, role, force, cancel).await?;
         if media::count(&self.messages) < before {
             self.live.notice(
                 "To save room, the model no longer sees the older pictures and PDFs of this chat. Attach \
@@ -577,167 +574,31 @@ impl Engine {
         Ok(())
     }
 
-    /// Evict old tool output first; only then pay for a rebuild.
-    pub(super) async fn free_context(
-        &mut self,
-        tier: &Tier,
-        force: bool,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let caps = tier.backend.capabilities();
-        let window = window(&caps);
-        let limit = window * FULL_PERCENT / 100;
-        if !force && self.context_size() < limit {
-            return Ok(());
-        }
-        let dropped = context::evict(&mut self.messages);
-        if !dropped.is_empty() {
-            self.measured = None;
-            self.session
-                .append("context_evicted", json!({"calls": dropped}))?;
-            self.forget_reads(&dropped);
-            self.recovery(&format!("dropped {} old tool outputs", dropped.len()))?;
-        }
-        if self.context_size() < limit && (!dropped.is_empty() || !force) {
-            return Ok(());
-        }
-        let summary = match self.summarise(tier, window * 2, cancel).await {
-            Ok(summary) => summary,
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            // Losing the conversation to a bad summary is worse than carrying part of it as it is.
-            Err(error) => {
-                self.recovery(&format!(
-                    "could not summarise ({error}); keeping the latest part of the conversation"
-                ))?;
-                context::transcript(&self.messages, window)
-            }
-        };
-        // A quarter of the window, so a pasted log survives as far as it can. This turn's own request, not the
-        // newest "user" message: that can be one of our notes about failed checks.
-        let request = prompt::cut(&self.goal, window);
-        let todos: String = self
-            .todos()
-            .iter()
-            .map(|t| format!("\n- [{}] {}", t.status, t.text))
-            .collect();
-        let packet = format!(
-            "Your earlier conversation was replaced by this handoff. Files on disk are the truth: read before you edit.\n\n\
-             {summary}\n\n## Task list{todos}\n\n## Current request\n{request}"
-        );
-        self.recovery("rebuilt the context from a summary")?;
-        self.reset_context(&packet)?;
-        if self.context_size() >= limit {
-            if !self.own.is_empty() {
-                return Err(too_long(tier, &self.own));
-            }
-            // Summarising again would cost the same and change nothing.
-            return Err(Error::Config(format!(
-                "{} is too small for this project: instructions and tools alone take about {} of its {} tokens. Pick a model with a larger context",
-                tier.spec, self.overhead, caps.context_window
-            )));
-        }
+    /// The size of the conversation, for whoever shows it, now or when it is opened again.
+    pub(super) fn tell_size(&mut self, tier: &Tier, used: usize) -> Result<()> {
+        let used = used as u64;
+        let window = tier.backend.capabilities().context_window.into();
+        let size = json!({"used": used, "window": window});
+        self.session.append("context", size)?;
+        self.live.send(LiveEvent::Context { used, window });
         Ok(())
     }
 
-    /// An edit must not rely on text the model can no longer see.
-    pub(super) fn forget_reads(&mut self, dropped: &[String]) {
-        let calls = self.messages.iter().filter_map(|m| {
-            if let Message::Assistant { calls, .. } = m {
-                Some(calls)
-            } else {
-                None
-            }
-        });
-        let paths = calls
-            .flatten()
-            .filter(|c| c.name == "read" && dropped.contains(&c.id))
-            .filter_map(|c| self.workspace.resolve(c.arguments["path"].as_str()?).ok());
-        if let Ok(mut state) = self.state.lock() {
-            paths.for_each(|path| drop(state.seen.remove(&path)));
+    pub(super) fn charge(&mut self, cost: &CostRecord) -> Result<()> {
+        self.purse.pay(cost, &self.live);
+        if self.helper {
+            self.purse.owe(cost.clone());
         }
-    }
-
-    async fn summarise(
-        &mut self,
-        current: &Tier,
-        max_bytes: usize,
-        cancel: &CancellationToken,
-    ) -> Result<String> {
-        let tier = match self.config.roles.contains_key(&Role::Compact) {
-            true => {
-                let ready = cancel.run_until_cancelled(self.router.for_role(Role::Compact));
-                let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
-                Tier { spec, backend }
-            }
-            false => Tier {
-                spec: current.spec.clone(),
-                backend: current.backend.clone(),
-            },
-        };
-        let request = Request {
-            system: vec![context::COMPACT_PROMPT.into()],
-            messages: vec![Message::user(context::transcript(
-                &self.messages,
-                max_bytes,
-            ))],
-            tools: Vec::new(),
-            // Room for models that reason before they write.
-            max_tokens: tier.backend.capabilities().max_output.min(8_000),
-            ..Request::default()
-        };
-        let quiet = LiveSink::null();
-        let mut patience = self.patience();
-        let (reply, stop) = loop {
-            let mut reply = Reply::default();
-            let asked = request.clone();
-            match self.ask(&tier, asked, &quiet, cancel, &mut reply).await {
-                Ok(stop) => break (reply, stop),
-                // What came is no summary, and another one would cost the same.
-                Err(
-                    error @ Error::Backend {
-                        kind: BackendErrorKind::Malformed,
-                        ..
-                    },
-                ) => return Err(error),
-                Err(error) => self.wait_out(error, &mut patience, cancel).await?,
-            }
-        };
-        if stop != StopReason::EndTurn || reply.text.trim().is_empty() {
-            return Err(Error::backend(
-                tier.backend.provider(),
-                BackendErrorKind::Malformed,
-                "the summary was empty or cut off",
-            ));
-        }
-        Ok(reply.text)
-    }
-
-    /// The files of the request at hand stay: nobody can work on it without them.
-    fn reset_context(&mut self, packet: &str) -> Result<()> {
-        let own = self.own.clone();
-        let mut text = packet.to_owned();
-        if !own.is_empty() {
-            text += &format!("\n\n[With it: {}]", media::names(&own));
-        }
-        self.session
-            .append("context_reset", json!({"packet": text, "attachments": own}))?;
-        self.messages = vec![Message::User {
-            text,
-            attachments: own,
-        }];
-        self.measured = None;
-        self.renew_instructions();
-        // The packet is new to every agent, whatever it knew of the messages before.
-        self.agents_seen.clear();
-        if let Ok(mut state) = self.state.lock() {
-            state.seen.clear();
-        }
+        self.session.record_cost(cost)?;
+        let (usage, cost_usd) = (cost.usage, cost.cost_usd.clone());
+        self.live.send(LiveEvent::Usage { usage, cost_usd });
         Ok(())
     }
 }
 
 /// The tokens for a prompt, next to an answer.
 pub(super) fn window(caps: &Capabilities) -> usize {
+    const REPLY_ROOM: u32 = 32_768;
     let room = caps.max_output.min(REPLY_ROOM);
     caps.context_window.saturating_sub(room).max(4_000) as usize
 }
@@ -765,17 +626,16 @@ fn escalation_packet(goal: &str, attempts: &[Attempt]) -> String {
 }
 
 pub(super) async fn stream_reply(
-    backend: &Arc<dyn ModelBackend>,
-    request: Request,
+    provider: &str,
+    stream: impl Future<Output = Result<EventStream>>,
     live: &LiveSink,
     cancel: &CancellationToken,
     reply: &mut Reply,
 ) -> Result<StopReason> {
-    let provider = backend.provider().to_string();
     let mut stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
-        stream = backend.stream(request) => stream?,
+        stream = stream => stream?,
     };
     loop {
         let event = tokio::select! {
@@ -786,7 +646,7 @@ pub(super) async fn stream_reply(
         match event {
             None => {
                 return Err(Error::backend(
-                    &provider,
+                    provider,
                     BackendErrorKind::Transport,
                     "the reply stopped early",
                 ));
@@ -806,7 +666,7 @@ pub(super) async fn stream_reply(
                         && matches!(stop, StopReason::EndTurn | StopReason::ToolUse)
                     {
                         return Err(Error::backend(
-                            &provider,
+                            provider,
                             BackendErrorKind::Malformed,
                             "the reply was empty",
                         ));

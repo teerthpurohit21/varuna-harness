@@ -610,7 +610,7 @@ async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     let script = vec![
-        say("## Goal\nfix the pasted log"),
+        say("## Objective\nfix the pasted log"),
         call("read", json!({"path": "a.txt"})),
         say("finished"),
     ];
@@ -647,7 +647,7 @@ async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
     let Message::User { text, .. } = &last[0] else {
         panic!()
     };
-    assert!(text.contains("## Goal") && text.contains("fix this log"));
+    assert!(text.contains("## Objective") && text.contains("fix this log"));
     assert_ledger_closed(&engine);
 }
 
@@ -859,16 +859,17 @@ async fn a_pass_does_not_count_when_files_change_during_the_checks() {
 }
 
 async fn overfull(
-    first_reply: Script,
+    mut replies: Vec<Script>,
     cancel: &CancellationToken,
 ) -> (tempfile::TempDir, Engine, Result<TurnOutcome>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
     let seen = Arc::default();
+    replies.push(say("finished"));
     let mut engine = start(
         dir.path(),
         test_config(),
-        vec![first_reply, say("finished")],
+        replies,
         vec![],
         &seen,
         None,
@@ -890,7 +891,8 @@ async fn a_bad_summary_never_replaces_the_conversation() {
         Ok(BackendEvent::Text("## Goa".into())),
         Ok(BackendEvent::Stop(StopReason::MaxTokens)),
     ];
-    for bad in [say("  "), cut_off, fails(BackendErrorKind::InvalidRequest)] {
+    let refused = fails(BackendErrorKind::InvalidRequest);
+    for bad in [vec![say("  "), say("Sure!")], vec![cut_off], vec![refused]] {
         let (_dir, engine, outcome) = overfull(bad, &CancellationToken::new()).await;
         assert_eq!(outcome.unwrap().text, "finished");
         let Message::User { text, .. } = &engine.messages[0] else {
@@ -1206,7 +1208,7 @@ async fn huge_malformed_arguments_are_not_echoed_back_whole() {
 
 #[tokio::test]
 async fn a_rebuild_keeps_what_the_user_asked_not_our_own_notes() {
-    let mut b = bench(test_config(), vec![say("## Goal\nx")], vec![]).await;
+    let mut b = bench(test_config(), vec![say("## Objective\nx")], vec![]).await;
     b.engine.goal = "THE REAL REQUEST".into();
     b.engine
         .push_user(
@@ -1218,6 +1220,7 @@ async fn a_rebuild_keeps_what_the_user_asked_not_our_own_notes() {
     b.engine
         .free_context(
             &model::Tier { spec, backend },
+            Role::Edit,
             true,
             &CancellationToken::new(),
         )
@@ -1235,7 +1238,7 @@ async fn a_window_too_small_for_the_instructions_fails_once_with_a_reason() {
     std::fs::create_dir(dir.path().join(".varuna")).unwrap();
     std::fs::write(dir.path().join("AGENTS.md"), "a rule\n".repeat(20_000)).unwrap();
     let seen = Arc::default();
-    let script = (0..9).map(|_| say("## Goal\nx")).collect();
+    let script = (0..9).map(|_| say("## Objective\nx")).collect();
     let mut engine = start(
         dir.path(),
         test_config(),

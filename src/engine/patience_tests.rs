@@ -462,7 +462,7 @@ async fn a_summary_waits_for_the_network_too() {
     tokio::time::pause();
     let answer = |_, now| match now < 5 * MINUTE {
         true => down(Offline, None),
-        false => say("## Goal\nthe summary"),
+        false => say("## Objective\nthe summary"),
     };
     let main = Provider::new(false, Box::new(answer));
     engine.router.insert("fake/main", main.clone());
