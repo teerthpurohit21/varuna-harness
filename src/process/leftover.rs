@@ -387,10 +387,8 @@ mod facts {
         }
     }
 
-    /// Without what it was started with.
     pub(super) fn name(one: &Process) -> &str {
-        let program = one.name.split(' ').next().unwrap_or_default();
-        program.rsplit('/').next().unwrap_or_default()
+        &one.name
     }
 }
 

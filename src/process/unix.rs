@@ -13,14 +13,17 @@ use tokio::time::timeout;
 mod guard;
 #[path = "leftover.rs"]
 mod leftover;
+#[cfg(not(target_os = "linux"))]
+#[path = "mac.rs"]
+mod mac;
 
 use leftover::Handles;
+#[cfg(not(target_os = "linux"))]
+use mac::{is_guard, look_at, numbers};
 
 pub use guard::was_guard;
 pub(crate) use guard::{clear, guard, work_in};
 
-/// What `parse_ps` reads.
-const COLUMNS: &str = "pid,ppid,lstart,command";
 /// For a child to stop its own helpers.
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -81,7 +84,6 @@ pub(super) struct Process {
     pub terminal: bool,
     /// Compared, never read.
     pub started: String,
-    /// macOS adds how it was started.
     pub name: String,
 }
 
@@ -245,11 +247,6 @@ pub(crate) fn kill_all() {
     }
 }
 
-fn is_guard(process: &Process) -> bool {
-    // Only one of these is known: Linux gives the name, and macOS how it was started.
-    process.name == guard::NAME || process.name.ends_with(&format!(" {}", guard::ARGUMENT))
-}
-
 /// To one process, or to a group when the number is negative.
 fn send(to: i32, signal: i32) {
     // SAFETY: kill(2) takes plain integers. That nobody is there any more is only an error.
@@ -302,28 +299,23 @@ fn printed_by(program: &str, args: &[&str]) -> String {
 }
 
 fn processes() -> Vec<Process> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        // macOS has no /proc.
-        return parse_ps(&printed_by("ps", &["-axo", COLUMNS]));
-    };
-    let numbers = entries.flatten();
-    let numbers = numbers.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
-    numbers.filter_map(look_at).collect()
+    numbers().into_iter().filter_map(look_at).collect()
 }
 
 /// When a child of ours started. Empty when it has ended already.
 fn begun(pid: i32) -> String {
-    let about = match cfg!(target_os = "linux") {
-        true => look_at(pid),
-        false => {
-            let about = printed_by("ps", &["-o", COLUMNS, "-p", &pid.to_string()]);
-            parse_ps(&about).into_iter().next()
-        }
-    };
-    about.map(|one| one.started).unwrap_or_default()
+    look_at(pid).map(|one| one.started).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn numbers() -> Vec<i32> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let numbers = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    numbers.collect()
 }
 
 /// `None` when it has ended, also when nobody has waited for it yet.
+#[cfg(target_os = "linux")]
 fn look_at(pid: i32) -> Option<Process> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // See proc_pid_stat(5). The name can have anything in it, so the fields are counted from behind it.
@@ -343,23 +335,9 @@ fn look_at(pid: i32) -> Option<Process> {
     (!matches!(state, "Z" | "X")).then_some(process)
 }
 
-pub(super) fn parse_ps(text: &str) -> Vec<Process> {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let pid = words.next()?.parse().ok()?;
-            Some(Process {
-                pid,
-                parent: words.next()?.parse().ok()?,
-                // SAFETY: takes a plain integer. -1 when it has ended meanwhile, which is nobody's.
-                session: unsafe { libc::getsid(pid) },
-                // Such as "Tue Dec 29 01:02:03 2026".
-                started: words.by_ref().take(5).collect::<Vec<_>>().join(" "),
-                name: words.collect::<Vec<_>>().join(" "),
-                ..Process::default()
-            })
-        })
-        .collect()
+#[cfg(target_os = "linux")]
+fn is_guard(process: &Process) -> bool {
+    process.name == guard::NAME
 }
 
 /// Those of `seen` that still run, and everything below them.

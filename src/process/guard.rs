@@ -15,12 +15,11 @@ use crate::process::Left;
 
 /// What the second one is started with, and nothing else.
 pub(super) const ARGUMENT: &str = "__guard";
-/// Its name in the list of processes.
+/// Its name in the list of processes. A Mac lets nobody change that.
+#[cfg(target_os = "linux")]
 pub(super) const NAME: &str = "varuna-guard";
 /// How often it looks whether the first one is still there: another program may hold its pipe open. In ms.
 const LOOK: i32 = 5_000;
-/// For `ps` on macOS.
-const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Default)]
 struct State {
@@ -166,7 +165,6 @@ fn start() -> Option<ChildStdin> {
         .arg0("varuna")
         .arg(ARGUMENT)
         .env_clear()
-        .env("PATH", PATH)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

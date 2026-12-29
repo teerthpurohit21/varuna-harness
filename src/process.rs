@@ -838,12 +838,13 @@ mod tests {
     // Windows has jobs for this and for the next one.
     #[cfg(unix)]
     #[test]
-    fn descendants_are_found_from_ps_output() {
-        let macos = "  PID  PPID STARTED                      COMMAND\n    1     0 Mon Dec 28 09:00:00 2026     /sbin/launchd\n  501     1 Tue Dec 29 01:02:03 2026\n  777   501 Tue Dec 29 01:02:04 2026\n  778   777 Tue Dec 29 01:02:05 2026\n  900     1 Tue Dec 29 01:02:06 2026     /bin/varuna __guard\n";
-        let table = os::parse_ps(macos);
-        assert_eq!(table.len(), 5, "the header is not a process");
-        assert_eq!(table[4].started, "Tue Dec 29 01:02:06 2026");
-        assert_eq!(table[4].name, "/bin/varuna __guard");
+    fn descendants_are_found_through_those_between() {
+        let table = [(1, 0), (501, 1), (777, 501), (778, 777), (900, 1)];
+        let table = table.map(|(pid, parent)| os::Process {
+            pid,
+            parent,
+            ..os::Process::default()
+        });
         assert_eq!(os::below(501, &table), [777, 778]);
         assert!(os::below(900, &table).is_empty());
     }
