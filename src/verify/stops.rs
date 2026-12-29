@@ -253,11 +253,11 @@ impl Stop {
 /// Whether a failure is about something in this file. `None` when it does not say where it is.
 fn is_in(seen: &Seen, file: &str) -> Option<bool> {
     let name = seen.finding.message.as_str();
-    let module = OF_MODULE.captures(name).and_then(|found| {
+    let module = OF_MODULE.captures(name).map(|found| {
         // The class and the test come after the module.
         let mut path: Vec<&str> = found["path"].split('.').collect();
         path.truncate(path.len().saturating_sub(2).max(1));
-        Some(path.join("/") + ".py")
+        path.join("/") + ".py"
     });
     let first = name
         .split("::")
