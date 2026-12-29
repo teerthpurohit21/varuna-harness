@@ -491,6 +491,36 @@ async fn only_a_codex_that_converses_takes_messages() {
     assert!(!old.agent.takes_messages());
 }
 
+/// An answer names nothing but the number, so a yes to one of them could count for the other.
+#[tokio::test]
+async fn two_questions_under_one_number_are_both_refused() {
+    let script = r#"
+        wants 71 "make a"
+        while [ ! -e "$0.asked" ]; do sleep 0.05; done
+        wants 71 "make b"; hear
+        wants 71 "make c"; hear
+        says done; ends completed; hear"#;
+    let stage = Stage::working(script, &[]);
+    let user = async {
+        stage.user.was_asked.notified().await;
+        // For the third question: the first one never gets an answer.
+        stage.user.answers.lock().unwrap().push_back(Approval::Once);
+        std::fs::write(stage.agent.program.with_extension("asked"), "").unwrap();
+    };
+    let ((result, events), ()) = tokio::join!(stage.run(), user);
+    assert_eq!(result.status, DelegateStatus::Completed, "{result:?}");
+    let heard = stage.heard().into_iter();
+    let answers = heard.filter(|m| m["id"] == 71 && m["method"].is_null());
+    let answers: Vec<Value> = answers.map(|m| m["result"]["decision"].clone()).collect();
+    assert_eq!(answers, ["decline", "accept"]);
+    let asked: Vec<Value> = (stage.asked().iter())
+        .map(|wish| wish.call.arguments["command"].clone())
+        .collect();
+    assert_eq!(asked, ["make a", "make c"]);
+    let notices = notices(&events).join("\n");
+    assert!(notices.contains("two things under one number"), "{notices}");
+}
+
 #[tokio::test]
 async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
     let script = r#"
