@@ -8,6 +8,7 @@ use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
+use super::spoken::Spoken;
 use super::team::{LeadServer, Note};
 use super::{Engine, Stop, TurnOutcome, prompt, synthetic};
 use crate::backends::split;
@@ -116,7 +117,8 @@ impl Engine {
                 messages: inbox,
             };
             let started = std::time::Instant::now();
-            let mut run = agent.run(task, self.live.clone(), cancel.clone());
+            let mut spoken = Spoken::default();
+            let mut run = agent.run(task, spoken.listen(&self.live), cancel.clone());
             let result = loop {
                 tokio::select! {
                     // The agent goes on only when all it has said so far is recorded: what it changes after
@@ -126,7 +128,7 @@ impl Engine {
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
-                    Some(message) = messages.recv() => self.said(&message).await?,
+                    Some(message) = messages.recv() => self.interrupted(&mut spoken, &message).await?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
@@ -136,7 +138,7 @@ impl Engine {
             };
             drop(run);
             while let Ok(message) = messages.try_recv() {
-                self.said(&message).await?;
+                self.interrupted(&mut spoken, &message).await?;
             }
             if let Some(lead) = lead {
                 for note in lead.close().await {
@@ -183,7 +185,9 @@ impl Engine {
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
             }
-            self.push_answer(&result.summary)?;
+            if let Some(answer) = spoken.rest(&result.summary) {
+                self.push_answer(&answer)?;
+            }
             self.agents_seen.insert(id.into(), self.messages.len());
             if let Some(undone) = undone {
                 // The agent believes that its change is there. So does everyone who reads its answer.

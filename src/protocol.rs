@@ -5,8 +5,8 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -389,13 +389,23 @@ pub enum LiveEvent {
     TurnEnd,
 }
 
+/// Everything that was said through a sink so far.
+pub type Transcript = Arc<Mutex<String>>;
+
 /// Cheap cloneable sender. Sending never fails and never blocks.
 #[derive(Debug, Clone, Default)]
-pub struct LiveSink(Option<UnboundedSender<LiveEvent>>, Option<String>);
+pub struct LiveSink {
+    events: Option<UnboundedSender<LiveEvent>>,
+    agent: Option<String>,
+    noted: Option<Transcript>,
+}
 
 impl LiveSink {
     pub fn new(sender: UnboundedSender<LiveEvent>) -> Self {
-        Self(Some(sender), None)
+        Self {
+            events: Some(sender),
+            ..Self::default()
+        }
     }
 
     /// Drops everything. For tests and quiet runs.
@@ -405,17 +415,33 @@ impl LiveSink {
 
     /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
     pub fn for_agent(&self, agent: impl Into<String>) -> Self {
-        Self(self.0.clone(), Some(agent.into()))
+        Self {
+            events: self.events.clone(),
+            agent: Some(agent.into()),
+            noted: None,
+        }
+    }
+
+    /// The same sink, for somebody whose words are also written down.
+    pub fn noted_in(&self, transcript: &Transcript) -> Self {
+        Self {
+            noted: Some(transcript.clone()),
+            ..self.clone()
+        }
     }
 
     /// Whose events these are. `None` for the one that leads.
     pub fn agent(&self) -> Option<&str> {
-        self.1.as_deref()
+        self.agent.as_deref()
     }
 
     pub fn send(&self, event: LiveEvent) {
-        let Some(sender) = &self.0 else { return };
-        let event = match &self.1 {
+        if let (Some(noted), LiveEvent::Text { text }) = (&self.noted, &event) {
+            let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+            noted.push_str(text);
+        }
+        let Some(sender) = &self.events else { return };
+        let event = match &self.agent {
             Some(agent) => LiveEvent::Agent {
                 agent: agent.clone(),
                 event: Box::new(event),

@@ -531,6 +531,21 @@ async fn a_resumed_agent_is_told_only_what_it_missed() {
     assert!(engine.chat_since(Some("codex")).unwrap().contains("first"));
 }
 
+/// Everything it said was saved before the user's last words, and nothing came after them.
+#[tokio::test]
+async fn the_answer_of_another_is_not_taken_for_that_of_an_agent_that_gave_none() {
+    let dir = repo().await;
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.push_user("first", "user").unwrap();
+    let mark = json!({"agent": "claude", "session_ref": "s"});
+    engine.session.append("delegation", mark).unwrap();
+    engine.push_user("second", "user").unwrap();
+    engine.push_answer("by codex").unwrap();
+    engine.agents_seen = agents_seen(&engine.session.now().events);
+    let missed = engine.chat_since(Some("claude")).unwrap();
+    assert!(missed.contains("by codex"), "{missed}");
+}
+
 #[tokio::test]
 async fn an_agent_gets_each_skill_once_whenever_it_first_fits() {
     let dir = repo().await;
