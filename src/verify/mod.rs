@@ -104,6 +104,17 @@ impl Evidence {
     }
 }
 
+/// The names of the tests that failed, for a run that said this.
+pub fn failed_tests(output: &str) -> Vec<String> {
+    let output = findings::Output {
+        text: output,
+        errors: 0,
+        cut: false,
+    };
+    let findings = findings::Findings::read(&output, Rung::Test, &[], false);
+    findings.tests().into_iter().map(Into::into).collect()
+}
+
 /// Worst status that matters: any that rejects fails; all-`Passed`/`Skipped` with at least one `Passed` passes.
 /// What failed before the change is no pass, and no failure of the change either.
 pub fn verdict(evidence: &[Evidence]) -> Status {

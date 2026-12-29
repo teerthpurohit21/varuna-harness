@@ -90,6 +90,8 @@ pub struct TurnOutcome {
     pub text: String,
     pub changed: Vec<PathBuf>,
     pub checks: Status,
+    /// A check fails, and nobody knows whether it did before this change.
+    pub unclear: bool,
 }
 
 pub struct Options {
@@ -425,6 +427,7 @@ impl Engine {
                     text: String::new(),
                     changed: self.changed_this_turn().await,
                     checks: Status::Inconclusive,
+                    unclear: false,
                 })
             }
             Err(error) if self.old.is_open() && !self.went_on().await => {
@@ -717,26 +720,30 @@ impl Engine {
         if checks == Status::Passed {
             self.learn(&changed);
         }
+        // A check that is missing or was stopped is no failure, and leaves the same status.
+        let has_ended = stop == Stop::Done && checks == Status::Inconclusive;
+        let unclear = has_ended && self.last_checks().iter().any(Evidence::is_unclear);
         Ok(TurnOutcome {
             stop,
             text,
             changed,
             checks,
+            unclear,
+        })
+    }
+
+    fn last_checks(&self) -> Vec<Evidence> {
+        let mut events = self.session.events().iter().rev();
+        let last = events.find(|event| event.kind == "verification");
+        last.map_or_else(Vec::new, |event| {
+            serde_json::from_value(event.payload["evidence"].clone()).unwrap_or_default()
         })
     }
 
     /// Tests that failed at least twice and now pass become a lesson for later sessions.
     fn learn(&mut self, changed: &[PathBuf]) {
-        let passed: Vec<Evidence> = self
-            .session
-            .events()
-            .iter()
-            .rev()
-            .find(|e| e.kind == "verification")
-            .map_or_else(Vec::new, |e| {
-                serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
-            });
-        for pass in passed
+        for pass in self
+            .last_checks()
             .into_iter()
             .filter(|e| e.rung == Rung::Test && e.status == Status::Passed)
         {

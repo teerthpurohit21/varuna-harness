@@ -1014,6 +1014,7 @@ impl Engine {
                 text,
                 changed,
                 checks: Status::Inconclusive,
+                unclear: false,
             });
         }
         let mut stop = if complete {
@@ -1027,6 +1028,7 @@ impl Engine {
                 text,
                 changed,
                 checks: Status::Skipped,
+                unclear: false,
             });
         }
         // To see whether a file moves during the checks.
