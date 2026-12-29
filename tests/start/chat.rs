@@ -1,10 +1,12 @@
 //! The window of a chat.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
+use wiremock::ResponseTemplate;
 
-use crate::harness::{CODEX, LIMIT, Model, Place, call, echoes};
+use crate::harness::{CODEX, LIMIT, Model, Place, call, echoes, says};
 
 #[test]
 fn a_chat_has_a_window_of_its_own_and_gives_the_terminal_back() {
@@ -68,6 +70,40 @@ fn a_sign_in_gets_the_normal_terminal_and_the_window_comes_back() {
     let left = after.screen().contents();
     let mut lines = left.lines();
     assert!(lines.any(|line| line.starts_with("go on with")), "{left}");
+}
+
+#[test]
+fn messages_that_failed_are_sent_again_in_the_order_they_were_written() {
+    let place = Place::new().trusted();
+    let tries = AtomicUsize::new(0);
+    let model =
+        Model::with(
+            move |_: &wiremock::Request| match tries.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => ResponseTemplate::new(400).set_body_string("no"),
+                _ => says(&json!({"content": "Good morning."})),
+            },
+        );
+    let mut terminal = model.chat(&place);
+    terminal.press("the first\r");
+    terminal.press_until("", "held: the first");
+    terminal.press("the second\r");
+    terminal.press_until("", "held: the second");
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    let asked: Vec<Value> = model
+        .requests()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/completions"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .map(|body: Value| body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
+        .collect();
+    let asked: Vec<&str> = asked.iter().filter_map(Value::as_str).collect();
+    assert_eq!(
+        asked,
+        ["the first", "the second", "the first", "the second"]
+    );
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
 }
 
 #[test]

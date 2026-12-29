@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod redaction;
 pub(crate) mod research;
 pub mod session;
+pub(crate) mod state;
 pub mod swarm;
 pub mod tools;
 pub mod vcs;

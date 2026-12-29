@@ -10,6 +10,9 @@ use rusqlite::{Connection, ErrorCode, params};
 
 use super::SessionSummary;
 
+/// What SQLite adds to the name of a database for the files beside it, with the database itself.
+const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stamp {
     len: i64,
@@ -36,6 +39,14 @@ pub(super) struct Projection(Connection);
 impl Projection {
     /// A damaged database is renamed aside and an empty one takes its place.
     pub(super) fn open(path: &Path) -> rusqlite::Result<Self> {
+        for sidecar in SIDECARS {
+            let mut file = path.as_os_str().to_owned();
+            file.push(sidecar);
+            // SQLite writes through a link in the place of any of them.
+            if crate::state::check(Path::new(&file)).is_err() {
+                return Err(rusqlite::Error::InvalidPath(file.into()));
+            }
+        }
         match Self::connect(path) {
             Err(error)
                 if matches!(
@@ -44,7 +55,7 @@ impl Projection {
                 ) =>
             {
                 let aside = format!(".corrupt-{}", uuid::Uuid::new_v4().simple());
-                for sidecar in ["", "-wal", "-shm", "-journal"] {
+                for sidecar in SIDECARS {
                     let mut from = path.as_os_str().to_owned();
                     let mut to = from.clone();
                     from.push(sidecar);

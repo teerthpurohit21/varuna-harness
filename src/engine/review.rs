@@ -522,6 +522,7 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         resume: None,
         started: None,
         tools: None,
+        consent: None,
         messages: None,
     }
 }
@@ -839,6 +840,7 @@ mod tests {
             usage: None,
             exit_code: None,
             trace_path: None,
+            lost: false,
         };
         assert_eq!(
             finished("x", result(DelegateStatus::Completed, "ready")).unwrap(),

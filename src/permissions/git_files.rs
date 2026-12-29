@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::reads::{GIT, UNKNOWN, Words};
-use super::{git_command, shell};
+use super::{after_option, shell};
 use crate::vcs::git;
 use crate::workspace::real_path;
 
@@ -53,7 +53,7 @@ pub(super) fn printed(args: &[String], place: &Path) -> Result<Vec<PathBuf>, &'s
             }
             [flag, ..] if flag.starts_with('-') => {
                 known = false;
-                rest = git_command(rest);
+                rest = after_option(rest);
             }
             [sub, after @ ..] => break (sub.as_str(), after),
         }
@@ -117,9 +117,22 @@ pub(super) fn printed(args: &[String], place: &Path) -> Result<Vec<PathBuf>, &'s
     Ok(out)
 }
 
+/// Where git works, after its `-C`.
+pub(super) fn place(args: &[String], place: &Path) -> PathBuf {
+    let mut place = place.to_path_buf();
+    let mut rest = args;
+    while let Some(flag) = rest.first().filter(|flag| flag.starts_with('-')) {
+        if let ("-C", Some(dir)) = (flag.as_str(), rest.get(1)) {
+            place = shell::place(&place, dir);
+        }
+        rest = after_option(rest);
+    }
+    place
+}
+
 /// The folder around `place` that has the `.git`. On its way there git takes every folder with the right
 /// files in it for a repository, and starts the programs that the `config` in it names.
-fn repository(place: &Path) -> Result<Option<&Path>, &'static str> {
+pub(super) fn repository(place: &Path) -> Result<Option<&Path>, &'static str> {
     for dir in place.ancestors() {
         let has = |name: &str| dir.join(name).symlink_metadata().is_ok();
         if has(".git") {
@@ -205,6 +218,11 @@ fn named<'a>(words: &'a [String], no_paths: bool, place: &Path) -> Result<Named<
             if !flags.iter().all(layout) {
                 return Err(UNKNOWN);
             }
+            continue;
+        }
+        // Doing the merges again would start the merge drivers. What differs from that differs from a parent.
+        if flags.iter().any(|(flag, _)| *flag == "diff-merges") {
+            out.words.push("--diff-merges=separate".into());
             continue;
         }
         if is_value || word.starts_with('-') {

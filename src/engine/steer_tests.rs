@@ -291,12 +291,15 @@ impl AgentBackend for Agent {
     async fn run(
         &self,
         task: Delegation,
-        _: LiveSink,
+        live: LiveSink,
         _: CancellationToken,
     ) -> Result<DelegationResult> {
         next_step(&self.pending, "no, b.txt");
         next_step(&self.pending, "and c.txt");
         std::fs::write(task.workdir.join("b.txt"), "red")?;
+        live.send(LiveEvent::Text {
+            text: "It is red.\n".into(),
+        });
         let told = match task.messages {
             Some(inbox) => {
                 let told = inbox.next().await;
@@ -314,6 +317,7 @@ impl AgentBackend for Agent {
             status: DelegateStatus::Completed,
             summary: format!("I was told: {told}"),
             session_ref: None,
+            lost: false,
             usage: None,
             exit_code: Some(0),
             trace_path: None,
@@ -344,10 +348,15 @@ async fn an_agent_that_takes_messages_is_told_and_what_it_did_not_take_waits() {
     assert_eq!(answer, "I was told: no, b.txt");
     assert_eq!(users_words(&engine), ["look at a.txt", "no, b.txt"]);
     assert_eq!(waiting(&engine), ["and c.txt"]);
-    let [Message::User { text }, Message::Assistant { .. }] = &engine.messages[..] else {
-        panic!("{:?}", engine.messages)
-    };
-    assert!(text.ends_with("no, b.txt"), "before its answer: {text}");
+    let said = json!([
+        {"role": "user", "text": "look at a.txt"},
+        {"role": "assistant", "text": "It is red.", "calls": [], "native": null},
+        {"role": "user", "text": "no, b.txt"},
+        {"role": "assistant", "text": "I was told: no, b.txt", "calls": [], "native": null},
+    ]);
+    assert_eq!(as_json(&engine.messages), said);
+    let again = rebuild(&engine.session.now().events);
+    assert_eq!(as_json(&again), said, "also when the chat is opened again");
 }
 
 #[tokio::test]
@@ -476,10 +485,12 @@ async fn what_an_agent_did_after_a_correction_is_taken_back_alone() {
     engine.note_changes().await.unwrap();
     let file = || std::fs::read_to_string(dir.path().join("b.txt")).unwrap_or_default();
     assert_eq!(file(), "blue");
-    for (message, left) in [("no, b.txt", "red"), ("look at a.txt", "")] {
+    for (message, left, says) in [("no, b.txt", "red", true), ("look at a.txt", "", false)] {
         let undone = engine.undo(None).await.unwrap();
         assert_eq!(undone.message.unwrap().said, message);
         assert_eq!(file(), left);
+        let chat = context::transcript(&engine.messages, 100_000);
+        assert_eq!(chat.contains("It is red."), says, "{chat}");
     }
 }
 

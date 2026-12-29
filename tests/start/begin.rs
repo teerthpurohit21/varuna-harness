@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, read};
+use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, read, said};
 
 const QUESTION: &str = "Do you trust this folder?";
 
@@ -39,7 +39,9 @@ fn with_nothing_installed_a_way_that_works_is_selected_and_nothing_else_is_asked
     let mut terminal = nothing(&place);
     let shown = terminal.press_until("", "Not installed yet");
     let rows: Vec<&str> = shown.lines().map(str::trim).collect();
-    let heading = rows.iter().position(|row| row.contains("Works right now"));
+    let heading = rows
+        .iter()
+        .position(|row| row.contains("Works after one step"));
     let selected = rows.iter().position(|row| row.contains("› "));
     assert_eq!(selected, heading.map(|row| row + 1), "{shown}");
     assert!(!terminal.seen().contains(QUESTION), "{shown}");
@@ -363,6 +365,58 @@ fn whoever_leaves_before_there_is_a_way_to_begin_is_told_how_to_go_on() {
     assert!(status.success());
     let after = seen.rsplit("\u{1b}[?1049l").next().unwrap();
     assert!(after.contains("Start varuna again"), "{after:?}");
+}
+
+#[test]
+fn escape_leaves_the_search_and_not_the_program() {
+    let place = Place::new();
+    let mut terminal = nothing(&place);
+    terminal.press_until("", "Not installed yet");
+    terminal.press("anti");
+    let shown = terminal.press_until("", "search: anti");
+    assert!(
+        shown.contains("esc clears it") && !shown.contains("Codex"),
+        "{shown}"
+    );
+    terminal.press("\u{1b}");
+    terminal.press_until("", "Codex");
+    terminal.press("\u{1b}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn whoever_signs_in_at_the_beginning_is_no_longer_called_signed_out() {
+    let place = Place::new().trusted();
+    place.program("bin/codex", CODEX);
+    let mut terminal = nothing(&place);
+    let shown = terminal.press_until("", "is not signed in. Pick a way to begin");
+    assert!(shown.contains("codex signed out"), "{shown}");
+    terminal.press("codex\r");
+    terminal.wait_for("type the code: ");
+    terminal.press("1234\r");
+    let shown = terminal.press_until("", "what shall we make?");
+    assert!(
+        shown.contains("● codex") && !shown.contains("codex signed out"),
+        "{shown}"
+    );
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
+fn doctor_says_who_is_signed_in() {
+    let place = Place::new();
+    place.program("bin/codex", CODEX);
+    let doctor = || said(&place.varuna(&["doctor"]).output().unwrap().stdout);
+    let shown = doctor();
+    assert!(
+        shown.contains("-- agent codex, installed, not signed in"),
+        "{shown}"
+    );
+    assert!(shown.contains("-- agent agy, not installed"), "{shown}");
+    std::fs::write(place.0.path().join("home/signed-in"), "").unwrap();
+    let shown = doctor();
+    assert!(shown.contains("ok agent codex, signed in"), "{shown}");
 }
 
 #[test]

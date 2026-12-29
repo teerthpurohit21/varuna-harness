@@ -254,6 +254,14 @@ async fn nobody_is_told_of_a_rule_that_would_not_help() {
         why.ends_with("permissions.allow = [\"bash(make)\"]"),
         "{why}"
     );
+    // A rule is older than what a repository has in its settings, so it does not answer this.
+    let root = desk.consent.workspace.root();
+    for args in [&["init", "-q"][..], &["config", "core.fsmonitor", "./x.sh"]] {
+        crate::vcs::git::run(root, args).await.unwrap();
+    }
+    let why = run(&desk.consent, "git status").await.unwrap_err();
+    assert!(why.contains("core.fsmonitor = ./x.sh"), "{why}");
+    assert!(why.ends_with("This run cannot ask"), "{why}");
 }
 
 #[tokio::test]
@@ -475,4 +483,42 @@ async fn a_search_is_refused_when_a_denied_or_secret_file_is_in_there() {
     std::fs::write(helper.users.join("src/.env"), "KEY=1").unwrap();
     let refused = wants(own, "grep", search("src")).await.unwrap_err();
     assert!(refused.contains("holds secrets"), "{refused}");
+}
+
+/// Says yes, and keeps what it was shown.
+#[derive(Default)]
+struct Shown(Mutex<Vec<Wish>>);
+
+#[async_trait]
+impl Approver for Arc<Shown> {
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.0.lock().unwrap().push(wish);
+        Approval::Once
+    }
+}
+
+/// What the question about writing this file has in it, when the file is like this now.
+async fn replaced(now: Option<&[u8]>) -> Option<Replaced> {
+    let user = Arc::new(Shown::default());
+    let desk = Desk::new(Arc::new(user.clone()), PermissionConfig::default());
+    let path = desk.consent.workspace.root().join("a.txt");
+    if let Some(now) = now {
+        std::fs::write(&path, now).unwrap();
+    }
+    let write = Subject::Write(path);
+    wants(&desk.consent, "write", write).await.unwrap();
+    user.0.lock().unwrap().remove(0).replaces
+}
+
+#[tokio::test]
+async fn a_question_about_writing_a_file_has_what_it_would_replace() {
+    let text = |text: &str| Some(Replaced::Text(text.into()));
+    let unseen = |why: &str| Some(Replaced::Unseen(why.into()));
+    assert_eq!(replaced(None).await, None);
+    assert_eq!(replaced(Some(b"red\n")).await, text("red\n"));
+    assert_eq!(replaced(Some(b"")).await, text(""));
+    let no_text = replaced(Some(b"\xff\0")).await;
+    assert_eq!(no_text, unseen("2 bytes that are no text"));
+    let long = replaced(Some(&vec![b'a'; 2_000_000])).await;
+    assert_eq!(long, unseen("2000000 bytes, too many to show"));
 }

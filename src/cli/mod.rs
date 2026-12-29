@@ -8,7 +8,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::account;
+use crate::backends::agent::{self, account};
 use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
@@ -17,9 +17,10 @@ use crate::permissions::{Approver, DenyAll, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
-use crate::{Error, Result, auth, eval};
+use crate::{Error, Result, auth, eval, state};
 
 mod back;
+mod change;
 mod chat;
 mod choose;
 mod clipboard;
@@ -90,11 +91,20 @@ struct Global {
     /// Continue a session: an id, or the latest one when no id is given
     #[arg(short, long, global = true, value_name = "SESSION", num_args = 0..=1, default_missing_value = "latest")]
     resume: Option<String>,
+    /// Continue the latest session of this folder
+    #[arg(long = "continue", global = true, conflicts_with = "resume")]
+    latest: bool,
     #[arg(long, global = true, value_enum, default_value = "text")]
     output_format: Format,
 }
 
 impl Global {
+    /// The session to go on with: an id, or `latest`.
+    fn resumes(&self) -> Option<String> {
+        let latest = self.latest.then(|| "latest".into());
+        self.resume.clone().or(latest)
+    }
+
     fn overrides(&self) -> Vec<String> {
         let mut overrides = self.set.clone();
         overrides.extend(self.model.iter().map(|m| format!("model={m}")));
@@ -330,13 +340,7 @@ impl Context {
 
 /// The state directory ignores itself, so the user's .gitignore stays untouched.
 pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
-    let dir = workspace.state_dir();
-    std::fs::create_dir_all(&dir)?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(ignore, "*\n")?;
-    }
-    Ok(())
+    Ok(state::ignored_folder(&workspace.state_dir())?)
 }
 
 /// What a shell reports for a program that SIGPIPE ended.
@@ -383,13 +387,19 @@ fn prepare_for_crashes() {
 pub async fn main() -> ExitCode {
     crate::process::guard();
     prepare_for_crashes();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.global.resume = cli.global.resumes();
     if account::named_outside().is_none() {
         account::choose(config::remembered_claude().map(account::Home::At));
     }
+    let is_run = matches!(cli.command, Some(Command::Run { .. }));
+    let for_script = is_run && cli.global.output_format == Format::Json;
     match dispatch(cli).await {
         Ok(code) => code,
         Err(error) => {
+            if for_script {
+                println!("{}", commands::failed(&error, None));
+            }
             eprintln!("{}", ui::plain(&error.to_string()));
             ExitCode::from(error.exit_code())
         }
@@ -403,6 +413,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         // Reading stdin cannot be interrupted, so the runtime would wait for the agent to close it.
         std::process::exit(0);
     }
+    // Before the project is looked for, and before anybody sees them there.
+    agent::clear_leftovers();
     let context = match cli.command {
         // Must work when the config is what is broken.
         Some(Command::Doctor) => {
@@ -521,5 +533,35 @@ mod tests {
         assert_eq!(latest.global.resume.as_deref(), Some("latest"));
         let one = Cli::parse_from(["varuna", "run", "hi", "--resume", "abc"]);
         assert_eq!(one.global.resume.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn preparing_the_state_folder_makes_nothing_at_the_end_of_a_link() {
+        let Some(theirs) = crate::state::tests::Theirs::new() else {
+            return;
+        };
+        for (inside, link) in [("made", ".varuna/.gitignore"), ("sub", ".varuna")] {
+            let project = tempfile::tempdir().unwrap();
+            theirs.link(inside, &project.path().join(link));
+            let workspace = Workspace::at(project.path()).unwrap();
+            assert_eq!(prepare_state(&workspace).is_ok(), link != ".varuna");
+            theirs.assert_untouched(link);
+        }
+    }
+
+    #[test]
+    fn continue_is_another_word_for_the_latest_session() {
+        for args in [
+            &["varuna", "--continue"][..],
+            &["varuna", "run", "hi", "--continue"],
+        ] {
+            assert_eq!(
+                Cli::parse_from(args).global.resumes().as_deref(),
+                Some("latest")
+            );
+        }
+        assert_eq!(Cli::parse_from(["varuna"]).global.resumes(), None);
+        let both = Cli::try_parse_from(["varuna", "--continue", "--resume", "abc"]);
+        assert!(both.is_err());
     }
 }

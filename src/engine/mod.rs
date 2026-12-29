@@ -40,6 +40,7 @@ pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod spoken;
 mod steer;
 mod team;
 pub mod undo;
@@ -980,10 +981,10 @@ fn agents_seen(events: &[&Event]) -> HashMap<String, usize> {
         if event.kind == "delegation"
             && let Some(agent) = text(&event.payload, "agent")
         {
-            let answer = events[at..]
-                .iter()
-                .position(|e| e.kind == "assistant_message");
-            ends.insert(agent, answer.map_or(at, |n| at + n + 1));
+            // Without an answer, the next one is somebody else's.
+            let its = events[at..].iter().take_while(|e| e.kind != "user_message");
+            let answer = its.enumerate().find(|(_, e)| e.kind == "assistant_message");
+            ends.insert(agent, answer.map_or(at, |(n, _)| at + n + 1));
         }
     }
     ends.into_iter()

@@ -112,7 +112,9 @@ impl Todos {
         let mut items = self.items.clone();
         match call.name.to_lowercase().as_str() {
             "todo" | "todowrite" => {
-                let Some(all) = args["todos"].as_array() else {
+                // Varuna's own tool says what it made of what the model wrote.
+                let ours = result.data["todos"].as_array();
+                let Some(all) = ours.or(args["todos"].as_array()) else {
                     return false;
                 };
                 items = all.iter().map(Item::read).collect();

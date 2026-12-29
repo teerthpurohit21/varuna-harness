@@ -1,12 +1,12 @@
 //! One function per command.
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::login::is_refused;
@@ -379,10 +379,14 @@ async fn run_eval(cx: &Context, args: eval::Args) -> Result<ExitCode> {
 
 fn write_starter_config(cx: &Context) -> Result<()> {
     let path = cx.workspace.root().join(config::SHARED_FILE);
-    if path.exists() {
-        return Err(Error::Config(format!("{} already exists", path.display())));
-    }
-    std::fs::write(&path, STARTER_CONFIG)?;
+    // Not through a link that leads to nothing yet either.
+    let mut file = match std::fs::File::create_new(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::Config(format!("{} already exists", path.display())));
+        }
+        file => file?,
+    };
+    file.write_all(STARTER_CONFIG.as_bytes())?;
     // Our own template is no reason to ask for trust again.
     if cx.trusted {
         trust::set_trusted(&cx.workspace, true)?;
@@ -421,17 +425,29 @@ pub(super) fn first_words(text: &str, max: usize) -> String {
     }
 }
 
-async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
-    let mut prompt = prompt.join(" ");
-    if prompt == "-" || prompt.is_empty() {
-        if std::io::stdin().is_terminal() {
-            return Err(Error::Config(
-                "say what to do: varuna run \"fix the failing test\"".into(),
-            ));
+/// What to do, from the command line or from the input.
+fn task(words: &[String]) -> Result<String> {
+    let mut task = words.join(" ");
+    if matches!(task.trim(), "" | "-") {
+        task.clear();
+        if !std::io::stdin().is_terminal() {
+            std::io::stdin().read_to_string(&mut task)?;
         }
-        prompt.clear();
-        std::io::stdin().read_to_string(&mut prompt)?;
     }
+    if task.trim().is_empty() {
+        let text = "say what to do: varuna run \"fix the failing test\"";
+        return Err(Error::Config(text.into()));
+    }
+    Ok(task)
+}
+
+/// The last line of `varuna run` for a script, when the task ended with an error.
+pub(super) fn failed(error: &Error, session: Option<&str>) -> Value {
+    json!({"type": "result", "session_id": session, "stop": "error", "error": error.to_string()})
+}
+
+async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
+    let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let approver: Arc<dyn Approver> = match cx.global.output_format {
         Format::Text if can_ask() => ui.approver(),
@@ -445,7 +461,12 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let outcome = match outcome {
         Ok(outcome) => outcome,
         // Already shown as an event.
-        Err(error) => return Ok(ExitCode::from(error.exit_code())),
+        Err(error) => {
+            if cx.global.output_format == Format::Json {
+                println!("{}", failed(&error, Some(engine.session.id())));
+            }
+            return Ok(ExitCode::from(error.exit_code()));
+        }
     };
     if cx.global.output_format == Format::Json {
         // From the ledger, because a wrapped agent reports a refused step like any other failed one.
@@ -472,7 +493,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         let nothing = || format!("\n  {}", paint.dim("no files changed"));
         eprintln!(
             "{}",
-            ending(paint, &cx, &outcome, false).unwrap_or_else(nothing)
+            ending(paint, &cx, &outcome, None).unwrap_or_else(nothing)
         );
     }
     Ok(if outcome.stop == Stop::Cancelled {
@@ -487,8 +508,9 @@ pub(super) fn ending(
     paint: Paint,
     cx: &Context,
     outcome: &TurnOutcome,
-    in_chat: bool,
+    undo: Option<&str>,
 ) -> Option<String> {
+    let in_chat = undo.is_some();
     let mut parts = Vec::new();
     let changed = &outcome.changed;
     if !changed.is_empty() {
@@ -539,8 +561,8 @@ pub(super) fn ending(
             _ => paint.yellow(&line),
         });
     }
-    if !changed.is_empty() && in_chat {
-        parts.push(paint.dim("/undo puts them back"));
+    if let Some(undo) = undo.filter(|_| !changed.is_empty()) {
+        parts.push(paint.dim(undo));
     }
     parts.retain(|part| !part.is_empty());
     (!parts.is_empty()).then(|| format!("\n  {}", parts.join("  ")))
@@ -1052,8 +1074,16 @@ async fn doctor(cx: &Context) -> Result<()> {
             "no (run `varuna trust` to let agents, hooks and MCP servers run)"
         }
     );
+    let here = signed_in().await;
     for agent in backends::agents() {
-        println!("{} agent {}", mark(agent.available()), agent.id());
+        let ready = here.iter().find(|(id, _)| id == agent.id());
+        let state = match ready {
+            Some((_, true)) => "signed in",
+            Some((_, false)) => "installed, not signed in",
+            None => "not installed",
+        };
+        let is_ready = ready.is_some_and(|(_, ready)| *ready);
+        println!("{} agent {}, {state}", mark(is_ready), agent.id());
     }
     let models = backends::model::usable(&cx.config).await;
     println!(

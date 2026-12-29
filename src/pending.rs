@@ -34,6 +34,8 @@ struct Message {
     when: When,
     /// An agent is being told, and its program has not said yes yet.
     on_its_way: bool,
+    /// Written before the message that is worked on now.
+    older: bool,
 }
 
 /// When a message is read.
@@ -77,22 +79,36 @@ impl Pending {
             text: text.into(),
             when,
             on_its_way: false,
+            older: false,
         });
         self.0.changed.notify_waiters();
     }
 
-    /// Before all others, because it was written before them. It is not read in the middle of other work.
+    /// A newer message is worked on while these still wait.
+    pub fn passed(&self) {
+        self.list().messages.iter_mut().for_each(|m| m.older = true);
+    }
+
+    /// Where it was written: before all that came during its turn, and behind what waited already. It is
+    /// not read in the middle of other work.
     pub fn put_back(&self, text: &str) {
-        self.list().messages.push_front(Message {
+        let mut list = self.list();
+        let older = list.messages.iter().rposition(|m| m.older);
+        let message = Message {
             text: text.into(),
             when: When::Afterwards,
             on_its_way: false,
-        });
+            older: false,
+        };
+        list.messages.insert(older.map_or(0, |at| at + 1), message);
     }
 
     /// The oldest one, for a turn of its own.
     pub fn take_first(&self) -> Option<String> {
-        self.list().messages.pop_front().map(|m| m.text)
+        let mut list = self.list();
+        let first = list.messages.pop_front()?;
+        list.messages.iter_mut().for_each(|m| m.older = false);
+        Some(first.text)
     }
 
     /// The first one with these words is no message any more: the user has it in the box again.
@@ -314,6 +330,34 @@ mod tests {
         let reader = pending.read_by(|_| true);
         assert_eq!(reader.next(), None);
         assert_eq!(pending.take_first().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_message_that_failed_stands_where_it_was_written() {
+        let pending = pending(&[("one", Afterwards)]);
+        for failed in ["two", "three"] {
+            pending.passed();
+            pending.put_back(failed);
+        }
+        assert_eq!(texts(&pending), ["one", "two", "three"]);
+
+        let first = pending.take_first().unwrap();
+        pending.add("four", NextStep);
+        pending.put_back(&first);
+        assert_eq!(texts(&pending), ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn what_was_read_in_a_failed_turn_stands_between_the_older_and_the_newer() {
+        let pending = pending(&[("older", Afterwards)]);
+        pending.passed();
+        pending.add("newer", Afterwards);
+        // The last one that was read comes back first, and the message of the turn at the end.
+        for read in ["second", "first", "turn"] {
+            pending.put_back(read);
+        }
+        let all = ["older", "turn", "first", "second", "newer"];
+        assert_eq!(texts(&pending), all);
     }
 
     #[test]

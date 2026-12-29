@@ -56,6 +56,7 @@ pub(super) async fn plan(
         resume: None,
         started: None,
         tools: None,
+        consent: None,
         messages: None,
     };
     let mut retried = false;

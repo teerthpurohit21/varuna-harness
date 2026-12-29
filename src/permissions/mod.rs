@@ -12,15 +12,20 @@ use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, real_path};
 
 pub use consent::{Consent, Request};
+pub use replaced::Replaced;
 pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
+pub(crate) use shell::script_of;
 use shell::{Segment, program, unwrap};
 pub(crate) use state::{Place, State};
+pub(crate) use trust::executable_config;
 
 pub mod checkpoint;
 mod consent;
+mod git_config;
 mod git_files;
 mod reads;
+mod replaced;
 mod saved;
 mod secrets;
 mod shell;
@@ -68,6 +73,8 @@ pub struct Wish {
     /// What "always" would allow. Empty when this is asked every time, and then there is no "always".
     pub rule: String,
     pub lasts: Lasts,
+    /// What a call that writes a whole file would write over.
+    pub replaces: Option<Replaced>,
 }
 
 impl Wish {
@@ -91,6 +98,7 @@ impl Wish {
             reason: reason.into(),
             rule: rule.into(),
             lasts: Lasts::ForGood,
+            replaces: None,
         }
     }
 }
@@ -162,6 +170,10 @@ impl Approver for DenyAll {
         false
     }
 }
+
+/// A `Subject::External` for what another agent asks and we do not know. No rule allows it, not even one
+/// for all that a tool does, so it is asked every time.
+pub const NO_RULE: &str = "more than a rule can allow";
 
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -306,6 +318,21 @@ impl Policy {
             return Decision::Ask(format!("{what}, {why}"));
         }
         let given = self.allowed().clone();
+        // A rule from before knows nothing of what is set in this folder.
+        if let Subject::Exec(command) = subject {
+            let answers: Vec<&String> = given.session.iter().collect();
+            let answers = exec_patterns(&answers, tool);
+            let whole = |p: &Option<&str>| p.is_none_or(|p| names_exactly(p, command));
+            let known = |part: &Segment| {
+                let text = part.words.join(" ");
+                answers.iter().flatten().any(|p| wildcard(p, &text))
+            };
+            if !answers.iter().any(whole)
+                && let Some(why) = git_config::starts(command, base, known)
+            {
+                return Decision::Ask(format!("{what}, {why}"));
+            }
+        }
         let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
         if let Subject::Exec(command) = subject
             && !exec_patterns(&seen, tool)
@@ -341,6 +368,7 @@ impl Policy {
                 };
                 exec_allowed(&allow, tool, command, harmless)
             }
+            Subject::External(what) if what == NO_RULE => false,
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
         };
         let by_default = match subject {
@@ -465,6 +493,20 @@ impl Policy {
         (then == Decision::Allow).then_some(rule)
     }
 
+    /// The same for a rule in the user's own settings. That answers less: it is older than what this
+    /// folder holds.
+    pub fn useful_setting(
+        &self,
+        tool: &str,
+        subjects: &[Subject],
+        workspace: &Workspace,
+    ) -> Option<String> {
+        let rule = self.suggest_rule(tool, subjects, workspace);
+        let mut then = self.clone();
+        then.rules.allow.push(rule.clone());
+        (then.decide(tool, subjects, workspace) == Decision::Allow).then_some(rule)
+    }
+
     /// The narrowest rule that would allow this call next time, e.g. `bash(cargo test*)`.
     pub fn suggest_rule(&self, tool: &str, subjects: &[Subject], workspace: &Workspace) -> String {
         let subject = subjects
@@ -547,7 +589,11 @@ fn describe(tool: &str, subject: &Subject, ws: &Workspace) -> String {
         Subject::Exec(command) => format!("{tool}: run `{command}`"),
         Subject::Network(url) => format!("{tool}: fetch {url}"),
         Subject::Internal => tool.to_string(),
-        Subject::External(name) => format!("{tool}: use {name}"),
+        Subject::External(name) => match split_rule(name) {
+            // What is in the brackets is what it wants, in words.
+            (_, Some(what)) => format!("{tool}: {what}"),
+            _ => format!("{tool}: use {name}"),
+        },
     }
 }
 
@@ -806,14 +852,20 @@ fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> 
 /// Words after `git`, past its global options.
 fn git_command(args: &[String]) -> &[String] {
     let mut rest = args;
-    while let Some(first) = rest.first().filter(|a| a.starts_with('-')) {
-        let takes_value =
-            ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(&first.as_str());
-        rest = rest
-            .get(if takes_value { 2 } else { 1 }..)
-            .unwrap_or_default();
+    while rest.first().is_some_and(|first| first.starts_with('-')) {
+        rest = after_option(rest);
     }
     rest
+}
+
+/// Without the first word, a global option of git, and its value.
+fn after_option(args: &[String]) -> &[String] {
+    let with_value = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+    let takes_value = args
+        .first()
+        .is_some_and(|a| with_value.contains(&a.as_str()));
+    args.get(if takes_value { 2 } else { 1 }..)
+        .unwrap_or_default()
 }
 
 fn git_deny(args: &[String]) -> Option<String> {

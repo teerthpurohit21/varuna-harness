@@ -652,7 +652,7 @@ impl Chat {
                 let who = self.view.asker(question.wish.who.as_deref()).to_owned();
                 self.tell(&format!("{who} needs your permission."));
                 let careful = !self.input.text().is_empty();
-                Asked::permission(question, &who, careful, paint)
+                Asked::permission(*question, &who, careful, paint)
             }
             Asking::Open {
                 who,
@@ -915,7 +915,12 @@ impl Chat {
             self.suggest();
         }
         match typed {
-            Typed::Send(message) => Some(Did::Sent(message)),
+            Typed::Send(message) => {
+                if !self.busy {
+                    self.pending.passed();
+                }
+                Some(Did::Sent(message))
+            }
             _ => None,
         }
     }

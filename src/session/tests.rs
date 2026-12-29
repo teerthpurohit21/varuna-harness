@@ -484,3 +484,65 @@ fn only_what_was_stored_is_read_as_a_picture() {
         assert!(session.picture(&kept).is_none(), "a link leads elsewhere");
     }
 }
+
+#[test]
+fn a_conversation_is_never_written_through_a_link() {
+    if !crate::workspace::can_link() {
+        return;
+    }
+    let id = "11111111-1111-4111-8111-111111111111";
+    let (history, lock) = (
+        format!("sessions/{id}.jsonl"),
+        format!("sessions/{id}.lock"),
+    );
+    for (inside, link) in [
+        ("sub", ""),
+        ("sub", "sessions"),
+        ("sub", "blobs"),
+        ("sub", "recovery"),
+        ("history", &history),
+        ("made", &lock),
+        ("made", "sessions.sqlite3"),
+        ("notes.txt", "sessions.sqlite3-journal"),
+        ("notes.txt", "sessions.sqlite3-wal"),
+        ("notes.txt", "sessions.sqlite3-shm"),
+    ] {
+        let mut theirs = crate::state::tests::Theirs::new().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let state = project.path().join(crate::workspace::STATE_DIR);
+        // One that was cut off, so that resuming it writes into every folder.
+        let mut session = SessionStore::new(project.path().join("made"), Vec::new());
+        let made = session.create().unwrap();
+        let text = fs::read_to_string(made.path())
+            .unwrap()
+            .replace(made.id(), id);
+        session.root = state.clone();
+        let history = match link {
+            _ if inside == "history" => theirs.path().join("history"),
+            "" => theirs
+                .path()
+                .join("sub/sessions")
+                .join(format!("{id}.jsonl")),
+            "sessions" => theirs.path().join("sub").join(format!("{id}.jsonl")),
+            _ => state.join("sessions").join(format!("{id}.jsonl")),
+        };
+        fs::create_dir_all(history.parent().unwrap()).unwrap();
+        fs::write(history, text + "{\"cut").unwrap();
+        theirs.settle();
+        let at = if link.is_empty() {
+            state.clone()
+        } else {
+            state.join(link)
+        };
+        theirs.link(inside, &at);
+
+        let _ = session.list();
+        let opened = [session.create().ok(), session.resume(id).ok()];
+        for mut session in opened.into_iter().flatten() {
+            let _ = session.put_blob(b"blob");
+            let _ = session.put_picture(&picture(b"picture"));
+            let _ = session.append("note", json!({}));
+        }
+        theirs.assert_untouched(link);
+    }
+}

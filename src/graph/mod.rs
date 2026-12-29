@@ -9,8 +9,8 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::workspace::{STATE_DIR, Workspace, slashed};
-use crate::{Error, Result};
+use crate::workspace::{Workspace, slashed};
+use crate::{Error, Result, state};
 
 mod extract;
 pub mod syntax;
@@ -90,8 +90,8 @@ impl Graph {
                 workspace.root().display()
             )));
         }
-        // `resolve` refuses a state directory that is a symlink out of the workspace.
-        let index = workspace.resolve(Path::new(STATE_DIR).join("graph.json"))?;
+        let index = workspace.state_dir().join("graph.json");
+        state::check(&index)?;
         Self::open_at(workspace.root(), index)
     }
 
@@ -246,7 +246,7 @@ impl Graph {
             .index
             .parent()
             .ok_or_else(|| Error::Other("graph index has no parent".into()))?;
-        std::fs::create_dir_all(parent)?;
+        state::folder(parent)?;
         let index = Index {
             version: SCHEMA,
             files: std::mem::take(&mut self.files),
@@ -668,8 +668,8 @@ mod tests {
                 .contains("secret_outside")
         );
 
-        let (dir, ws) = fixture();
-        crate::workspace::symlink(outside.path(), dir.path().join(STATE_DIR)).unwrap();
+        let (_dir, ws) = fixture();
+        crate::workspace::symlink(outside.path(), ws.state_dir()).unwrap();
         assert!(Graph::open(&ws).is_err());
     }
 
@@ -710,6 +710,24 @@ mod tests {
             !graph
                 .query("parse_thing_7", &[], 100_000)
                 .contains("more matches")
+        );
+    }
+
+    #[test]
+    fn the_index_is_not_written_through_a_link_to_a_file_of_the_project() {
+        if !crate::workspace::can_link() {
+            return;
+        }
+        let (dir, ws) = fixture();
+        let own = "fn own() {}\n";
+        write(dir.path(), "own.rs", own);
+        std::fs::create_dir(ws.state_dir()).unwrap();
+        crate::workspace::symlink("../own.rs", ws.state_dir().join("graph.json")).unwrap();
+        // The link itself may be replaced.
+        let _ = Graph::open(&ws);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("own.rs")).unwrap(),
+            own
         );
     }
 }

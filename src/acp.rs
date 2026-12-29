@@ -27,7 +27,7 @@ use crate::engine::{Engine, Options, Stop};
 use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
-use crate::permissions::{Approval, Approver, Saved, Wish, trust};
+use crate::permissions::{Approval, Approver, Replaced, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
 use crate::session::{Event, SessionStore};
 use crate::vcs::forge::untrusted;
@@ -528,17 +528,15 @@ impl Agent {
 
     fn ask(&self, session: &str, view: &View, question: Question) {
         let Question { wish, answer } = question;
-        let Wish {
-            call, reason, rule, ..
-        } = wish;
         // The turn was cancelled before the question got here.
         if answer.is_closed() {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut card = view.card(&call);
+        let mut card = view.card(&wish.call);
         card["status"] = json!("pending");
-        card["content"] = view.preview(&call, &reason);
+        card["content"] = view.preview(&wish);
+        let Wish { call, rule, .. } = wish;
         let always = format!("Allow for this session: {}", plain(&rule));
         let always = json!({"optionId": ALLOW_SESSION, "name": always, "kind": "allow_always"});
         let mut options = vec![
@@ -856,9 +854,18 @@ impl View {
     }
 
     /// What the user is really approving: the reason, then the change or the whole command.
-    fn preview(&self, call: &ToolCall, reason: &str) -> Value {
+    fn preview(&self, wish: &Wish) -> Value {
+        let call = &wish.call;
         let get = |key: &str| call.arguments[key].as_str();
-        let mut content = vec![text_content(&plain(reason))];
+        let mut content = vec![text_content(&plain(&wish.reason))];
+        let now = match &wish.replaces {
+            Some(Replaced::Text(now)) => Some(now),
+            Some(Replaced::Unseen(what)) => {
+                content.push(text_content(&format!("This replaces {what}.")));
+                None
+            }
+            None => None,
+        };
         let path = get("path").map(|path| self.root.join(path));
         match (call.name.as_str(), path) {
             ("edit", Some(path)) => content.push(json!({
@@ -867,7 +874,7 @@ impl View {
             ("write", Some(path)) => content.push(json!({
                 "type": "diff",
                 "path": path,
-                "oldText": std::fs::read_to_string(&path).ok(),
+                "oldText": now,
                 "newText": get("content").unwrap_or_default(),
             })),
             ("bash", _) => content.push(text_content(&plain(get("command").unwrap_or_default()))),
@@ -1236,6 +1243,28 @@ mod tests {
         let image = json!({"sessionId": session, "prompt": [{"type": "image", "data": "", "mimeType": "image/png"}]});
         editor.request(5, "session/prompt", image).await;
         assert_eq!(code(&editor.next().await), INVALID_PARAMS);
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_question_about_writing_over_a_file_says_what_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+        std::fs::write(dir.path().join("b.bin"), b"\xff\0").unwrap();
+        let replies = vec![write("a.txt"), write("b.bin"), say("No.")];
+        let mut editor = Editor::start(replies).await;
+        let session = editor.session(dir.path()).await;
+        editor.prompt(2, &session, "write").await;
+
+        let (_, question) = editor.until_question().await;
+        let content = &question["params"]["toolCall"]["content"];
+        assert_eq!(content[1]["oldText"], "old\n");
+        editor.answer(&question, picked(REJECT)).await;
+        let (_, question) = editor.until_question().await;
+        let content = question["params"]["toolCall"]["content"].to_string();
+        assert!(content.contains("2 bytes that are no text"), "{content}");
+        editor.answer(&question, picked(REJECT)).await;
+        editor.until(2).await;
         editor.leave().await.unwrap();
     }
 
