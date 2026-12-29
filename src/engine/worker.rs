@@ -68,7 +68,9 @@ impl ModelWorker {
         }
         let earlier = engine.session.events().len();
         // Not `turn`: the task may quote a message that names agents, and must not start them again.
-        let done = engine.turn_with(&prompt, Ok(Vec::new()), cancel).await?;
+        let done = engine
+            .turn_with(&prompt, "", Ok(Vec::new()), cancel)
+            .await?;
         let status = match done.stop {
             Stop::Done | Stop::VerifyFailed => DelegateStatus::Completed,
             Stop::Cancelled => DelegateStatus::Cancelled,

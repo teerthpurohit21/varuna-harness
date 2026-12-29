@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use super::aside::COPY;
 use super::consent::{self, Why};
 use super::line::{Line, Lines};
 use super::panel::{Choice, Panel, Reply};
@@ -49,6 +50,8 @@ enum To {
         answer: oneshot::Sender<String>,
     },
     Caller,
+    /// Nobody waits for one: this is only to be read, or copied.
+    Reader(String),
 }
 
 /// How far the user has come with a permission.
@@ -75,6 +78,8 @@ pub enum After {
     },
     /// Whoever called gets the answer.
     Told(Option<Reply>),
+    /// It was read. This is to be copied.
+    Read(Option<String>),
 }
 
 impl Asked {
@@ -92,6 +97,18 @@ impl Asked {
     /// The chat itself asks.
     pub fn by_chat(panel: Panel) -> Self {
         Self::new(panel, To::Caller)
+    }
+
+    /// Something to read, with `text` for whoever wants to copy it.
+    pub fn to_read(panel: Panel, text: String, careful: bool) -> Self {
+        Self {
+            careful,
+            ..Self::new(panel, To::Reader(text))
+        }
+    }
+
+    pub fn is_to_read(&self) -> bool {
+        matches!(self.to, To::Reader(_))
     }
 
     /// `careful` when the user was typing something else as the question came.
@@ -178,7 +195,7 @@ impl Asked {
         match &mut self.to {
             To::Approver { question, .. } => question.answer.closed().await,
             To::Model { answer, .. } => answer.closed().await,
-            To::Caller => std::future::pending().await,
+            To::Caller | To::Reader(_) => std::future::pending().await,
         }
     }
 
@@ -187,7 +204,7 @@ impl Asked {
         let lines = match &self.to {
             To::Approver { question, who, .. } => about(question, who, paint),
             To::Model { lines, .. } => lines.clone(),
-            To::Caller => return Lines::new(),
+            To::Caller | To::Reader(_) => return Lines::new(),
         };
         card(paint, lines, &paint.dim(NOT_NEEDED))
     }
@@ -202,11 +219,13 @@ impl Asked {
                 trusted: false,
             },
             To::Caller => After::Told(None),
+            To::Reader(_) => After::Read(None),
         }
     }
 
     pub fn answered(self, reply: Reply, paint: Paint) -> After {
         match &self.to {
+            To::Reader(text) => After::Read((reply == Reply::Picked(COPY)).then(|| text.clone())),
             To::Caller => After::Told((reply != Reply::Back).then_some(reply)),
             To::Model { options, .. } => {
                 let reply = match reply {
