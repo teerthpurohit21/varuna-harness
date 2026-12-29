@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::graph::syntax::Lang;
 use crate::verify::{Evidence, Rung, Status};
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -347,8 +347,9 @@ pub fn promote(store: &Path, finding: &Finding) -> Result<bool> {
     let summary = super::shani::redact(&finding.summary);
     let key = format!("{:x}", Sha256::digest(format!("{command}\0{summary}")));
     if let Some(parent) = store.parent() {
-        std::fs::create_dir_all(parent)?;
+        state::folder(parent)?;
     }
+    state::check(store)?;
     let mut file = File::options()
         .create(true)
         .read(true)
@@ -500,5 +501,24 @@ mod tests {
             lessons.len() == 1 && lessons[0].contains("boom (checked by"),
             "{lessons:?}"
         );
+    }
+
+    #[test]
+    fn a_lesson_is_not_written_through_a_link() {
+        let Some(theirs) = crate::state::tests::Theirs::new() else {
+            return;
+        };
+        let runs = [Status::Failed, Status::Failed].map(|status| evidence(Rung::Test, status));
+        let mut finding = report(&plan("x", &["a.rs".into()], &[]), &runs)
+            .findings
+            .remove(0);
+        finding.fixed = Some(evidence(Rung::Test, Status::Passed));
+        for (inside, link) in [("notes.txt", ".varuna/lessons.jsonl"), ("sub", ".varuna")] {
+            let project = tempfile::tempdir().unwrap();
+            theirs.link(inside, &project.path().join(link));
+            let store = project.path().join(".varuna/lessons.jsonl");
+            assert!(promote(&store, &finding).is_err(), "{link}");
+            theirs.assert_untouched(link);
+        }
     }
 }

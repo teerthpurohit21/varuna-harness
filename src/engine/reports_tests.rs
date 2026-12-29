@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::shown::{Shown, shown};
-use super::tests::{Bench, bench, test_config};
+use super::tests::{Bench, bench, say, test_config};
 use super::*;
 
 /// Until the session of this project has these words on the disk.
@@ -87,6 +87,7 @@ impl AgentBackend for Agent {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -111,6 +112,7 @@ fn ends(id: &str, content: &str, diff: Option<&str>) -> LiveEvent {
         content: content.into(),
         diff: diff.map(String::from),
         data: Value::Null,
+        attachments: Vec::new(),
     };
     LiveEvent::ToolEnd { result }
 }
@@ -277,6 +279,19 @@ async fn a_step_is_on_the_disk_while_the_work_goes_on() {
     b.engine.meanwhile(tool).await.unwrap();
     let started = r#"codex: Bash {"command":"test it"}"#;
     assert_eq!(again(&b.engine), [started, "codex: stopped"]);
+}
+
+#[tokio::test]
+async fn what_the_user_is_told_on_the_way_stays_in_the_chat() {
+    let script = vec![say("Done.")];
+    let mut b = bench(test_config(), script, vec![]).await;
+    b.engine.live.notice("it is late");
+    b.engine
+        .turn("go", &CancellationToken::new())
+        .await
+        .unwrap();
+    let told = r#"Notice { text: "it is late" }"#;
+    assert_eq!(steps(&b.engine), [told, "Done."]);
 }
 
 #[tokio::test]

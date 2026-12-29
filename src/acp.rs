@@ -1237,8 +1237,15 @@ mod tests {
     async fn a_question_about_writing_over_a_file_says_what_goes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
-        std::fs::write(dir.path().join("b.bin"), b"\xff\0").unwrap();
-        let replies = vec![write("a.txt"), write("b.bin"), say("No.")];
+        std::fs::write(dir.path().join("b.txt"), "old\n".repeat(300_000)).unwrap();
+        let read = |name: &str| call("read", json!({"path": name, "limit": 1}));
+        let replies = vec![
+            read("a.txt"),
+            write("a.txt"),
+            read("b.txt"),
+            write("b.txt"),
+            say("No."),
+        ];
         let mut editor = Editor::start(replies).await;
         let session = editor.session(dir.path()).await;
         editor.prompt(2, &session, "write").await;
@@ -1249,7 +1256,7 @@ mod tests {
         editor.answer(&question, picked(REJECT)).await;
         let (_, question) = editor.until_question().await;
         let content = question["params"]["toolCall"]["content"].to_string();
-        assert!(content.contains("2 bytes that are no text"), "{content}");
+        assert!(content.contains("1200000 bytes, too many"), "{content}");
         editor.answer(&question, picked(REJECT)).await;
         editor.until(2).await;
         editor.leave().await.unwrap();
@@ -1451,6 +1458,8 @@ mod tests {
                 json!({"type": "tool_end", "result": result}),
             ),
             ("agent_report", start("2")),
+            ("user_message", json!({"text": "again", "source": "user"})),
+            ("agent_report", start("3")),
         ] {
             open.append(kind, payload).unwrap();
         }
@@ -1462,14 +1471,21 @@ mod tests {
         let steps: Vec<Value> = seen
             .iter()
             .map(|message| &message["params"]["update"])
-            .filter(|update| !update["toolCallId"].is_null())
-            .map(|update| json!([update["toolCallId"], update["status"]]))
+            .filter(|update| !update.is_null())
+            .map(|update| match &update["toolCallId"] {
+                Value::Null => update["content"]["text"].clone(),
+                step => json!([step, update["status"]]),
+            })
             .collect();
         let all = json!([
+            "make it",
             ["1", "pending"],
             ["1", "completed"],
             ["2", "pending"],
-            ["2", "failed"]
+            ["2", "failed"],
+            "again",
+            ["3", "pending"],
+            ["3", "failed"],
         ]);
         assert_eq!(json!(steps), all);
         editor.leave().await.unwrap();
@@ -1633,6 +1649,7 @@ mod tests {
                 "--- a/{file}\n+++ b/{file}\n@@ -7,1 +7,1 @@\n-hi\n+hello"
             )),
             data: Value::Null,
+            attachments: Vec::new(),
         };
         let card = view.show(LiveEvent::ToolEnd { result }).unwrap();
         assert_eq!(card["content"][0]["path"], place);

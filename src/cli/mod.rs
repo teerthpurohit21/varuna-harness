@@ -8,7 +8,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::agent::account;
+use crate::backends::agent::{self, account};
 use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
@@ -17,7 +17,7 @@ use crate::permissions::{Approver, DenyAll, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
-use crate::{Error, Result, auth, eval};
+use crate::{Error, Result, auth, eval, state};
 
 mod back;
 mod change;
@@ -341,13 +341,7 @@ impl Context {
 
 /// The state directory ignores itself, so the user's .gitignore stays untouched.
 pub(crate) fn prepare_state(workspace: &Workspace) -> Result<()> {
-    let dir = workspace.state_dir();
-    std::fs::create_dir_all(&dir)?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(ignore, "*\n")?;
-    }
-    Ok(())
+    Ok(state::ignored_folder(&workspace.state_dir())?)
 }
 
 /// What a shell reports for a program that SIGPIPE ended.
@@ -420,6 +414,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         // Reading stdin cannot be interrupted, so the runtime would wait for the agent to close it.
         std::process::exit(0);
     }
+    // Before the project is looked for, and before anybody sees them there.
+    agent::clear_leftovers();
     let context = match cli.command {
         // Must work when the config is what is broken.
         Some(Command::Doctor) => {
@@ -538,6 +534,20 @@ mod tests {
         assert_eq!(latest.global.resume.as_deref(), Some("latest"));
         let one = Cli::parse_from(["varuna", "run", "hi", "--resume", "abc"]);
         assert_eq!(one.global.resume.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn preparing_the_state_folder_makes_nothing_at_the_end_of_a_link() {
+        let Some(theirs) = crate::state::tests::Theirs::new() else {
+            return;
+        };
+        for (inside, link) in [("made", ".varuna/.gitignore"), ("sub", ".varuna")] {
+            let project = tempfile::tempdir().unwrap();
+            theirs.link(inside, &project.path().join(link));
+            let workspace = Workspace::at(project.path()).unwrap();
+            assert_eq!(prepare_state(&workspace).is_ok(), link != ".varuna");
+            theirs.assert_untouched(link);
+        }
     }
 
     #[test]

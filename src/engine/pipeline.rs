@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Engine, synthetic, team};
 use crate::extend::hooks::HookVerdict;
-use crate::permissions::Request;
+use crate::permissions::{Decision, Request};
+use crate::picture::Picture;
 use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::tools::{Subject, Tool, ToolCtx, ToolOutput, ask};
 use crate::{Error, Result};
@@ -32,6 +33,24 @@ struct Ready {
 pub(super) struct Answer {
     pub result: ToolResult,
     pub wrote: Vec<PathBuf>,
+}
+
+/// What a tool has left, before the session has its pictures.
+struct Done {
+    answer: Answer,
+    pictures: Vec<Picture>,
+}
+
+impl Done {
+    fn nothing(result: ToolResult) -> Self {
+        Self {
+            answer: Answer {
+                result,
+                wrote: Vec::new(),
+            },
+            pictures: Vec::new(),
+        }
+    }
 }
 
 impl Engine {
@@ -62,14 +81,16 @@ impl Engine {
             let work = slots.into_iter().map(|slot| async {
                 match slot {
                     Ok(ready) => execute(ready).await,
-                    Err(result) => Answer {
-                        result,
-                        wrote: Vec::new(),
-                    },
+                    Err(result) => Done::nothing(result),
                 }
             });
             let finished = self.meanwhile(join_all(work)).await?;
-            for mut answer in finished {
+            for Done {
+                mut answer,
+                pictures,
+            } in finished
+            {
+                self.keep(&pictures, &mut answer.result);
                 self.session.record_result(&answer.result)?;
                 if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
                     // The tool has run, so its result stays whatever the user stops now.
@@ -116,6 +137,18 @@ impl Engine {
         };
         written.and(self.record_decided())?;
         Ok(done)
+    }
+
+    /// Puts what a tool returned to look at beside the session.
+    fn keep(&self, pictures: &[Picture], result: &mut ToolResult) {
+        let kept = pictures.iter().map(|p| self.session.put_picture(p));
+        match kept.collect::<Result<_>>() {
+            Ok(kept) => result.attachments = kept,
+            Err(error) => {
+                let note = format!("\n[The picture could not be stored: {error}]");
+                result.content.push_str(&note);
+            }
+        }
     }
 
     /// Everything before execution. The outer `Err` is a broken store; the inner one is a finished answer.
@@ -187,6 +220,9 @@ impl Engine {
                 format!("A project hook refused this: {reason}"),
             );
         }
+        if let Err(why) = self.worth_asking(&tool, call, &subjects, cancel).await {
+            return refuse(Outcome::Error, why.to_string());
+        }
         let answer = self.may_run(call, &subjects, cancel).await;
         self.record_decided()?;
         match answer {
@@ -213,17 +249,40 @@ impl Engine {
             self.ensure_checkpoint(goal).await?;
         }
         Ok(Ok(Ready {
-            ctx: ToolCtx {
-                workspace: self.workspace.clone(),
-                state: self.state.clone(),
-                live: self.live.clone(),
-                cancel: cancel.clone(),
-                call_id: call.id.clone(),
-            },
+            ctx: self.tool_ctx(call, cancel),
             call: call.clone(),
             tool,
             subjects,
         }))
+    }
+
+    /// An error when the user would be asked about a call that comes to nothing even after a yes.
+    async fn worth_asking(
+        &self,
+        tool: &Arc<dyn Tool>,
+        call: &ToolCall,
+        subjects: &[Subject],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let decision = self.policy.decide(&call.name, subjects, &self.workspace);
+        if !matches!(decision, Decision::Ask(_)) {
+            return Ok(());
+        }
+        let (tool, args) = (Arc::clone(tool), call.arguments.clone());
+        let ctx = self.tool_ctx(call, cancel);
+        let checked = tokio::task::spawn_blocking(move || tool.check(&args, &ctx)).await;
+        // If it crashed, `run` crashes too, and that is told there.
+        checked.unwrap_or(Ok(()))
+    }
+
+    fn tool_ctx(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolCtx {
+        ToolCtx {
+            workspace: self.workspace.clone(),
+            state: self.state.clone(),
+            live: self.live.clone(),
+            cancel: cancel.clone(),
+            call_id: call.id.clone(),
+        }
     }
 
     async fn may_run(
@@ -265,7 +324,7 @@ impl Engine {
     }
 }
 
-async fn execute(ready: Ready) -> Answer {
+async fn execute(ready: Ready) -> Done {
     let Ready {
         call,
         tool,
@@ -275,22 +334,14 @@ async fn execute(ready: Ready) -> Answer {
     let cancel = ctx.cancel.clone();
     // The user can cancel while the approval or the snapshot is still settling.
     if cancel.is_cancelled() {
-        return Answer {
-            result: synthetic(&call.id, Outcome::Cancelled, "Cancelled before it ran."),
-            wrote: Vec::new(),
-        };
+        let why = "Cancelled before it ran.";
+        return Done::nothing(synthetic(&call.id, Outcome::Cancelled, why));
     }
     // A link may have been put in the way while the user was thinking.
     let now = tool.subjects(&call.arguments, &ctx.workspace);
     if !now.is_ok_and(|now| now == subjects) {
-        return Answer {
-            result: synthetic(
-                &call.id,
-                Outcome::Error,
-                "Nothing ran: the path leads somewhere else now than when it was approved. Look at it again, then repeat the call.",
-            ),
-            wrote: Vec::new(),
-        };
+        let why = "Nothing ran: the path leads somewhere else now than when it was approved. Look at it again, then repeat the call.";
+        return Done::nothing(synthetic(&call.id, Outcome::Error, why));
     }
     let args = call.arguments.clone();
     // Its own task, so a panic in a tool becomes an answer instead of ending the session.
@@ -303,8 +354,12 @@ async fn execute(ready: Ready) -> Answer {
             None
         }
     };
+    let mut pictures = Vec::new();
     let result = match joined {
-        Some(Ok(Ok(output))) => finished(&call.id, output),
+        Some(Ok(Ok(mut output))) => {
+            pictures = std::mem::take(&mut output.pictures);
+            finished(&call.id, output)
+        }
         Some(Ok(Err(Error::Cancelled))) | None => {
             synthetic(&call.id, Outcome::Cancelled, "Cancelled.")
         }
@@ -324,7 +379,10 @@ async fn execute(ready: Ready) -> Answer {
     } else {
         Vec::new()
     };
-    Answer { result, wrote }
+    Done {
+        answer: Answer { result, wrote },
+        pictures,
+    }
 }
 
 fn finished(id: &str, output: ToolOutput) -> ToolResult {
@@ -333,6 +391,7 @@ fn finished(id: &str, output: ToolOutput) -> ToolResult {
         diff,
         data,
         is_error,
+        ..
     } = output;
     let outcome = if is_error {
         Outcome::Error
@@ -350,5 +409,6 @@ fn finished(id: &str, output: ToolOutput) -> ToolResult {
         content,
         diff,
         data,
+        attachments: Vec::new(),
     }
 }

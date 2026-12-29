@@ -172,6 +172,7 @@ async fn two_answers_with_nothing_to_see_between_them_are_two() {
             content: String::new(),
             diff: None,
             data: json!({}),
+            attachments: Vec::new(),
         };
         chat.take(&LiveEvent::ToolEnd { result });
     }

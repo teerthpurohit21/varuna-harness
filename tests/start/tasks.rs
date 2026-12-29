@@ -1,13 +1,11 @@
 //! One task or one command, without a chat.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::harness::{Model, Place, Terminal, call, echoes, read, said};
+use crate::harness::{Model, Place, Terminal, call, echoes, over_mcp, read, said};
 
 const PLAN: &str = "[[task]]\nid = \"a\"\nobjective = \"x\"\nagent = \"codex\"\n";
 
@@ -308,30 +306,13 @@ fn the_result_says_how_many_steps_were_refused() {
 
 /// What another agent hears when it writes `made.txt` through `varuna mcp serve --write`.
 fn write_through_mcp(place: &Place, args: &[&str]) -> (bool, String) {
-    let args = [&["mcp", "serve", "--write"], args].concat();
-    let mut command = place.varuna(&args);
-    let mut server = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
     let arguments = json!({"path": "made.txt", "content": "x"});
-    let params = json!({"name": "write", "arguments": arguments});
-    let request = json!({"id": 1, "method": "tools/call", "params": params});
-    let mut input = server.stdin.take().unwrap();
-    writeln!(input, "{request}").unwrap();
-    let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    drop(input);
-    server.wait().unwrap();
-    let reply: Value = serde_json::from_str(&line).unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let result = over_mcp(place, &[&["--write"], args].concat(), "write", arguments);
+    let text = result["content"][0]["text"].as_str().unwrap();
     let made = place.project().join("made.txt");
-    assert_eq!(made.exists(), reply["result"]["isError"] == false);
+    assert_eq!(made.exists(), result["isError"] == false);
     let _ = std::fs::remove_file(&made);
-    (reply["result"]["isError"] == false, text.into())
+    (result["isError"] == false, text.into())
 }
 
 #[test]

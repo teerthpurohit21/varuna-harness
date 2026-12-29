@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::protocol::{AgentBackend, ModelBackend, Usage};
+use crate::protocol::{AgentBackend, Asks, ModelBackend, Usage};
 use crate::session::CostRecord;
 
 pub mod agent;
@@ -23,9 +23,17 @@ pub fn agent(name: &str) -> Option<Arc<dyn AgentBackend>> {
     agents().into_iter().find(|a| a.id() == id)
 }
 
-/// Whether it stops before a change and waits for an answer. Models do, because they have our own tools.
-pub fn can_ask(name: &str) -> bool {
-    agent(name).is_none_or(|agent| agent.asks())
+/// How the one that is installed asks. Models do by calling our own tools.
+pub async fn asks(name: &str) -> Asks {
+    match agent(name) {
+        Some(agent) => agent.asks().await,
+        None => Asks::Tool,
+    }
+}
+
+/// How it asks in the versions that can, for words that outlive the installed one.
+pub fn asks_at_best(name: &str) -> Asks {
+    agent(name).map_or(Asks::Tool, |agent| agent::asks_at_best(agent.id()))
 }
 
 /// `claude:opus` is an agent and the model it should use, which may carry an effort (`opus:high`).

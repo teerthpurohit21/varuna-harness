@@ -84,7 +84,7 @@ of them is used and nothing is kept.
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
 | `@` | names an agent, a model or a file |
-| Enter | sends. While a model works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
+| Enter | sends. While a model or Codex works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
 | Ctrl-X, then Enter | while something runs: the message is sent when that is done |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |
@@ -118,6 +118,13 @@ or only in the conversation. What you or another program changed in the meantime
 is never overwritten: such a file stays as it is, and Varuna names it. What the
 work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
 same for the last one here.
+
+A model can look at pictures in the project: say "look at shot.png". It gets PNG,
+JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
+as a screenshot of a page. Varuna sends a copy that it wrote anew, at most 2000
+pixels a side and without the place where a photo was taken. The copies stay in
+`.varuna/blobs`; `varuna doctor` says how much room they take. A model that takes
+no pictures is told so, and can tell you.
 
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
@@ -232,12 +239,29 @@ With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp
 serve --write` writes nothing while it is on.
 
-Claude is given your deny rules. Codex and Antigravity cannot be, so Varuna names
-the rules they may not follow. If an agent changes a file that a rule protects,
-Varuna puts it back and keeps the agent's version for you.
+Claude is given your deny rules. Codex is given those about files; it does not ask
+before every command, and a rule about commands only counts when it does ask.
+Antigravity cannot be given any. Varuna names the rules an agent may not follow. If
+an agent changes a file that a rule protects, Varuna puts it back and keeps the
+agent's version for you.
+
+On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
+your project while Codex runs a command. Its sandbox makes them so that no command
+can. They go when the command ends, and Varuna removes them if Codex was stopped
+in the middle. If Varuna itself was killed, they go the next time you start it.
 
 In a folder you have not trusted, `varuna verify` only checks syntax, because the
 other checks are the project's own programs.
+
+Git starts programs that a repository names in its own `.git/config` or hooks,
+even for `git status`. A clone never brings any, but an unpacked or copied folder
+can. Varuna names the setting and asks before such a command, once in every chat.
+If the setting is yours, as with `git-crypt`, move it to your own `~/.gitconfig`,
+and the question is gone.
+
+What Varuna keeps in `.varuna/` is written for you alone, and never through a
+link: one that came with a project could lead to your own files. If you moved the
+folder and left a link, put the folder itself back.
 
 ## What it does not protect you from
 

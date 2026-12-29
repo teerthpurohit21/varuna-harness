@@ -340,6 +340,7 @@ impl AgentBackend for Agent {
             session_ref: Some("s".into()),
             usage: None,
             exit_code: Some(0),
+            lost: false,
             trace_path: None,
         })
     }

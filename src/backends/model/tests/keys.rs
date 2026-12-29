@@ -103,7 +103,7 @@ async fn nothing_is_sent_to_another_address() {
     for elsewhere in [other.uri(), format!("{}0", ours.uri())] {
         let answer = Answer::new("openai", "gpt-6-sol", "chat-completions", &hello());
         let ask = |_: &str, login| adapter.target.request(&elsewhere, &hello(), 1, login);
-        let error = adapter.endpoint.stream(ask, answer).await.err().unwrap();
+        let error = adapter.endpoint.stream(ask, 1, answer).await.err().unwrap();
         assert_eq!(failure(Err(error)).0, BackendErrorKind::InvalidRequest);
     }
     assert!(other.received_requests().await.unwrap().is_empty());

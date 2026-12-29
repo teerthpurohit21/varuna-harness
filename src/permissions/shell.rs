@@ -452,6 +452,27 @@ pub(super) fn unwrap(words: &[String]) -> &[String] {
     rest
 }
 
+/// The script, when all that a command does is to hand one to a shell of the system: `/usr/bin/bash -lc
+/// 'make test'`. With anything else around it, only the whole command says what runs.
+pub(crate) fn script_of(command: &str) -> Option<String> {
+    const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
+    // One from the project could be any program under that name.
+    const FOLDERS: [&str; 4] = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+    let parsed = parse(command);
+    let [segment] = parsed.segments.as_slice() else {
+        return None;
+    };
+    let [shell, flag, script] = segment.words.as_slice() else {
+        return None;
+    };
+    let whole = !parsed.opaque && segment.reads.is_empty() && segment.globs.is_empty();
+    let of_system = match shell.rsplit_once('/') {
+        Some((folder, name)) => FOLDERS.contains(&folder) && SHELLS.contains(&name),
+        None => SHELLS.contains(&shell.as_str()),
+    };
+    (whole && of_system && ["-c", "-lc"].contains(&flag.as_str())).then(|| script.clone())
+}
+
 /// Every command that would run, including those inside substitutions, `sh -c` and `eval`.
 /// False when some of it stays unknown.
 pub(super) fn all_segments(command: &str, depth: usize, out: &mut Vec<Segment>) -> bool {

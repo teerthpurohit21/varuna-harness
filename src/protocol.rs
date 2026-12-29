@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Result;
 pub use crate::pending::Inbox;
+use crate::permissions::Consent;
 use crate::process::Family;
 use crate::verify::Evidence;
 
@@ -45,6 +47,22 @@ pub struct ToolResult {
     /// Structured facts (exit code, signal, match counts).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
+    /// What the model sees besides the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A picture in the conversation. Its content is in the session store, never in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Its name in the store: the SHA-256 of the content and an ending.
+    pub file: String,
+    /// What the user and the model know it by, such as a path.
+    pub name: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl ToolResult {
@@ -56,6 +74,7 @@ impl ToolResult {
             content: String::new(),
             diff: None,
             data: Value::Null,
+            attachments: Vec::new(),
         }
     }
 }
@@ -98,6 +117,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// The content of the attachments in `messages`, by `file`.
+    pub pictures: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,12 +195,17 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
+    /// How much of pictures one request may carry, in bytes of base64. None at all for a model that
+    /// cannot see. The usual limit is opencode's, from `packages/core/src/session/model-request.ts`.
+    fn pictures(&self) -> usize {
+        25 * 1024 * 1024
+    }
     /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
     /// another credential takes over.
     fn on_plan(&self) -> bool {
         false
     }
-    /// What the user has to know about how the last answer was paid for. Given once.
+    /// What the user has to know about the credential in use, such as that a key pays now. Given once.
     fn notice(&self) -> Option<String> {
         None
     }
@@ -224,6 +250,9 @@ pub struct Delegation {
     /// Varuna's own tools, for an agent that can take them.
     #[serde(skip)]
     pub tools: Option<OfferedTools>,
+    /// Who decides about what the agent asks, for one whose questions come to us with its other news.
+    #[serde(skip)]
+    pub consent: Option<Consent>,
     /// What the user says while it works. Only for an agent that `takes_messages`.
     #[serde(skip)]
     pub messages: Option<Inbox>,
@@ -282,6 +311,9 @@ pub struct DelegationResult {
     pub exit_code: Option<i32>,
     /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
     pub trace_path: Option<PathBuf>,
+    /// The vendor no longer has the conversation that was to go on.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl DelegationResult {
@@ -289,6 +321,17 @@ impl DelegationResult {
     pub fn reason(&self) -> &str {
         self.summary.split("\n\n").next().unwrap_or_default()
     }
+}
+
+/// How an agent gets an answer before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// Not at all. What it may do is settled before it starts.
+    No,
+    /// It calls a tool that we offer.
+    Tool,
+    /// It asks in its own way, and we answer by `Delegation::consent`.
+    Itself,
 }
 
 /// A task-level vendor agent that owns its own loop. Never used for a single step.
@@ -304,10 +347,11 @@ pub trait AgentBackend: Send + Sync {
         usize::MAX
     }
     /// Whether it can stop before a change and wait for the answer.
-    fn asks(&self) -> bool {
-        false
+    async fn asks(&self) -> Asks {
+        Asks::No
     }
     /// Whether it can be told something in the middle of its work. It reads `Delegation::messages` then.
+    /// Where that depends on the version of a program, it is known once `asks` has been called.
     fn takes_messages(&self) -> bool {
         false
     }

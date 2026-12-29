@@ -23,6 +23,8 @@ pub enum BackendErrorKind {
     InvalidRequest,
     /// The credential is good, but may not use this model. Another one of this provider may.
     NoAccess,
+    /// The credential is good, but its budget is used up. Another one of this provider may have some left.
+    Spent,
     /// The credit that is left does not cover so long an answer. It may cover a shorter one.
     TooDear,
     /// Not installed or not running.

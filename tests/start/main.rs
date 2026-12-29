@@ -12,6 +12,8 @@ mod models;
 #[cfg(unix)]
 mod notice;
 #[cfg(unix)]
+mod pictures;
+#[cfg(unix)]
 mod tasks;
 
 use std::process::Command;

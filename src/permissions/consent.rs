@@ -42,6 +42,13 @@ pub struct Consent {
     pub live: LiveSink,
 }
 
+impl std::fmt::Debug for Consent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Consent");
+        shown.field("who", &self.who).finish_non_exhaustive()
+    }
+}
+
 impl Consent {
     /// For somebody who works beside others, on a copy of these files.
     pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
@@ -65,11 +72,14 @@ impl Consent {
         };
         let call = request.call;
         let reason = self.named(call, &reason) + request.more;
-        let rule = self
-            .policy
-            .useful_rule(&call.name, request.subjects, &self.workspace)
-            .unwrap_or_default();
-        let replaces = match (call.name.as_str(), request.subjects) {
+        let (name, subjects) = (&call.name, request.subjects);
+        // What a run that nobody watches says is how to allow it before the next one.
+        let rule = match self.approver.attended() {
+            true => self.policy.useful_rule(name, subjects, &self.workspace),
+            false => self.policy.useful_setting(name, subjects, &self.workspace),
+        };
+        let rule = rule.unwrap_or_default();
+        let replaces = match (name.as_str(), subjects) {
             ("write", [Subject::Write(path), ..]) => Replaced::at(path).await,
             _ => None,
         };

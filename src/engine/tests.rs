@@ -646,6 +646,52 @@ async fn cancelling_after_approval_still_stops_the_write() {
     assert_ledger_closed(&b.engine);
 }
 
+/// Says yes and keeps what it was asked for.
+#[derive(Default)]
+struct SaysYes(Mutex<Vec<Value>>);
+
+#[async_trait]
+impl Approver for SaysYes {
+    async fn approve(&self, wish: Wish) -> crate::permissions::Approval {
+        self.0.lock().unwrap().push(wish.call.arguments);
+        crate::permissions::Approval::Once
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_change_that_would_be_refused_anyway() {
+    let edit = |old: &str| json!({"path": "b.txt", "old": old, "new": "new"});
+    let script = vec![
+        call("write", json!({"path": "a.txt", "content": "new"})),
+        call("read", json!({"path": "b.txt"})),
+        call("edit", edit("not in it")),
+        call("edit", edit("old")),
+        say("done"),
+    ];
+    let config = Config {
+        mode: Mode::Ask,
+        ..test_config()
+    };
+    let mut b = bench(config, script, vec![]).await;
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(b.dir.path().join(file), "old").unwrap();
+    }
+    let user = Arc::new(SaysYes::default());
+    b.engine.consent.approver = user.clone();
+    let never = CancellationToken::new();
+    b.engine.turn("change them", &never).await.unwrap();
+
+    assert_eq!(*user.0.lock().unwrap(), [edit("old")]);
+    let events = b.engine.session.events();
+    let results = events.iter().filter(|e| e.kind == "tool_result_recorded");
+    let told: Vec<String> = results.map(|e| e.payload["content"].to_string()).collect();
+    assert!(
+        told[0].contains("Read a.txt before changing it"),
+        "{told:?}"
+    );
+    assert!(told[2].contains("was not found in b.txt"), "{told:?}");
+}
+
 #[tokio::test]
 async fn undo_goes_back_one_turn_at_a_time_and_never_over_later_edits() {
     let write = |text: &str| call("write", json!({"path": "b.txt", "content": text}));

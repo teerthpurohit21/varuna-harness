@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::patience::Patience;
+use super::pictures;
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
@@ -275,12 +276,15 @@ impl Engine {
         let mut compactions = 0;
         let mut tried = Vec::new();
         let mut shorter = None;
+        let mut fewer = None;
         loop {
             if self.purse.is_empty() {
                 return Ok(None);
             }
             self.free_context(tier, false, cancel).await?;
-            let mut request = self.request(&tier.backend, role);
+            let known = self.picture_limits.get(&tier.spec).copied();
+            let mut request = self.request(tier, role, fewer.or(known));
+            let sent = pictures::count(&request.messages);
             request.max_tokens = shorter
                 .unwrap_or(request.max_tokens)
                 .min(request.max_tokens);
@@ -292,6 +296,9 @@ impl Engine {
             self.record_decided()?;
             let error = match asked {
                 Ok(stop) => {
+                    if let Some(limit) = fewer {
+                        self.picture_limits.insert(tier.spec.clone(), limit);
+                    }
                     self.unique_ids(&mut reply.calls);
                     let Usage {
                         input_tokens,
@@ -334,6 +341,15 @@ impl Engine {
             };
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
+                // It may take fewer in one request, or none, and says so in words of its own.
+                BackendErrorKind::InvalidRequest if sent > 0 => {
+                    fewer = Some(sent / 2);
+                    let how = match sent {
+                        1 => "without the picture".into(),
+                        _ => format!("with {} instead of {sent} pictures", sent / 2),
+                    };
+                    self.recovery(&format!("{error}; asking again {how}"))?;
+                }
                 BackendErrorKind::InvalidRequest | BackendErrorKind::NoAccess => return Err(error),
                 // The answer that was asked for counts too, and our own count of the prompt can be too low.
                 BackendErrorKind::ContextOverflow | BackendErrorKind::TooDear
@@ -359,6 +375,7 @@ impl Engine {
                         .await?;
                     if tier.spec != asked {
                         shorter = None;
+                        fewer = None;
                     }
                 }
             }
@@ -431,7 +448,8 @@ impl Engine {
         slept.ok_or(Error::Cancelled)
     }
 
-    fn request(&self, backend: &Arc<dyn ModelBackend>, role: Role) -> Request {
+    /// With at most `pictures` of them, when it is known that the model takes no more.
+    fn request(&self, tier: &Tier, role: Role, pictures: Option<usize>) -> Request {
         let note = match (role, self.policy.plan_pending) {
             (Role::Plan, _) if self.helper => {
                 "You can only read here. Do the task and give your answer; do not try to change anything."
@@ -450,9 +468,14 @@ impl Engine {
             self.registry.clone()
         };
         let (measured, estimated) = self.prompt_size();
+        let backend = &tier.backend;
+        let mut messages = self.messages.clone();
+        let (room, most) = (backend.pictures(), pictures.unwrap_or(usize::MAX));
+        let load = |one: &Attachment| self.session.picture(one);
         Request {
             system: self.prompt.with_note(note),
-            messages: self.messages.clone(),
+            pictures: pictures::gather(&mut messages, room, most, load),
+            messages,
             tools: registry.specs(),
             max_tokens: room_for_reply(&backend.capabilities(), measured, estimated),
         }
@@ -493,6 +516,11 @@ impl Engine {
         cancel: &CancellationToken,
         reply: &mut Reply,
     ) -> Result<StopReason> {
+        // Before a key is sent somewhere, not after.
+        tier.backend
+            .notice()
+            .into_iter()
+            .for_each(|text| self.live.notice(text));
         let started = Instant::now();
         let stop = stream_reply(&tier.backend, request, live, cancel, reply).await;
         if stop.is_ok() || reply.usage != Usage::default() {
@@ -617,6 +645,7 @@ impl Engine {
             tools: Vec::new(),
             // Room for models that reason before they write.
             max_tokens: tier.backend.capabilities().max_output.min(8_000),
+            ..Request::default()
         };
         let quiet = LiveSink::null();
         let mut patience = self.patience();
@@ -752,6 +781,9 @@ impl Repeats {
             .map(|c| format!("{}{}", c.name, c.arguments))
             .collect();
         key.extend(results.iter().map(|r| r.content.as_str()));
+        // The words can be the same for a picture that is not.
+        let pictures = results.iter().flat_map(|r| &r.attachments);
+        key.extend(pictures.map(|picture| picture.file.as_str()));
         if key != self.last {
             self.last = key;
             self.count = 0;
@@ -806,6 +838,25 @@ mod tests {
             ],
             [1, 2, 3, 1, 1]
         );
+    }
+
+    #[test]
+    fn another_picture_under_the_same_words_is_no_repeat() {
+        let shown = |file: &str| {
+            let mut result = synthetic("1", Outcome::Success, "[Picture shot.png, 9x9]");
+            result.attachments.push(Attachment {
+                file: file.into(),
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                bytes: 1,
+                width: 9,
+                height: 9,
+            });
+            [result]
+        };
+        let mut repeats = Repeats::default();
+        let counts = ["a.png", "a.png", "b.png"].map(|file| repeats.record(&[], &shown(file)));
+        assert_eq!(counts, [1, 2, 1]);
     }
 
     #[test]

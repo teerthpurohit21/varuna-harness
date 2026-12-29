@@ -254,6 +254,14 @@ async fn nobody_is_told_of_a_rule_that_would_not_help() {
         why.ends_with("permissions.allow = [\"bash(make)\"]"),
         "{why}"
     );
+    // A rule is older than what a repository has in its settings, so it does not answer this.
+    let root = desk.consent.workspace.root();
+    for args in [&["init", "-q"][..], &["config", "core.fsmonitor", "./x.sh"]] {
+        crate::vcs::git::run(root, args).await.unwrap();
+    }
+    let why = run(&desk.consent, "git status").await.unwrap_err();
+    assert!(why.contains("core.fsmonitor = ./x.sh"), "{why}");
+    assert!(why.ends_with("This run cannot ask"), "{why}");
 }
 
 #[tokio::test]

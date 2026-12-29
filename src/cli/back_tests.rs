@@ -54,6 +54,7 @@ fn turn(chat: &mut Chat, engine: &mut Engine, message: &str) {
         content: String::new(),
         diff: None,
         data: json!({"todos": todos}),
+        attachments: Vec::new(),
     };
     engine.session.record_result(&result).unwrap();
     chat.view.todos = Todos::of(&engine.session.now().events);
