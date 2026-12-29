@@ -59,6 +59,17 @@ impl Project {
         self.before.start(Some(&id), History::default()).await;
     }
 
+    /// What this checker says of everything.
+    async fn lint(&mut self, checker: &str) -> Evidence {
+        self.ladder.config.lint = Some(checker.into());
+        let cancel = CancellationToken::new();
+        let before = Some(&mut self.before);
+        self.ladder
+            .rung(Rung::Lint, &[], before, &cancel)
+            .await
+            .remove(0)
+    }
+
     async fn test(&mut self) -> Evidence {
         let cancel = CancellationToken::new();
         let before = Some(&mut self.before);
@@ -459,4 +470,225 @@ async fn what_no_commit_holds_is_not_taken_for_old() {
         };
         assert_eq!(said.status, expected, "{test}, {file}: {}", said.output);
     }
+}
+
+/// As `tsc` does, it names each line that is wrong.
+const CHECKER: &str = "awk '/WRONG/ { printf \"%s(%d,5): error TS2322: Type \\047a\\047 is wrong.\\n\", \
+    FILENAME, FNR; bad = 1 } END { exit bad }' src/*.ts";
+
+#[tokio::test]
+async fn a_checkers_complaint_about_another_line_is_new_and_a_moved_one_is_old() {
+    for (old, new, status, named) in [
+        // One repaired, and another caused.
+        (
+            "p WRONG\nb\nq\n",
+            "p\nb\nq WRONG\n",
+            Status::Failed,
+            "(3,5)",
+        ),
+        ("a WRONG\nb\n", "b\na\nc WRONG\n", Status::Failed, "(3,5)"),
+        // Moved by what was written above it, or put elsewhere.
+        (
+            "a\nx WRONG\n",
+            "a\nb\nc\nx WRONG\n",
+            Status::FailedBefore,
+            "",
+        ),
+        (
+            "x WRONG\na\nb\n",
+            "a\nb\n  x WRONG\n",
+            Status::FailedBefore,
+            "",
+        ),
+        // The old one is there still.
+        (
+            "a\nx WRONG\n",
+            "y WRONG\na\nx WRONG\n",
+            Status::Failed,
+            "(1,5)",
+        ),
+    ] {
+        let mut project = Project::new("true");
+        project.put("src/a.ts", old);
+        project.start().await;
+        project.put("src/a.ts", new);
+        let lint = project.lint(CHECKER).await;
+        assert_eq!(lint.status, status, "{old} -> {new}: {}", lint.output);
+        if status == Status::Failed {
+            let blamed = lint.output.split("Not new").next().unwrap();
+            assert_eq!(blamed.matches(",5)").count(), 1, "{old} -> {new}: {blamed}");
+            assert!(blamed.contains(named), "{old} -> {new}: {blamed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_complaint_goes_with_its_line_into_a_renamed_file() {
+    for (new, expected) in [
+        ("a\nb\nx WRONG\n", Status::FailedBefore),
+        ("x\nb\ny WRONG\n", Status::Failed),
+    ] {
+        let mut project = Project::new("true");
+        project.put("src/old.ts", "b\nx WRONG\n");
+        project.start().await;
+        std::fs::remove_file(project.root.join("src/old.ts")).unwrap();
+        project.put("src/new.ts", new);
+        let lint = project.lint(CHECKER).await;
+        assert_eq!(lint.status, expected, "{new}: {}", lint.output);
+    }
+}
+
+#[tokio::test]
+async fn of_two_alike_complaints_the_chats_own_is_known_by_its_line() {
+    let mut project = Project::new("true");
+    project.put("src/a.ts", "a\nold WRONG\n");
+    project.start().await;
+    project.put("src/a.ts", "a\nold WRONG\nown WRONG\n");
+    project.before.finishing();
+    assert_eq!(project.lint(CHECKER).await.status, Status::Failed);
+    let workspace = project.ladder.workspace().clone();
+    let point = checkpoint::create(&workspace, "after", "unknown").await;
+    let id = point.unwrap().id;
+    project.before.finished(Some(&id));
+    let noted = project.before.ended(&id).await;
+
+    // The user writes something above them, and the chat changes something else.
+    let mut history = History::default();
+    history.ended(&id, noted);
+    project.put("src/a.ts", "x\ny\na\nold WRONG\nown WRONG\n");
+    let point = checkpoint::create(&workspace, "now", "unknown").await;
+    project
+        .before
+        .start(Some(&point.unwrap().id), history)
+        .await;
+    project.put("src/b.ts", "b\n");
+    let lint = project.lint(CHECKER).await;
+    assert_eq!(lint.status, Status::Failed);
+    let (own, old) = lint.output.split_once("Not new").unwrap();
+    assert!(own.contains("(5,5)") && !own.contains("(4,5)"), "{own}");
+    assert!(old.contains("src/a.ts"), "{old}");
+}
+
+#[tokio::test]
+async fn a_moved_complaint_is_unclear_when_the_earlier_files_are_lost() {
+    for (now, expected) in [
+        ("a\nold WRONG\n", Status::FailedBefore),
+        ("x\na\nold WRONG\n", Status::Inconclusive),
+    ] {
+        let mut project = Project::new("true");
+        project.put("src/a.ts", "a\nold WRONG\n");
+        project.start().await;
+        project.put("src/b.ts", "b\n");
+        project.before.finishing();
+        assert_eq!(project.lint(CHECKER).await.status, Status::FailedBefore);
+        let workspace = project.ladder.workspace().clone();
+        let point = checkpoint::create(&workspace, "after", "unknown").await;
+        let id = point.unwrap().id;
+        project.before.finished(Some(&id));
+        let mut history = History::default();
+        history.ended(&id, project.before.ended(&id).await);
+
+        std::fs::remove_dir_all(workspace.state_dir().join("checkpoints")).unwrap();
+        let point = checkpoint::create(&workspace, "now", "unknown").await;
+        let id = point.unwrap().id;
+        project.before.start(Some(&id), history).await;
+        project.put("src/a.ts", now);
+        let lint = project.lint(CHECKER).await;
+        assert_eq!(lint.status, expected, "{}", lint.output);
+    }
+}
+
+#[tokio::test]
+async fn a_line_in_a_file_that_no_snapshot_holds_is_only_known_by_its_number() {
+    let test = "n=$(cat line); echo 'not ok 1 - cart'; echo \"  at dist/cart.js:$n:3\"; exit 1";
+    for (now, expected) in [("7", Status::FailedBefore), ("9", Status::Inconclusive)] {
+        let mut project = Project::new(test);
+        project.put("dist/cart.js", "built\n");
+        let test = project.after("line", "7", now).await;
+        assert_eq!(test.status, expected, "{now}: {}", test.output);
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_comes_another_way_to_the_same_line_is_unclear() {
+    let test = "n=$(cat from); echo 'not ok 1 - cart'; \
+        echo '  at check (cart.js:1:3)'; echo \"  at cart (cart.js:$n:3)\"; exit 1";
+    let mut project = Project::new(test);
+    project.put("cart.js", "check\none\ntwo\n");
+    let test = project.after("from", "2", "3").await;
+    assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+    assert!(test.output.contains("on another line"), "{}", test.output);
+}
+
+/// Ends with the first line that is wrong, in the words of a test runner. `$1` is that line.
+fn runner(words: &str) -> String {
+    format!(
+        "set -- $(grep -n WRONG shop/cart_test.x | head -1 | cut -d: -f1); \
+         [ -z \"$1\" ] || {{ printf -- \"{words}\" $1; exit 1; }}"
+    )
+}
+
+#[tokio::test]
+async fn a_test_that_fails_on_another_line_is_unclear_and_on_a_moved_one_old() {
+    let node = "✖ cart (0.5ms)\\n\\n✖ failing tests:\\n\\n✖ cart (0.5ms)\\n  Error: no\\n      at Context.<anonymous> (shop/cart_test.x:%d:10)\\n";
+    let cargo = "test cart ... FAILED\\n\\nfailures:\\n\\n---- cart stdout ----\\n\\nthread 'cart' (7) panicked at shop/cart_test.x:%d:9:\\nno\\n\\nfailures:\\n    cart\\n";
+    let pytest = "____ cart ____\\n\\nE   assert no\\n\\nshop/cart_test.x:%d: AssertionError\\n==== short test summary info ====\\nFAILED shop/cart_test.py::cart - assert no\\n";
+    let unittest = "FAIL: cart (a.T.cart)\\n----------\\nTraceback:\\n  File 'shop/cart_test.x', line %d, in cart\\nAssertionError: no\\n";
+    let go = "--- FAIL: TestCart (0.00s)\\n    cart_test.x:%d: got no\\nFAIL\\n";
+    let minitest = "  1) Failure:\\nTestCart#test_sum [shop/cart_test.x:%d]:\\nExpected: no\\n";
+    let nameless = "shop/cart_test.x: line %d: assertion failed\\n";
+    let unittest = unittest.replace('\'', "\\\"");
+    for words in [node, cargo, pytest, &unittest, go, minitest, nameless] {
+        for (old, new, expected) in [
+            ("a WRONG\nb\n", "a\nb WRONG\n", Status::Inconclusive),
+            ("a\nb WRONG\n", "x\na\nb WRONG\n", Status::FailedBefore),
+            ("a\nb\n", "a\nb WRONG\n", Status::Failed),
+        ] {
+            let mut project = Project::new(&runner(words));
+            let test = project.after("shop/cart_test.x", old, new).await;
+            assert_eq!(test.status, expected, "{old} -> {new}: {}", test.output);
+            let says_why = test.output.contains("on another line");
+            assert_eq!(
+                says_why,
+                expected == Status::Inconclusive,
+                "{}",
+                test.output
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_second_assertion_of_a_node_test_is_not_taken_for_the_first() {
+    // Only where Node is there: the test above has its words.
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let sums = "const { test } = require('node:test');\n\
+        const assert = require('node:assert');\n\
+        const { add, twice } = require('./a.js');\n\
+        test('sums', () => {\n\
+          assert.ok(add(1, 2) === 3, 'wrong sum');\n\
+          assert.ok(twice(2) === 4, 'wrong sum');\n\
+        });\n";
+    let code = |add: &str, twice: &str| {
+        format!("exports.add = (a, b) => a {add} b;\nexports.twice = (a) => a * {twice};\n")
+    };
+    let mut project = Project::new("node --test");
+    project.put("a.test.js", sums);
+    let test = project
+        .after("a.js", &code("-", "2"), &code("+", "3"))
+        .await;
+    assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+    assert!(test.output.contains("on another line"), "{}", test.output);
+
+    // The same assertion, three lines further down.
+    project.put("a.js", &code("-", "2"));
+    let moved = format!("// 1\n// 2\n// 3\n{sums}");
+    let test = project.after("a.test.js", sums, &moved).await;
+    assert_eq!(test.status, Status::FailedBefore, "{}", test.output);
 }

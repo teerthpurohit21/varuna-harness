@@ -13,6 +13,7 @@ use super::copy::Setting;
 use super::detect::Kind;
 use super::findings::{Difference, Findings};
 use super::history::{By, CHAT, Check, History, Noted, OTHERS, Own, Point, Said, Trail, UNCLEAR};
+use super::moved::Moved;
 use super::run::{Job, Ran, trim};
 use super::trial::Trial;
 use super::untracked::Untracked;
@@ -111,14 +112,14 @@ impl Blame {
     }
 
     /// The same with those in `taken` blamed on the change as well.
-    fn with(self, taken: &Findings, now: &Findings, gone: impl Fn(&str) -> bool) -> Self {
+    fn with(self, taken: &Findings, now: &Findings, moved: &Moved) -> Self {
         let (mut own, doubt) = match &self {
             Self::Change => return self,
             Self::Partly(some, doubt) => (some.clone(), doubt.clone()),
             Self::Before => (Vec::new(), None),
             Self::Unknown(why) => (Vec::new(), Some(why.clone())),
         };
-        own.extend(now.also_in(taken, gone));
+        own.extend(now.also_in(taken, moved));
         own.sort_unstable();
         own.dedup();
         match own.len() {
@@ -286,17 +287,17 @@ impl Before {
         if cancel.is_cancelled() {
             return job.evidence(Status::Inconclusive, "cancelled");
         }
-        let gone = asked.gone();
+        let anywhere = Moved::anywhere(&job.dir);
         let mut blame = Blame::of(&trail, &now);
         let missing = match (&blame, &before) {
-            (Blame::Before, Some(findings)) => now.missing(findings, gone),
+            (Blame::Before, Some(findings)) => now.missing(findings, &anywhere),
             _ => Vec::new(),
         };
         self.say(asked.said(&trail, before.as_ref()));
         let whole = check.whole();
         let taken = self.taken.get(&whole);
         if let Some(taken) = taken {
-            blame = blame.with(taken, &now, gone);
+            blame = blame.with(taken, &now, &anywhere);
         }
         let mut evidence = ran.evidence;
         evidence.duration_ms += started.elapsed().as_millis() as u64;
@@ -413,7 +414,8 @@ impl Before {
             if let Some(said) = point.said(asked.check) {
                 self.recall(asked, point, said, &mut trail).await;
             } else if let Some(reading) = self.reading(asked, point) {
-                let (fine, unsure) = self.compare(asked, point, reading).await;
+                let moved = self.moved(asked, point, reading).await;
+                let (fine, unsure) = self.compare(asked, point, reading, &moved).await;
                 trail.is_not_there(&fine);
                 match unsure {
                     Some(why) => trail.is_unsure(&why),
@@ -446,20 +448,21 @@ impl Before {
     /// Takes over what the check said when a turn was over.
     async fn recall(&self, asked: &Asked<'_>, point: &Point, said: &Said, trail: &mut Trail) {
         let now = asked.now;
+        let moved = self.moved(asked, point, &said.reading).await;
         let own = match &said.own {
             // It hangs or crashes still.
             Own::All if said.status == asked.ran.evidence.status && !said.names_it() => {
                 now.places()
             }
             Own::All => match &said.reading {
-                Reading::Failed { findings, .. } => now.still(findings, asked.gone()),
+                Reading::Failed { findings, .. } => now.still(findings, &moved),
                 _ => Vec::new(),
             },
-            Own::These(findings) => now.still(findings, asked.gone()),
+            Own::These(findings) => now.still(findings, &moved),
             Own::Nothing => Vec::new(),
         };
         trail.is_known(&own, CHAT);
-        let (fine, unsure) = self.compare(asked, point, &said.reading).await;
+        let (fine, unsure) = self.compare(asked, point, &said.reading, &moved).await;
         trail.is_not_there(&fine);
         let open = trail.open.clone();
         match (unsure, &said.doubt) {
@@ -478,6 +481,7 @@ impl Before {
         asked: &Asked<'_>,
         point: &Point,
         reading: &Reading,
+        moved: &Moved,
     ) -> (Vec<usize>, Option<String>) {
         let now = asked.now;
         let (then, exit_code, doubt) = match reading {
@@ -497,9 +501,9 @@ impl Before {
             // It came to an end then.
             return (now.places(), None);
         }
-        match now.since(then, asked.gone()) {
+        match now.since(then, moved) {
             Difference::New(some) => {
-                let unsure = || now.unsure_besides(then, &some).map(str::to_owned);
+                let unsure = || now.unsure_besides(then, &some, moved).map(str::to_owned);
                 let doubt = doubt.clone().or_else(unsure);
                 (some, doubt)
             }
@@ -513,6 +517,19 @@ impl Before {
             }
             Difference::Nothing => (Vec::new(), doubt.clone()),
         }
+    }
+
+    /// Where the lines of code that this reading names are now.
+    async fn moved(&self, asked: &Asked<'_>, point: &Point, reading: &Reading) -> Moved {
+        let dir = &asked.job.dir;
+        let Reading::Failed { findings, .. } = reading else {
+            return Moved::anywhere(dir);
+        };
+        let state = self.state(point);
+        let both = (findings, asked.now);
+        let moved = Moved::since(&state, &self.workspace, asked.place, dir, both).await;
+        // Then only the same line in the same place is the same.
+        moved.unwrap_or_else(|_| Moved::unknown(dir))
     }
 
     async fn made_since(&self, asked: &Asked<'_>, point: &Point) -> Vec<usize> {
@@ -623,13 +640,7 @@ struct Asked<'a> {
     cancel: &'a CancellationToken,
 }
 
-impl<'a> Asked<'a> {
-    /// Whether a file is no longer there, so that its problems may be in a renamed one.
-    fn gone(&self) -> impl Fn(&str) -> bool + Copy + use<'a> {
-        let dir = &self.job.dir;
-        move |file| !dir.join(file).exists()
-    }
-
+impl Asked<'_> {
     /// For the next turns. `before` is what it had said about the start of this one.
     fn said(&self, trail: &Trail, before: Option<&Findings>) -> Said {
         let evidence = &self.ran.evidence;

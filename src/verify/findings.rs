@@ -1,6 +1,6 @@
 //! What a check complains about, one by one, so that two runs of it can be compared.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::Rung;
+use super::moved::{Moved, Spot};
 use super::reason::{self, Line, Reason};
 
 /// One complaint, without the line it is on: that moves when something above it is edited.
@@ -37,6 +38,8 @@ impl Finding {
 struct Seen {
     finding: Finding,
     warning: bool,
+    /// The lines of code that it is about, or that a test failed on.
+    at: BTreeSet<Spot>,
     /// The lines of the output that are about it.
     lines: Range<usize>,
     reason: Reason,
@@ -53,6 +56,10 @@ pub(super) struct Findings {
     seen: Vec<Seen>,
     /// Lines that speak of a failure and belong to none of `seen`.
     other: Reason,
+    /// The lines of code in `other`, or in everything it said when `seen` is empty.
+    beside: BTreeSet<Spot>,
+    /// A test ends with the first thing that is wrong, and says nothing about the rest.
+    stops_early: bool,
     /// Everything it said, for a check that names nothing one by one.
     text: String,
     /// The highest number of failures that it gives anywhere.
@@ -78,6 +85,14 @@ impl Default for Varying {
 }
 
 impl Varying {
+    /// Whether another run on the same files is about another line of the file.
+    fn is_anywhere(&self, spot: &Spot, failure: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::These(some) => some.contains(&(failure.to_owned(), shape_of(spot))),
+        }
+    }
+
     /// Whether one of `lines`, which are about `failure`, says the same as this one.
     fn is_in(&self, line: &Line, lines: &Reason, failure: &str) -> bool {
         lines.contains(line) || {
@@ -88,6 +103,10 @@ impl Varying {
             varies && lines.iter().any(|other| other.shape == line.shape)
         }
     }
+}
+
+fn shape_of(spot: &Spot) -> String {
+    format!("at {}", spot.file)
 }
 
 /// Everything a check wrote.
@@ -121,19 +140,25 @@ pub(super) use pattern;
 // mypy, ruff, pyright, go, gcc and most others: `src/a.py:3:5: error: ...`.
 pattern!(
     PLACE,
-    r"^\s*([^\s:][^:]*?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?::| -)?\s+(.+)$"
+    r"^\s*(?P<file>[^\s:][^:]*?):(?P<line>\d+)(?::\d+)?(?:-\d+(?::\d+)?)?(?::| -)?\s+(?P<what>.+)$"
 );
 // tsc: `src/a.ts(3,5): error TS2322: ...`.
-pattern!(BRACKETS, r"^\s*([^\s(][^(]*)\(\d+,\d+\): (.+)$");
+pattern!(
+    BRACKETS,
+    r"^\s*(?P<file>[^\s(][^(]*)\((?P<line>\d+),\d+\): (?P<what>.+)$"
+);
 // rustc and newer ruff, below the line that says what is wrong.
-pattern!(ARROW, r"^\s*--> (.+?):\d+:\d+$");
+pattern!(ARROW, r"^\s*--> (?P<file>.+?):(?P<line>\d+):\d+$");
 // eslint and stylelint, below a line with the name of the file.
-pattern!(LISTED, r"^\s+\d+:\d+\s+(error|warning|info|✖|×|⚠)\s+(.+)$");
-pattern!(RUSTFMT, r"^Diff in (.+?)(?::\d+| at line \d+):$");
+pattern!(
+    LISTED,
+    r"^\s+(?P<line>\d+):\d+\s+(?P<what>(?:error|warning|info|✖|×|⚠)\s+.+)$"
+);
+pattern!(RUSTFMT, r"^Diff in (?P<file>.+?)(?::\d+| at line \d+):$");
 // ruff, black and prettier.
 pattern!(
     UNFORMATTED,
-    r"^(?:[Ww]ould reformat:?|\[warn\]|\[error\]) (.+)$"
+    r"^(?:[Ww]ould reformat:?|\[warn\]|\[error\]) (?P<file>.+)$"
 );
 // The names of failed tests, in the words of each runner. What a run says once and what it may
 // repeat in a summary are told apart, because two tests can have the same name.
@@ -147,7 +172,7 @@ pattern!(
 );
 pattern!(LINE_NUMBER, r"\bline \d+");
 // minitest writes this where others write the name, which is on the next line: `TestCart#test_sum [a.rb:6]:`.
-pattern!(NAMELESS, r"^\s*\d+\) (?:Failure|Error):$");
+pattern!(pub(super) NAMELESS, r"^\s*\d+\) (?:Failure|Error):$");
 pattern!(BELOW, r"^(\S.*?)(?: \[[^\]]*\])?:$");
 // Counts of what is named above them, or a runner that only repeats that its program failed.
 pattern!(
@@ -187,8 +212,15 @@ impl Findings {
                 && (!named || (*at < output.errors && !line.starts_with(char::is_whitespace)))
         };
         let other = lines.iter().enumerate().filter(speaks);
+        let other: Vec<&str> = other.map(|(_, line)| *line).collect();
+        let beside = match reader.seen.is_empty() {
+            true => spots(&lines),
+            false => spots(&other),
+        };
         Self {
-            other: reason::of(other.map(|(_, line)| *line)),
+            other: reason::of(other),
+            beside,
+            stops_early: rung == Rung::Test,
             seen: reader.seen,
             cut: output.cut,
             counted: reason::counted(&text),
@@ -243,54 +275,122 @@ impl Findings {
         self.failures().filter(about).map(|(at, _)| at).collect()
     }
 
-    /// The places of those that `before` has not, and how often each one there is missing here.
-    /// `gone` says that a file is no longer there, so that its problems may be in a renamed one.
-    fn compare<'a>(
-        &self,
-        before: &'a Self,
-        gone: impl Fn(&str) -> bool,
-    ) -> (Vec<usize>, HashMap<&'a Finding, usize>) {
-        let mut old: HashMap<&Finding, usize> = HashMap::new();
-        for seen in &before.seen {
-            *old.entry(&seen.finding).or_default() += 1;
-        }
-        let mut new = Vec::new();
-        for (at, seen) in self.failures() {
-            match old.get_mut(&seen.finding).filter(|left| **left > 0) {
-                Some(left) => *left -= 1,
-                None => new.push(at),
-            }
-        }
-        new.retain(|at| {
-            let finding = &self.seen[*at].finding;
-            let moved = old.iter_mut().find(|(was, left)| {
-                **left > 0
-                    && was.message == finding.message
-                    && finding.file.is_some()
-                    && was.file.as_deref().is_some_and(&gone)
-            });
-            moved.map(|(_, left)| *left -= 1).is_none()
-        });
-        (new, old)
+    /// All lines of code that it names.
+    pub fn spots(&self) -> impl Iterator<Item = &Spot> {
+        let named = self.seen.iter().flat_map(|seen| &seen.at);
+        named.chain(&self.beside)
     }
 
-    /// `gone` as in `compare`.
-    pub fn since(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Difference {
-        let (new, _) = self.compare(before, gone);
+    /// Whether everything that `failure` is about at `now` was at `then`, in the lines of this run.
+    /// `None` when nobody knows.
+    fn is_at(
+        &self,
+        (then, now): (&BTreeSet<Spot>, &BTreeSet<Spot>),
+        failure: &str,
+        moved: &Moved,
+    ) -> Option<bool> {
+        let mut answers = now
+            .iter()
+            .filter(|spot| !self.varying.is_anywhere(spot, failure))
+            .map(|spot| {
+                let answers: Vec<_> = then.iter().map(|old| moved.is_same(old, spot)).collect();
+                match answers.contains(&Some(true)) {
+                    true => Some(true),
+                    false if answers.is_empty() || answers.contains(&None) => None,
+                    false => Some(false),
+                }
+            });
+        let is_other = |answer: &Option<bool>| *answer != Some(true);
+        answers.find(is_other).unwrap_or(Some(true))
+    }
+
+    fn compare<'a>(&self, before: &'a Self, moved: &Moved) -> Compared<'a> {
+        let mut left: HashMap<&Finding, Vec<&Seen>> = HashMap::new();
+        for seen in &before.seen {
+            left.entry(&seen.finding).or_default().push(seen);
+        }
+        let is_at = |was: &Seen, seen: &Seen| {
+            before.is_at((&was.at, &seen.at), &seen.finding.message, moved)
+        };
+        let is_renamed = |was: &Finding, finding: &Finding| {
+            was.message == finding.message
+                && finding.file.is_some()
+                && was.file.as_deref().is_some_and(|file| moved.is_gone(file))
+        };
+        let take_same = |some: &mut Vec<&Seen>, seen: &Seen| {
+            let at = some.iter().position(|was| is_at(was, seen) == Some(true));
+            at.map(|at| some.swap_remove(at)).is_some()
+        };
+        let mut rest: Vec<(usize, &Seen)> = self.failures().collect();
+        rest.retain(|(_, seen)| {
+            let some = left.get_mut(&seen.finding);
+            !some.is_some_and(|some| take_same(some, seen))
+        });
+        rest.retain(|(_, seen)| {
+            let mut some = left
+                .iter_mut()
+                .filter(|(was, _)| is_renamed(was, &seen.finding));
+            !some.any(|(_, some)| take_same(some, seen))
+        });
+        // What is left says the same about another line, or nothing did before.
+        let mut compared = Compared::default();
+        for (at, seen) in rest {
+            let of_its_own = left.get_mut(&seen.finding).filter(|some| !some.is_empty());
+            let some = match of_its_own {
+                Some(some) => Some(some),
+                None => left
+                    .iter_mut()
+                    .find(|(was, some)| !some.is_empty() && is_renamed(was, &seen.finding))
+                    .map(|(_, some)| some),
+            };
+            let Some(some) = some else {
+                compared.new.push(at);
+                continue;
+            };
+            let unknown = some.iter().position(|was| is_at(was, seen).is_none());
+            let why = match (unknown, self.stops_early) {
+                (Some(_), _) => "it failed then too, but nobody knows whether on the same line",
+                (None, true) => {
+                    "it failed then too, but on another line, which may have hidden this"
+                }
+                (None, false) => {
+                    compared.new.push(at);
+                    continue;
+                }
+            };
+            some.swap_remove(unknown.unwrap_or(0));
+            compared.unsure.push((at, why));
+        }
+        compared.left = left;
+        compared
+    }
+
+    /// `moved` knows where the lines of the files that `before` is about are now.
+    pub fn since(&self, before: &Self, moved: &Moved) -> Difference {
+        let Compared { new, unsure, .. } = self.compare(before, moved);
         if !new.is_empty() && !before.cut {
             return Difference::New(new);
         }
         if self.cut || before.cut {
             return Difference::Unclear("it said more than Varuna keeps");
         }
-        let unlike = self.unexplained(&[]).or_else(|| self.unlike(before));
+        let unlike = unsure.first().map(|(_, why)| *why);
+        let unlike = unlike.or_else(|| self.unexplained(&[]));
+        let unlike = unlike.or_else(|| self.unlike(before, moved));
         unlike.map_or(Difference::Nothing, Difference::Unclear)
     }
 
     /// Why nobody knows whether all but those at the places in `new` were there before.
-    pub fn unsure_besides(&self, before: &Self, new: &[usize]) -> Option<&'static str> {
-        let unexplained = self.unexplained(new);
-        unexplained.or_else(|| self.for_another_reason(before, new))
+    pub fn unsure_besides(
+        &self,
+        before: &Self,
+        new: &[usize],
+        moved: &Moved,
+    ) -> Option<&'static str> {
+        let unsure = self.compare(before, moved).unsure;
+        let unsure = unsure.first().map(|(_, why)| *why);
+        let unsure = unsure.or_else(|| self.unexplained(new));
+        unsure.or_else(|| self.for_another_reason(before, new))
     }
 
     /// Why it does not tell this failure from another one, looking at all but those in `new`.
@@ -305,13 +405,17 @@ impl Findings {
     }
 
     /// Why what both say may be about different failures all the same.
-    fn unlike(&self, before: &Self) -> Option<&'static str> {
-        match self.count() {
+    fn unlike(&self, before: &Self, moved: &Moved) -> Option<&'static str> {
+        let unlike = match self.count() {
             0 => self.unlike_as_a_whole(before),
             _ => self
                 .for_another_reason(before, &[])
                 .or_else(|| self.unlike_beside(before)),
-        }
+        };
+        unlike.or_else(|| {
+            let is_at = before.is_at((&before.beside, &self.beside), "", moved);
+            (is_at != Some(true)).then_some("it failed then too, but on another line")
+        })
     }
 
     fn for_another_reason(&self, before: &Self, new: &[usize]) -> Option<&'static str> {
@@ -400,8 +504,10 @@ impl Findings {
     pub fn agrees_with(&self, other: &Self) -> bool {
         let all_in = |one: &Self, other: &Self| {
             let other = other.clone().with_any_value();
-            let (new, _) = one.compare(&other, |_| false);
-            new.is_empty() && !one.cut && one.unlike(&other).is_none()
+            // The files are the same, so what is on another line varies.
+            let moved = Moved::default();
+            let new = one.compare(&other, &moved).new;
+            new.is_empty() && !one.cut && one.unlike(&other, &moved).is_none()
         };
         all_in(self, other) && all_in(other, self)
     }
@@ -433,42 +539,57 @@ impl Findings {
             .iter()
             .map(|seen| of(&seen.finding.message, &seen.reason));
         let beside = [of("", &self.other), of("", &self.whole())];
-        named.chain(beside).flatten().collect()
+        let at = |name: &str, spots: &BTreeSet<Spot>| {
+            let spots = spots.iter().map(|spot| {
+                let shape = shape_of(spot);
+                let text = format!("{shape}:{}", spot.line);
+                (name.to_owned(), Line { text, shape })
+            });
+            spots.collect::<Vec<_>>()
+        };
+        let spots = self
+            .seen
+            .iter()
+            .map(|seen| at(&seen.finding.message, &seen.at));
+        let spots = spots.chain([at("", &self.beside)]);
+        named.chain(beside).chain(spots).flatten().collect()
     }
 
     /// The places of those that `asked` has too.
-    pub fn also_in(&self, asked: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
-        let (others, _) = self.compare(asked, gone);
+    pub fn also_in(&self, asked: &Self, moved: &Moved) -> Vec<usize> {
+        let Compared { new, unsure, .. } = self.compare(asked, moved);
+        let unsure = unsure.into_iter().map(|(at, _)| at);
+        let others: HashSet<usize> = new.into_iter().chain(unsure).collect();
         let places = self.failures().map(|(at, _)| at);
         places.filter(|at| !others.contains(at)).collect()
     }
 
     /// The places of those that `own` has too. A test that fails still is the same whatever it says.
-    pub fn still(&self, own: &Self, gone: impl Fn(&str) -> bool) -> Vec<usize> {
+    pub fn still(&self, own: &Self, moved: &Moved) -> Vec<usize> {
         if self.count() == 0 || own.count() == 0 {
             // Nothing tells it apart from another failure of the same check.
-            let is_same = self.count() == 0
-                && own.count() == 0
-                && self.since(own, gone) == Difference::Nothing;
+            let are_whole = self.count() == 0 && own.count() == 0;
+            let is_same = are_whole && self.since(own, moved) == Difference::Nothing;
             return if is_same { self.places() } else { Vec::new() };
         }
-        self.also_in(own, gone)
+        match self.stops_early {
+            true => self.also_in(own, &moved.by_name()),
+            false => self.also_in(own, moved),
+        }
     }
 
     /// The names of those in `before` that are no longer here. None when some of the output was lost.
-    pub fn missing(&self, before: &Self, gone: impl Fn(&str) -> bool) -> Vec<String> {
+    pub fn missing(&self, before: &Self, moved: &Moved) -> Vec<String> {
         if self.cut {
             return Vec::new();
         }
-        let (_, mut left) = self.compare(before, gone);
-        let mut names = Vec::new();
-        for (_, seen) in before.failures() {
-            if let Some(count) = left.get_mut(&seen.finding).filter(|count| **count > 0) {
-                *count -= 1;
-                names.push(seen.finding.name());
-            }
-        }
-        names
+        let mut left = self.compare(before, moved).left;
+        let is_left = |(_, seen): &(usize, &Seen)| {
+            let some = left.get_mut(&seen.finding);
+            some.is_some_and(|some| some.pop().is_some())
+        };
+        let missing = before.failures().filter(is_left);
+        missing.map(|(_, seen)| seen.finding.name()).collect()
     }
 
     /// The names of all but these.
@@ -490,6 +611,25 @@ impl Findings {
         }
         out
     }
+}
+
+/// Two runs of a check, problem by problem.
+#[derive(Default)]
+struct Compared<'a> {
+    /// The places of those that are only in the later one.
+    new: Vec<usize>,
+    /// Of those that may have been there before or not, and why nobody knows.
+    unsure: Vec<(usize, &'static str)>,
+    /// Those that are only in the earlier one.
+    left: HashMap<&'a Finding, Vec<&'a Seen>>,
+}
+
+/// The lines of code that these lines name, but for those of others.
+fn spots(lines: &[&str]) -> BTreeSet<Spot> {
+    let own = lines
+        .iter()
+        .filter(|line| !reason::is_of_others(line.trim()));
+    own.flat_map(|line| Spot::all_in(line)).collect()
 }
 
 /// What the runner printed about one failed test in a part of its own.
@@ -519,10 +659,11 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn add(&mut self, file: Option<&str>, message: &str, lines: Range<usize>) {
+    fn add(&mut self, at: Option<(&str, Option<usize>)>, message: &str, lines: Range<usize>) {
         let message = LINE_NUMBER.replace_all(message.trim(), "line #");
         let words: Vec<&str> = message.split_whitespace().collect();
-        let (file, message) = (file.map(clean), words.join(" "));
+        let (file, message) = (at.map(|(file, _)| clean(file)), words.join(" "));
+        let spot = at.and_then(|(file, line)| Some(Spot::new(file, line?)));
         self.taken[lines.clone()].fill(true);
         let start = message.trim_start_matches(['⚠', ' ']);
         let warning = start.starts_with("warning") || message.starts_with('⚠');
@@ -536,6 +677,7 @@ impl Reader<'_> {
         self.seen.push(Seen {
             finding,
             warning,
+            at: spot.into_iter().collect(),
             lines,
             reason,
             said: String::new(),
@@ -555,8 +697,9 @@ impl Reader<'_> {
             let why = lines[at].split_once(" - ").map(|(_, why)| why);
             beside.extend(why.filter(|_| lines[at].starts_with("FAILED ")));
             // `FAIL a.test.js` stands for all tests in the file.
-            let whole_file =
-                lines[at].trim_start().starts_with("FAIL") && !name.contains(['>', '›']);
+            let suite = lines[at].trim_start().strip_prefix("FAIL");
+            let whole_file = suite.is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                && !name.contains(['>', '›']);
             is_group |= whole_file || reason::is_group(lines, at);
         }
         let details = details(lines, name);
@@ -570,6 +713,12 @@ impl Reader<'_> {
         self.add(None, name, start.unwrap_or(first)..first + 1);
         if let Some(seen) = self.seen.last_mut() {
             (seen.reason, seen.said, seen.is_group) = (reason, shown, is_group);
+            if !is_group {
+                // minitest gives the line beside the name.
+                let named = places.iter().map(|at| lines[*at]);
+                let all: Vec<&str> = said.into_iter().chain(named).collect();
+                seen.at = spots(&all);
+            }
         }
     }
 
@@ -625,9 +774,11 @@ impl Reader<'_> {
             let indented = line.starts_with(char::is_whitespace);
             let part = |pattern: &Regex| {
                 let found = pattern.captures(line)?;
-                let get = |at| found.get(at).map_or("", |part| part.as_str()).to_owned();
-                Some((get(1), get(2)))
+                let get = |name| found.name(name).map_or("", |part| part.as_str());
+                let number = get("line").parse::<usize>().ok();
+                Some(((get("file").to_owned(), number), get("what").to_owned()))
             };
+            let is_named = |((file, _), _): &((String, _), String)| is_file(file);
             let found = if let Some((file, _)) = part(&RUSTFMT) {
                 while self.lines.get(end).is_some_and(|l| !RUSTFMT.is_match(l)) {
                     end += 1;
@@ -638,22 +789,23 @@ impl Reader<'_> {
             } else if let Some((file, _)) = part(&ARROW) {
                 let above = at.checked_sub(1).filter(|above| !self.taken[*above]);
                 above.map(|above| (file, self.lines[above].to_owned(), above))
-            } else if let Some((file, message)) = part(&BRACKETS).filter(|(f, _)| is_file(f)) {
+            } else if let Some((file, message)) = part(&BRACKETS).filter(is_named) {
                 Some((file, message, at))
-            } else if let Some((file, message)) = part(&PLACE).filter(|(f, _)| is_file(f)) {
+            } else if let Some((file, message)) = part(&PLACE).filter(is_named) {
                 Some((file, message, at))
-            } else if let Some((level, message)) = part(&LISTED) {
+            } else if let Some(((_, number), message)) = part(&LISTED) {
                 let file: Option<String> = listed_in.clone();
-                file.map(|file| (file, format!("{level} {message}"), at))
-            } else if let Some((file, _)) = part(&UNFORMATTED).filter(|(f, _)| is_file(f)) {
+                file.map(|file| ((file, number), message, at))
+            } else if let Some((file, _)) = part(&UNFORMATTED).filter(is_named) {
                 Some((file, "not formatted".to_owned(), at))
             } else if is_file(line.trim()) {
                 listed_in = Some(line.trim().to_owned());
-                list.then(|| (line.trim().to_owned(), "not formatted".to_owned(), at))
+                let file = (line.trim().to_owned(), None);
+                list.then(|| (file, "not formatted".to_owned(), at))
             } else {
                 None
             };
-            let Some((file, message, start)) = found else {
+            let Some(((file, number), message, start)) = found else {
                 at = end;
                 continue;
             };
@@ -668,7 +820,7 @@ impl Reader<'_> {
                 self.taken[start..end].fill(true);
             } else if known.insert((line.to_owned(), message.clone())) {
                 // The same at the same place: cargo says it for the library and again for its tests.
-                self.add(Some(&file), &message, start..end);
+                self.add(Some((&file, number)), &message, start..end);
             } else {
                 self.taken[start..end].fill(true);
             }
@@ -717,7 +869,7 @@ mod tests {
     /// What `after` has that `before` has not, as text.
     fn new(rung: Rung, before: &str, after: &str) -> String {
         let after = read(rung, after);
-        match after.since(&read(rung, before), |_| false) {
+        match after.since(&read(rung, before), &Moved::default()) {
             Difference::New(some) => after.about(&some),
             other => format!("{other:?}"),
         }
@@ -920,12 +1072,13 @@ mod tests {
     fn a_problem_goes_with_its_file_when_that_is_renamed() {
         let before = read(Rung::Lint, "old.py:1: error: Bad\n");
         let after = read(Rung::Lint, "new.py:1: error: Bad\n");
+        let dir = tempfile::tempdir().unwrap();
+        let moved = Moved::anywhere(dir.path());
+        assert_eq!(after.since(&before, &moved), Difference::Nothing);
+        std::fs::write(dir.path().join("old.py"), "").unwrap();
+        let said = after.since(&before, &moved);
         assert_eq!(
-            after.since(&before, |file| file == "old.py"),
-            Difference::Nothing
-        );
-        assert_eq!(
-            after.since(&before, |_| false),
+            said,
             Difference::New(vec![0]),
             "the old file is still there"
         );
@@ -949,12 +1102,12 @@ mod tests {
         cut.cut = true;
         let whole = read(Rung::Lint, old);
         assert!(matches!(
-            cut.since(&whole, |_| false),
+            cut.since(&whole, &Moved::default()),
             Difference::Unclear(_)
         ));
         let more = read(Rung::Lint, "a.py:1: error: Bad\nb.py:1: error: Bad\n");
         assert!(matches!(
-            more.since(&cut, |_| false),
+            more.since(&cut, &Moved::default()),
             Difference::Unclear(_)
         ));
     }
@@ -967,9 +1120,10 @@ mod tests {
                 "{silent}"
             );
         }
-        let unexplained = "test a::old ... FAILED\n";
-        let said = new(Rung::Test, unexplained, unexplained);
-        assert!(said.contains("does not say why"), "{said}");
+        for unexplained in ["test a::old ... FAILED\n", "FAILED test_a.py::old\n"] {
+            let said = new(Rung::Test, unexplained, unexplained);
+            assert!(said.contains("does not say why"), "{said}");
+        }
     }
 
     #[test]
@@ -1019,16 +1173,35 @@ mod tests {
                 format!("FAIL: cart (a.T.cart)\nError: order {id}\nexpected {count} items\n");
             read(Rung::Test, &text)
         };
-        let gone = |_: &str| false;
+        let moved = Moved::default();
         let (now, again) = (run("4f0c11aa", "3"), run("99e1d0bb", "3"));
         assert!(now.agrees_with(&again));
         for (count, expected) in [("3", true), ("5", false)] {
             let mut before = run("1234abcd", count);
-            assert!(matches!(now.since(&before, gone), Difference::Unclear(_)));
+            assert!(matches!(now.since(&before, &moved), Difference::Unclear(_)));
             before.learn_from(&now, &again);
-            let same = now.since(&before, gone) == Difference::Nothing;
+            let same = now.since(&before, &moved) == Difference::Nothing;
             assert_eq!(same, expected, "{count}");
         }
+    }
+
+    #[test]
+    fn another_line_is_no_difference_only_where_it_is_another_one_in_each_run() {
+        let run = |line: usize| {
+            let text =
+                format!("test cart ... FAILED\n---- cart stdout ----\nboom at a.rs:{line}:3\n");
+            read(Rung::Test, &text)
+        };
+        let moved = Moved::unknown(Path::new("."));
+        let (now, again) = (run(3), run(9));
+        assert!(now.agrees_with(&again));
+        let mut before = run(5);
+        let said = now.since(&before, &moved);
+        assert!(matches!(said, Difference::Unclear(why) if why.contains("nobody knows")));
+        before.learn_from(&now, &now);
+        assert!(matches!(now.since(&before, &moved), Difference::Unclear(_)));
+        before.learn_from(&now, &again);
+        assert_eq!(now.since(&before, &moved), Difference::Nothing);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The files as they were at some point, laid out beside the present ones.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::checkpoint::{ATTRIBUTES, GITLINK, git, one, run_in, shadow};
@@ -136,6 +136,31 @@ impl State {
         Ok(names(&self.ask(workspace, &args).await?).collect())
     }
 
+    /// What these files of the project held. Those that it does not have are left out.
+    pub(crate) async fn texts(
+        &self,
+        workspace: &Workspace,
+        place: &Place,
+        files: &[&str],
+    ) -> Result<HashMap<String, String>> {
+        let (dir, inside) = match self {
+            Self::Checkpoint(_) => (shadow(workspace), Path::new("")),
+            Self::Commit(_) => {
+                let args = ["rev-parse", "--absolute-git-dir"];
+                let dir = vcs::git::run(workspace.root(), &args).await?;
+                (PathBuf::from(dir.trim_end()), &*place.inside)
+            }
+        };
+        // Git takes one name on each line.
+        let files = files.iter().filter(|file| !file.contains('\n'));
+        let files: Vec<&str> = files.copied().collect();
+        let name = |file: &&str| format!("{}:{}\n", self.id(), slashed(&inside.join(file)));
+        let asked: String = files.iter().map(name).collect();
+        let args = ["cat-file", "--batch"];
+        let said = run_in(&dir, workspace.root(), &args, Some(asked.as_bytes())).await?;
+        Ok(texts(&files, &said.stdout))
+    }
+
     /// Of all its files together, in bytes.
     pub(crate) async fn size(&self, workspace: &Workspace) -> Result<u64> {
         // The whole tree, also when the project is only a part of it.
@@ -188,6 +213,36 @@ impl State {
         paths.extend(inside);
         Ok(paths)
     }
+}
+
+/// Takes the answers of `git cat-file --batch` apart, one for each of `files`.
+fn texts(files: &[&str], mut said: &[u8]) -> HashMap<String, String> {
+    let mut texts = HashMap::new();
+    for file in files {
+        let Some(end) = said.iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let (head, rest) = said.split_at(end + 1);
+        said = rest;
+        let head = String::from_utf8_lossy(head);
+        // `<id> blob <size>`, or `<name> missing` with nothing after it.
+        let mut words = head.split_whitespace().rev();
+        let size = words.next().and_then(|size| size.parse::<usize>().ok());
+        let Some((size, kind)) = size.zip(words.next()) else {
+            continue;
+        };
+        let Some((text, rest)) = said.split_at_checked(size) else {
+            break;
+        };
+        said = rest.get(1..).unwrap_or_default();
+        if kind == "blob" {
+            texts.insert(
+                (*file).to_owned(),
+                String::from_utf8_lossy(text).into_owned(),
+            );
+        }
+    }
+    texts
 }
 
 /// shortcut: a name that is not UTF-8 is left out, until somebody has one.
@@ -246,6 +301,13 @@ mod tests {
 
         let files = state.files(&workspace).await.unwrap();
         assert!(files.contains("src/a.py") && !files.contains("src/later.py"));
+        let asked = ["src/later.py", "src", "src/a.py", ".gitignore"];
+        let texts = state.texts(&workspace, &place, &asked).await.unwrap();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(
+            (&*texts["src/a.py"], &*texts[".gitignore"]),
+            ("old\r\n", "out/\n")
+        );
         let mut left_out = state.left_out(&workspace, &place).await.unwrap();
         left_out.sort();
         assert_eq!(left_out, [".env", ".varuna/", "out/"]);
@@ -308,6 +370,8 @@ mod tests {
             assert_eq!(read("apps/api/b.js").as_deref(), beside);
             let files = state.files(&workspace).await.unwrap();
             assert_eq!(files.into_iter().collect::<Vec<_>>(), ["a.js"]);
+            let texts = state.texts(&workspace, &place, &["a.js"]).await.unwrap();
+            assert_eq!(texts["a.js"], "old");
             let left_out = state.left_out(&workspace, &place).await.unwrap();
             let around = |name: &str| left_out.iter().any(|path| path == name);
             assert_eq!(around("apps/api"), beside.is_none(), "{left_out:?}");
