@@ -122,7 +122,7 @@ fn hand_back(chat: &mut Chat, message: &str) {
     let draft = chat.input.text();
     let gap = if draft.is_empty() { "" } else { "\n" };
     let text = format!("{message}{gap}{draft}");
-    chat.input.set(&text);
+    chat.input.set_message(&text);
 }
 
 /// The window did not see all of it: the chat was opened again since, or is very long.

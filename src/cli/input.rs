@@ -11,6 +11,9 @@ const REMEMBERED: usize = 1000;
 /// A line that begins with this is a command for the shell. Only typed into an empty box it makes one: pasted
 /// text can begin with it too, and goes out with a space before it.
 pub const SHELL: char = '!';
+/// How a command begins in the file of the history. A line that begins with `SHELL` alone is a message there: an
+/// older Varuna knew no commands.
+const SAVED_COMMAND: &str = "\\!";
 
 #[derive(Default)]
 pub struct Input {
@@ -43,11 +46,7 @@ impl Input {
         let mut history: Vec<String> = saved
             .lines()
             .filter(|line| !line.is_empty() && *line != "#V2")
-            .map(|line| {
-                line.replace("\\\\", "\0")
-                    .replace("\\n", "\n")
-                    .replace('\0', "\\")
-            })
+            .map(read_back)
             .collect();
         history.drain(..history.len().saturating_sub(REMEMBERED));
         Self {
@@ -78,8 +77,14 @@ impl Input {
     /// A line as it was sent, or nothing.
     pub fn set(&mut self, line: &str) {
         let command = line.strip_prefix(SHELL);
+        self.set_message(command.unwrap_or(line));
         self.shell = command.is_some();
-        self.text = command.unwrap_or(line).into();
+    }
+
+    /// Words for the model, whatever they begin with.
+    pub fn set_message(&mut self, text: &str) {
+        self.shell = false;
+        self.text = text.into();
         self.at = self.text.len();
         self.back = None;
     }
@@ -96,8 +101,7 @@ impl Input {
     fn line(&self, text: &str) -> String {
         match self.shell {
             true => format!("{SHELL}{text}"),
-            false if text.starts_with(SHELL) => format!(" {text}"),
-            false => text.into(),
+            false => message(text),
         }
     }
 
@@ -227,8 +231,12 @@ impl Input {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         if let Ok(mut file) = options.open(file) {
-            let line = text.replace('\\', "\\\\").replace('\n', "\\n");
-            let _ = writeln!(file, "{line}");
+            let (sign, words) = match text.strip_prefix(SHELL) {
+                Some(command) => (SAVED_COMMAND, command),
+                None => ("", text),
+            };
+            let words = words.replace('\\', "\\\\").replace('\n', "\\n");
+            let _ = writeln!(file, "{sign}{words}");
         }
     }
 
@@ -329,6 +337,25 @@ impl Input {
         };
         self.set(&text);
         self.back = to;
+    }
+}
+
+/// A message as a line that does not begin like a command.
+fn message(text: &str) -> String {
+    match text.starts_with(SHELL) {
+        true => format!(" {text}"),
+        false => text.into(),
+    }
+}
+
+/// A line of the history from its file.
+fn read_back(saved: &str) -> String {
+    let command = saved.strip_prefix(SAVED_COMMAND);
+    let words = command.unwrap_or(saved).replace("\\\\", "\0");
+    let words = words.replace("\\n", "\n").replace('\0', "\\");
+    match command {
+        Some(_) => format!("{SHELL}{words}"),
+        None => message(&words),
     }
 }
 
@@ -471,6 +498,31 @@ mod tests {
         input.set("a\\n\nb");
         press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(Input::with_history(file).history, ["a\\n\nb"]);
+    }
+
+    #[test]
+    fn a_saved_command_stays_one_and_a_saved_message_never_becomes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.txt");
+        // The first line is from a Varuna that knew no commands.
+        std::fs::write(&file, "!important: read this\n").unwrap();
+        let plain = KeyModifiers::NONE;
+        for mut input in [typed("!ls \\n"), typed("\\!ls")] {
+            input.file = Some(file.clone());
+            press(&mut input, KeyCode::Enter, plain);
+        }
+        let mut input = Input::with_history(file);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            press(&mut input, KeyCode::Up, plain);
+            seen.push((input.is_for_shell(), input.text().to_owned()));
+        }
+        let was = [
+            (false, "\\!ls"),
+            (true, "ls \\n"),
+            (false, " !important: read this"),
+        ];
+        assert_eq!(seen, was.map(|(shell, text)| (shell, text.to_owned())));
     }
 
     #[test]
