@@ -341,7 +341,10 @@ async fn checked(
     envs: &[(&str, &OsStr)],
     input: Option<Vec<u8>>,
 ) -> Result<String> {
-    let out = exec(dir, args, envs, input).await?;
+    printed(exec(dir, args, envs, input).await?, args)
+}
+
+fn printed(out: Output, args: &[&str]) -> Result<String> {
     if out.ok {
         return Ok(out.stdout);
     }
@@ -398,6 +401,13 @@ pub async fn run(dir: &Path, args: &[&str]) -> Result<String> {
 /// `run` for a caller that cannot wait for a future. Longer than `limit` is an error.
 pub(crate) fn run_now(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
     now(run(dir, args), limit)
+}
+
+/// `run_now` as in a folder that nobody trusts. Whether somebody does is found out with this: `run` would
+/// ask for that first, and so on without end.
+pub(crate) fn run_untrusted_now(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    let answer = async { printed(exec_as(false, dir, args, &[], None).await?, args) };
+    now(answer, limit)
 }
 
 /// `submodules` in the same way.

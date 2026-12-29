@@ -1,5 +1,6 @@
 //! The first minutes: a computer with nothing on it, and a folder that nobody has trusted yet.
 
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -362,6 +363,43 @@ fn trust_given_in_the_middle_of_a_turn_starts_hooks_with_the_next_message() {
     assert_eq!(read(&hooked), "x\n");
     terminal.press_until("\u{4}", "varuna --resume ");
     terminal.end();
+}
+
+/// What counts for trust depends on what git ignores, and before git is run, trust counts.
+#[test]
+fn trust_in_a_repository_with_a_hook_of_its_own_asks_git_only_a_few_times() {
+    let place = Place::new();
+    let git = std::fs::read_link(place.0.path().join("bin/git")).unwrap();
+    for dir in [".claude", "hooks"] {
+        std::fs::create_dir(place.project().join(dir)).unwrap();
+    }
+    place.program("project/hooks/check.sh", "#!/bin/sh\n");
+    let hook = json!([{"hooks": [{"type": "command", "command": "./hooks/check.sh"}]}]);
+    let settings = json!({"hooks": {"PostToolUse": hook}});
+    place.write(".claude/settings.json", &settings.to_string());
+    place.has_git();
+    let place = place.trusted();
+
+    std::fs::remove_file(place.0.path().join("bin/git")).unwrap();
+    let git = git.display();
+    let script = format!("#!/bin/sh\necho \"$@\" >> \"$HOME/asked\"\nexec '{git}' \"$@\"\n");
+    place.program("bin/git", &script);
+    // So few open files end a circle early, before it can harm the computer.
+    let limited = "ulimit -n 200; exec \"$0\" trust";
+    let again = Command::new(place.0.path().join("bin/sh"))
+        .args(["-c", limited, env!("CARGO_BIN_EXE_varuna")])
+        .current_dir(place.project())
+        .env_clear()
+        .env("PATH", place.0.path().join("bin"))
+        .env("HOME", place.0.path().join("home"))
+        .env("VARUNA_HOME", place.0.path().join("home"))
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", said(&again.stderr));
+    let asked = read(&place.0.path().join("home/asked"));
+    let ignored = asked.lines().filter(|line| line.contains("--ignored"));
+    let times = ignored.count();
+    assert!((1..5).contains(&times), "{times}\n{asked}");
 }
 
 #[test]
