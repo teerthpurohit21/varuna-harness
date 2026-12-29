@@ -1,7 +1,7 @@
 mod real;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use crate::backends::agent::tests::{assert_codex_is_held, fake, offered, task};
 use crate::backends::agent::{CLIS, CliAgent};
 use crate::config::{Mode, PermissionConfig};
 use crate::pending::{Pending, Reader, When};
-use crate::permissions::{Approval, Approver, Policy, Wish};
+use crate::permissions::{Approval, Approver, Lasts, Policy, Saved, Wish};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, DelegationResult, LiveEvent, Outcome,
 };
@@ -44,6 +44,10 @@ impl Approver for User {
 
     async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
         self.words.map(String::from)
+    }
+
+    fn lasts(&self) -> bool {
+        true
     }
 }
 
@@ -94,9 +98,13 @@ hear
 const STARTS: &str = r#"
 sandbox=readOnly
 case $line in *'".":"write"'*) sandbox=workspaceWrite;; esac
-inquires=false
-[ "$(asked approvalPolicy)" = on-request ] && inquires=true
-tell "{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-1\"},\"approvalPolicy\":\"$(asked approvalPolicy)\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"$sandbox\",\"networkAccess\":false},\"activePermissionProfile\":{\"id\":\"$(asked default_permissions)\",\"extends\":null}}}"
+policy="\"$(asked approvalPolicy)\""
+inquires=true
+case $line in
+*'"granular":'*) policy=${line#*'"approvalPolicy":'}; policy=${policy%%'}}'*}'}}';;
+*'"approvalPolicy":"never"'*) inquires=false;;
+esac
+tell "{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-1\"},\"approvalPolicy\":$policy,\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"$sandbox\",\"networkAccess\":false},\"activePermissionProfile\":{\"id\":\"$(asked default_permissions)\",\"extends\":null}}}"
 hear
 tell '{"id":4,"result":{"data":[{"name":"exec_permission_approvals","enabled":false},{"name":"request_permissions_tool","enabled":'"$inquires"'}]}}'
 hear; tell '{"id":5,"result":{"turn":{"id":"turn-1"}}}'
@@ -826,19 +834,54 @@ async fn a_codex_without_the_settings_that_keep_our_limits_private_gets_no_conve
 
 #[tokio::test]
 async fn the_model_hears_its_limits_in_our_words_and_without_a_path() {
-    for (access, expected) in [
-        (DelegateAccess::Ask, "ask for exactly that one"),
-        (DelegateAccess::WorkspaceWrite, "ask for exactly that one"),
-        (DelegateAccess::ReadOnly, "Nobody can open more"),
+    let (asks, alone) = ("ask for exactly that one", "Nobody can open more");
+    for (access, somebody, expected) in [
+        (DelegateAccess::Ask, true, asks),
+        (DelegateAccess::WorkspaceWrite, true, asks),
+        (DelegateAccess::ReadOnly, true, asks),
+        (DelegateAccess::ReadOnly, false, alone),
     ] {
         let stage = Stage::working("says done; ends completed; hear", &[]);
-        let (result, _) = stage.try_run(stage.task(access)).await;
+        let mut task = stage.task(access);
+        task.consent = task.consent.filter(|_| somebody);
+        let (result, _) = stage.try_run(task).await;
         assert_eq!(result.unwrap().status, DelegateStatus::Completed);
         let turn = &stage.requests("turn/start")[0]["params"];
         let words = turn["input"][0]["text"].as_str().unwrap();
         assert!(words.contains(expected), "{words}");
         let project = stage.dir.path().display().to_string();
         assert!(!words.contains(&project), "{words}");
+    }
+}
+
+#[test]
+fn a_reason_is_shown_without_the_paths_in_it() {
+    for (why, expected) in [
+        (
+            "bwrap: Can't create file /home/u/.git: Permission denied",
+            "bwrap: Can't create file …: Permission denied",
+        ),
+        (
+            r#"open "/home/u/my work/.env": no permission"#,
+            "open …: no permission",
+        ),
+        (
+            "open 'my work/.env' failed: no permission",
+            "open …: no permission",
+        ),
+        ("open `.env`: no permission", "open …: no permission"),
+        (
+            r"cannot read C:\Users\Me My\keys.txt: Access is denied.",
+            "cannot read …: Access is denied.",
+        ),
+        (
+            r#"cannot read "C:\Users\Me My\keys.txt" (os error 5)"#,
+            "cannot read …",
+        ),
+        (r"\\server\share\x: gone", "…: gone"),
+        ("no path in here", "no path in here"),
+    ] {
+        assert_eq!(without_paths(why), expected);
     }
 }
 
@@ -900,9 +943,19 @@ fn the_limits_hold_in_a_conversation_too() {
             let mut settings = sent["config"].clone();
             settings["approval_policy"] = sent["approvalPolicy"].clone();
             settings["approvals_reviewer"] = sent["approvalsReviewer"].clone();
-            // A plan is not asked about, it is only read.
-            let asks = somebody && access != DelegateAccess::ReadOnly;
-            assert_codex_is_held(&settings, access, asks);
+            let policy = match (somebody, access) {
+                (false, _) => json!("never"),
+                // For a plan it may ask for folders to read in, and `beyond` refuses all else.
+                (true, DelegateAccess::ReadOnly) => json!({"granular": {
+                    "sandbox_approval": false,
+                    "rules": false,
+                    "skill_approval": false,
+                    "request_permissions": true,
+                    "mcp_elicitations": false,
+                }}),
+                (true, _) => json!("on-request"),
+            };
+            assert_codex_is_held(&settings, access, &policy);
         }
     }
 }
@@ -1138,9 +1191,9 @@ fn every_question_shows_all_that_would_happen() {
         show(command, more),
         "bash {\"command\":\"./bash -lc 'cat .env'\",\"cwd\":\"sub\"}\n\
         [Read(\"/work/sub\"), Exec(\"./bash -lc 'cat .env'\"), \
-        External(\"codex_permissions(use the network, have {\\\"path\\\":{\\\"type\\\":\\\"special\\\",\\\"value\\\":\\\"root\\\"},\\\"access\\\":\\\"write\\\"}, read .env, change anything in /srv/x)\"), \
-        Read(\"/work/.env\"), Write(\"/srv/x\")]\n\
-        , and to use the network, have {\"path\":{\"type\":\"special\",\"value\":\"root\"},\"access\":\"write\"}, read .env, change anything in /srv/x|"
+        External(\"codex_permissions(write anywhere on this computer, files with secrets too, use the network, read .env, change anything in /srv/x)\"), \
+        Read(\"/work/.env\"), Write(\"/\"), Write(\"/srv/x\"), External(\"more than a rule can allow\")]\n\
+        , and to write anywhere on this computer, files with secrets too, use the network, read .env, change anything in /srv/x|"
     );
     // Of a newer codex, or of another place than this computer.
     let mut newer = plain.clone();
@@ -1159,7 +1212,7 @@ fn every_question_shows_all_that_would_happen() {
     let asked = json!({"itemId": "call1", "reason": "to look", "permissions": {"network": {"enabled": true}, "fileSystem": null}, "forEver": true});
     assert_eq!(
         show(permissions, asked),
-        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n until it has answered, with forEver: true|to look"
+        "codex_permissions {\"network\":{\"enabled\":true},\"fileSystem\":null}\n[External(\"codex_permissions(use the network)\"), External(\"more than a rule can allow\")]\n, with forEver: true|to look"
     );
     assert_eq!(show(permissions, json!({"permissions": {}})), "refused: ");
 
@@ -1344,13 +1397,14 @@ says done; ends completed
 #[tokio::test]
 async fn more_rights_are_a_question_in_every_mode() {
     let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     for access in [DelegateAccess::Ask, DelegateAccess::WorkspaceWrite] {
         for more in [
             json!({"network": {"enabled": true}}),
-            json!({"fileSystem": {"write": ["/"]}}),
+            json!({"fileSystem": {"read": ["/"]}}),
             json!({"fileSystem": {"write": [dir.path()]}}),
             json!({"fileSystem": {"read": [dir.path()]}}),
-            json!({"fileSystem": {"entries": [{"path": {"type": "path", "path": "/srv"}, "access": "write"}]}}),
+            json!({"fileSystem": {"entries": [{"path": {"type": "path", "path": outside.path()}, "access": "write"}]}}),
         ] {
             let command = "item/commandExecution/requestApproval";
             for (method, params) in [
@@ -1375,6 +1429,475 @@ async fn more_rights_are_a_question_in_every_mode() {
             }
         }
     }
+}
+
+/// Everything that its protocol of 0.179.0 knows, and what it may know later.
+#[test]
+fn every_place_that_codex_knows_is_asked_for_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path()).unwrap();
+    let show = |access: &str, path: Value| {
+        let entries = json!([{"access": access, "path": path}]);
+        let asked = json!({"permissions": {"fileSystem": {"entries": entries}}});
+        let shown = shown(
+            &workspace,
+            "item/permissions/requestApproval",
+            asked,
+            json!([]),
+        );
+        let (_, subjects) = shown.split_once('\n').unwrap();
+        subjects.to_owned()
+    };
+    let special = |value: Value| json!({"type": "special", "value": value});
+    let root = "on this computer, files with secrets too";
+    for (access, path, words, is_for_always) in [
+        (
+            "write",
+            special(json!({"kind": "root"})),
+            format!("write anywhere {root}"),
+            false,
+        ),
+        (
+            "write",
+            special(json!("root")),
+            format!("write anywhere {root}"),
+            false,
+        ),
+        (
+            "write",
+            json!({"type": "path", "path": "/"}),
+            format!("write anywhere {root}"),
+            false,
+        ),
+        (
+            "read",
+            special(json!({"kind": "root"})),
+            format!("read everything {root}"),
+            false,
+        ),
+        (
+            "write",
+            special(json!({"kind": "project_roots"})),
+            "change anything in the whole project".into(),
+            true,
+        ),
+        (
+            "write",
+            special(json!({"kind": "project_roots", "subpath": "src"})),
+            "change anything in src".into(),
+            true,
+        ),
+        (
+            "write",
+            special(json!({"kind": "tmpdir"})),
+            "change the folder for temporary files".into(),
+            true,
+        ),
+        (
+            "write",
+            special(json!({"kind": "slash_tmp"})),
+            "change anything in /tmp".into(),
+            true,
+        ),
+        (
+            "read",
+            special(json!({"kind": "minimal"})),
+            "read the system's own programs".into(),
+            true,
+        ),
+        (
+            "read",
+            json!({"type": "glob_pattern", "pattern": "/srv/**/*.sql"}),
+            "read everything that matches /srv/\\*\\*/\\*.sql, files with secrets too".into(),
+            false,
+        ),
+    ] {
+        let shown = show(access, path.clone());
+        let words = format!("External({:?})", format!("codex_permissions({words})"));
+        assert!(shown.contains(&words), "{path}: {shown}");
+        let is_asked_each_time = shown.contains("more than a rule can allow");
+        assert_eq!(is_asked_each_time, !is_for_always, "{path}: {shown}");
+    }
+    for path in [
+        special(json!({"kind": "unknown", "path": "x"})),
+        special(json!({"kind": "home"})),
+        special(json!({"kind": "root", "of": "server"})),
+        special(json!({"kind": "project_roots", "subpath": 5})),
+        json!({"type": "path", "path": "/srv", "host": "server"}),
+        json!({"type": "path", "path": 5}),
+        json!({"type": "disk", "path": "/srv"}),
+        json!("/srv"),
+    ] {
+        let shown = show("write", path.clone());
+        let raw = json!({"access": "write", "path": path}).to_string();
+        assert!(
+            shown.contains(&format!("{:?}", raw).trim_matches('"').replace('*', "\\*")),
+            "{raw}: {shown}"
+        );
+        assert!(shown.contains("more than a rule can allow"), "{shown}");
+    }
+    assert!(show("own", json!({"type": "path", "path": "/srv"})).contains("have {"));
+}
+
+/// Beside each other, with a file with a secret in one of them.
+struct Folders {
+    home: tempfile::TempDir,
+    user: Arc<User>,
+}
+
+impl Folders {
+    fn new(answers: &[Approval]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        for file in [
+            "one/a",
+            "two/a",
+            "other/sub/.env",
+            "other/note",
+            "plain/note",
+        ] {
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "made up").unwrap();
+        }
+        Self {
+            home,
+            user: user(answers),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.home.path().canonicalize().unwrap().join(name)
+    }
+
+    fn consent(&self, project: &str, access: DelegateAccess) -> Consent {
+        consent(&self.path(project), access, &self.user)
+    }
+
+    /// What codex gets, or why not.
+    async fn wish(&self, consent: &Consent, files: Value) -> Result<Value, String> {
+        let params = json!({"permissions": {"network": null, "fileSystem": files}});
+        let method = "item/permissions/requestApproval";
+        let question = ask::read(method, &params, None, &consent.workspace).unwrap();
+        let holds = question.holds(&[], &consent.workspace);
+        holds.map_err(|barred| barred.why)?;
+        match question.put(consent).await {
+            Reply::Yes { answer, .. } => Ok(answer["permissions"]["fileSystem"].clone()),
+            Reply::No { why, .. } => Err(why),
+            Reply::Barred(barred) => Err(barred.why.into()),
+        }
+    }
+
+    fn asked(&self) -> Vec<String> {
+        let mut asked = self.user.asked.lock().unwrap();
+        let home = self.path("").display().to_string();
+        let told = asked.drain(..).map(|wish| wish.told().replace(&home, "~/"));
+        told.collect()
+    }
+}
+
+#[tokio::test]
+async fn a_folder_is_opened_without_its_files_that_hold_secrets() {
+    let folders = Folders::new(&[Approval::Once, Approval::Once, Approval::Once]);
+    let consent = folders.consent("one", DelegateAccess::Ask);
+    let other = folders.path("other");
+    let got = folders.wish(&consent, json!({"read": [other], "write": null}));
+    let got = got.await.unwrap();
+    assert_eq!(got["read"], Value::Null);
+    let entries = got["entries"].as_array().unwrap();
+    let path = |path: &Path| json!({"type": "path", "path": path});
+    assert_eq!(entries[0], json!({"access": "read", "path": path(&other)}));
+    let env = format!("{}/**/.env", other.display());
+    let env = json!({"access": "deny", "path": {"type": "glob_pattern", "pattern": env}});
+    assert!(entries.contains(&env), "{got}");
+    // Codex tells its model what it got.
+    assert!(!got.to_string().contains("sub"), "{got}");
+    assert_eq!(
+        folders.asked(),
+        [
+            "codex_permissions: read ~/other, which is outside the project, without its files that hold secrets, until it has answered"
+        ]
+    );
+
+    // Of several each is named.
+    let several = json!({"entries": [
+        {"access": "read", "path": path(&folders.path("plain"))},
+        {"access": "read", "path": path(&other)},
+    ]});
+    folders.wish(&consent, several).await.unwrap();
+    let asked = folders.asked().remove(0);
+    assert!(
+        asked.contains("in all to read ~/other, read ~/plain"),
+        "{asked}"
+    );
+
+    folders
+        .wish(&consent, json!({"write": [other]}))
+        .await
+        .unwrap();
+    let asked = folders.asked().remove(0);
+    assert!(
+        asked.contains("change anything in ~/other, without its files"),
+        "{asked}"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_opened_in_part_stays_closed_without_a_name() {
+    let folders = Folders::new(&[]);
+    // A name with a secret that codex knows no pattern for, and one that only a rule closes.
+    std::fs::write(folders.path("plain/.env.zebra"), "made up").unwrap();
+    std::fs::create_dir_all(folders.path("ruled/quagga")).unwrap();
+    std::fs::write(folders.path("ruled/quagga/x"), "made up").unwrap();
+    let mut consent = folders.consent("one", DelegateAccess::WorkspaceWrite);
+    let rule = format!("read({}/**)", folders.path("ruled/quagga").display());
+    consent.policy.rules.deny = vec![rule];
+    for folder in [folders.path("plain"), folders.path("ruled")] {
+        for access in ["read", "write"] {
+            let why = folders.wish(&consent, json!({access: [folder]})).await;
+            let why = why.unwrap_err();
+            assert!(why.contains("A smaller folder in it"), "{why}");
+            assert!(!why.contains("zebra") && !why.contains("quagga"), "{why}");
+        }
+    }
+    assert!(folders.asked().is_empty());
+}
+
+/// Measured with 0.179.0: codex follows a link anew for each command, and drops what we close behind it.
+#[cfg(unix)]
+#[test]
+fn only_what_nobody_can_turn_into_a_link_is_opened() {
+    let folders = Folders::new(&[]);
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(folders.path(to), folders.path(at)).unwrap();
+    };
+    link("other", "link");
+    std::fs::create_dir(folders.path("one/.git")).unwrap();
+    let project = Workspace::at(folders.path("one")).unwrap();
+    let holds = |writable: &[&str], files: Value| {
+        let params = json!({"permissions": {"fileSystem": files}});
+        let method = "item/permissions/requestApproval";
+        let question = ask::read(method, &params, None, &project).unwrap();
+        let writable: Vec<_> = writable.iter().map(|open| folders.path(open)).collect();
+        let held = question.holds(&writable, &project);
+        held.err().map(|barred| barred.why)
+    };
+    let one = |access: &str, path: &str| json!({access: [folders.path(path)]});
+    for access in ["read", "write"] {
+        for by_link in ["link", "link/sub", "one/../other"] {
+            assert_eq!(holds(&[], one(access, by_link)), Some(files::IS_LINK));
+        }
+        for itself in ["other", "other/sub", "one", "not-there"] {
+            assert_eq!(holds(&[], one(access, itself)), None, "{access} {itself}");
+        }
+    }
+
+    // Codex's own programs could swap these for a link once there is a yes.
+    for (open, path, expected) in [
+        ("one", "one/a", Some(files::IS_IN_OPEN)),
+        ("one", "one/src/deep", Some(files::IS_IN_OPEN)),
+        ("other/sub", "other", Some(files::HAS_OPEN)),
+        ("other", "other", None),
+        ("other", "plain", None),
+        // One that begins with the same letters is another folder.
+        ("other", "other-too", None),
+        // It could make this one itself, as a link.
+        ("one", "one/.agents", Some(files::IS_IN_OPEN)),
+        ("one", "one/.git/hooks", Some(files::IS_IN_OPEN)),
+    ] {
+        assert_eq!(
+            holds(&[open], one("write", path)),
+            expected,
+            "{open} {path}"
+        );
+        // Then codex notices the link itself.
+        assert_eq!(holds(&[open], one("read", path)), None, "{open} {path}");
+    }
+    let is_kept = cfg!(target_os = "linux");
+    let git = holds(&["one"], one("write", "one/.git"));
+    assert_eq!(git, (!is_kept).then_some(files::IS_IN_OPEN));
+    // Both in one wish.
+    let both = json!({"write": [folders.path("other/sub"), folders.path("other")]});
+    assert_eq!(holds(&[], both), Some(files::IS_IN_OPEN));
+}
+
+/// Its answer to the wish of a folder, what the user reads and what codex's model reads.
+#[cfg(unix)]
+async fn asked_for(folder: &Path, approver: Option<Arc<dyn Approver>>) -> (Value, String, String) {
+    let script = r#"
+        tell '{"id":60,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"p","cwd":"/","permissions":{"network":null,"fileSystem":{"read":["FOLDER"],"write":null}}}}'
+        hear; hear
+        says done; ends completed; hear"#;
+    let script = script.replace("FOLDER", folder.to_str().unwrap());
+    let stage = Stage::working(&script, &[]);
+    let mut task = stage.task(DelegateAccess::Ask);
+    if let (Some(approver), Some(consent)) = (approver, &mut task.consent) {
+        consent.approver = approver;
+    }
+    let (result, events) = stage.try_run(task).await;
+    assert_eq!(result.unwrap().status, DelegateStatus::Completed);
+    let steers = stage.requests("turn/steer");
+    let steer = steers[0]["params"]["input"][0]["text"].as_str().unwrap();
+    let answer = stage.answer(60).unwrap()["result"].clone();
+    (answer, notices(&events).join("\n"), steer.to_owned())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_user_reads_what_was_refused_and_why_and_the_model_only_why() {
+    let folders = Folders::new(&[]);
+    std::os::unix::fs::symlink(folders.path("other"), folders.path("link")).unwrap();
+    let (answer, told, steer) = asked_for(&folders.path("link"), None).await;
+    assert_eq!(answer, json!({"permissions": {}, "scope": "turn"}));
+    let other = folders.path("other").display().to_string();
+    let line = format!("codex: `read {other}` was refused. {}", files::IS_LINK);
+    assert_eq!(told.lines().next(), Some(line.as_str()));
+    // Where the link leads is the user's own matter.
+    assert_eq!(
+        steer,
+        format!("What you asked for was not allowed. {}", files::IS_LINK)
+    );
+}
+
+/// Swaps the folder while the question is open, and says yes.
+#[cfg(unix)]
+struct Swaps {
+    folder: PathBuf,
+    to: PathBuf,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl Approver for Swaps {
+    async fn approve(&self, _: Wish) -> Approval {
+        std::fs::remove_dir_all(&self.folder).unwrap();
+        std::os::unix::fs::symlink(&self.to, &self.folder).unwrap();
+        Approval::Once
+    }
+
+    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_became_a_link_while_the_user_thought_is_not_opened() {
+    let folders = Folders::new(&[]);
+    let folder = folders.path("plain");
+    let to = folders.path("other");
+    let swaps = Arc::new(Swaps {
+        folder: folder.clone(),
+        to,
+    });
+    let (answer, told, _) = asked_for(&folder, Some(swaps)).await;
+    assert_eq!(answer, json!({"permissions": {}, "scope": "turn"}));
+    assert!(
+        told.contains("was refused") && told.contains(files::IS_LINK),
+        "{told}"
+    );
+}
+
+/// Only what it is called is looked at here, nothing in it.
+#[test]
+fn home_and_all_above_it_is_asked_for_every_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path()).unwrap();
+    let home = crate::workspace::real_path(&dirs::home_dir().unwrap()).unwrap();
+    for (folder, every_time) in [
+        (home.as_path(), true),
+        (home.parent().unwrap(), true),
+        (Path::new("/"), true),
+        (&home.join("no such folder"), false),
+    ] {
+        for access in ["read", "write"] {
+            let shown = shown(
+                &workspace,
+                "item/permissions/requestApproval",
+                json!({"permissions": {"fileSystem": {access: [folder]}}}),
+                json!([]),
+            );
+            let is_asked = shown.contains("more than a rule can allow");
+            assert_eq!(is_asked, every_time, "{shown}");
+        }
+    }
+}
+
+/// Measured with 0.179.0: `bwrap: Can't create file /.git`, for each command after it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_would_stop_every_command_is_refused() {
+    let folders = Folders::new(&[]);
+    // Root may write everywhere.
+    if files::can_be_written(Path::new("/")) {
+        return;
+    }
+    let consent = folders.consent("one", DelegateAccess::WorkspaceWrite);
+    let why = folders.wish(&consent, json!({"write": ["/"]})).await;
+    assert!(why.unwrap_err().contains("cannot write there"));
+    assert!(folders.asked().is_empty());
+}
+
+#[tokio::test]
+async fn while_it_plans_codex_may_ask_to_read_a_folder_and_for_nothing_else() {
+    let folders = Folders::new(&[Approval::Once]);
+    let consent = folders.consent("one", DelegateAccess::ReadOnly);
+    let other = folders.path("other");
+    assert!(
+        folders
+            .wish(&consent, json!({"read": [other]}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(folders.asked().len(), 1);
+    for more in [
+        json!({"write": [other]}),
+        json!({"read": [other], "write": [folders.path("plain")]}),
+        json!({"write": [folders.path("one")]}),
+        json!({"read": ["/"]}),
+    ] {
+        assert!(
+            folders.wish(&consent, more.clone()).await.is_err(),
+            "{more}"
+        );
+    }
+    assert!(folders.asked().is_empty());
+}
+
+#[tokio::test]
+async fn an_always_for_a_folder_stays_with_the_project() {
+    let folders = Folders::new(&[]);
+    let data = folders.path("data");
+    let wish = json!({"read": [folders.path("other")]});
+    let chat = |project: &str| {
+        let mut consent = folders.consent(project, DelegateAccess::Ask);
+        consent.saved = Some(Saved::in_folder(&data, &consent.workspace, true));
+        consent.load_saved();
+        consent
+    };
+    let answer = |answer: Approval| folders.user.answers.lock().unwrap().push_back(answer);
+    let rule = format!("read({})", folders.path("other").display());
+    answer(Approval::Always(rule.clone()));
+    folders.wish(&chat("one"), wish.clone()).await.unwrap();
+    let asked = folders.user.asked.lock().unwrap().pop().unwrap();
+    assert_eq!(asked.rule, rule);
+    assert!(matches!(asked.lasts, Lasts::ForGood));
+
+    // A later chat in the same project, and what stays closed stays closed there too.
+    let got = folders.wish(&chat("one"), wish.clone()).await.unwrap();
+    assert!(got.to_string().contains("/**/.env"), "{got}");
+    assert!(folders.asked().is_empty());
+    // It is for reading, and for this folder.
+    for other in [
+        json!({"write": [folders.path("other")]}),
+        json!({"read": [folders.path("plain")]}),
+    ] {
+        answer(Approval::Deny("no".into()));
+        assert!(folders.wish(&chat("one"), other).await.is_err());
+        assert_eq!(folders.asked().len(), 1);
+    }
+    answer(Approval::Deny("no".into()));
+    assert!(folders.wish(&chat("two"), wish).await.is_err());
+    assert_eq!(folders.asked().len(), 1);
 }
 
 #[tokio::test]
@@ -1404,7 +1927,7 @@ async fn an_always_for_more_rights_is_for_exactly_these() {
     assert!(yes);
     assert_eq!(wish.rule, rule);
     let sentence =
-        "codex_permissions: use the network until it has answered. It says: npm needs it";
+        "codex_permissions: use the network, until it has answered. It says: npm needs it";
     assert_eq!(wish.told(), sentence);
     // The same again is settled, and anything else is a new question.
     assert!(ask(None, network).await.0);
@@ -1437,7 +1960,7 @@ async fn answers_go_back_in_the_form_that_was_asked_for() {
             .await
         {
             Reply::Yes { answer, .. } => answer,
-            Reply::No { .. } => Value::Null,
+            Reply::No { .. } | Reply::Barred(_) => Value::Null,
         }
     };
     let form = |kind: &str| json!({"serverName": "demo", "requestedSchema": {"properties": {"x": {"type": kind}}}});

@@ -300,7 +300,19 @@ those tools keep a login. Good to know:
 - Tool folders are only read. Codex is told to give a tool that has to write to its
   cache one in a temporary folder.
 - For a folder that is not on the list Codex can ask you, and the question names it.
-  After a yes its commands can read all of that folder, files with secrets included.
+  After a yes its commands can use that folder until Codex has answered, without the
+  files that hold secrets or that your rules close. While it plans, it can ask for
+  folders to read in and for nothing else.
+- "Always" for a folder counts in this project only. Your home folder, all above it and
+  the whole computer are asked for every time.
+- Some folders are refused without a question, and Varuna shows why: one whose files
+  with secrets cannot be kept closed or that is too large to look through, one that
+  Codex asks for through a link, and one to write in that lies inside or around a folder
+  where it can write already. A link or such a folder could lead somewhere else after
+  your yes. On Linux that also goes for a folder in which your account cannot write,
+  because Codex could run no command after that.
+- The whole computer is only opened to be read on Linux, and then files with secrets
+  are open too. The question says so.
 - Settings outside the project, such as `~/.gitconfig` and `~/.cargo/config.toml`,
   are not seen either. A private package registry named there needs your yes.
 - A `git push` that needs a key from `~/.ssh` only works with an ssh agent.
@@ -310,6 +322,8 @@ those tools keep a login. Good to know:
   its skills are, which is a path in your home folder, and it keeps the list in its
   own session files on your computer. A Codex version that cannot keep the list to
   itself ends before it sends anything, and Varuna shows why.
+- Other users of the same computer can see the list, with the names that your rules
+  close, while Codex runs a command: Codex passes it to its sandbox on the command line.
 - If the sandbox cannot run anything on your computer, Varuna says so at the start.
 
 This is measured on Linux with Codex 0.170 to 0.180. Versions up to 0.160 refuse every

@@ -1,20 +1,23 @@
 //! Codex's questions in our words, and our answers in its words. The rules and the user decide, in
 //! `permissions::consent`; this only translates. A question that cannot be shown whole is a no.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::news::{Change, Kind, card};
+use super::{apart, files};
 use crate::Result;
 use crate::backends::agent::parse::text;
 use crate::permissions::{Consent, NO_RULE, Request, script_of};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, holds_home};
 
 /// The name under which it asks for more than its sandbox allows.
 const MORE_RIGHTS: &str = "codex_permissions";
+/// Where nobody can look through all of it first.
+const SECRETS_TOO: &str = ", files with secrets too";
 
 /// What codex waits for.
 pub(super) enum Question {
@@ -34,6 +37,9 @@ pub(super) struct Act {
     pub more: String,
     /// The reason that codex's model gives, which is its word and no fact.
     pub says: String,
+    /// What it wants for the rest of the turn, in words, and the places among it.
+    wants: String,
+    places: Vec<Wanted>,
     /// What codex hears when it may.
     yes: Value,
 }
@@ -53,14 +59,26 @@ pub(super) enum Form {
     Mcp,
 }
 
+/// What nobody is asked about, because a yes could not be kept to what it says.
+pub(super) struct Barred {
+    pub what: String,
+    /// For the user and for codex's model, so it names no file.
+    pub why: &'static str,
+}
+
 /// What was decided.
 pub(super) enum Reply {
     Yes {
         /// What codex gets back.
         answer: Value,
+        /// What it is a yes to, in short.
+        what: String,
         /// Where it may write from now on.
         opened: Vec<PathBuf>,
+        /// To be looked at once more with `hold`, because the user takes a while.
+        places: Vec<Wanted>,
     },
+    Barred(Barred),
     No {
         /// What it wanted, in short. `None` when it only wanted to know something.
         what: Option<String>,
@@ -111,6 +129,14 @@ pub(super) fn read(
 }
 
 impl Question {
+    /// Whether a yes would open what is asked for and nothing else. `writable` is where codex may write already.
+    pub(super) fn holds(&self, writable: &[PathBuf], workspace: &Workspace) -> Result<(), Barred> {
+        let Self::May(act) = self else {
+            return Ok(());
+        };
+        hold(&act.places, writable, workspace).map_err(|why| act.barred(why))
+    }
+
     /// Dropping this takes the question back.
     pub(super) async fn put(self, consent: &Consent) -> Reply {
         let unanswered = || Reply::No {
@@ -119,7 +145,10 @@ impl Question {
         };
         match self {
             Self::Unclear(_) => unanswered(),
-            Self::May(act) => {
+            Self::May(mut act) => {
+                if let Err(why) = act.close_secrets(consent).await {
+                    return Reply::Barred(act.barred(why));
+                }
                 let request = Request {
                     call: &act.call,
                     subjects: &act.subjects,
@@ -128,7 +157,9 @@ impl Question {
                 };
                 match consent.decide(&request).await {
                     Ok(()) => Reply::Yes {
+                        what: act.in_short(),
                         opened: act.opens(),
+                        places: act.places,
                         answer: act.yes,
                     },
                     Err(why) => Reply::No {
@@ -152,7 +183,9 @@ impl Question {
                 };
                 Reply::Yes {
                     answer,
+                    what: String::new(),
                     opened: Vec::new(),
+                    places: Vec::new(),
                 }
             }
         }
@@ -168,6 +201,30 @@ impl Act {
         }
     }
 
+    /// A yes opens a folder for all that codex starts, and then its files with secrets would be open as well.
+    /// `Err` where that cannot be helped, or where a yes would do harm.
+    async fn close_secrets(&mut self, consent: &Consent) -> Result<(), &'static str> {
+        if self.wants.is_empty() {
+            return Ok(());
+        }
+        let mut closed = Vec::new();
+        for Wanted { writes, path, .. } in &self.places {
+            if *writes && !files::can_be_written(path) {
+                return Err(files::BREAKS_ALL);
+            }
+            // The project is closed from the start, and for everything the question says it.
+            if path.is_dir() && !is_everything(path) && !consent.workspace.has(path) {
+                closed.extend(files::closed_in(path, consent).await?);
+            }
+        }
+        if !closed.is_empty() {
+            self.more += ", without its files that hold secrets";
+            close(&mut self.yes["permissions"]["fileSystem"], closed);
+        }
+        self.more += ", until it has answered";
+        Ok(())
+    }
+
     fn opens(&self) -> Vec<PathBuf> {
         let written = self.subjects.iter().filter_map(|subject| match subject {
             Subject::Write(path) => Some(path.clone()),
@@ -176,11 +233,17 @@ impl Act {
         written.collect()
     }
 
+    fn barred(&self, why: &'static str) -> Barred {
+        Barred {
+            what: self.in_short(),
+            why,
+        }
+    }
+
     fn in_short(&self) -> String {
-        let mut told = ["command", "path", "url"]
-            .map(|key| text(&self.call.arguments, key))
-            .into_iter();
-        let what = told.find(|what| !what.is_empty());
+        let told = ["command", "path", "url"].map(|key| text(&self.call.arguments, key));
+        let what = [self.wants.as_str()].into_iter().chain(told);
+        let what = what.into_iter().find(|what| !what.is_empty());
         what.unwrap_or(&self.call.name).to_owned()
     }
 }
@@ -221,6 +284,8 @@ fn act(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Valu
         subjects,
         more: String::new(),
         says: String::new(),
+        wants: String::new(),
+        places: Vec::new(),
         yes,
     }
 }
@@ -274,11 +339,17 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         subjects.push(Subject::Exec(script));
         act(id, "bash", arguments, subjects, accept)
     };
-    let (more, subjects) = beyond(&params["additionalPermissions"], workspace);
-    act.subjects.extend(subjects);
-    if !more.is_empty() {
-        act.more = format!(", and to {more}");
+    let more = beyond(&params["additionalPermissions"], workspace);
+    act.subjects.extend(more.subjects);
+    if !more.words.is_empty() {
+        act.more = format!(", and to {}", more.words);
+        // Our answer to a command has no room for what stays closed.
+        let is_open = |one: &Wanted| one.path.is_dir() && !workspace.has(&one.path);
+        if more.places.iter().any(is_open) && !act.more.contains(SECRETS_TOO) {
+            act.more += SECRETS_TOO;
+        }
     }
+    act.places = more.places;
     let known = [
         "kind",
         "threadId",
@@ -302,64 +373,243 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
     Question::May(Box::new(act))
 }
 
-/// What a command, or the rest of the turn, may do beyond the sandbox: in words and for the rules. The words
-/// are a subject of their own, because no mode and no rule about files means this too. An "always" is then
-/// for exactly the same once more.
-fn beyond(asked: &Value, workspace: &Workspace) -> (String, Vec<Subject>) {
-    let (mut wants, mut touched) = (Vec::new(), Vec::new());
-    let network = &asked["network"];
+/// What codex wants beyond its sandbox, for one command or for the rest of the turn.
+struct Beyond {
+    /// All of it. Empty when it is nothing.
+    words: String,
+    subjects: Vec<Subject>,
+    places: Vec<Wanted>,
+    /// It only wants to read in places that have a name, all of them outside of the project.
+    is_reading: bool,
+}
+
+/// A path that codex wants to read or write in.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Wanted {
+    pub writes: bool,
+    pub path: PathBuf,
+    /// The same as codex wrote it, which can be by a link.
+    asked: String,
+}
+
+/// A place in codex's words.
+enum Place {
+    At(String),
+    /// One that has no path here.
+    Named(&'static str),
+    /// Whatever fits the pattern, now or later.
+    Like(String),
+}
+
+/// The words are a subject of their own, because no mode and no rule about files means this too. An "always"
+/// is then for exactly the same once more.
+fn beyond(asked: &Value, workspace: &Workspace) -> Beyond {
+    let (network, files) = (&asked["network"], &asked["fileSystem"]);
+    let (mut wants, mut places) = (Vec::new(), Vec::new());
+    // Nobody can say now what that would cover.
+    let mut is_open_ended = false;
     if network["enabled"] == true {
         wants.push("use the network".to_owned());
     }
-    let files = &asked["fileSystem"];
-    let mut paths: Vec<(&str, &str)> = Vec::new();
-    for access in ["read", "write"] {
-        let listed = files[access].as_array().into_iter().flatten();
-        paths.extend(listed.filter_map(|path| Some((access, path.as_str()?))));
-    }
-    for entry in files["entries"].as_array().into_iter().flatten() {
-        let access = text(entry, "access");
-        match (entry["path"]["path"].as_str(), access) {
-            (Some(path), "read" | "write") => paths.push((access, path)),
+    let listed = ["read", "write"].into_iter().flat_map(|access| {
+        let paths = files[access].as_array().into_iter().flatten();
+        paths.map(move |path| entry(access, "path", path))
+    });
+    let entries = files["entries"].as_array().into_iter().flatten().cloned();
+    for entry in listed.chain(entries) {
+        let writes = match text(&entry, "access") {
             // It only takes something away.
-            (_, "deny" | "none") => {}
-            _ => wants.push(format!("have {entry}")),
+            "deny" | "none" => continue,
+            "read" => Some(false),
+            "write" => Some(true),
+            _ => None,
+        };
+        let verb = if writes == Some(true) {
+            "change"
+        } else {
+            "read"
+        };
+        let writes = writes.filter(|_| unshown(&entry, &["access", "path"]).is_empty());
+        match (writes, place(&entry["path"])) {
+            (Some(writes), Some(Place::At(asked))) => places.push(Wanted {
+                writes,
+                path: workspace.place(&asked),
+                asked,
+            }),
+            (Some(_), Some(Place::Named(what))) => wants.push(format!("{verb} {what}")),
+            (Some(_), Some(Place::Like(pattern))) => {
+                wants.push(format!(
+                    "{verb} everything that matches {pattern}{SECRETS_TOO}"
+                ));
+                is_open_ended = true;
+            }
+            _ => {
+                wants.push(format!("have {entry}"));
+                is_open_ended = true;
+            }
         }
     }
-    paths.sort_unstable();
-    paths.dedup();
-    for (access, path) in paths {
-        let place = workspace.place(path);
-        let shown = workspace.relative(&place).display().to_string();
+    let more = [
+        unshown(network, &["enabled"]),
+        unshown(files, &["read", "write", "entries", "globScanMaxDepth"]),
+        unshown(asked, &["network", "fileSystem"]),
+    ]
+    .concat();
+    let mut is_reading = wants.is_empty() && more.is_empty();
+
+    places.sort_unstable();
+    places.dedup();
+    let mut subjects = Vec::new();
+    for Wanted { writes, path, .. } in &places {
+        let is_everything = is_everything(path);
+        is_reading &= !writes && !is_everything && !workspace.has(path);
+        // Too much for one yes to answer for good.
+        is_open_ended |= holds_home(path);
+        let shown = workspace.relative(path).display().to_string();
         let shown = match shown.as_str() {
             "" => "the whole project",
             shown => shown,
         };
-        let (verb, subject) = match access {
-            "write" => ("change anything in", Subject::Write(place)),
-            _ => ("read", Subject::Read(place)),
-        };
-        wants.push(format!("{verb} {shown}"));
-        touched.push(subject);
+        match (is_everything, writes) {
+            (true, true) => {
+                wants.insert(0, format!("write anywhere on this computer{SECRETS_TOO}"));
+            }
+            (true, false) => {
+                wants.insert(0, format!("read everything on this computer{SECRETS_TOO}"));
+            }
+            (false, true) => wants.push(format!("change anything in {shown}")),
+            (false, false) => wants.push(format!("read {shown}")),
+        }
+        subjects.push(match writes {
+            true => Subject::Write(path.clone()),
+            false => Subject::Read(path.clone()),
+        });
     }
-    let words = wants.join(", ")
-        + &unshown(network, &["enabled"])
-        + &unshown(files, &["read", "write", "entries", "globScanMaxDepth"])
-        + &unshown(asked, &["network", "fileSystem"]);
+    let words = wants.join(", ") + &more;
     let words = words.trim_start_matches(", ").to_owned();
     if !words.is_empty() {
         // A star in it would be a wildcard once this is a rule.
         let exactly = words.replace('*', "\\*");
-        touched.insert(0, Subject::External(format!("{MORE_RIGHTS}({exactly})")));
+        subjects.insert(0, Subject::External(format!("{MORE_RIGHTS}({exactly})")));
     }
-    (words, touched)
+    if is_open_ended {
+        subjects.push(Subject::External(NO_RULE.into()));
+    }
+    Beyond {
+        words,
+        subjects,
+        places,
+        is_reading,
+    }
+}
+
+/// Codex looks up where a path leads anew for each command. So a yes holds only for a path that nobody can turn
+/// into a link meanwhile: not one that is a link already, and none to write in that lies in a folder where codex
+/// can write, or around one. Reading is different, because there codex notices and runs nothing more.
+pub(super) fn hold(
+    places: &[Wanted],
+    writable: &[PathBuf],
+    workspace: &Workspace,
+) -> Result<(), &'static str> {
+    for (at, place) in places.iter().enumerate() {
+        let path = &place.path;
+        let as_asked: PathBuf = workspace.root().join(&place.asked).components().collect();
+        if as_asked != *path || workspace.place(&place.asked) != *path {
+            return Err(files::IS_LINK);
+        }
+        if !place.writes || is_everything(path) {
+            continue;
+        }
+        let before = places[..at].iter().filter(|other| other.writes);
+        for open in writable.iter().chain(before.map(|other| &other.path)) {
+            let is_kept = apart::is_kept(path, open) || apart::is_kept(open, path);
+            if path == open || is_kept {
+                continue;
+            }
+            if path.starts_with(open) {
+                return Err(files::IS_IN_OPEN);
+            }
+            if open.starts_with(path) {
+                return Err(files::HAS_OPEN);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_everything(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// In the list of what codex may and may not.
+fn entry(access: &str, kind: &str, what: &Value) -> Value {
+    let name = if kind == "path" { "path" } else { "pattern" };
+    json!({"access": access, "path": {"type": kind, name: what}})
+}
+
+/// `None` for one that we do not know, or not all of it.
+fn place(path: &Value) -> Option<Place> {
+    let has_only = |value: &Value, known: &[&str]| unshown(value, known).is_empty();
+    match text(path, "type") {
+        "path" if has_only(path, &["type", "path"]) => {
+            Some(Place::At(path["path"].as_str()?.into()))
+        }
+        "glob_pattern" if has_only(path, &["type", "pattern"]) => {
+            Some(Place::Like(path["pattern"].as_str()?.into()))
+        }
+        "special" if has_only(path, &["type", "value"]) => {
+            let value = &path["value"];
+            // Seen as a word alone, too.
+            match value.as_str().unwrap_or(text(value, "kind")) {
+                "project_roots" if has_only(value, &["kind", "subpath"]) => {
+                    let below = match &value["subpath"] {
+                        Value::Null => ".",
+                        below => below.as_str()?,
+                    };
+                    Some(Place::At(below.into()))
+                }
+                _ if !has_only(value, &["kind"]) => None,
+                "root" => Some(Place::At("/".into())),
+                "slash_tmp" => Some(Place::At("/tmp".into())),
+                "tmpdir" => Some(Place::Named("the folder for temporary files")),
+                "minimal" => Some(Place::Named("the system's own programs")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Adds what stays closed to what codex gets. It takes one list for both.
+fn close(files: &mut Value, closed: Vec<String>) {
+    let mut entries = match files["entries"].take() {
+        Value::Array(entries) => entries,
+        _ => Vec::new(),
+    };
+    for access in ["read", "write"] {
+        let listed = files[access].take();
+        let listed = listed.as_array().into_iter().flatten();
+        entries.extend(listed.map(|path| entry(access, "path", path)));
+    }
+    let closed = closed.into_iter().map(Value::from);
+    entries.extend(closed.map(|pattern| entry("deny", "glob_pattern", &pattern)));
+    files["entries"] = entries.into();
 }
 
 fn permissions(params: &Value, workspace: &Workspace) -> Question {
     let asked = &params["permissions"];
-    let (_, subjects) = beyond(asked, workspace);
+    let Beyond {
+        words,
+        mut subjects,
+        places,
+        is_reading,
+    } = beyond(asked, workspace);
     if subjects.is_empty() {
         return Question::Unclear(None);
+    }
+    if is_reading {
+        // That is what the rules about files are for, and they know that a plan may read.
+        subjects.remove(0);
     }
     let yes = json!({"permissions": asked, "scope": "turn"});
     let id = text(params, "itemId");
@@ -373,7 +623,12 @@ fn permissions(params: &Value, workspace: &Workspace) -> Question {
         "permissions",
         "reason",
     ];
-    act.more = " until it has answered".into();
+    // The rules name only the first of several.
+    if let [Subject::Read(_), _, ..] = act.subjects[..] {
+        act.more = format!(", in all to {words}");
+    }
+    act.wants = words;
+    act.places = places;
     act.add_unknown(&unshown(params, &known));
     act.says = text(params, "reason").into();
     Question::May(Box::new(act))

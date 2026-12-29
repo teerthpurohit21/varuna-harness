@@ -2,10 +2,12 @@
 //! asks. All of it is ours, none is left to the user's own codex settings, and it is read back.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::files::{Files, PROJECT};
+use super::{apart, files};
 use crate::backends::agent::deny;
 use crate::permissions::Consent;
 use crate::protocol::{DelegateAccess, Delegation};
@@ -18,10 +20,6 @@ const TOLD_THE_PROVIDER: [&str; 2] = [
     "include_permissions_instructions",
     "include_environment_context",
 ];
-/// It stops before everything that its sandbox does not allow.
-const ASKS: &str = "on-request";
-/// What the sandbox does not allow fails.
-const NEVER_ASKS: &str = "never";
 const US: &str = "user";
 /// Lets a command ask for more than its sandbox allows, in the same call. For one that the user's own codex
 /// rules allow it gets that without a question, so it is always off.
@@ -31,13 +29,39 @@ const MORE_BY_ASKING: &str = "request_permissions_tool";
 /// More than codex has features, so that they come on one page.
 const EVERY_FEATURE: u32 = 1000;
 
+/// What codex may ask while it works. The rest of what its sandbox does not allow fails.
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    Everything,
+    /// While it may change nothing. A yes to a command would let that out of the sandbox.
+    ForFolders,
+    Nothing,
+}
+
+impl Asks {
+    /// The same in codex's words.
+    fn policy(self) -> Value {
+        match self {
+            Self::Everything => json!("on-request"),
+            Self::ForFolders => json!({"granular": {
+                "sandbox_approval": false,
+                "rules": false,
+                "skill_approval": false,
+                "request_permissions": true,
+                "mcp_elicitations": false,
+            }}),
+            Self::Nothing => json!("never"),
+        }
+    }
+}
+
 pub(super) struct Limits<'a> {
     /// The name of our permission profile, new each time. Codex adds up what it finds under one name, and a
     /// project's own settings could add to one that is known.
     profile: String,
     /// What it may do in the project without a question.
     may: &'static str,
-    asks: &'static str,
+    asks: Asks,
     files: &'a Files,
 }
 
@@ -55,7 +79,11 @@ impl<'a> Limits<'a> {
     }
 
     fn with(task: &Delegation, files: &'a Files, consent: Option<&Consent>) -> Self {
-        let asks = task.access != DelegateAccess::ReadOnly && consent.is_some();
+        let asks = match (consent, task.access) {
+            (None, _) => Asks::Nothing,
+            (_, DelegateAccess::ReadOnly) => Asks::ForFolders,
+            _ => Asks::Everything,
+        };
         let ruled = consent.is_some_and(|consent| {
             let rules = &consent.policy.rules;
             let mut rules = rules.deny.iter().chain(&rules.ask);
@@ -68,7 +96,7 @@ impl<'a> Limits<'a> {
                 true => WRITE,
                 false => READ,
             },
-            asks: if asks { ASKS } else { NEVER_ASKS },
+            asks,
             files,
         }
     }
@@ -76,13 +104,13 @@ impl<'a> Limits<'a> {
     fn features(&self) -> [(&'static str, bool); 2] {
         [
             (MORE_IN_PASSING, false),
-            (MORE_BY_ASKING, self.asks == ASKS),
+            (MORE_BY_ASKING, self.asks != Asks::Nothing),
         ]
     }
 
     /// Codex's own configuration for this one conversation.
     fn config(&self, task: &Delegation) -> Map<String, Value> {
-        let asks = self.asks == ASKS;
+        let asks = self.asks == Asks::Everything;
         let mut files = deny::codex_files(&task.deny, &task.workdir, asks);
         self.files.add_to(&mut files);
         let mut config = Map::new();
@@ -120,7 +148,7 @@ impl<'a> Limits<'a> {
     pub(super) fn of_thread(&self, task: &Delegation) -> Value {
         json!({
             "cwd": task.workdir,
-            "approvalPolicy": self.asks,
+            "approvalPolicy": self.asks.policy(),
             // The user's settings can name a model that answers in their place.
             "approvalsReviewer": US,
             "config": self.config(task),
@@ -131,40 +159,53 @@ impl<'a> Limits<'a> {
     /// when it does not know one of them.
     pub(super) fn as_flags(&self, task: &Delegation) -> Vec<OsString> {
         let mut config = self.config(task);
-        config.insert("approval_policy".into(), json!(self.asks));
+        config.insert("approval_policy".into(), self.asks.policy());
         config.insert("approvals_reviewer".into(), json!(US));
         let mut args = vec!["--strict-config".into()];
         args.extend(flags(config));
         args
     }
 
+    /// Where codex may write without a question.
+    pub(super) fn writable(&self, task: &Delegation) -> Vec<PathBuf> {
+        if self.may != WRITE {
+            return Vec::new();
+        }
+        // Without one codex would not have started.
+        let temp = apart::own_temp().ok();
+        let shared = (!cfg!(target_os = "linux")).then(|| PathBuf::from("/tmp"));
+        let folders = [Some(task.workdir.clone()), temp, shared];
+        folders.into_iter().flatten().map(files::real).collect()
+    }
+
     /// What the model has to know about its limits, without a path: this goes to the provider.
     pub(super) fn in_words(&self) -> String {
-        let asks = self.asks == ASKS;
-        let mut words = vec![
-            "Your commands run in a sandbox. They see this project, the system's own programs and the usual folders of build tools. Everything else, such as another project or the rest of the home folder, looks as if it did not exist. So `No such file or directory` and `command not found` can mean that something is closed, not that it is missing.",
-            match asks {
-                true => {
-                    "If the work needs such a folder, ask for exactly that one with `request_permissions`, under `file_system.read` and with a reason. The user decides, and a yes lasts for this turn. There is no network either, and you can ask for it in the same way."
-                }
-                false => {
-                    "Nobody can open more while you work, and there is no network. If the work needs a folder that is closed, say in your answer which one and what for."
-                }
-            },
-            match (self.may, asks) {
-                (WRITE, _) => {
-                    "You may change files in this project and in `$TMPDIR`. Git's own folder and the folders of build tools are only read, so give a tool that has to write to its cache one below `$TMPDIR`."
-                }
-                (_, true) => {
-                    "Your commands can only read. Change files with your edit tool, and the user is asked about each change."
-                }
-                (_, false) => "You can only read, and a command that changes something fails.",
-            },
-        ];
-        if asks {
-            words.push("For a command that has to do more than this, set `sandbox_permissions` to `require_escalated` and put a short question into `justification`.");
+        const SEES: &str = "Your commands run in a sandbox. They see this project, the system's own programs and the usual folders of build tools. Everything else, such as another project or the rest of the home folder, looks as if it did not exist. So `No such file or directory` and `command not found` can mean that something is closed, not that it is missing.";
+        const ASK: &str = "If the work needs such a folder, ask for exactly that one with `request_permissions`, under `file_system.read` and with a reason. The user decides, and a yes lasts for this turn.";
+        const NETWORK: &str = "There is no network either, and you can ask for it in the same way.";
+        const NO_MORE: &str = "Nothing else can be opened now, and there is no network.";
+        const NOBODY: &str = "Nobody can open more while you work, and there is no network. If the work needs a folder that is closed, say in your answer which one and what for.";
+        const WRITES: &str = "You may change files in this project and in `$TMPDIR`. Git's own folder and the folders of build tools are only read, so give a tool that has to write to its cache one below `$TMPDIR`.";
+        const EDITS: &str = "Your commands can only read. Change files with your edit tool, and the user is asked about each change.";
+        const READS: &str = "You can only read, and a command that changes something fails.";
+        const ESCALATE: &str = "For a command that has to do more than this, set `sandbox_permissions` to `require_escalated` and put a short question into `justification`.";
+        const CLOSED: &str = "Files with secrets, and those that the user has closed, stay closed. Do not look for a way around that.";
+
+        let mut words = vec![SEES];
+        words.extend(match self.asks {
+            Asks::Everything => &[ASK, NETWORK][..],
+            Asks::ForFolders => &[ASK, NO_MORE],
+            Asks::Nothing => &[NOBODY],
+        });
+        words.push(match (self.may, self.asks) {
+            (WRITE, _) => WRITES,
+            (_, Asks::Everything) => EDITS,
+            _ => READS,
+        });
+        if self.asks == Asks::Everything {
+            words.push(ESCALATE);
         }
-        words.push("Files with secrets, and those that the user has closed, stay closed. Do not look for a way around that.");
+        words.push(CLOSED);
         let today = chrono::Local::now().format("%Y-%m-%d");
         format!("{}\nToday is {today}.", words.join("\n"))
     }
@@ -182,7 +223,11 @@ impl<'a> Limits<'a> {
             .is_some_and(|more| !more.is_empty());
         let wanted = [
             ("who is asked", json!(US), &thread["approvalsReviewer"]),
-            ("when it asks", json!(self.asks), &thread["approvalPolicy"]),
+            (
+                "when it asks",
+                self.asks.policy(),
+                &thread["approvalPolicy"],
+            ),
             ("its limits", json!(self.profile), &profile["id"]),
             ("their base", Value::Null, &profile["extends"]),
             ("its sandbox", json!(sandbox), &got["type"]),
