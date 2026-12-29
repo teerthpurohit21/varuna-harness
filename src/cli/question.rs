@@ -12,7 +12,7 @@ use super::text;
 use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
 use crate::backends;
 use crate::permissions::trust::Seen;
-use crate::permissions::{Approval, Lasts};
+use crate::permissions::{Approval, Lasts, covers_usual};
 use crate::protocol::Asks;
 
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
@@ -486,6 +486,7 @@ fn meaning(rule: &str) -> Vec<Meaning> {
         ("read", _) => "reading",
         ("edit", _) => "every change to",
         ("fetch", _) => "every page from",
+        (_, true) if covers_usual(what) => "this command with its usual options, in this project",
         (_, true) => "every command that looks like this, with anything in the place of *",
         (_, false) => "only exactly this",
     };
