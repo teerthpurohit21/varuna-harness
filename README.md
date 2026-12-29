@@ -46,7 +46,7 @@ varuna undo                # take the last message back, with what it did to the
 | choose how hard it thinks | `--effort high`, or at the end of the name: `claude:opus:high` |
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
-| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
+| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks. An agent that cannot ask runs commands without, and a line says so when it starts) |
 | continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
 | use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
@@ -190,7 +190,7 @@ One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
 still do, one by one: `npm run build` and `make test` are ordinary, `npm run
 publish` and a bare `make` are not. An agent that cannot ask runs them without,
-and the question says so.
+and the question says so, or a line where no question comes.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents

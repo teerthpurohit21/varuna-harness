@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::yama;
@@ -52,7 +52,7 @@ mod worker;
 
 pub(crate) use delegate::installed;
 use router::{Router, Target};
-pub use team::Gate;
+pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;
@@ -139,6 +139,8 @@ pub struct Engine {
     agents_seen: HashMap<String, usize>,
     /// Agents the user allowed for the rest of this session, and whether to write too.
     agents_allowed: Arc<Mutex<HashSet<String>>>,
+    /// The lines about agents that work without a question, each shown once.
+    agents_told: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// The last of it that a message was given.
@@ -245,19 +247,15 @@ impl Engine {
         }
         let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
-        let (records, decided) = unbounded_channel();
         let reports = reports::Reports::default();
         let live = reports.listen_for_notices(&live);
-        let consent = Consent {
-            policy: policy.clone(),
-            workspace: workspace.clone(),
-            who: None,
+        let (consent, decided) = Consent::new(
+            policy.clone(),
+            workspace.clone(),
             approver,
             saved,
-            turn: Arc::default(),
-            records,
-            live: reports.listen(&live),
-        };
+            reports.listen(&live),
+        );
         let purse = purse::Purse::default();
         if trusted {
             let tool = team::TeamTool::new(config.clone(), purse.clone(), consent.clone());
@@ -288,6 +286,7 @@ impl Engine {
                 ..SharedState::default()
             })),
             agents_allowed: Arc::default(),
+            agents_told: Arc::default(),
             checkpoint: None,
             undo_from: None,
             wrote: BTreeSet::new(),
@@ -390,7 +389,7 @@ impl Engine {
             .take_warnings()
             .into_iter()
             .for_each(|warning| self.live.notice(warning));
-        self.load_saved();
+        self.consent().load_saved();
         if self.trusted && !self.helper {
             // The mode and the plan may be others than at the last turn.
             self.registry.register(Arc::new(self.team_tool()));

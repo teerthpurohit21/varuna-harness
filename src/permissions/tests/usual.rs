@@ -171,6 +171,13 @@ fn an_agent_that_edits_freely_builds_and_tests_but_does_not_publish() {
     let f = fixture();
     let mut p = policy(Mode::AcceptEdits, &[], &[], &[]);
     p.rules.allow.extend(builds());
+    for rule in &p.rules.allow {
+        let inside = rule.trim_start_matches("bash(").trim_end_matches(')');
+        assert!(
+            !inside.contains('*') || covers_usual(inside),
+            "{rule} covers anything"
+        );
+    }
     for command in [
         "cargo test --lib",
         "npm run build",

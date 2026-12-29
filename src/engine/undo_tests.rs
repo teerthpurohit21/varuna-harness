@@ -9,6 +9,7 @@ use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::{Approval, Wish};
 use crate::protocol::{AgentBackend, Delegation, DelegationResult};
+use tokio::sync::mpsc::unbounded_channel;
 
 fn write(path: &str, content: &str) -> Script {
     call("write", json!({"path": path, "content": content}))

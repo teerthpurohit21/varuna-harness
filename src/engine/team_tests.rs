@@ -540,6 +540,69 @@ async fn the_question_before_a_team_says_what_a_yes_lets_each_agent_do() {
     );
 }
 
+#[tokio::test]
+async fn an_agent_that_cannot_ask_is_announced_once_when_no_question_said_it() {
+    use team::Work;
+    let dir = repo().await;
+    let never = CancellationToken::new();
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    let (sender, mut events) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    let mut told = || {
+        let events = std::iter::from_fn(|| events.try_recv().ok());
+        let notices = events.filter_map(|event| match event {
+            LiveEvent::Notice { text } => Some(text),
+            _ => None,
+        });
+        notices.collect::<Vec<_>>()
+    };
+    let names = ["claude", "codex"].map(String::from);
+    engine.set_mode(Mode::Plan);
+    engine
+        .gate()
+        .access(&names, Work::InCopies, &never)
+        .await
+        .unwrap();
+    assert_eq!(told(), [""; 0], "it only reads");
+
+    engine.set_mode(Mode::AcceptEdits);
+    for expected in [
+        &["codex cannot ask, so it runs commands without asking."][..],
+        &[],
+    ] {
+        engine
+            .gate()
+            .access(&names, Work::InCopies, &never)
+            .await
+            .unwrap();
+        assert_eq!(told(), expected);
+    }
+    for expected in [
+        &["codex cannot ask, so it changes your files and runs commands here without asking."][..],
+        &[],
+    ] {
+        engine
+            .gate()
+            .lead_access("codex", false, &never)
+            .await
+            .unwrap();
+        assert_eq!(told(), expected);
+    }
+
+    // Here the question says it.
+    let mut engine = chat(dir.path(), test_config(), vec![]).await;
+    engine.set_mode(Mode::Ask);
+    let (sender, mut events) = unbounded_channel();
+    engine.live = LiveSink::new(sender);
+    engine.consent.approver = Arc::new(Answer(Approval::Once, Arc::default()));
+    engine
+        .gate()
+        .access(&names, Work::InCopies, &never)
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+}
+
 #[test]
 fn an_agent_with_a_sandbox_is_described_as_one_that_asks_only_for_more() {
     use team::Work;
@@ -1630,7 +1693,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
             false => Arc::new(yes),
         };
         engine.consent.saved = Some(saved.clone());
-        engine.load_saved();
+        engine.consent().load_saved();
         for _ in 0..2 {
             let access = writers(&engine, &names).await.unwrap();
             assert_eq!(access, DelegateAccess::WorkspaceWrite);
@@ -1643,7 +1706,7 @@ async fn always_for_an_agent_holds_in_the_next_chat_until_it_is_removed() {
     let mut engine = chat(dir.path(), test_config(), vec![]).await;
     engine.set_mode(Mode::Ask);
     engine.consent.saved = Some(saved.clone());
-    engine.load_saved();
+    engine.consent().load_saved();
     engine.gate().forget_allowed("agent(codex)").unwrap();
     let access = writers(&engine, &names).await.unwrap();
     assert_eq!(access, DelegateAccess::ReadOnly, "nobody was there to ask");
