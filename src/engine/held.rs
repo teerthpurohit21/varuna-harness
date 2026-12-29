@@ -153,7 +153,7 @@ impl Engine {
             let is_lost = earlier.is_none() && (is_left_out || was == Was::There);
             if is_lost && is_for_message {
                 let lost = self.unsaved.lost.entry(path.clone());
-                lost.or_insert_with(|| before.clone());
+                lost.or_insert(*before);
             }
             known.extend(earlier);
         }
