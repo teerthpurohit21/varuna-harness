@@ -13,7 +13,7 @@ impl Engine {
     pub(super) fn consent(&self) -> Consent {
         Consent {
             policy: self.policy.clone(),
-            live: self.live.clone(),
+            live: self.reports.listen(&self.live),
             ..self.consent.clone()
         }
     }
@@ -25,12 +25,12 @@ impl Engine {
         agents(&consent)
     }
 
-    /// Into the session with what was asked and answered since the last time.
+    /// Into the session with what was asked, answered and done by others since the last time.
     pub(super) fn record_decided(&mut self) -> Result<()> {
         while let Ok(decided) = self.decided.try_recv() {
             self.session.append("permission", decided)?;
         }
-        Ok(())
+        self.reports.catch_up(&mut self.session)
     }
 }
 

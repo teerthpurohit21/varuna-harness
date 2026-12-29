@@ -511,8 +511,15 @@ impl Filling {
         self.which == Files::Present || self.since(inside, &found) != Since::New
     }
 
+    /// Where it says how this was then.
+    fn noted(&self, inside: &Path) -> Option<&Untracked> {
+        self.untracked
+            .as_deref()
+            .filter(|noted| noted.knows(inside))
+    }
+
     fn since(&self, inside: &Path, found: &Metadata) -> Since {
-        match &self.untracked {
+        match self.noted(inside) {
             Some(noted) => noted.compare(inside, found),
             None if self
                 .installed
@@ -637,7 +644,7 @@ impl Filling {
     /// to from the copy.
     fn link_to(&mut self, inside: &Path) -> io::Result<()> {
         let from = self.top.join(inside);
-        let is_changed = match &self.untracked {
+        let is_changed = match self.noted(inside) {
             Some(noted) => noted.is_changed_in(&self.top, inside),
             None => self.since(inside, &from.symlink_metadata()?) != Since::Same,
         };

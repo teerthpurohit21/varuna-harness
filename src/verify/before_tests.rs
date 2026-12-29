@@ -16,6 +16,8 @@ struct Project {
     dir: tempfile::TempDir,
     ladder: Ladder,
     before: Before,
+    /// Of the chat, as its events would tell it.
+    history: History,
 }
 
 impl Project {
@@ -25,6 +27,7 @@ impl Project {
         let project = Self {
             ladder: Ladder::new(workspace.clone(), config),
             before: Before::new(workspace, LiveSink::null()),
+            history: History::default(),
             dir,
         };
         project.put(".gitignore", "found\ndata/\nnode_modules/\n");
@@ -61,9 +64,36 @@ impl Project {
         point.unwrap().id
     }
 
+    /// The first change of a chat begins.
     async fn start(&mut self) {
+        self.history = History::default();
+        self.next().await;
+    }
+
+    /// The next turn of it does.
+    async fn next(&mut self) {
         let id = self.checkpoint().await;
-        self.before.start(Some(&id)).await;
+        let noted = self.before.start(Some(&id), self.history.clone()).await;
+        self.history.began(&id, kept(noted));
+    }
+
+    /// The turn is over.
+    async fn end(&mut self) {
+        let id = self.checkpoint().await;
+        let noted = self.before.ended(&id).await;
+        self.history.ended(&id, kept(noted));
+    }
+
+    /// The same, and these were its last checks.
+    async fn end_checked(&mut self) {
+        let id = self.checkpoint().await;
+        self.before.finished(Some(&id));
+        self.end().await;
+    }
+
+    /// The program ends and starts again.
+    fn reopen(&mut self) {
+        self.before = Before::new(self.ladder.workspace().clone(), LiveSink::null());
     }
 
     async fn lint(&mut self) -> Evidence {
@@ -80,6 +110,11 @@ impl Project {
         let before = Some(&mut self.before);
         self.ladder.tests(&[], before, &cancel).await.remove(0)
     }
+}
+
+/// As it is in a file.
+fn kept(noted: Noted) -> Noted {
+    serde_json::from_str(&serde_json::to_string(&noted).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -173,7 +208,7 @@ async fn a_check_that_could_not_run_before_is_unknown_except_for_new_files() {
 async fn without_a_snapshot_a_failure_is_unknown() {
     let mut project = Project::linted();
     project.put("a.py", "# bad\n");
-    project.before.start(None).await;
+    project.before.start(None, History::default()).await;
     let lint = project.lint().await;
     assert_eq!(lint.status, Status::Inconclusive);
     assert!(lint.output.contains("no snapshot"), "{}", lint.output);
@@ -314,8 +349,8 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
     // It passed in this turn, so it is known without a second run that this is new.
     assert_eq!((project.test().await.status, runs()), (Status::Failed, 2));
 
-    let id = project.checkpoint().await;
-    project.before.start(Some(&id)).await;
+    // Another chat, for which it is old.
+    project.start().await;
     project.put("c", "");
     assert_eq!(
         (project.test().await.status, runs()),
@@ -326,15 +361,23 @@ async fn nothing_runs_twice_while_checks_pass_and_a_result_is_used_again() {
         (project.test().await.status, runs()),
         (Status::FailedBefore, 6)
     );
-    let id = project.checkpoint().await;
-    project.before.finished(Some(&id));
+    project.end_checked().await;
 
-    // The next turn begins with what this one ended with.
-    project.start().await;
+    // The next turn begins with what this one ended with, also after the program was started again.
+    project.next().await;
     project.put("d", "");
+    project.before.finishing();
     assert_eq!(
         (project.test().await.status, runs()),
         (Status::FailedBefore, 7)
+    );
+    project.end_checked().await;
+    project.reopen();
+    project.next().await;
+    project.put("e", "");
+    assert_eq!(
+        (project.test().await.status, runs()),
+        (Status::FailedBefore, 8)
     );
 }
 
@@ -346,15 +389,244 @@ async fn what_a_turn_broke_stays_its_own_until_it_is_repaired() {
     project.put("a.py", "# bad new\n");
     project.before.finishing();
     assert_eq!(project.lint().await.status, Status::Failed);
-    let id = project.checkpoint().await;
-    project.before.finished(Some(&id));
+    project.end_checked().await;
 
-    project.start().await;
-    project.put("b.py", "fine\n");
+    // Whoever changes something in between, and whether the program was started again.
+    for (name, text) in [("b.py", "fine\n"), ("c.py", "# bad mine\n")] {
+        project.next().await;
+        project.put(name, "fine\n");
+        project.before.finishing();
+        let lint = project.lint().await;
+        assert_eq!(lint.status, Status::Failed);
+        let (new, old) = lint.output.split_once("Not new").unwrap();
+        assert!(new.starts_with("From an earlier change"), "{new}");
+        assert!(new.contains("bad new") && !new.contains("bad old"), "{new}");
+        assert!(old.contains("bad old"), "{old}");
+        project.end_checked().await;
+        project.put(name, text);
+        project.reopen();
+    }
+    project.next().await;
+    project.put("d.py", "fine\n");
     let lint = project.lint().await;
-    assert_eq!(lint.status, Status::Failed);
-    let (new, _) = lint.output.split_once("Not new").unwrap();
-    assert!(new.contains("bad new") && !new.contains("bad old"), "{new}");
+    let (new, old) = lint.output.split_once("Not new").unwrap();
+    assert!(
+        new.contains("bad new") && !new.contains("bad mine"),
+        "{new}"
+    );
+    assert!(old.contains("bad old") && old.contains("bad mine"), "{old}");
+
+    // It is repaired once. The same from the user's hand is the user's.
+    project.put("a.py", "fine\n");
+    assert_eq!(project.lint().await.status, Status::FailedBefore);
+    project.end().await;
+    project.put("a.py", "# bad new\n");
+    project.next().await;
+    project.put("e.py", "fine\n");
+    assert_eq!(project.lint().await.status, Status::FailedBefore);
+}
+
+#[tokio::test]
+async fn one_look_is_enough_when_only_the_chat_changed_files() {
+    let outside = tempfile::tempdir().unwrap();
+    let log = outside.path().join("log");
+    let runs = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+    let mut project = Project::tested(&counted(
+        &log,
+        "if [ -e broken ]; then echo 'error: broken'; exit 1; fi",
+    ));
+    // Three turns that end without a check.
+    project.start().await;
+    for name in ["broken", "a", "b"] {
+        project.put(name, "");
+        project.end().await;
+        project.next().await;
+    }
+    project.put("c", "");
+    let test = project.test().await;
+    assert_eq!((test.status, runs()), (Status::Failed, 2));
+    assert_eq!(test.output, "error: broken\n");
+}
+
+#[tokio::test]
+async fn looking_back_ends_when_it_takes_longer_than_the_check_may() {
+    let outside = tempfile::tempdir().unwrap();
+    let log = outside.path().join("log");
+    let runs = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+    let mut project = Project::tested(&counted(
+        &log,
+        "if grep -q hang a.txt; then sleep 60; fi; echo 'error: broken'; exit 1",
+    ));
+    project.ladder.config.timeout_secs = Some(1);
+    project.put("a.txt", "hang");
+    project.start().await;
+    for turn in 0..3 {
+        project.put("a.txt", &format!("hang {turn}"));
+        project.end().await;
+        project.put("a.txt", &format!("hang mine {turn}"));
+        project.next().await;
+    }
+    project.put("a.txt", "goes on");
+    let test = project.test().await;
+    assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+    // Now, and on the files of one state before.
+    assert_eq!(runs(), 2);
+}
+
+#[tokio::test]
+async fn looking_back_ends_where_nothing_earlier_can_say_more() {
+    let outside = tempfile::tempdir().unwrap();
+    let log = outside.path().join("log");
+    let runs = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+    let mut project = Project::tested(&counted(
+        &log,
+        "if grep -q crash a.txt; then kill -9 $$; fi; echo 'error: broken'; exit 1",
+    ));
+    project.put("a.txt", "wrong");
+    project.start().await;
+    project.put("b.txt", "");
+    project.end().await;
+    project.next().await;
+    project.put("a.txt", "crash");
+    project.end().await;
+    project.put("a.txt", "crash mine");
+    project.next().await;
+    project.put("a.txt", "goes on");
+    let test = project.test().await;
+    assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+    // Now, on the two that crash, and on the one before them with a copy to compare. Whoever brought
+    // it since then, the first state of all has no part in that.
+    assert_eq!(runs(), 5);
+}
+
+#[tokio::test]
+async fn a_check_that_passed_during_a_turn_was_right_then() {
+    let mut project = Project::tested("! grep bad a.txt");
+    project.put("a.txt", "bad\n");
+    project.start().await;
+    project.put("a.txt", "good\n");
+    assert_eq!(project.test().await.status, Status::Passed);
+    project.put("a.txt", "bad\n");
+    project.end().await;
+
+    project.put("mine", "");
+    project.next().await;
+    project.put("b", "");
+    assert_eq!(project.test().await.status, Status::Failed);
+}
+
+#[tokio::test]
+async fn a_check_that_the_chat_made_hang_is_its_own_until_it_ends() {
+    let mut project = Project::tested("cat *.txt; if grep -q hang a.txt; then sleep 60; fi");
+    project.ladder.config.timeout_secs = Some(1);
+    project.put("a.txt", "fine");
+    project.start().await;
+    project.put("a.txt", "hang");
+    project.before.finishing();
+    assert_eq!(project.test().await.status, Status::TimedOut);
+    project.end_checked().await;
+
+    project.put("mine.txt", "mine");
+    project.next().await;
+    project.put("b.txt", "other");
+    assert_eq!(project.test().await.status, Status::TimedOut);
+}
+
+#[tokio::test]
+async fn what_is_unclear_stays_so_in_the_next_turns() {
+    let mut project = Project::linted();
+    std::fs::remove_file(project.dir.path().join("check.sh")).unwrap();
+    project.put("old.py", "# bad\n");
+    project.start().await;
+    project.put("check.sh", CHECKER);
+    for name in ["b.py", "c.py"] {
+        project.before.finishing();
+        let lint = project.lint().await;
+        assert_eq!(lint.status, Status::Inconclusive, "{}", lint.output);
+        project.end_checked().await;
+        project.put(&format!("my_{name}"), "fine\n");
+        project.next().await;
+        project.put(name, "fine\n");
+    }
+    assert_eq!(project.lint().await.status, Status::Inconclusive);
+}
+
+#[tokio::test]
+async fn what_a_check_said_of_files_that_were_changed_afterwards_is_not_kept() {
+    let mut project = Project::tested("if grep bad a.txt; then echo 'error: broken'; exit 1; fi");
+    project.put("a.txt", "good\n");
+    project.start().await;
+    project.put("a.txt", "bad\n");
+    project.before.finishing();
+    assert_eq!(project.test().await.status, Status::Failed);
+    let checked = project.checkpoint().await;
+    project.before.finished(Some(&checked));
+    project.put("a.txt", "good\n");
+    project.end().await;
+
+    // It was repaired once, so now it is the user's.
+    project.put("a.txt", "bad\n");
+    project.next().await;
+    project.put("c.txt", "\n");
+    let test = project.test().await;
+    assert_eq!(test.status, Status::FailedBefore, "{}", test.output);
+}
+
+#[tokio::test]
+async fn a_failure_that_the_chat_or_the_user_may_have_brought_is_unclear() {
+    let test = "if grep -q hang a.txt; then sleep 60; fi; \
+        if grep -q bad a.txt; then echo 'error: broken'; exit 1; fi";
+    let mut project = Project::tested(test);
+    project.ladder.config.timeout_secs = Some(1);
+    project.put("a.txt", "fine");
+    project.start().await;
+    project.put("a.txt", "bad hang");
+    project.end().await;
+    // What the check would have said without the hanging is not known.
+    project.put("a.txt", "bad");
+    project.next().await;
+    project.put("b.txt", "other");
+    let test = project.test().await;
+    assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+    assert!(test.output.contains("too long"), "{}", test.output);
+}
+
+#[tokio::test]
+async fn what_an_earlier_turn_did_to_files_that_no_snapshot_holds_is_never_called_old() {
+    for reopens in [false, true] {
+        let mut project = Project::tested("cat data/x; grep -q good data/x");
+        project.put("data/x", "good");
+        project.start().await;
+        project.put("data/x", "bad");
+        project.put("a", "");
+        project.end().await;
+        project.put("mine", "");
+        if reopens {
+            project.reopen();
+        }
+        project.next().await;
+        project.put("b", "");
+        let test = project.test().await;
+        assert_eq!(test.status, Status::Inconclusive, "{}", test.output);
+        assert!(test.output.contains("'data/x' changed"), "{}", test.output);
+    }
+}
+
+#[tokio::test]
+async fn files_that_no_snapshot_holds_do_not_matter_when_the_check_does_not_need_them() {
+    let mut project = Project::tested("! grep bad a.txt");
+    project.put("data/x", "1");
+    project.put("a.txt", "bad\n");
+    project.start().await;
+    project.put("data/x", "22");
+    project.put("b", "");
+    project.end().await;
+    project.put("mine", "");
+    project.reopen();
+    project.next().await;
+    project.put("c", "");
+    let test = project.test().await;
+    assert_eq!(test.status, Status::FailedBefore, "{}", test.output);
 }
 
 #[tokio::test]
@@ -436,6 +708,7 @@ async fn a_project_that_is_a_folder_of_a_repository_finds_what_is_around_it() {
     let mut project = Project {
         ladder: Ladder::new(workspace.clone(), config),
         before: Before::new(workspace, LiveSink::null()),
+        history: History::default(),
         dir: repo,
     };
     project.start().await;

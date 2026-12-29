@@ -19,10 +19,20 @@ pub struct Now<'a> {
     pub open: Vec<&'a Event>,
 }
 
-impl<'a> Now<'a> {
-    pub fn of(events: &'a [Event]) -> Self {
+/// What going back and forward did to each event of a session.
+struct Walk<'a> {
+    /// It is part of the conversation.
+    counts: Vec<bool>,
+    /// What it did to the files is still there, for all that is known.
+    in_files: Vec<bool>,
+    /// Each going back that can still be cancelled, with the events that it took back.
+    open: Vec<(&'a Event, Vec<usize>)>,
+}
+
+impl<'a> Walk<'a> {
+    fn of(events: &'a [Event]) -> Self {
         let mut counts = vec![true; events.len()];
-        // With the events that it took back.
+        let mut in_files = counts.clone();
         let mut open: Vec<(&Event, Vec<usize>)> = Vec::new();
         for (at, event) in events.iter().enumerate() {
             match event.kind.as_str() {
@@ -30,19 +40,46 @@ impl<'a> Now<'a> {
                     let to = event.payload["to"].as_u64().unwrap_or(u64::MAX);
                     let taken = (0..at).filter(|at| counts[*at] && events[*at].sequence >= to);
                     let taken: Vec<usize> = taken.collect();
-                    taken.iter().for_each(|at| counts[*at] = false);
+                    let left_files = event.payload["with_files"] == false || left_some(event);
+                    for at in &taken {
+                        (counts[*at], in_files[*at]) = (false, left_files);
+                    }
                     open.push((event, taken));
                 }
                 CAME_AGAIN => {
                     let (_, taken) = open.pop().unzip();
-                    let taken = taken.into_iter().flatten();
-                    taken.for_each(|at| counts[at] = true);
+                    for at in taken.into_iter().flatten() {
+                        (counts[at], in_files[at]) = (true, true);
+                    }
                 }
                 // The conversation goes on from here, on another way.
                 "user_message" => open.clear(),
                 _ => {}
             }
         }
+        Self {
+            counts,
+            in_files,
+            open,
+        }
+    }
+}
+
+/// Whether what each event did to the files is still in them, for all that is known: a conversation can
+/// be taken back without the files, and a file that the user has changed as well stays as it is.
+pub fn in_files(events: &[Event]) -> Vec<bool> {
+    Walk::of(events).in_files
+}
+
+/// Whether some of the files stayed as they were when the conversation went back or came again.
+pub fn left_some(event: &Event) -> bool {
+    let left = event.payload["left"].as_array();
+    left.is_some_and(|left| !left.is_empty())
+}
+
+impl<'a> Now<'a> {
+    pub fn of(events: &'a [Event]) -> Self {
+        let Walk { counts, open, .. } = Walk::of(events);
         let (events, gone): (Vec<_>, Vec<_>) =
             events.iter().zip(counts).partition(|(_, counts)| *counts);
         let only = |list: Vec<(&'a Event, bool)>| list.into_iter().map(|(event, _)| event);
@@ -111,6 +148,31 @@ mod tests {
             assert_eq!(said(&now.events), left, "{words}");
             assert_eq!(now.open.len(), steps, "{words}");
         }
+    }
+
+    #[test]
+    fn what_was_done_to_the_files_can_stay_when_the_conversation_goes() {
+        let there = |words: &str, back: Value| {
+            let mut events = session(words);
+            let last = events.iter_mut().rfind(|e| e.kind == WENT_BACK).unwrap();
+            last.payload["with_files"] = back["with_files"].clone();
+            last.payload["left"] = back["left"].clone();
+            let there = in_files(&events);
+            let there = events.iter().zip(there).filter(|(_, there)| *there);
+            said(&there.map(|(event, _)| event).collect::<Vec<_>>())
+        };
+        let whole = json!({"with_files": true, "left": []});
+        assert_eq!(there("a b <2", whole.clone()), "a");
+        assert_eq!(there("a b <2 >", whole.clone()), "a b");
+        assert_eq!(there("a b <2 c", whole), "a c");
+        assert_eq!(
+            there("a b <2", json!({"with_files": false, "left": []})),
+            "a b"
+        );
+        assert_eq!(
+            there("a b <2", json!({"with_files": true, "left": ["x"]})),
+            "a b"
+        );
     }
 
     #[test]

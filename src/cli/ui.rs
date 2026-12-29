@@ -14,7 +14,7 @@ use super::change::{changes, marked};
 use super::line::{Line, Lines};
 use super::live::Live;
 use super::logo::Colours;
-use super::question::{about, from_now_on};
+use super::question::{about, from_now_on, on_one_line, quoted};
 use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
@@ -206,13 +206,14 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
 }
 
 fn ask_open(who: &str, text: &str, options: &[String], answer: oneshot::Sender<String>) {
+    let paint = Paint::on_terminal();
     let mut question = format!(
-        "\n{} {}\n",
-        Paint::on_terminal().yellow(&format!("Question from {}:", plain(who))),
-        plain(text)
+        "\n{}\n{}",
+        paint.yellow(&format!("Question from {}:", plain(who))),
+        indented(quoted(text, who, paint), paint)
     );
     for (number, option) in options.iter().enumerate() {
-        question += &format!("  {}. {}\n", number + 1, plain(option));
+        question += &format!("  {}. {}\n", number + 1, on_one_line(option));
     }
     question += if options.is_empty() {
         "  > "
@@ -391,6 +392,32 @@ fn wait_for_line<T>(answer: &oneshot::Sender<T>) -> bool {
 pub fn why_asked(call: &ToolCall, reason: &str) -> String {
     let command = call.arguments["command"].as_str().unwrap_or_default();
     one_line(&reason.replace(&format!("run `{command}`"), "run this command"))
+}
+
+/// About three rows: enough for a reason, and too little to push the call away.
+const MAX_OWN_WORDS: usize = 240;
+
+/// What else a call would do, for a line of its own below the call. `None` when it stands in the sentence:
+/// only a command comes before everything else, because all that its agent adds can be long.
+pub fn beside(wish: &Wish) -> Option<String> {
+    let is_command = wish.call.name == "bash";
+    let more = wish.more.trim_start_matches(", ");
+    (is_command && !more.is_empty()).then(|| one_line(more))
+}
+
+/// What the agent says for itself, cut to a few rows. It is no fact, so that is no loss.
+pub fn own_words(wish: &Wish) -> Option<String> {
+    let words: Vec<&str> = wish.says.split_whitespace().collect();
+    let words = one_line(&words.join(" "));
+    let (kept, cut) = match words.char_indices().nth(MAX_OWN_WORDS) {
+        Some((at, _)) => words.split_at(at),
+        None => (words.as_str(), ""),
+    };
+    let more = match cut.chars().count() {
+        0 => String::new(),
+        more => format!("… ({more} more characters)"),
+    };
+    (!kept.is_empty()).then(|| format!("It says: {kept}{more}"))
 }
 
 /// What the user is really approving: the whole command, or the change itself.

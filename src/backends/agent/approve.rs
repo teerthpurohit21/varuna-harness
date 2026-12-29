@@ -193,6 +193,7 @@ impl Tool for Approve {
                     call: &call,
                     subjects: &subjects,
                     more: &more,
+                    says: "",
                 };
                 tokio::select! {
                     biased;

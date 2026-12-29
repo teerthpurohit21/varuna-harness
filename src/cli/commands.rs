@@ -27,6 +27,7 @@ use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
 use crate::verify::{Ladder, Status, verdict};
+use crate::workspace::Workspace;
 use crate::{Error, Result, acp, auth, backends, config, eval, mcp, tools};
 
 const STARTER_CONFIG: &str = "\
@@ -498,20 +499,29 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         let nothing = || format!("\n  {}", paint.dim("no files changed"));
         eprintln!(
             "{}",
-            ending(paint, &cx, &outcome, None).unwrap_or_else(nothing)
+            ending(paint, &cx.workspace, &outcome, None).unwrap_or_else(nothing)
         );
     }
     Ok(if outcome.stop == Stop::Cancelled {
         ExitCode::from(130)
     } else {
-        code(outcome.stop == Stop::Done)
+        // What failed before is told, and is no failure of this task.
+        code(outcome.stop == Stop::Done && !outcome.unclear)
     })
+}
+
+/// What one `/undo` does after a turn in which the user wrote this many messages.
+pub(super) fn undoes(messages: usize) -> &'static str {
+    match messages {
+        ..=1 => "/undo puts them back",
+        _ => "/undo goes back one message at a time",
+    }
 }
 
 /// One line on what a turn did, or nothing when it only talked.
 pub(super) fn ending(
     paint: Paint,
-    cx: &Context,
+    workspace: &Workspace,
     outcome: &TurnOutcome,
     undo: Option<&str>,
 ) -> Option<String> {
@@ -520,7 +530,7 @@ pub(super) fn ending(
     let changed = &outcome.changed;
     if !changed.is_empty() {
         let names = changed.iter().take(4);
-        let names = names.map(|p| cx.workspace.relative(p).display().to_string());
+        let names = names.map(|p| workspace.relative(p).display().to_string());
         let mut names = names.collect::<Vec<_>>().join(", ");
         if changed.len() > 4 {
             names += &format!(" and {} more", changed.len() - 4);
@@ -535,6 +545,9 @@ pub(super) fn ending(
                 let hint = ". Say \"repair them\" if you want that";
                 let hint = if in_chat { hint } else { "" };
                 paint.yellow(&format!("some checks failed before this change too{hint}"))
+            }
+            _ if outcome.unclear => {
+                paint.yellow("checks fail, unclear whether before this change too")
             }
             _ => paint.yellow("not fully checked"),
         });

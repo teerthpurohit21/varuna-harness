@@ -9,7 +9,9 @@ use super::consent::{self, Why};
 use super::line::{Line, Lines};
 use super::panel::{Choice, Panel, Reply};
 use super::text;
-use super::ui::{Paint, Question, chosen, one_line, plain, preview, visible, why_asked};
+use super::ui::{
+    Paint, Question, beside, chosen, one_line, own_words, plain, preview, visible, why_asked,
+};
 use crate::backends;
 use crate::permissions::trust::Seen;
 use crate::permissions::{Approval, Lasts, covers_usual};
@@ -18,6 +20,8 @@ use crate::protocol::Asks;
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
 /// question on screen, means they have seen it.
 const SETTLE: Duration = Duration::from_millis(500);
+/// Stands before each row of an agent's own words.
+const QUOTE: &str = "┃ ";
 const NOT_NEEDED: &str = "not needed any more";
 
 /// An open question.
@@ -112,19 +116,16 @@ impl Asked {
         paint: Paint,
     ) -> Self {
         const TITLE: &str = "Question";
-        let lines: Lines = plain(text).lines().map(Line::said).collect();
-        let panel = match options.is_empty() {
+        let labels: Vec<String> = options.iter().map(|option| on_one_line(option)).collect();
+        let panel = match labels.is_empty() {
             true => Panel::line(TITLE, "", false),
-            false => Panel::list(TITLE, &options),
+            false => Panel::list(TITLE, &labels),
         };
-        let panel = panel.from(who).about(lines);
-        let mut card: Lines = plain(text)
-            .lines()
-            .map(|l| Line::said(&paint.bold(l)))
-            .collect();
-        card.extend(options.iter().enumerate().map(|(n, option)| {
+        let panel = panel.from(who).about(quoted(text, who, paint));
+        let mut card = quoted(text, who, paint);
+        card.extend(labels.iter().enumerate().map(|(n, label)| {
             let number = paint.accent(&(n + 1).to_string());
-            Line::words(format!("{number} {}", plain(option))).hanging(2)
+            Line::words(format!("{number} {label}")).hanging(2)
         }));
         Self::new(
             panel,
@@ -146,6 +147,10 @@ impl Asked {
 
     /// It is on screen now.
     pub fn shown(&mut self) {
+        // A key that is held down goes through all parts at once, and the last one needs its time too.
+        if self.panel.rest_came() {
+            self.seen_anew();
+        }
         self.since.get_or_insert_with(Instant::now);
     }
 
@@ -215,7 +220,7 @@ impl Asked {
                     unreachable!("matched above");
                 };
                 let told = match &reply {
-                    Some(reply) => paint.green(&plain(reply)),
+                    Some(reply) => paint.green(&on_one_line(reply)),
                     None => paint.dim("no answer"),
                 };
                 if let Some(reply) = reply {
@@ -340,6 +345,22 @@ impl Asked {
             trusted: false,
         }
     }
+}
+
+/// The words of `who`, each row behind a bar. They must not pass for a question of Varuna's own.
+pub fn quoted(text: &str, who: &str, paint: Paint) -> Lines {
+    let bar = paint.agent(who, QUOTE);
+    let lines = plain(text);
+    let lines = lines
+        .lines()
+        .map(|line| Line::said(line).behind(&bar, &bar));
+    lines.collect()
+}
+
+/// An option of an agent. More than one line of it could look like something of ours.
+pub fn on_one_line(option: &str) -> String {
+    let words: Vec<String> = option.split_whitespace().map(plain).collect();
+    words.join(" ")
 }
 
 fn permission(question: &Question, who: &str, careful: bool, paint: Paint) -> Panel {
@@ -489,14 +510,24 @@ fn in_short(rule: &str) -> String {
     }
 }
 
+/// Why this is a question, with what else it would do where that is not below the call.
+fn reason(question: &Question) -> String {
+    let wish = &question.wish;
+    match beside(wish) {
+        Some(_) => why_asked(&wish.call, &wish.reason),
+        None => why_asked(&wish.call, &format!("{}{}", wish.reason, wish.more)),
+    }
+}
+
 /// What it wants to do: `edit a.rs`.
 fn wish(question: &Question) -> String {
-    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let reason = reason(question);
     let what = reason.strip_prefix(&format!("{}: ", question.wish.call.name));
     what.map_or(reason.clone(), String::from)
 }
 
-/// The whole command, or the change itself: this is what gets approved, so nothing is left out.
+/// The whole command, or the change itself: this is what gets approved, so nothing is left out. Below it what
+/// else it would do, and last what the agent says for itself.
 fn subject(question: &Question, paint: Paint) -> Lines {
     let change = matches!(question.wish.call.name.as_str(), "edit" | "write");
     let wish = wish(question);
@@ -518,12 +549,14 @@ fn subject(question: &Question, paint: Paint) -> Lines {
             _ => line,
         })
     });
-    lines.collect()
+    let more = beside(&question.wish).map(|more| Line::said(&paint.bold(&more)));
+    let says = own_words(&question.wish).map(|says| Line::said(&paint.dim(&says)));
+    lines.chain(more).chain(says).collect()
 }
 
 /// The question as it stays in the conversation: `claude wants to run this command`.
 pub fn about(question: &Question, who: &str, paint: Paint) -> Lines {
-    let reason = why_asked(&question.wish.call, &question.wish.reason);
+    let reason = reason(question);
     let sentence = match reason.strip_prefix(&format!("{}: ", question.wish.call.name)) {
         Some(what) => format!("{who} wants to {what}"),
         // Anything else is a sentence already.

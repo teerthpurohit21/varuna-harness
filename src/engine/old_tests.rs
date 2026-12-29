@@ -4,6 +4,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
+use super::shown::{Shown, shown};
 use super::tests::{Bench, bench, call, count, edit2, fails, say, test_config, write};
 use super::*;
 use crate::BackendErrorKind;
@@ -134,6 +135,22 @@ async fn a_failure_that_nobody_can_place_goes_back_with_the_reason() {
     let asked = told(&b, 2);
     assert!(asked.contains("nobody knows"), "{asked}");
     assert!(asked.contains("no snapshot"), "{asked}");
+}
+
+#[tokio::test]
+async fn a_chat_that_is_opened_again_says_as_well_that_a_failure_was_unclear() {
+    let script = vec![write("b.txt", "fine"), say("done"), say("Not mine.")];
+    let mut b = bench(tested(OLD), script, vec![]).await;
+    put(&b, ".varuna/checkpoints", "in the way");
+    assert!(turn(&mut b, "make b").await.unclear);
+    let events: Vec<_> = b.engine.session.events().iter().collect();
+    let mut ends = shown(&events)
+        .into_iter()
+        .filter_map(|moment| match moment.what {
+            Shown::Ended(end) => end,
+            _ => None,
+        });
+    assert!(ends.next_back().unwrap().unclear);
 }
 
 #[tokio::test]
