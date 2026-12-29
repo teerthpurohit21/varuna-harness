@@ -35,8 +35,16 @@ pub struct Panel {
     first: Option<usize>,
     /// The user has selected something.
     selected: bool,
-    /// The end of what the question is about was in view.
+    /// How many rows of what the question is about were in view, from the first on and without a gap.
+    seen: usize,
+    /// That was all of them.
     read: bool,
+    /// An answer came before that, and the next part was shown in its place.
+    held: bool,
+    /// Such an answer has just brought the last part.
+    rest_came: bool,
+    /// How it was drawn last: the colours, and the columns and rows it had.
+    drawn: Option<(Paint, usize, usize)>,
     /// How many rows are above each line of it, for the room it had last.
     starts: Option<(usize, Vec<usize>)>,
     /// Letters of the word for a choice, so far.
@@ -131,7 +139,11 @@ impl Panel {
             at: None,
             first: (!choices.is_empty()).then_some(0),
             selected: false,
+            seen: 0,
             read: false,
+            held: false,
+            rest_came: false,
+            drawn: None,
             starts: None,
             choices,
             listed: false,
@@ -201,6 +213,7 @@ impl Panel {
         if self.line.is_some() {
             return self.writing(key);
         }
+        let held = std::mem::take(&mut self.held);
         let control = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -217,7 +230,7 @@ impl Panel {
             KeyCode::Backspace => {
                 self.typed.pop();
             }
-            KeyCode::Char(letter) if !control => self.letter(letter),
+            KeyCode::Char(letter) if !control => self.letter(letter, held),
             _ => {}
         }
         None
@@ -237,6 +250,10 @@ impl Panel {
     pub fn pick(&mut self, at: usize) -> Option<Reply> {
         let choice = self.choices.get(at)?;
         let Some(ask) = choice.asks else {
+            if self.is_early(at) {
+                self.go_on();
+                return None;
+            }
             return Some(Reply::Picked(at));
         };
         self.select(Some(at));
@@ -248,6 +265,33 @@ impl Panel {
             empty: ask.empty,
         });
         None
+    }
+
+    /// Whether this choice would let something happen that was not all in view yet. A no and words of the
+    /// user's own do not.
+    fn is_early(&self, at: usize) -> bool {
+        let own = |choice: &Choice| choice.asks.is_some();
+        let is_no = [self.escape, self.refusal()].contains(&Some(at));
+        !(self.read || is_no || self.choices.get(at).is_some_and(own))
+    }
+
+    /// Show the next part that was not in view yet.
+    fn go_on(&mut self) {
+        self.held = true;
+        let Some((paint, wide, height)) = self.drawn else {
+            return;
+        };
+        // The last row that is known stays, to read on from.
+        let known = usize::from(height > 1);
+        let from = self.seen.saturating_sub(known);
+        self.body.go_to_start();
+        let by = isize::try_from(from).unwrap_or(isize::MAX);
+        self.body.scroll(by, &pane(paint, wide, height));
+    }
+
+    /// Whether an answer that came too early has brought the last part since this was asked last.
+    pub fn rest_came(&mut self) -> bool {
+        std::mem::take(&mut self.rest_came)
     }
 
     fn select(&mut self, at: Option<usize>) {
@@ -272,17 +316,34 @@ impl Panel {
         });
     }
 
-    /// `n` selects "Reject", and so does the rest of `no`. Any other letter begins a sentence.
-    fn letter(&mut self, letter: char) {
+    /// The choice with this word, or with one that begins so.
+    fn named(&self, typed: &str) -> Option<usize> {
+        let whole = |choice: &Choice| choice.words.iter().any(|word| word == typed);
+        let begun = |choice: &Choice| choice.words.iter().any(|word| word.starts_with(typed));
+        let found = self.choices.iter().position(whole);
+        found.or_else(|| self.choices.iter().position(begun))
+    }
+
+    /// `n` selects "Reject", and so does the rest of `no`. Any other letter begins a sentence. `held` when
+    /// the one before it only went on to the next part, and may be pressed again for that.
+    fn letter(&mut self, letter: char, held: bool) {
         if self.astray {
             return;
         }
-        let typed = format!("{}{}", self.typed, letter.to_lowercase());
-        let whole = |choice: &Choice| choice.words.contains(&typed);
-        let begun = |choice: &Choice| choice.words.iter().any(|word| word.starts_with(&typed));
-        let found = self.choices.iter().position(whole);
-        if let Some(at) = found.or_else(|| self.choices.iter().position(begun)) {
+        let letter_alone = letter.to_lowercase().to_string();
+        let mut typed = format!("{}{letter_alone}", self.typed);
+        let mut found = self.named(&typed);
+        if found.is_none() && held {
+            typed = letter_alone;
+            found = self.named(&typed);
+        }
+        if let Some(at) = found {
             self.select(Some(at));
+            self.held = self.is_early(at);
+            // The rest of a word is no answer of its own.
+            if self.held && typed.chars().count() == 1 {
+                self.go_on();
+            }
             self.typed = typed;
             return;
         }
@@ -343,6 +404,7 @@ impl Panel {
 
     /// Go back and forth in what the question is about, as it was drawn last.
     pub fn scroll(&mut self, by: isize, paint: Paint, wide: usize, height: usize) {
+        self.held = false;
         self.body.scroll(by, &pane(paint, wide, height));
     }
 
@@ -361,7 +423,15 @@ impl Panel {
         let blank = usize::from(!self.body.is_empty() && left > 2);
         let starts = match self.starts.take() {
             Some((known, starts)) if known == room => starts,
-            _ => self.body.starts(&pane(paint, wide, 0)),
+            old => {
+                let starts = self.body.starts(&pane(paint, wide, 0));
+                // The lines that were in view take another number of rows now.
+                let lines =
+                    |(_, old): (_, Vec<usize>)| old.iter().filter(|n| **n <= self.seen).count();
+                let lines = old.map_or(0, lines).saturating_sub(1);
+                self.seen = starts.get(lines).copied().unwrap_or(0);
+                starts
+            }
         };
         let all = starts.last().copied().unwrap_or(0);
         let long = all > left - blank;
@@ -381,7 +451,14 @@ impl Panel {
             .map_or(0, |(place, _)| place.above(&starts));
         let last = first + inside.len();
         self.starts = Some((room, starts));
-        self.read |= !unseen && last == all;
+        self.drawn = Some((paint, wide, height));
+        if !unseen && first <= self.seen {
+            self.seen = self.seen.max(last);
+        }
+        if !self.read && !unseen && self.seen == all {
+            self.read = true;
+            self.rest_came = self.held;
+        }
         if !self.selected {
             self.at = match self.read {
                 true => self.first,
@@ -472,6 +549,18 @@ impl Panel {
         if let Some(hint) = &self.hint {
             return Edge {
                 left: vec![paint.yellow(hint)],
+                ..Edge::default()
+            };
+        }
+        if self.held {
+            let (what, next) = match self.read {
+                true => ("that was the rest", "now you can answer"),
+                false => ("first read all of it", "the same key goes on"),
+            };
+            let place = place.map(|text| paint.yellow(&text));
+            let left = [Some(paint.yellow(what)), Some(next.into()), place];
+            return Edge {
+                left: left.into_iter().flatten().collect(),
                 ..Edge::default()
             };
         }

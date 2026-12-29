@@ -18,6 +18,8 @@ use crate::protocol::Asks;
 /// Someone still typing a message must not answer a question with it. A pause this long, with the
 /// question on screen, means they have seen it.
 const SETTLE: Duration = Duration::from_millis(500);
+/// Stands before each row of an agent's own words.
+const QUOTE: &str = "┃ ";
 const NOT_NEEDED: &str = "not needed any more";
 
 /// An open question.
@@ -112,19 +114,16 @@ impl Asked {
         paint: Paint,
     ) -> Self {
         const TITLE: &str = "Question";
-        let lines: Lines = plain(text).lines().map(Line::said).collect();
-        let panel = match options.is_empty() {
+        let labels: Vec<String> = options.iter().map(|option| on_one_line(option)).collect();
+        let panel = match labels.is_empty() {
             true => Panel::line(TITLE, "", false),
-            false => Panel::list(TITLE, &options),
+            false => Panel::list(TITLE, &labels),
         };
-        let panel = panel.from(who).about(lines);
-        let mut card: Lines = plain(text)
-            .lines()
-            .map(|l| Line::said(&paint.bold(l)))
-            .collect();
-        card.extend(options.iter().enumerate().map(|(n, option)| {
+        let panel = panel.from(who).about(quoted(text, who, paint));
+        let mut card = quoted(text, who, paint);
+        card.extend(labels.iter().enumerate().map(|(n, label)| {
             let number = paint.accent(&(n + 1).to_string());
-            Line::words(format!("{number} {}", plain(option))).hanging(2)
+            Line::words(format!("{number} {label}")).hanging(2)
         }));
         Self::new(
             panel,
@@ -146,6 +145,10 @@ impl Asked {
 
     /// It is on screen now.
     pub fn shown(&mut self) {
+        // A key that is held down goes through all parts at once, and the last one needs its time too.
+        if self.panel.rest_came() {
+            self.seen_anew();
+        }
         self.since.get_or_insert_with(Instant::now);
     }
 
@@ -215,7 +218,7 @@ impl Asked {
                     unreachable!("matched above");
                 };
                 let told = match &reply {
-                    Some(reply) => paint.green(&plain(reply)),
+                    Some(reply) => paint.green(&on_one_line(reply)),
                     None => paint.dim("no answer"),
                 };
                 if let Some(reply) = reply {
@@ -340,6 +343,22 @@ impl Asked {
             trusted: false,
         }
     }
+}
+
+/// The words of `who`, each row behind a bar. They must not pass for a question of Varuna's own.
+pub fn quoted(text: &str, who: &str, paint: Paint) -> Lines {
+    let bar = paint.agent(who, QUOTE);
+    let lines = plain(text);
+    let lines = lines
+        .lines()
+        .map(|line| Line::said(line).behind(&bar, &bar));
+    lines.collect()
+}
+
+/// An option of an agent. More than one line of it could look like something of ours.
+pub fn on_one_line(option: &str) -> String {
+    let words: Vec<String> = option.split_whitespace().map(plain).collect();
+    words.join(" ")
 }
 
 fn permission(question: &Question, who: &str, careful: bool, paint: Paint) -> Panel {
