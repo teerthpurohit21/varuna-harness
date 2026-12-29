@@ -112,9 +112,9 @@ async fn nothing_is_sent_to_another_address() {
 #[tokio::test]
 async fn only_a_plan_gets_its_requests_compressed() {
     let long = Request {
-        messages: vec![Message::User {
-            text: "fn main() { println!(\"नमस्ते\"); }\n".repeat(80_000),
-        }],
+        messages: vec![Message::user(
+            "fn main() { println!(\"नमस्ते\"); }\n".repeat(80_000),
+        )],
         ..with_tools()
     };
     let session =

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{hash, int_arg, lock, spec, str_arg};
-use crate::picture;
+use crate::media;
 use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -43,7 +43,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         spec(
             "read",
-            "Read a text file with line numbers, or look at a picture (PNG, JPEG, GIF, WebP). Read a file before editing or replacing it. For long files pass offset and limit.",
+            "Read a text file with line numbers, or look at a picture (PNG, JPEG, GIF, WebP) or a PDF. Read a file before editing or replacing it. For long files pass offset and limit.",
             json!({
                 "path": {"type": "string", "description": "File path, relative to the workspace root"},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to return (1-based)"},
@@ -69,16 +69,16 @@ impl Tool for Read {
         let limit = int_arg(&args, "limit", 2000, 1, 2000)? as usize;
         let shown = &ctx.workspace.relative(&path);
         let bytes = load(&path, shown)?;
-        if picture::is_picture(&bytes) {
+        if media::is_media(&bytes) {
             let name = shown.display().to_string();
-            let picture = picture::prepare(&name, bytes).await;
-            let picture = picture.map_err(|why| {
-                Error::tool(format!("{name} cannot be shown as a picture: {why}."))
-            })?;
+            let made = media::prepare(&name, bytes);
+            let made = ctx.cancel.run_until_cancelled(made).await;
+            let made = made
+                .ok_or(Error::Cancelled)?
+                .map_err(|why| Error::tool(format!("{name} cannot be shown: {why}.")))?;
             return Ok(ToolOutput {
-                content: picture.label(),
-                data: json!({"width": picture.original.0, "height": picture.original.1}),
-                pictures: vec![picture],
+                content: made.label(),
+                media: vec![made],
                 ..ToolOutput::default()
             });
         }
@@ -186,11 +186,40 @@ mod tests {
         let ctx = test_ctx(dir.path());
         let seen = Read.run(json!({"path": "a.txt"}), &ctx).await.unwrap();
         assert_eq!(seen.content, "[Picture a.txt, 40x30]");
-        assert_eq!(seen.pictures.len(), 1);
+        assert_eq!(seen.media.len(), 1);
         let text = Read.run(json!({"path": "b.png"}), &ctx).await.unwrap();
-        assert!(text.content.contains("only text") && text.pictures.is_empty());
+        assert!(text.content.contains("only text") && text.media.is_empty());
         let broken = Read.run(json!({"path": "c.png"}), &ctx).await;
         let why = broken.unwrap_err().to_string();
-        assert!(why.contains("c.png cannot be shown as a picture"), "{why}");
+        assert!(why.contains("c.png cannot be shown"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_nobody_waits_for_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), crate::picture::tests::png(40, 30)).unwrap();
+        let ctx = test_ctx(dir.path());
+        ctx.cancel.cancel();
+        let given_up = Read.run(json!({"path": "a.png"}), &ctx).await;
+        assert!(matches!(given_up, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_pdf_goes_along_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = include_bytes!("../../tests/pdf/plain.pdf");
+        std::fs::write(dir.path().join("a.pdf"), pdf).unwrap();
+        let locked = include_bytes!("../../tests/pdf/r6_locked.pdf");
+        std::fs::write(dir.path().join("b.pdf"), locked).unwrap();
+        let ctx = test_ctx(dir.path());
+        let seen = Read.run(json!({"path": "a.pdf"}), &ctx).await.unwrap();
+        assert_eq!(seen.content, "[PDF a.pdf]");
+        assert_eq!(seen.media[0].bytes, pdf);
+        let locked = Read.run(json!({"path": "b.pdf"}), &ctx).await;
+        let why = locked.unwrap_err().to_string();
+        assert!(
+            why.contains("b.pdf cannot be shown: it needs a password"),
+            "{why}"
+        );
     }
 }

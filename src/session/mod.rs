@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::picture::Picture;
+use crate::media::Media;
+use crate::pdf;
 use crate::protocol::{Attachment, Outcome, ToolCall, ToolResult, Usage};
 use crate::redaction::{redact_text, redact_value};
 use crate::workspace::FileLock;
@@ -94,7 +95,7 @@ impl SessionStore {
         }
     }
 
-    /// Bytes that stored content takes, pictures above all.
+    /// Bytes that stored content takes, pictures and PDFs above all.
     pub fn stored(&self) -> u64 {
         let files = fs::read_dir(self.root.join(BLOBS)).into_iter().flatten();
         let sizes = files.filter_map(|file| Some(file.ok()?.metadata().ok()?.len()));
@@ -465,26 +466,33 @@ impl Session {
         self.store.keep(&self.store.redact_bytes(bytes), "")
     }
 
-    /// Store a picture as it is, because hiding a secret in it would break it. The ending lets other
-    /// programs open it.
-    pub fn put_picture(&self, picture: &Picture) -> Result<Attachment> {
-        let ending = match picture.mime {
+    /// Store a picture or a PDF as it is, because hiding a secret in it would break it. The ending lets
+    /// other programs open it.
+    pub fn put_media(&self, media: &Media) -> Result<Attachment> {
+        let ending = match media.mime {
             "image/png" => ".png",
+            pdf::MIME => ".pdf",
             _ => ".jpg",
         };
         Ok(Attachment {
-            file: self.store.keep(&picture.bytes, ending)?,
-            name: picture.name.clone(),
-            mime: picture.mime.into(),
-            bytes: picture.bytes.len(),
-            width: picture.width,
-            height: picture.height,
+            file: self.store.keep(&media.bytes, ending)?,
+            name: media.name.clone(),
+            mime: media.mime.into(),
+            bytes: media.bytes.len(),
+            width: media.width,
+            height: media.height,
+            pages: media.pages,
         })
     }
 
-    /// The content of a stored picture. `None` when it is gone, or is not what was stored.
-    pub fn picture(&self, attachment: &Attachment) -> Option<Vec<u8>> {
+    /// The content of a stored picture or PDF. `None` when it is gone, or is not what was stored.
+    pub fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
         self.store.kept(&attachment.file, attachment.bytes)
+    }
+
+    /// Where other programs find it.
+    pub fn media_path(&self, attachment: &Attachment) -> PathBuf {
+        self.store.root.join(BLOBS).join(&attachment.file)
     }
 
     fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {

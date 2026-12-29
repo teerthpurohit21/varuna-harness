@@ -411,7 +411,7 @@ async fn failing_tests_escalate_with_evidence_and_no_transcript() {
     assert_eq!(kinds.iter().filter(|k| *k == "escalated").count(), 1);
     let seen = b.seen.lock().unwrap();
     let first_strong = &seen[4];
-    let Message::User { text } = &first_strong.messages[0] else {
+    let Message::User { text, .. } = &first_strong.messages[0] else {
         panic!()
     };
     assert_eq!(first_strong.messages.len(), 1);
@@ -505,7 +505,7 @@ async fn a_turn_stopped_before_its_model_is_ready_keeps_the_message() {
     let outcome = b.engine.turn("hello", &cancel).await.unwrap();
     assert_eq!(outcome.stop, Stop::Cancelled);
     assert_eq!(count(&b.engine, "routing"), 0);
-    let heard = matches!(&b.engine.messages[..], [Message::User { text }] if text == "hello");
+    let heard = matches!(&b.engine.messages[..], [Message::User { text, .. }] if text == "hello");
     assert!(heard, "{:?}", b.engine.messages);
 }
 
@@ -557,9 +557,7 @@ fn a_call_lost_in_a_crash_gets_an_answer() {
             }],
             native: None,
         },
-        Message::User {
-            text: "hello?".into(),
-        },
+        Message::user("hello?"),
     ];
     close_dangling(&mut messages);
     let Message::Tool { results } = &messages[1] else {
@@ -608,7 +606,7 @@ async fn a_full_context_is_rebuilt_and_the_work_goes_on() {
         1
     );
     let last = seen.lock().unwrap().last().unwrap().messages.clone();
-    let Message::User { text } = &last[0] else {
+    let Message::User { text, .. } = &last[0] else {
         panic!()
     };
     assert!(text.contains("## Goal") && text.contains("fix this log"));
@@ -731,7 +729,7 @@ async fn a_bad_summary_never_replaces_the_conversation() {
     for bad in [say("  "), cut_off, fails(BackendErrorKind::InvalidRequest)] {
         let (_dir, engine, outcome) = overfull(bad, &CancellationToken::new()).await;
         assert_eq!(outcome.unwrap().text, "finished");
-        let Message::User { text } = &engine.messages[0] else {
+        let Message::User { text, .. } = &engine.messages[0] else {
             panic!()
         };
         assert!(
@@ -1016,7 +1014,7 @@ async fn a_cut_off_tool_call_does_not_run_and_endless_cut_offs_are_not_success()
     assert_eq!(outcome.stop, Stop::CutOff);
     assert!(!b.dir.path().join("b.txt").exists());
     let last = b.seen.lock().unwrap()[1].messages.last().cloned().unwrap();
-    assert!(matches!(last, Message::User { text } if text.contains("smaller parts")));
+    assert!(matches!(last, Message::User { text, .. } if text.contains("smaller parts")));
 }
 
 #[tokio::test]
@@ -1060,7 +1058,7 @@ async fn a_rebuild_keeps_what_the_user_asked_not_our_own_notes() {
         )
         .await
         .unwrap();
-    let Message::User { text } = &b.engine.messages[0] else {
+    let Message::User { text, .. } = &b.engine.messages[0] else {
         panic!()
     };
     assert!(text.contains("THE REAL REQUEST"));
@@ -1423,12 +1421,17 @@ async fn a_message_nobody_answered_is_not_read_twice() {
 
 #[test]
 fn only_the_unread_part_of_a_message_is_taken_back() {
-    let user = |text: &str| Message::User { text: text.into() };
-    let mut messages = vec![user("one")];
-    push_user(&mut messages, "two");
-    assert!(take_back(&mut messages, "two"));
-    assert_eq!(format!("{messages:?}"), format!("{:?}", [user("one")]));
-    assert!(!take_back(&mut messages, "other"));
+    let file = |name: &str| Attachment {
+        file: name.into(),
+        ..Attachment::default()
+    };
+    let mut messages = Vec::new();
+    push_user(&mut messages, "one", vec![file("1.png")]);
+    let before = format!("{messages:?}");
+    push_user(&mut messages, "two", vec![file("2.png"), file("3.png")]);
+    assert!(take_back(&mut messages, "two", 2));
+    assert_eq!(format!("{messages:?}"), before);
+    assert!(!take_back(&mut messages, "other", 0));
 }
 
 #[tokio::test]

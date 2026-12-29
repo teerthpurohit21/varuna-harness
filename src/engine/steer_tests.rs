@@ -111,7 +111,8 @@ async fn a_message_reaches_the_model_right_after_the_results_of_the_running_call
     ];
     let turn = turn(test_config(), script, vec![]).await;
     assert_eq!(turn.outcome.unwrap().text, "Then b.txt.");
-    let [.., Message::Tool { results }, Message::User { text }] = &turn.seen[1].messages[..] else {
+    let [.., Message::Tool { results }, Message::User { text, .. }] = &turn.seen[1].messages[..]
+    else {
         panic!("{:?}", turn.seen[1].messages)
     };
     assert_eq!((results.len(), text.as_str()), (1, "no, b.txt"));

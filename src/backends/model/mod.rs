@@ -12,7 +12,7 @@ use reqwest::header::{AUTHORIZATION, HeaderName};
 use super::effort;
 use crate::auth::{Candidate, Candidates, CredentialSummary};
 use crate::config::{Config, ProviderConfig};
-use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Usage};
+use crate::protocol::{Capabilities, EventStream, ModelBackend, Request, Takes, Usage};
 use crate::{Error, Result};
 
 mod answer;
@@ -31,6 +31,7 @@ mod wire;
 use answer::Answer;
 use ask::Target;
 use catalog::OLLAMA;
+pub(crate) use http::exposed;
 
 /// What chose the first model before Varuna knew more providers, and still does. Any other variable
 /// may be set for another program, so it starts a provider only when nothing else can run.
@@ -195,8 +196,7 @@ struct Adapter {
     target: Target,
     family: String,
     capabilities: Capabilities,
-    /// Room for pictures in one request, in bytes of base64.
-    pictures: usize,
+    takes: Takes,
     endpoint: http::Endpoint,
     /// A ChatGPT login is among the credentials.
     plan: bool,
@@ -227,7 +227,7 @@ fn adapter(
     let key_header = key_header(provider, configured);
     Ok(Adapter {
         capabilities: capabilities(provider, model, settings, installed.as_ref()),
-        pictures: room_for_pictures(provider, model, installed.as_ref()),
+        takes: takes(provider, model, installed.as_ref()),
         family: catalog::family(provider, model),
         plan: provider == "openai" && credentials.iter().any(|held| held.summary.is_login()),
         endpoint: http::Endpoint::new(provider, &base, key_header, credentials)?,
@@ -248,18 +248,25 @@ fn longest_answer(window: u32, listed: u32) -> u32 {
     listed.min(if real { LONGEST } else { USUAL })
 }
 
-/// A model that nobody has described may see: it says so itself if it does not.
-fn room_for_pictures(provider: &str, model: &str, installed: Option<&ollama::Installed>) -> usize {
+/// A model that nobody has described may take a file: it says so itself if it does not.
+fn takes(provider: &str, model: &str, installed: Option<&ollama::Installed>) -> Takes {
     let known = catalog::find(provider, model);
     let blind =
         known.is_some_and(|model| model.blind) || installed.is_some_and(|found| !found.sees);
-    match provider {
-        _ if blind => 0,
-        // They take 20 MB for a whole request:
-        // <https://ai.google.dev/gemini-api/docs/image-understanding>,
-        // <https://console.groq.com/docs/vision>
-        "gemini" | "groq" => 15 * 1024 * 1024,
-        _ => 25 * 1024 * 1024,
+    let usual = Takes::default();
+    Takes {
+        pictures: !blind,
+        // Ollama has no way to send one, and OpenRouter answers for the models that it lists.
+        pdfs: known.map_or(!matches!(provider, OLLAMA | "openrouter"), |model| {
+            model.pdf
+        }),
+        room: match provider {
+            // They take 20 MB for a whole request:
+            // <https://ai.google.dev/gemini-api/docs/image-understanding>,
+            // <https://console.groq.com/docs/vision>
+            "gemini" | "groq" => 15 * 1024 * 1024,
+            _ => usual.room,
+        },
     }
 }
 
@@ -311,8 +318,8 @@ impl ModelBackend for Adapter {
         }
     }
 
-    fn pictures(&self) -> usize {
-        self.pictures
+    fn takes(&self) -> Takes {
+        self.takes
     }
 
     fn on_plan(&self) -> bool {

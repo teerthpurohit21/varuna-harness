@@ -29,12 +29,12 @@ mod allowed;
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod media;
 mod mention;
 mod model;
 mod old;
 mod past;
 mod patience;
-mod pictures;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -119,8 +119,14 @@ pub struct Engine {
     prompt: prompt::Prompt,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
-    /// By model, the most pictures it took in one request after it had refused more.
-    picture_limits: HashMap<String, usize>,
+    /// By model, the most pictures and PDFs it took in one request after it had refused more.
+    media_limits: HashMap<String, usize>,
+    /// For the next message of the user, each with the line that stands for it in the text.
+    attached: Vec<(String, Attachment)>,
+    /// The files of the request at hand. They outlive a summary and go to a stronger model.
+    own: Vec<Attachment>,
+    /// What the user knows does not go along.
+    told: HashSet<(media::Why, String)>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
     /// The built-in skills each of those sessions has been given.
@@ -298,7 +304,10 @@ impl Engine {
             live,
             messages: past.messages,
             call_ids,
-            picture_limits: HashMap::new(),
+            media_limits: HashMap::new(),
+            attached: Vec::new(),
+            own: Vec::new(),
+            told: HashSet::new(),
             agent_sessions: past.agent_sessions,
             agent_skills: past.agent_skills,
             agents_seen: past.agents_seen,
@@ -361,6 +370,7 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        self.own.clear();
         self.old = old::Old::NotAsked;
         self.before.release();
         self.hooks
@@ -383,10 +393,16 @@ impl Engine {
             self.given_context.clone_from(&context);
         }
         self.typed.get_or_insert_with(|| input.to_string());
-        let input = match &context {
-            Some(context) => input.to_owned() + &context_block(context),
-            None => input.to_string(),
-        };
+        let mut jobs = jobs;
+        let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
+        let to_agent = !named.is_empty() || matches!(self.router.main(), Target::Agent(_));
+        let files = self.attached_lines(to_agent);
+        named.iter_mut().for_each(|job| job.task += &files);
+        let mut input = input.to_owned() + &files;
+        if let Some(context) = &context {
+            input += &context_block(context);
+        }
+        let attached = self.attached.len();
         let outcome = match (jobs, self.router.main().clone()) {
             (Err(error), _) => Err(error),
             (Ok(jobs), _) if !jobs.is_empty() => self.team_turn(&input, jobs, cancel).await,
@@ -394,8 +410,9 @@ impl Engine {
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
         let outcome = self.give_back(outcome);
-        // It belongs to a message that did not get as far as the session.
+        // They belong to a message that did not get as far as the session.
         self.typed = None;
+        self.attached.clear();
         let outcome = match outcome {
             Err(Error::Cancelled) => {
                 self.drop_question()?;
@@ -438,9 +455,11 @@ impl Engine {
                 self.session
                     .append("error", json!({"message": error.to_string()}))?;
                 // Nobody has read it, and the user sends it again or drops it.
-                if take_back(&mut self.messages, &input) {
-                    self.session
-                        .append("message_dropped", json!({"text": input}))?;
+                if take_back(&mut self.messages, &input, attached) {
+                    self.session.append(
+                        "message_dropped",
+                        json!({"text": input, "attached": attached}),
+                    )?;
                     self.pending_context = context;
                 }
                 if is_sign_in(error) {
@@ -517,8 +536,14 @@ impl Engine {
         {
             said["typed"] = typed.into();
         }
+        let mut attached = Vec::new();
+        if source == "user" && !self.attached.is_empty() {
+            attached.extend(self.attached.drain(..).map(|(_, one)| one));
+            said["attachments"] = json!(attached);
+            self.own.extend(attached.clone());
+        }
         self.session.append("user_message", said)?;
-        push_user(&mut self.messages, message);
+        push_user(&mut self.messages, message, attached);
         Ok(())
     }
 
@@ -808,21 +833,23 @@ impl Engine {
 }
 
 /// Consecutive user messages are merged: some providers reject them, and it is the same speaker.
-fn push_user(messages: &mut Vec<Message>, message: &str) {
+fn push_user(messages: &mut Vec<Message>, message: &str, attached: Vec<Attachment>) {
     match messages.last_mut() {
-        Some(Message::User { text }) => {
+        Some(Message::User { text, attachments }) => {
             text.push_str("\n\n");
             text.push_str(message);
+            attachments.extend(attached);
         }
         _ => messages.push(Message::User {
             text: message.into(),
+            attachments: attached,
         }),
     }
 }
 
-/// Undo `push_user`, when no answer has followed.
-fn take_back(messages: &mut Vec<Message>, message: &str) -> bool {
-    let Some(Message::User { text }) = messages.last_mut() else {
+/// Undo `push_user`, when no answer has followed. `attached` is how many files came with the message.
+fn take_back(messages: &mut Vec<Message>, message: &str, attached: usize) -> bool {
+    let Some(Message::User { text, attachments }) = messages.last_mut() else {
         return false;
     };
     if text == message {
@@ -833,6 +860,7 @@ fn take_back(messages: &mut Vec<Message>, message: &str) -> bool {
         return false;
     };
     *text = before.trim_end().to_owned();
+    attachments.truncate(attachments.len().saturating_sub(attached));
     true
 }
 
@@ -895,15 +923,26 @@ fn context_block(context: &str) -> String {
     format!("\n\n<context>\n{context}\n</context>")
 }
 
+fn attachments(payload: &Value) -> Vec<Attachment> {
+    let known = payload.get("attachments").cloned();
+    let known = known.and_then(|all| serde_json::from_value(all).ok());
+    known.unwrap_or_default()
+}
+
 /// Conversation state from durable events only.
 fn rebuild(events: &[&Event]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     for event in events {
         let payload = &event.payload;
         match event.kind.as_str() {
-            "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
+            "user_message" => {
+                let said = text(payload, "text").unwrap_or_default();
+                push_user(&mut messages, &said, attachments(payload));
+            }
             "message_dropped" => {
-                take_back(&mut messages, &text(payload, "text").unwrap_or_default());
+                let attached = payload["attached"].as_u64().unwrap_or(0);
+                let said = text(payload, "text").unwrap_or_default();
+                take_back(&mut messages, &said, usize::try_from(attached).unwrap_or(0));
             }
             "assistant_message" => {
                 let calls = payload
@@ -950,6 +989,7 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
             "context_reset" => {
                 messages = vec![Message::User {
                     text: text(payload, "packet").unwrap_or_default(),
+                    attachments: attachments(payload),
                 }];
             }
             _ => {}
@@ -1066,11 +1106,11 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+mod media_tests;
+#[cfg(test)]
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
-#[cfg(test)]
-mod picture_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

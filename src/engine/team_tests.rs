@@ -1462,3 +1462,17 @@ async fn what_a_team_broke_is_blamed_on_it() {
     let done = engine.turn("@local/one write it", &never).await.unwrap();
     assert_eq!(done.stop, Stop::VerifyFailed, "{done:?}");
 }
+
+#[tokio::test]
+async fn an_agent_named_in_the_message_hears_of_an_attached_file_too() {
+    let (dir, server) = (repo().await, turned_down().await);
+    let mut engine = chat(dir.path(), config(&server), vec![]).await;
+    let picture = dir.path().join("1.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    let never = CancellationToken::new();
+    engine.attach_files(&[picture], &never).await.unwrap();
+    engine.turn("@local/one look", &never).await.unwrap();
+    let request = server.received_requests().await.unwrap().remove(0);
+    let asked = String::from_utf8(request.body).unwrap();
+    assert!(asked.contains("It is this file: "), "{asked}");
+}

@@ -266,9 +266,9 @@ impl Engine {
         };
         let result = match joined {
             Some(Ok(Ok(mut output))) => {
-                let kept = output.pictures.iter().map(|p| self.session.put_picture(p));
+                let kept = output.media.iter().map(|one| self.session.put_media(one));
                 let kept = kept.collect::<Result<_>>().unwrap_or_else(|error| {
-                    let note = format!("\n[The picture could not be stored: {error}]");
+                    let note = format!("\n[It could not be stored, so you cannot see it: {error}]");
                     output.content.push_str(&note);
                     Vec::new()
                 });

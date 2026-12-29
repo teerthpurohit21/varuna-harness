@@ -468,7 +468,7 @@ async fn a_summary_waits_for_the_network_too() {
     engine.router.insert("fake/main", main.clone());
     let long = "line of log\n".repeat(40_000);
     engine.turn(&long, &CancellationToken::new()).await.unwrap();
-    let Message::User { text } = &engine.messages[0] else {
+    let Message::User { text, .. } = &engine.messages[0] else {
         panic!()
     };
     assert!(text.contains("the summary"), "{}", &text[..200]);

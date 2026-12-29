@@ -116,7 +116,12 @@ impl Global {
 #[derive(Subcommand)]
 enum Command {
     /// Do one task and exit. Reads stdin when the prompt is "-"
-    Run { prompt: Vec<String> },
+    Run {
+        prompt: Vec<String>,
+        /// Show a picture or a PDF to the model. Repeat it for more
+        #[arg(short, long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+    },
     /// Pick a way to begin: an agent, an account, a key, or a model on this computer
     Login { way: Option<String> },
     /// Split a goal across several agents, each in its own worktree. `swarm --resume` continues one that stopped

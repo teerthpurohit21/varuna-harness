@@ -403,14 +403,15 @@ fn listing_follows_jsonl_and_survives_a_bad_cache() {
     assert!(projection::Projection::open(&cache).is_ok());
 }
 
-fn picture(bytes: &[u8]) -> Picture {
-    Picture {
+fn picture(bytes: &[u8]) -> Media {
+    Media {
         name: "a.png".into(),
         mime: "image/png",
         bytes: bytes.into(),
         width: 1,
         height: 1,
         original: (1, 1),
+        ..Media::default()
     }
 }
 
@@ -419,7 +420,7 @@ fn a_picture_is_stored_as_it_is_and_only_by_its_name_in_the_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = store(&dir, &["hunter2-secret"]).create().unwrap();
     let kept = session
-        .put_picture(&picture(b"\x89PNG hunter2-secret"))
+        .put_media(&picture(b"\x89PNG hunter2-secret"))
         .unwrap();
     assert!(kept.file.ends_with(".png"));
     session.emit_call(&call("a")).unwrap();
@@ -429,7 +430,7 @@ fn a_picture_is_stored_as_it_is_and_only_by_its_name_in_the_history() {
     let saved = session.payloads(RESULT).next().unwrap().clone();
     let read: ToolResult = serde_json::from_value(saved).unwrap();
     assert_eq!(read, done);
-    let content = session.picture(&read.attachments[0]).unwrap();
+    let content = session.media(&read.attachments[0]).unwrap();
     assert_eq!(content, b"\x89PNG hunter2-secret");
 }
 
@@ -445,7 +446,7 @@ fn only_what_was_stored_is_read_as_a_picture() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(&dir, &[]);
     let session = store.create().unwrap();
-    let kept = session.put_picture(&picture(b"first")).unwrap();
+    let kept = session.put_media(&picture(b"first")).unwrap();
     let blobs = store.root.join("blobs");
     fs::write(store.root.join("secret"), b"first").unwrap();
     let named = |file: &str| Attachment {
@@ -463,25 +464,25 @@ fn only_what_was_stored_is_read_as_a_picture() {
         &format!("{hash}.pdf"),
         &format!("../blobs/{hash}.png"),
     ] {
-        assert!(session.picture(&named(file)).is_none(), "{file}");
+        assert!(session.media(&named(file)).is_none(), "{file}");
     }
 
     let path = blobs.join(&kept.file);
     fs::write(&path, b"other").unwrap();
-    assert!(session.picture(&kept).is_none(), "another content");
+    assert!(session.media(&kept).is_none(), "another content");
     // The next time it is stored, the right content is put there.
-    session.put_picture(&picture(b"first")).unwrap();
-    assert!(session.picture(&kept).is_some());
+    session.put_media(&picture(b"first")).unwrap();
+    assert!(session.media(&kept).is_some());
 
     #[cfg(unix)]
     {
         // As long as the picture itself, and with the right content behind it.
-        let kept = session.put_picture(&picture(b"nine byte")).unwrap();
+        let kept = session.put_media(&picture(b"nine byte")).unwrap();
         fs::write(store.root.join("secret"), b"nine byte").unwrap();
         let path = blobs.join(&kept.file);
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("../secret", &path).unwrap();
-        assert!(session.picture(&kept).is_none(), "a link leads elsewhere");
+        assert!(session.media(&kept).is_none(), "a link leads elsewhere");
     }
 }
 
@@ -540,7 +541,7 @@ fn a_conversation_is_never_written_through_a_link() {
         let opened = [session.create().ok(), session.resume(id).ok()];
         for mut session in opened.into_iter().flatten() {
             let _ = session.put_blob(b"blob");
-            let _ = session.put_picture(&picture(b"picture"));
+            let _ = session.put_media(&picture(b"picture"));
             let _ = session.append("note", json!({}));
         }
         theirs.assert_untouched(link);

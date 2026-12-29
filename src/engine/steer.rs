@@ -80,7 +80,7 @@ impl Engine {
             return outcome;
         }
         unanswered.reverse();
-        unanswered.retain(|text| take_back(&mut self.messages, text));
+        unanswered.retain(|text| take_back(&mut self.messages, text, 0));
         unanswered
             .iter()
             .for_each(|text| self.pending.put_back(text));
