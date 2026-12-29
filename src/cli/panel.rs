@@ -251,6 +251,7 @@ impl Panel {
         let choice = self.choices.get(at)?;
         let Some(ask) = choice.asks else {
             if self.is_early(at) {
+                self.typed.clear();
                 self.go_on();
                 return None;
             }
