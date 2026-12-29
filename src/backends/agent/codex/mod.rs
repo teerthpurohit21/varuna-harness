@@ -278,6 +278,9 @@ impl Turn<'_, '_> {
                 }
                 message = self.peer.next() => match message {
                     None => return,
+                    Some(Message::Request { id, method, .. }) if self.open.contains_key(&id.to_string()) => {
+                        self.refuse_both(&id, &method);
+                    }
                     Some(Message::Request { id, method, params }) => {
                         if let Some((question, consent)) = self.question(&id, &method, &params, consent) {
                             let withdrawn = CancellationToken::new();
@@ -300,7 +303,8 @@ impl Turn<'_, '_> {
                     Some(Message::Answer { to, result: Err(_) }) => self.message_refused(to),
                 },
                 Some((id, reply)) = asked.next(), if !asked.is_empty() => {
-                    if let Some((open, reply)) = self.open.remove(&id).zip(reply) {
+                    // One that was taken back is no longer in there, and another may have its number by now.
+                    if let Some(reply) = reply && let Some(open) = self.open.remove(&id) {
                         self.reply(&open, reply);
                     }
                 }
@@ -367,6 +371,21 @@ impl Turn<'_, '_> {
             Some(no) => self.peer.answer(id, no),
             None => self.peer.refuse(id),
         }
+    }
+
+    /// An answer names nothing but the number. So with two questions under one, a yes to the first could count
+    /// for the second, which nobody has seen.
+    fn refuse_both(&mut self, id: &Value, method: &str) {
+        let Some(first) = self.open.remove(&id.to_string()) else {
+            return;
+        };
+        first.withdrawn.cancel();
+        match first.method == method {
+            true => self.refuse(id, method),
+            false => self.peer.refuse(id),
+        }
+        self.news
+            .notice("asked for two things under one number, so both were refused");
     }
 
     fn reply(&mut self, open: &Open, reply: Reply) {

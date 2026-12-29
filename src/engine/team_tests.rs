@@ -472,8 +472,8 @@ struct Answer(Approval, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Approver for Answer {
-    async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
-        self.1.lock().unwrap().push(reason);
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.1.lock().unwrap().push(wish.told());
         self.0.clone()
     }
 }
@@ -625,9 +625,10 @@ struct Always(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Approver for Always {
-    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
-        self.0.lock().unwrap().push(format!("{reason} | {rule}"));
-        Approval::Session(rule)
+    async fn approve(&self, wish: Wish) -> Approval {
+        let asked = format!("{} | {}", wish.told(), wish.rule);
+        self.0.lock().unwrap().push(asked);
+        Approval::Session(wish.rule)
     }
 }
 

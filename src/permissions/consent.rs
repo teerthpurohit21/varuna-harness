@@ -23,6 +23,8 @@ pub struct Request<'a> {
     pub subjects: &'a [Subject],
     /// What else it would do that the call does not show.
     pub more: &'a str,
+    /// Why, in its own words. They are no fact.
+    pub says: &'a str,
 }
 
 #[derive(Clone)]
@@ -71,7 +73,7 @@ impl Consent {
             return Ok(());
         };
         let call = request.call;
-        let reason = self.named(call, &reason) + request.more;
+        let reason = self.named(call, &reason);
         let (name, subjects) = (&call.name, request.subjects);
         // What a run that nobody watches says is how to allow it before the next one.
         let rule = match self.approver.attended() {
@@ -86,15 +88,18 @@ impl Consent {
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),
-            reason: reason.clone(),
+            reason,
+            more: request.more.into(),
+            says: request.says.into(),
             lasts: self.lasts(self.is_for_later(&rule, call, request.subjects)),
             rule,
             replaces,
         };
+        let told = wish.told();
         let approval = self.approver.approve(wish).await;
         let for_later = matches!(approval, Approval::Always(_));
         match approval {
-            Approval::Once => self.record(call, "approved_once", &reason),
+            Approval::Once => self.record(call, "approved_once", &told),
             Approval::Session(rule) | Approval::Always(rule) => {
                 self.record(call, "approved_session", &rule);
                 self.allow(&rule, call, request.subjects, for_later);
