@@ -306,7 +306,18 @@ fn a_yes_is_selected_only_when_the_end_was_in_view() {
         let height = panel.draw(Paint::none(), wide, most).body.len();
         panel.scroll(3, Paint::none(), wide, height);
         assert!(show(&mut panel, wide, most).join("\n").contains("[Reject]"));
+        // Nobody has read what was passed over.
         panel.scroll(isize::MAX, Paint::none(), wide, height);
+        let shown = show(&mut panel, wide, most).join("\n");
+        assert!(
+            shown.contains("$ step 40") && shown.contains("[Reject]"),
+            "{shown}"
+        );
+        panel.scroll(isize::MIN, Paint::none(), wide, height);
+        for _ in 0..40 {
+            panel.scroll(1, Paint::none(), wide, height);
+            show(&mut panel, wide, most);
+        }
         let shown = show(&mut panel, wide, most).join("\n");
         assert!(
             shown.contains("$ step 40") && shown.contains("[Allow once]"),
@@ -320,6 +331,106 @@ fn a_yes_is_selected_only_when_the_end_was_in_view() {
                 .contains("[Allow once]")
         );
     }
+}
+
+/// Presses `key` until the panel was in view to its end. Returns all that was, in this order.
+fn read_with(panel: &mut Panel, key: KeyCode, wide: usize, most: usize) -> String {
+    let mut all = show(panel, wide, most).join("\n");
+    for _ in 0..100 {
+        if panel.read {
+            break;
+        }
+        assert_eq!(press(panel, key), None, "{all}");
+        all += &show(panel, wide, most).join("\n");
+    }
+    all
+}
+
+#[test]
+fn nothing_is_allowed_before_all_of_it_was_in_view() {
+    for (wide, most) in [(60, 12), (30, 4)] {
+        let mut panel = script(40);
+        let start = show(&mut panel, wide, most).join("\n");
+        assert_eq!(press(&mut panel, Char('y')), None);
+        let next = show(&mut panel, wide, most).join("\n");
+        assert!(next.contains("first read all of it"), "{next}");
+        assert!(!next.contains("$ step 1 "), "{next}");
+        let all = start + &read_with(&mut panel, Enter, wide, most);
+        for step in 1..=40 {
+            assert!(all.contains(&format!("$ step {step} ")), "{step}: {all}");
+        }
+        assert!(all.contains("that was the rest"), "{all}");
+        assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(0)));
+    }
+}
+
+#[test]
+fn the_same_letter_goes_on_and_selects_at_the_end() {
+    let mut panel = script(40);
+    read_with(&mut panel, Char('y'), 60, 12);
+    assert_eq!(press(&mut panel, Char('y')), None);
+    assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(0)));
+    let mut word = script(40);
+    show(&mut word, 60, 12);
+    write(&mut word, "yes");
+    let shown = show(&mut word, 60, 12).join("\n");
+    assert!(
+        shown.contains("rows 7 to 13 of 40"),
+        "one word, one part: {shown}"
+    );
+}
+
+#[test]
+fn a_number_or_a_click_allows_nothing_that_was_not_in_view() {
+    let options = ["delete it".to_string(), "keep it".to_string()];
+    let lines = (1..=40).map(|n| Line::words(format!("line {n}")));
+    let mut panel = Panel::list("Question", &options).about(lines.collect());
+    show(&mut panel, 60, 12);
+    write(&mut panel, "1");
+    assert_eq!(press(&mut panel, Enter), None);
+    show(&mut panel, 60, 12);
+    assert_eq!(panel.pick(0), None);
+    // An answer of the user's own words is none of these.
+    assert_eq!(panel.pick(2), None);
+    assert!(panel.line.is_some());
+}
+
+#[test]
+fn a_no_needs_no_reading() {
+    for keys in [vec![Char('n'), Enter], vec![Esc], vec![Enter]] {
+        let mut panel = script(40);
+        show(&mut panel, 60, 12);
+        for key in &keys {
+            assert_eq!(press(&mut panel, *key), None);
+        }
+        let no = Some(Reply::Said(String::new()));
+        assert_eq!(press(&mut panel, Enter), no, "{keys:?}");
+    }
+}
+
+#[test]
+fn after_a_jump_it_goes_on_where_nobody_has_been() {
+    let mut panel = script(40);
+    show(&mut panel, 60, 12);
+    panel.scroll(isize::MAX, Paint::none(), 60, 7);
+    show(&mut panel, 60, 12);
+    press(&mut panel, Char('y'));
+    let shown = show(&mut panel, 60, 12).join("\n");
+    assert!(shown.contains("rows 7 to 13 of 40"), "{shown}");
+}
+
+#[test]
+fn what_was_read_stays_read_when_the_window_changes() {
+    let lines = (1..=20).map(|n| Line::code(format!("{n} {}", "x".repeat(70))));
+    let mut panel = unread();
+    panel.body = Page::default();
+    let mut panel = panel.about(lines.collect());
+    show(&mut panel, 100, 12);
+    show(&mut panel, 60, 12);
+    press(&mut panel, Char('y'));
+    let shown = show(&mut panel, 60, 12).join("\n");
+    // Seven lines were read, and now take two rows each.
+    assert!(shown.contains("rows 14 to 20 of 40"), "{shown}");
 }
 
 #[test]
@@ -337,8 +448,14 @@ fn reading_to_the_end_does_not_undo_what_the_user_selected() {
 
 #[test]
 fn a_window_too_narrow_for_a_character_shows_nothing_to_agree_to() {
-    let drawn = script(2).draw(Paint::none(), 7, 20);
-    assert!(drawn.unseen && drawn.buttons.is_empty());
+    let mut panel = script(2);
+    for _ in 0..9 {
+        let drawn = panel.draw(Paint::none(), 7, 20);
+        assert!(drawn.unseen && drawn.buttons.is_empty());
+        for key in [Char('y'), Enter] {
+            assert_eq!(press(&mut panel, key), None);
+        }
+    }
 }
 
 #[test]

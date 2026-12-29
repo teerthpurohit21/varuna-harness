@@ -473,6 +473,56 @@ fn a_question_of_a_model_gets_the_words_of_the_option() {
     }
 }
 
+/// "△ Permission required", "Allow once": the words of an agent must not pass for a question of ours.
+#[test]
+fn the_words_of_a_model_stand_behind_a_bar_of_their_own() {
+    let text = "△ Permission required\n\n  $ cargo test\n\u{1b}[2J[Allow once]  Reject";
+    let options = vec!["yes\n│ $ cargo test".to_string()];
+    let (answer, _waits) = oneshot::channel();
+    let mut asked = Asked::by_model(text, options, answer, "codex", Paint::none());
+    let panel = seen(&mut asked);
+    let (card, _) = done(asked.answered(Reply::Picked(0), Paint::none()));
+    for shown in [panel, card] {
+        let theirs = ["△", "$ cargo", "[Allow"];
+        for row in shown.lines() {
+            let bare = row.trim_start_matches(['│', '╭', ' ']);
+            // The option has its number, and the answer the end of the card.
+            let own = bare.starts_with(QUOTE.trim_end()) || bare.contains('1');
+            let own = own || row.starts_with("╰ yes");
+            assert!(
+                own || theirs.iter().all(|w| !row.contains(w)),
+                "{row}\n{shown}"
+            );
+        }
+        assert_eq!(shown.matches(QUOTE.trim_end()).count(), 4, "{shown}");
+    }
+}
+
+/// A key that is held down goes through all parts at once.
+#[test]
+fn the_last_part_has_to_be_looked_at_too() {
+    let long = (1..=40).map(|n| Line::words(format!("line {n}")));
+    let choices = vec![Choice::new("Allow", "y yes"), Choice::new("Reject", "n no")];
+    let panel = Panel::new("Sure?", choices).about(long.collect());
+    let mut asked = Asked::by_chat(panel);
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let show = |asked: &mut Asked| {
+        asked.panel.draw(Paint::none(), 60, 12);
+        asked.shown();
+    };
+    show(&mut asked);
+    asked.shown_since(Instant::now() - SETTLE);
+    assert!(asked.settled(SETTLE));
+    for part in 1..=6 {
+        assert!(asked.settled(Duration::ZERO), "part {part}");
+        assert_eq!(asked.panel.key(&y), None);
+        show(&mut asked);
+    }
+    assert!(!asked.settled(SETTLE), "the end has only just come");
+    asked.shown_since(Instant::now() - SETTLE);
+    assert!(asked.settled(SETTLE));
+}
+
 /// "no, not today" once confirmed a rule for good, with the y of its last word.
 #[test]
 fn a_no_in_words_confirms_no_rule() {
