@@ -29,6 +29,7 @@ mod trial;
 mod untracked;
 
 pub use before::Before;
+pub(crate) use detect::{VENV, uses};
 pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};

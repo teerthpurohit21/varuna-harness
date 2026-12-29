@@ -285,6 +285,7 @@ impl Engine {
             workspace: self.workspace.clone(),
             state: self.state.clone(),
             live: self.live.clone(),
+            format: self.format.clone(),
             cancel: cancel.clone(),
             call_id: call.id.clone(),
         }

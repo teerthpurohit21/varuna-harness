@@ -67,6 +67,50 @@ pub struct VerifyConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// Formatting what the model writes, with the formatter of the project. Only in a trusted one: a
+/// formatter reads settings of the project, and some of those are programs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FormatConfig {
+    pub after_edit: bool,
+    /// By the name of the formatter: one that Varuna knows, or one of your own.
+    pub programs: BTreeMap<String, FormatterConfig>,
+}
+
+impl Default for FormatConfig {
+    fn default() -> Self {
+        Self {
+            after_edit: true,
+            programs: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FormatterConfig {
+    pub disabled: bool,
+    /// A program and its arguments. It changes the file itself; `$FILE` stands for it.
+    pub command: Option<Vec<String>>,
+    /// Never shown, like `headers`.
+    #[serde(serialize_with = "names_only")]
+    pub environment: BTreeMap<String, String>,
+    /// Such as `.md`. Those of a formatter that Varuna knows are the default.
+    pub extensions: Option<Vec<String>>,
+}
+
+// Hand-written so that `{:?}` cannot print an environment value.
+impl std::fmt::Debug for FormatterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FormatterConfig")
+            .field("disabled", &self.disabled)
+            .field("command", &self.command)
+            .field("environment", &self.environment.keys())
+            .field("extensions", &self.extensions)
+            .finish()
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
@@ -125,6 +169,7 @@ pub struct Config {
     pub permissions: PermissionConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub verify: VerifyConfig,
+    pub format: FormatConfig,
     pub mcp: BTreeMap<String, McpServerConfig>,
     pub research: ResearchConfig,
     /// More files with instructions for the model, after the `AGENTS.md` files: paths and patterns from the

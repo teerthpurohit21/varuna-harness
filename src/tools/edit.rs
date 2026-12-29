@@ -24,7 +24,7 @@ fn diff(shown: &Path, old: &str, new: &str) -> String {
 }
 
 /// Temp file plus rename, so a crash leaves the old content or the new one.
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+pub(super) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::tool("Path has no parent directory."))?;
@@ -69,12 +69,29 @@ fn replaced(path: &Path, shown: &Path, ctx: &ToolCtx) -> Result<Option<String>> 
     exists.then(|| seen_text(path, shown, ctx)).transpose()
 }
 
-fn commit(path: &Path, content: &str, ctx: &ToolCtx) -> Result<()> {
-    write_atomic(path, content.as_bytes())?;
-    lock(&ctx.state)
-        .seen
-        .insert(path.to_path_buf(), hash(content.as_bytes()));
-    Ok(())
+/// Puts `new` in the place of `old`, formatted as the project does it. Gives back what the file holds then,
+/// and what the model has to know about it.
+async fn commit(
+    path: &Path,
+    old: Option<&str>,
+    new: String,
+    ctx: &ToolCtx,
+) -> Result<(String, String)> {
+    let formatted = ctx.format.text(path, old, new, ctx).await?;
+    // Formatting takes a while, and the user may have saved the file meanwhile.
+    replaced(path, &ctx.workspace.relative(path), ctx)?;
+    if old != Some(&formatted.text) {
+        write_atomic(path, formatted.text.as_bytes())?;
+    }
+    let (text, note) = formatted.finish(path, ctx).await?;
+    let seen = hash(text.as_bytes());
+    lock(&ctx.state).seen.insert(path.to_path_buf(), seen);
+    let note = match old == Some(&text) {
+        true => " Formatted, the file is as it was before.".to_owned(),
+        false if note.is_empty() => note,
+        false => format!(" {note}"),
+    };
+    Ok((text, note))
 }
 
 /// Where `needle` starts, overlaps included: `aa` is in `aaa` twice. At most 20.
@@ -292,12 +309,12 @@ impl Tool for Edit {
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let change = edited(&args, ctx)?;
-        commit(&change.path, &change.after, ctx)?;
+        let (after, note) = commit(&change.path, Some(&change.before), change.after, ctx).await?;
         let (shown, count) = (&ctx.workspace.relative(&change.path), change.replaced);
-        let diff = diff(shown, &change.before, &change.after);
+        let diff = (after != change.before).then(|| diff(shown, &change.before, &after));
         Ok(ToolOutput {
-            content: format!("Edited {} ({count} replacement(s)).", shown.display()),
-            diff: Some(cut_middle(diff, MAX_OUTPUT_BYTES)),
+            content: format!("Edited {} ({count} replacement(s)).{note}", shown.display()),
+            diff: diff.map(|diff| cut_middle(diff, MAX_OUTPUT_BYTES)),
             data: json!({"replacements": count}),
             ..ToolOutput::default()
         })
@@ -336,24 +353,33 @@ impl Tool for Write {
         let mut content = str_arg(&args, "content")?.to_string();
         let before = replaced(&path, shown, ctx)?;
         let exists = before.is_some();
-        let before = before.unwrap_or_default();
         // `read` hides the BOM, so the model cannot know that it has to send one.
-        if before.starts_with('\u{feff}') && !content.starts_with('\u{feff}') {
+        if before
+            .as_ref()
+            .is_some_and(|before| before.starts_with('\u{feff}'))
+            && !content.starts_with('\u{feff}')
+        {
             content.insert(0, '\u{feff}');
         }
-        if exists && before == content {
+        if before.as_ref() == Some(&content) {
             return Ok(ToolOutput {
                 content: format!("No change: {} already has that content.", shown.display()),
                 data: json!({"changed": false}),
                 ..ToolOutput::default()
             });
         }
-        commit(&path, &content, ctx)?;
+        let (content, note) = commit(&path, before.as_deref(), content, ctx).await?;
         let verb = if exists { "Replaced" } else { "Created" };
+        let changed = before.as_ref() != Some(&content);
+        let diff = changed.then(|| diff(shown, &before.unwrap_or_default(), &content));
         Ok(ToolOutput {
-            content: format!("{verb} {} ({} bytes).", shown.display(), content.len()),
-            diff: Some(cut_middle(diff(shown, &before, &content), MAX_OUTPUT_BYTES)),
-            data: json!({"changed": true, "created": !exists}),
+            content: format!(
+                "{verb} {} ({} bytes).{note}",
+                shown.display(),
+                content.len()
+            ),
+            diff: diff.map(|diff| cut_middle(diff, MAX_OUTPUT_BYTES)),
+            data: json!({"changed": changed, "created": !exists}),
             ..ToolOutput::default()
         })
     }
