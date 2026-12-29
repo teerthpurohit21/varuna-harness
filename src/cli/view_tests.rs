@@ -323,6 +323,27 @@ fn checks_share_a_line_and_say_what_was_not_checked() {
 }
 
 #[test]
+fn how_to_trust_the_folder_is_said_once_in_a_chat() {
+    let mut turn = Turn::new();
+    let mut untrusted = verified(Rung::Test, Status::Unavailable);
+    if let LiveEvent::Verify { evidence } = &mut untrusted {
+        evidence.command = "tests need `varuna trust`".into();
+    }
+    turn.send(&verified(Rung::Syntax, Status::Passed))
+        .send(&untrusted);
+    assert_eq!(
+        turn.end(),
+        "  ✓ syntax\n  ? tests not checked, this folder is not trusted (`varuna trust` changes that)\n"
+    );
+    turn.out.clear();
+    turn.send(&untrusted);
+    assert_eq!(
+        turn.end(),
+        "  ? tests not checked, this folder is not trusted\n"
+    );
+}
+
+#[test]
 fn checks_that_are_not_set_up_are_named_in_one_go() {
     let mut turn = Turn::new();
     turn.send(&verified(Rung::Syntax, Status::Skipped))

@@ -669,9 +669,11 @@ impl Engine {
         uncovered: Option<&Uncovered>,
     ) -> Result<()> {
         let files = uncovered.map(|uncovered| &uncovered.files);
+        let large = uncovered.map(|uncovered| &uncovered.too_large);
         let change = json!({
             "before": change.before, "after": change.after, "noted": noted,
             "uncovered": files.into_iter().flatten().collect::<Vec<_>>(),
+            "too_large": large.into_iter().flatten().collect::<Vec<_>>(),
             "unseen": uncovered.is_some_and(|uncovered| uncovered.is_part),
         });
         self.session.append("turn_changed", change).map(drop)

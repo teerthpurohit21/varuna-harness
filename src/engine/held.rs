@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::Engine;
 use crate::Result;
+use crate::permissions::checkpoint::MAX_UNTRACKED;
 use crate::permissions::held::{self, Earlier};
 use crate::verify::{Beside, Was};
 
@@ -61,6 +62,8 @@ impl Unsaved {
 /// What the work for one message changed that no snapshot has.
 pub(super) struct Uncovered {
     pub files: BTreeSet<PathBuf>,
+    /// Those of them that were too large before for anybody to keep a copy.
+    pub too_large: BTreeSet<PathBuf>,
     /// There can be others, and nobody could look for them.
     pub is_part: bool,
 }
@@ -187,7 +190,10 @@ impl Engine {
         let is_part = self.ran_commands && seen.is_none();
         let lost = self.unsaved.lost_now(self.workspace.root()).cloned();
         let lost: Vec<PathBuf> = lost.collect();
-        self.unsaved.lost.clear();
+        let marks = std::mem::take(&mut self.unsaved.lost);
+        let was_large = |mark: &Option<Mark>| mark.is_some_and(|(size, _)| size > MAX_UNTRACKED);
+        let large = marks.into_iter().filter(|(_, mark)| was_large(mark));
+        let large: BTreeSet<PathBuf> = large.map(|(path, _)| path).collect();
         self.unsaved.said.extend(lost.iter().cloned());
         let mut files: BTreeSet<PathBuf> = seen.into_iter().flatten().collect();
         let named = files.clone();
@@ -197,7 +203,13 @@ impl Engine {
         if is_part && !self.helper && !std::mem::replace(&mut self.unsaved.is_told, true) {
             self.live.notice("Varuna cannot see here which files that git ignores are changed by commands and agents. Undo does not put those back.");
         }
-        Uncovered { files, is_part }
+        let mut too_large = self.before.too_large(&files, then).await;
+        too_large.extend(large.intersection(&files).cloned());
+        Uncovered {
+            files,
+            too_large,
+            is_part,
+        }
     }
 }
 
