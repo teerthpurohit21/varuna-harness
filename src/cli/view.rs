@@ -502,7 +502,9 @@ impl View {
     fn routed(&mut self, backend: &str, trigger: &str, now: Instant) -> Lines {
         let line = match trigger {
             // The name of the model is in view all the time, and `run` tells about the variable itself.
-            _ if trigger == "default" || trigger.starts_with("env:") => {
+            _ if ["default", "named_for_this_turn"].contains(&trigger)
+                || trigger.starts_with("env:") =>
+            {
                 self.speaker = backend.into();
                 return Lines::new();
             }

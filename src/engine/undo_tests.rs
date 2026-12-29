@@ -3,12 +3,13 @@
 use std::sync::Mutex as StdMutex;
 
 use super::tests::{
-    Bench, Script, assert_ledger_closed, bench, call, fails, say, start, test_config, warned,
+    Bench, Script, assert_ledger_closed, bench, call, fails, order, say, start, test_config, warned,
 };
 use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::{Approval, Wish};
 use crate::protocol::{AgentBackend, Delegation, DelegationResult};
+use tokio::sync::mpsc::unbounded_channel;
 
 fn write(path: &str, content: &str) -> Script {
     call("write", json!({"path": path, "content": content}))
@@ -476,7 +477,7 @@ async fn a_file_that_an_agent_does_not_say_it_changed_may_be_the_users() {
         let (sender, mut events) = unbounded_channel();
         b.engine.live = LiveSink::new(sender);
         let (agent, never) = (Arc::new(Editor(outcome)), CancellationToken::new());
-        let turn = b.engine.work_of(agent, "claude", "do it", &never);
+        let turn = b.engine.work_of(agent, order("claude", "do it"), &never);
         turn.await.unwrap();
         b.engine.note_changes().await.unwrap();
         b.engine.warn_of_others();
@@ -530,7 +531,9 @@ async fn a_vendors_agent_does_not_remember_what_was_taken_back() {
     let never = CancellationToken::new();
     for objective in ["fix the settings page", "second"] {
         b.engine.goal = objective.into();
-        let turn = b.engine.work_of(agent.clone(), "claude", objective, &never);
+        let turn = b
+            .engine
+            .work_of(agent.clone(), order("claude", objective), &never);
         turn.await.unwrap();
         b.engine.session.append("turn_ended", json!({})).unwrap();
         b.engine.note_changes().await.unwrap();
@@ -566,7 +569,9 @@ async fn a_vendors_agent_does_not_remember_what_was_taken_back() {
     b.engine.redo().await.unwrap();
     assert_eq!(b.engine.agent_sessions["claude"], "s2");
     b.engine.undo(None).await.unwrap();
-    let turn = b.engine.work_of(agent.clone(), "claude", "other", &never);
+    let turn = b
+        .engine
+        .work_of(agent.clone(), order("claude", "other"), &never);
     turn.await.unwrap();
     assert_eq!(last(&|task| format!("{:?}", task.resume)), "None");
     assert_eq!(b.engine.agent_sessions["claude"], "s3");
@@ -581,7 +586,7 @@ async fn a_change_whose_end_could_not_be_saved_stays_and_is_named() {
     let mut b = bench(config, vec![], vec![]).await;
     let never = CancellationToken::new();
     let agent = Arc::new(Agent::default());
-    let turn = b.engine.work_of(agent, "claude", "write", &never);
+    let turn = b.engine.work_of(agent, order("claude", "write"), &never);
     turn.await.unwrap();
     let state = b.dir.path().join(".varuna");
     let (there, away) = (state.join("checkpoints"), state.join("away"));

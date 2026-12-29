@@ -46,7 +46,7 @@ varuna undo                # take the last message back, with what it did to the
 | choose how hard it thinks | `--effort high`, or at the end of the name: `claude:opus:high` |
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
-| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
+| stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks. An agent that cannot ask runs commands without, and a line says so when it starts) |
 | continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
 | use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
@@ -205,19 +205,25 @@ One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
 still do, one by one: `npm run build` and `make test` are ordinary, `npm run
 publish` and a bare `make` are not. An agent that cannot ask runs them without,
-and the question says so.
+and the question says so, or a line where no question comes.
+
+Name just one, and it does that message in your own files, with the mode you see
+on the screen, like the agent of a chat; the next message goes to whoever had
+the chat before. One that cannot ask works in a copy instead, where git can make
+one.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
 started this way cannot start more.
 
-This needs a git repository with at least one commit. Pressing Esc twice stops
-them all. What had finished by then stays on a branch, not in your files.
+Several at once need a git repository. Pressing Esc twice stops them all. What
+had finished by then stays on a branch, not in your files.
 
 `varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
-leaves the result on a branch. It names files that an agent made and git does not
-record, such as ignored ones, and keeps them under `.varuna/worktrees/`. Remove
-such a copy with `git worktree remove --force <path>`.
+leaves the result on a branch. It starts from your last commit. It names files
+that an agent made and git does not record, such as ignored ones, and keeps
+them under `.varuna/worktrees/`. Remove such a copy with `git worktree remove
+--force <path>`.
 
 Agents started from the chat get a copy without credentials and without changed
 files over 2 MB. Varuna names what it left out.

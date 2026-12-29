@@ -1,9 +1,12 @@
 //! What the user has allowed: for the questions of a chat, for the later ones, and for `/permissions`.
 
+use std::sync::Arc;
+
 use super::Engine;
-use super::team::Gate;
+use super::team::{Gate, agents};
 use crate::Result;
 use crate::permissions::{Consent, Holds};
+use crate::protocol::AgentBackend;
 
 impl Engine {
     /// To ask on behalf of this chat, by the rules as they are now.
@@ -15,22 +18,11 @@ impl Engine {
         }
     }
 
-    /// Read before every message, because another chat may have changed the list, and a pull may have
-    /// ended the trust in this project.
-    pub(super) fn load_saved(&self) {
-        let Some(saved) = &self.consent.saved else {
-            return;
-        };
-        let rules = match saved.rules() {
-            Ok(rules) if saved.counts() => rules,
-            Ok(_) => Vec::new(),
-            Err(error) => {
-                self.live
-                    .notice(format!("Nothing you allowed for good counts now: {error}"));
-                Vec::new()
-            }
-        };
-        self.policy.set_saved(rules);
+    /// The agents of this machine, for work that the user starts beside the chat after seeing its plan.
+    pub fn agents(&self) -> Vec<Arc<dyn AgentBackend>> {
+        let mut consent = self.consent();
+        consent.policy.plan_pending = false;
+        agents(&consent)
     }
 
     /// Into the session with what was asked, answered and done by others since the last time.

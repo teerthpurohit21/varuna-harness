@@ -387,6 +387,20 @@ fn a_model_that_a_stray_key_speaks_for_is_no_change_of_model() {
 }
 
 #[test]
+fn whoever_was_named_for_a_turn_speaks_in_it_without_another_line() {
+    let mut turn = Turn::new();
+    for (who, why) in [("openai/m", "default"), ("claude", "named_for_this_turn")] {
+        turn.send(&LiveEvent::Routing {
+            role: Role::Edit,
+            backend: who.into(),
+            trigger: why.into(),
+        });
+        assert_eq!(turn.view.asker(None), who);
+    }
+    assert_eq!(turn.end(), "");
+}
+
+#[test]
 fn every_helper_has_one_live_line_under_the_name_the_user_typed() {
     let mut turn = Turn::new();
     turn.send(&LiveEvent::Routing {

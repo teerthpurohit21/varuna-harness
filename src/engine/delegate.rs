@@ -29,31 +29,33 @@ const LOST: &str = "No conversation found";
 /// Without it an agent takes its missing write access for a fault and looks for a way around it.
 const PLAN_ONLY: &str = "The user wants a plan, not a change, and you can only read. Look at the code, then answer with a short numbered plan: what changes in which file, and how it will be checked. Do not try to edit and do not ask other agents to.";
 
-impl Engine {
-    pub(super) async fn agent_turn(
-        &mut self,
-        name: &str,
-        input: &str,
-        cancel: &CancellationToken,
-    ) -> Result<TurnOutcome> {
-        let id = split(name).0;
-        if !self.trusted {
-            return Err(Error::Trust(format!(
-                "{id} loads this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it"
-            )));
-        }
-        still_trusted(&self.workspace)?;
-        self.work_of(installed(id)?, name, input, cancel).await
-    }
+/// What the agent that leads a turn is to do.
+#[derive(Clone, Copy)]
+pub(super) struct Order<'a> {
+    /// Such as `claude:opus`.
+    pub agent: &'a str,
+    /// As the user wrote it, for the chat.
+    pub message: &'a str,
+    /// The same for the agent, without its own name.
+    pub task: &'a str,
+    /// Why it is this agent.
+    pub trigger: &'a str,
+}
 
+impl Engine {
     /// The agent works on the task until its checks pass or it had all its tries.
     pub(super) async fn work_of(
         &mut self,
         agent: Arc<dyn AgentBackend>,
-        name: &str,
-        input: &str,
+        order: Order<'_>,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
+        let Order {
+            agent: name,
+            message,
+            task,
+            trigger,
+        } = order;
         let (id, model) = split(name);
         let mut inputs: Vec<String> = self.chat_since(Some(id)).into_iter().collect();
         let (mut skills, new) = self.skills_for(id);
@@ -66,16 +68,16 @@ impl Engine {
         }
         // For when the vendor has lost its side of the conversation.
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
-        self.push_user(input, "user")?;
+        self.push_user(message, "user")?;
         let asks = agent.asks().await;
         let reader = agent.takes_messages().then(|| self.reader());
-        self.route(Role::Edit, name, "default")?;
+        self.route(Role::Edit, name, trigger)?;
         let gate = self.gate();
         let access = gate.lead_access(name, asks != Asks::No, cancel).await;
         self.record_decided()?;
         let mut access = access?;
 
-        let mut objective = input.to_string();
+        let mut objective = task.to_string();
         let mut failures = 0;
         loop {
             self.reports.close(&mut self.session)?;
@@ -92,7 +94,7 @@ impl Engine {
                 access = DelegateAccess::ReadOnly;
             }
             if access != DelegateAccess::ReadOnly {
-                self.ensure_checkpoint(input).await?;
+                self.ensure_checkpoint(message).await?;
                 self.ran_commands = true;
             }
             let call = ToolCall {
@@ -339,7 +341,7 @@ pub(super) fn still_trusted(workspace: &Workspace) -> Result<()> {
     let outdated = trust::is_outdated;
     if outdated(workspace) {
         return Err(Error::Trust(
-            "its hooks, MCP servers or settings changed since you trusted it, so no agent is started now. Look at the change, then run `varuna trust` here".into(),
+            "its hooks, MCP servers, settings or a script they start changed since you trusted it, so no agent is started now. Look at the change, then run `varuna trust` here".into(),
         ));
     }
     Ok(())
