@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,8 @@ pub struct Terminal {
     pub child: Child,
     pub seen: Arc<Mutex<Vec<u8>>>,
     reader: std::thread::JoinHandle<()>,
+    /// The reader lets go of the terminal after what it reads next.
+    closing: Arc<AtomicBool>,
 }
 
 impl Terminal {
@@ -151,10 +153,15 @@ impl Terminal {
         drop((command, far));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (mut screen, shown) = (keyboard.try_clone().unwrap(), seen.clone());
+        let closing = Arc::new(AtomicBool::new(false));
+        let last = closing.clone();
         let reader = std::thread::spawn(move || {
             let mut chunk = [0; 4096];
             while let Ok(count @ 1..) = screen.read(&mut chunk) {
                 shown.lock().unwrap().extend(&chunk[..count]);
+                if last.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         });
         Self {
@@ -162,6 +169,7 @@ impl Terminal {
             child,
             seen,
             reader,
+            closing,
         }
     }
 
@@ -224,20 +232,35 @@ impl Terminal {
         self.keyboard.write_all(keys.as_bytes()).unwrap();
     }
 
+    /// The window is closed while somebody types in it, and the program ends by itself.
+    pub fn close(mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        while !self.reader.is_finished() {
+            self.press("abc");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(self.keyboard);
+        ended(&mut self.child, &self.seen);
+    }
+
     pub fn end(mut self) -> (ExitStatus, String) {
-        let begun = Instant::now();
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            if begun.elapsed() > LIMIT {
-                let _ = self.child.kill();
-                panic!("it did not end: {}", self.seen());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = ended(&mut self.child, &self.seen);
         let _ = self.reader.join();
         (status, said(&self.seen.lock().unwrap()))
+    }
+}
+
+fn ended(child: &mut Child, seen: &Mutex<Vec<u8>>) -> ExitStatus {
+    let begun = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if begun.elapsed() > LIMIT {
+            let _ = child.kill();
+            panic!("it did not end: {}", said(&seen.lock().unwrap()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

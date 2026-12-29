@@ -319,3 +319,14 @@ fn undo_puts_back_an_ignored_file_that_an_agent_named_alone_changed() {
             .all(|asked| !asked.url.path().ends_with("completions"))
     );
 }
+
+/// Asked for a key without a terminal, the library that reads them never comes back.
+#[test]
+fn closing_the_window_ends_the_chat_also_while_somebody_types() {
+    let place = Place::new().trusted();
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    // By chance one of them can end in time all the same.
+    for _ in 0..4 {
+        model.chat(&place).close();
+    }
+}

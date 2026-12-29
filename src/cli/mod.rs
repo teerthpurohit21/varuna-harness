@@ -458,10 +458,35 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     commands::run(command, context).await
 }
 
+/// Longer than a chat takes to end its work in order.
+#[cfg(unix)]
+const CLOSED_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Leave now, without waiting for anything.
 fn quit() -> ! {
     crate::process::kill_all();
     std::process::exit(130)
+}
+
+/// Nobody sees a program whose terminal is gone, so whatever keeps it, it must not go on.
+fn end_with_terminal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        static LISTENS: std::sync::Once = std::sync::Once::new();
+        LISTENS.call_once(|| {
+            let Ok(mut closed) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            // Apart from the chat, which can be what is stuck.
+            tokio::spawn(async move {
+                if closed.recv().await.is_some() {
+                    tokio::time::sleep(CLOSED_LIMIT).await;
+                    quit();
+                }
+            });
+        });
+    }
 }
 
 /// Cancels on the first Ctrl-C, which it says on the `ui` if there is one, and exits hard on the second.

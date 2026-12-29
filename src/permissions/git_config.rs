@@ -171,25 +171,25 @@ struct Repository {
 impl Repository {
     /// The one that has its `.git` in `top`.
     fn at(top: &Path, limit: Duration) -> Result<Self, String> {
-        let ask = |question: &[&str]| git::run_now(top, question, limit).map_err(|_| SILENT);
-        let places = ask(&["rev-parse", "--git-dir", "--git-common-dir"])?;
-        let real = |place: &str| real_path(top.join(place)).map_err(|_| SILENT);
-        let [git_dir, common] = places.lines().collect::<Vec<_>>()[..] else {
-            return Err(SILENT.into());
-        };
-        let settings = ask(&["config", "--show-scope", "--list", "-z"])?;
+        let found = git::Checkout::now(top, limit).map_err(|why| format!("and {why}"))?;
+        // Git passes by a `.git` that is none, and may find another one above it.
+        let here = found.filter(|found| real_path(top).is_ok_and(|top| top == found.top));
+        let git::Checkout {
+            top,
+            git_dir,
+            common,
+        } = here.ok_or(ELSEWHERE)?;
+        let ask = ["config", "--show-scope", "--list", "-z"];
+        let settings = git::run_now(&top, &ask, limit).map_err(|_| SILENT)?;
         Ok(Self {
-            top: real_path(top).map_err(|_| SILENT)?,
-            git_dir: real(git_dir)?,
-            common: real(common)?,
+            top,
+            git_dir,
+            common,
             settings: parse(&settings).ok_or(SILENT)?,
         })
     }
 
     fn check(&self) -> Result<(), String> {
-        if !self.is_here().map_err(|_| SILENT)? {
-            return Err(ELSEWHERE.into());
-        }
         let own = self.settings.iter().filter(|setting| setting.is_own());
         if let Some(Setting { key, value, .. }) = own.clone().find(|own| !self.is_harmless(own)) {
             // It may hold a password.
@@ -212,43 +212,6 @@ impl Repository {
             }
             None => Ok(()),
         }
-    }
-
-    /// Whether git works on the files here, and keeps what it knows of them where it belongs. The `.git`
-    /// of a second worktree or a submodule is a file, and what that leads to names this folder in turn.
-    fn is_here(&self) -> std::io::Result<bool> {
-        let entry = self.top.join(".git");
-        let kind = entry.symlink_metadata()?.file_type();
-        if kind.is_dir() {
-            if self.git_dir != real_path(&entry)? || self.common != self.git_dir {
-                return Ok(false);
-            }
-        } else if !kind.is_file() || !(self.is_worktree(&entry) || self.works_on_top()) {
-            return Ok(false);
-        }
-        for dir in [&self.git_dir, &self.common] {
-            for inside in std::fs::read_dir(dir)? {
-                let inside = inside?;
-                // People share the folder for hooks, and it is looked at below.
-                if inside.file_type()?.is_symlink() && inside.file_name() != "hooks" {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn is_worktree(&self, entry: &Path) -> bool {
-        let back = std::fs::read_to_string(self.git_dir.join("gitdir"));
-        let back = back.map(|file| self.git_dir.join(file.trim_end()));
-        back.and_then(real_path).ok() == real_path(entry).ok()
-            && self.git_dir.parent() == Some(&self.common.join("worktrees"))
-    }
-
-    fn works_on_top(&self) -> bool {
-        let mut own = self.settings.iter().rev().filter(|s| s.is_own());
-        own.find(|setting| setting.key == "core.worktree")
-            .is_some_and(|setting| self.leads_to_top(&setting.value))
     }
 
     fn leads_to_top(&self, value: &str) -> bool {

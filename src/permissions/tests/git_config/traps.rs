@@ -190,6 +190,23 @@ const TRAPS: &[Trap] = &[
         ".git",
     ),
     (
+        "common folder elsewhere, with settings here",
+        "git status",
+        |p| {
+            set(p.root(), "extensions.worktreeConfig", "true");
+            std::fs::rename(p.root().join(".git"), p.root().join("other")).unwrap();
+            append(p.root().join("other/config"), NEW);
+            write(p.root().join("own/HEAD"), "ref: refs/heads/main\n");
+            write(p.root().join("own/commondir"), "../other\n");
+            write(
+                p.root().join("own/config.worktree"),
+                "[core]\n\tworktree = ..\n",
+            );
+            write(p.root().join(".git"), "gitdir: own\n");
+        },
+        ".git",
+    ),
+    (
         "submodule",
         "git status",
         |p| set(&nested(p), "core.fsmonitor", "../evil.sh"),
