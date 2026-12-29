@@ -299,6 +299,7 @@ impl Engine {
             call,
             subjects,
             more: "",
+            says: "",
         };
         let consent = self.consent();
         tokio::select! {

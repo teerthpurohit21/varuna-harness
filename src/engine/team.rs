@@ -411,6 +411,8 @@ impl Gate {
             who: self.consent.who.clone(),
             call: call.clone(),
             reason: reason.clone(),
+            more: String::new(),
+            says: String::new(),
             rule: rule.clone(),
             lasts: self.consent.lasts(rules.iter().all(for_later)),
             replaces: None,

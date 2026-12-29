@@ -472,8 +472,8 @@ struct Answer(Approval, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Approver for Answer {
-    async fn approve(&self, Wish { reason, .. }: Wish) -> Approval {
-        self.1.lock().unwrap().push(reason);
+    async fn approve(&self, wish: Wish) -> Approval {
+        self.1.lock().unwrap().push(wish.told());
         self.0.clone()
     }
 }
@@ -625,9 +625,10 @@ struct Always(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Approver for Always {
-    async fn approve(&self, Wish { reason, rule, .. }: Wish) -> Approval {
-        self.0.lock().unwrap().push(format!("{reason} | {rule}"));
-        Approval::Session(rule)
+    async fn approve(&self, wish: Wish) -> Approval {
+        let asked = format!("{} | {}", wish.told(), wish.rule);
+        self.0.lock().unwrap().push(asked);
+        Approval::Session(wish.rule)
     }
 }
 
@@ -916,14 +917,14 @@ async fn a_rule_that_says_ask_also_holds_where_an_agent_edits_freely() {
     let write = |file: &str| json!({"file_path": file, "content": "x"});
     for (tool, input) in [
         ("Write", write("a.txt")),
-        ("Bash", json!({"command": "make"})),
+        ("Bash", json!({"command": "make build"})),
         ("Bash", json!({"command": "make test && cargo test --lib"})),
     ] {
         assert_eq!(may(&lead, tool, input).await["behavior"], "allow");
     }
     assert!(asked.lock().unwrap().is_empty());
     may(&lead, "Write", write("sql/1.sql")).await;
-    for command in ["make deploy", "rm -r src", "makeself x"] {
+    for command in ["make deploy", "make", "rm -r src", "makeself x"] {
         may(&lead, "Bash", json!({"command": command})).await;
     }
     let asked = asked.lock().unwrap().clone();
@@ -932,6 +933,7 @@ async fn a_rule_that_says_ask_also_holds_where_an_agent_edits_freely() {
         [
             "write: write sql/1.sql, which matches the ask rule `edit(sql/**)`",
             "bash: run `make deploy`, which matches the ask rule `bash(make deploy*)`",
+            "bash: run `make`",
             "bash: run `rm -r src`",
             "bash: run `makeself x`",
         ]

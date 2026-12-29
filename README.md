@@ -78,7 +78,9 @@ same.
 Whether you trust the folder is asked once, when it matters: before an agent
 works there, when the folder brings settings, hooks or servers of its own, or
 when an answer of yours is to be kept for later chats. Until you say yes, none
-of them is used and nothing is kept.
+of them is used and nothing is kept. If these files change later, or a script of
+the project that they start by name, you are asked again. What such a script
+loads itself is not looked at.
 
 | Key | What it does |
 |---|---|
@@ -186,8 +188,9 @@ everything if your files changed meanwhile and the result no longer fits.
 
 One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
-still do, one by one; an agent that cannot ask runs them without, and the
-question says so.
+still do, one by one: `npm run build` and `make test` are ordinary, `npm run
+publish` and a bare `make` are not. An agent that cannot ask runs them without,
+and the question says so.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
@@ -229,17 +232,24 @@ ask = ["bash(git push*)"]
 deny = ["read(private/**)", "edit(migrations/**)"]
 ```
 
+After an ordinary build, test, `git add`, `git commit` or a `gh` command that only
+looks, the star stands for the usual options. An option that names a program or
+another project, such as `cargo test --config`, is still a question, and "always"
+then keeps exactly that command. `bash(cargo *)` covers everything.
+
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
 variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
 passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
 OpenRouter never pass, because an agent could then bill the key instead of using
 your plan. The first command that fails in a session says which ones it did not
-get.
+get. An address with a password inside, such as `DATABASE_URL` or `HTTPS_PROXY`,
+does reach them, because tests and the network need it.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
-when it cannot tell which files a git command prints, as with `git archive`.
+when it cannot tell which files a git command prints, as with `git archive`, and
+before `git add .` records such a file because `.gitignore` does not name it.
 
 An agent you deny with `deny = ["agent(codex)"]` also reviews nothing and gets no
 part of a swarm. `allow = ["agent(claude)"]` lets Claude start in a team without

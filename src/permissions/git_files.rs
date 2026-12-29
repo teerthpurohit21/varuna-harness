@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::reads::{GIT, UNKNOWN, Words};
-use super::{after_option, shell};
+use super::{after_option, git_command, is_secret, shell};
 use crate::vcs::git;
 use crate::workspace::real_path;
 
@@ -115,6 +115,41 @@ pub(super) fn printed(args: &[String], place: &Path) -> Result<Vec<PathBuf>, &'s
         out.extend(files.map(|name| top.join(name)));
     }
     Ok(out)
+}
+
+/// A private file that this `git add` would record, although git neither has it nor ignores it. An
+/// error when that cannot be told.
+pub(super) fn records(args: &[String], place: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let Some(("add" | "stage", args)) = git_command(args)
+        .split_first()
+        .map(|(sub, args)| (sub.as_str(), args))
+    else {
+        return Ok(None);
+    };
+    let words = GIT.read(args);
+    // Git takes the start of a long name, too.
+    let is_long = |flag: &&str, long: &str| flag.len() > 2 && long.starts_with(*flag);
+    let has = |short: &str, long: &str| {
+        words.flags.iter().any(|(flag, _)| *flag == short)
+            || words.unknown.iter().any(|flag| is_long(flag, long))
+    };
+    if has("u", "--update") {
+        return Ok(None);
+    }
+    let real = real_path(place).map_err(|_| UNKNOWN)?;
+    let Some(top) = repository(&real)? else {
+        return Ok(None);
+    };
+    let mut list = vec!["ls-files", "--others", "--full-name", "-z"];
+    if !has("f", "--force") {
+        list.push("--exclude-standard");
+    }
+    list.push("--");
+    let all = words.operands.is_empty();
+    list.extend(&words.operands);
+    let answer = git::run_now(if all { top } else { &real }, &list, LIMIT).map_err(|_| UNKNOWN)?;
+    let private = answer.split('\0').find(|name| is_secret(Path::new(name)));
+    Ok(private.map(|name| top.join(name)))
 }
 
 /// Where git works, after its `-C`.
