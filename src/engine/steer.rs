@@ -33,6 +33,7 @@ impl Engine {
         if self.purse.is_empty() || self.old.is_open() || cancel.is_cancelled() {
             return Ok(());
         }
+        self.tell_instructions()?;
         while let Some(text) = reader.next() {
             self.said(&text).await?;
             append(task, &text);

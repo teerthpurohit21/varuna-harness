@@ -64,6 +64,21 @@ when a provider is busy, Varuna waits and goes on by itself: an hour at most for
 answer, or ten minutes when nobody watches. `max_wait_secs` changes that, and Esc
 stops it.
 
+Tell the model how you work in `AGENTS.md` (or `CLAUDE.md`, or `VARUNA.md`; the last
+of these three wins over the others in its folder). Varuna reads the one in your user
+config folder, or else that of Claude Code, then those from the top of the repository
+(without one, from your home folder) down to the folder you are in. One that lies
+deeper comes with the first file that is read next to it. When you change one, the
+model is told with its next step, and so are you. More can be listed in the settings:
+
+```toml
+instructions = ["CONTRIBUTING.md", "docs/rules/*.md", "~/my-rules.md", "https://example.com/rules.md"]
+```
+
+They are advice for the model and allow nothing. A project that you do not trust can
+list none, a link that leads out of the project is left out, and an address gets five
+seconds when the chat opens.
+
 ## The chat
 
 The chat has the whole window. Your box stays at the bottom, and answers appear

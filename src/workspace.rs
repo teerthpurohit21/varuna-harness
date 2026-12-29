@@ -12,6 +12,8 @@ pub const STATE_DIR: &str = ".varuna";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     root: PathBuf,
+    /// Where in it the user is.
+    start: PathBuf,
     /// The project itself, when this is a copy of it that somebody works in.
     original: Option<PathBuf>,
 }
@@ -30,6 +32,7 @@ impl Workspace {
             )));
         }
         Ok(Self {
+            start: canonical.clone(),
             root: canonical,
             original: None,
         })
@@ -37,17 +40,23 @@ impl Workspace {
 
     /// This project as somebody sees it who works in a copy of it.
     pub fn copied_to(&self, copy: impl AsRef<Path>) -> Result<Self> {
+        let copy = Self::at(copy)?;
+        let inside = self.start.strip_prefix(&self.root).unwrap_or(Path::new(""));
         Ok(Self {
+            start: copy.root.join(inside),
             original: Some(self.root.clone()),
-            ..Self::at(copy)?
+            ..copy
         })
     }
 
     /// The project that this is a copy of.
     pub fn original(&self) -> Option<Self> {
         let root = self.original.clone()?;
-        let original = None;
-        Some(Self { root, original })
+        Some(Self {
+            start: root.clone(),
+            root,
+            original: None,
+        })
     }
 
     /// Walk up from `start` to the nearest `.git`, `varuna.toml` or `.varuna`; else use `start`.
@@ -67,12 +76,18 @@ impl Workspace {
             .map(Path::to_path_buf);
         Ok(Self {
             root: found.unwrap_or(here.root),
+            start: here.start,
             original: None,
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The folder that the user started in: the root, or one below it.
+    pub fn start(&self) -> &Path {
+        &self.start
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -342,6 +357,20 @@ fn is_wide(root: &Path, home: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_of_the_project_begins_in_the_same_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        for folder in ["app/.varuna", "app/pkg/src", "copy"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+        }
+        let project = Workspace::detect(top.join("app/pkg/src")).unwrap();
+        assert_eq!(project.root(), top.join("app"));
+        assert_eq!(project.start(), top.join("app/pkg/src"));
+        let copy = project.copied_to(top.join("copy")).unwrap();
+        assert_eq!(copy.start(), top.join("copy/pkg/src"));
+    }
 
     #[test]
     fn a_git_folder_that_is_no_repository_is_passed_by_as_git_does() {
