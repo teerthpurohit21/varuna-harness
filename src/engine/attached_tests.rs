@@ -78,7 +78,7 @@ fn what_only_looks_like_a_file_is_none() {
 
 fn first_message(b: &Bench) -> String {
     let seen = b.seen.lock().unwrap();
-    let Some(Message::User { text }) = seen[0].messages.last() else {
+    let Some(Message::User { text, .. }) = seen[0].messages.last() else {
         panic!("{:?}", seen[0].messages)
     };
     text.clone()
@@ -128,7 +128,7 @@ async fn the_model_gets_the_lines_and_the_chat_shows_what_was_typed() {
     let again = shown(&b.engine.session.now().events);
     let asked = |moment: &Moment| matches!(&moment.what, Shown::Asked(text) if text == message);
     assert!(again.iter().any(asked));
-    let Message::User { text } = &rebuild(&b.engine.session.now().events)[0] else {
+    let Message::User { text, .. } = &rebuild(&b.engine.session.now().events)[0] else {
         panic!("the user began")
     };
     assert_eq!(*text, sent);
@@ -248,4 +248,31 @@ async fn a_plan_that_names_a_file_attaches_nothing() {
     let never = CancellationToken::new();
     b.engine.follow("change @a.txt", &never).await.unwrap();
     assert_eq!(first_message(&b), "change @a.txt");
+}
+
+#[tokio::test]
+async fn lines_go_into_the_text_and_a_picture_goes_beside_it() {
+    let mut b = bench(test_config(), vec![say("ok")], vec![]).await;
+    let picture = b.dir.path().join("shop.png");
+    std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
+    std::fs::write(b.dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let never = CancellationToken::new();
+    b.engine.attach_files(&[picture], &never).await.unwrap();
+    b.engine
+        .turn("like @shop.png? see @a.txt#2", &never)
+        .await
+        .unwrap();
+
+    let events = b.engine.session.now().events;
+    let [Message::User { text, attachments }, ..] = &rebuild(&events)[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(attachments.len(), 1);
+    assert!(
+        text.contains("attached a.txt, line 2") && text.contains("2\ttwo"),
+        "{text}"
+    );
+    assert!(!text.contains("attached shop.png"), "{text}");
+    let seen = b.seen.lock().unwrap();
+    assert_eq!(seen[0].media.len(), 1);
 }

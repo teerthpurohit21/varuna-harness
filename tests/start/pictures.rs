@@ -100,10 +100,7 @@ fn a_model_that_refuses_a_picture_goes_on_without_it() {
     photo(&place);
     let shown = run(&place, &model, &[]);
     assert!(shown.contains("I saw 0."), "{shown}");
-    assert!(
-        shown.contains("asking again without the picture"),
-        "{shown}"
-    );
+    assert!(shown.contains("asking again without photo.jpg"), "{shown}");
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     assert!(said(&requests[2].body).contains("photo.jpg was not sent"));
@@ -182,4 +179,137 @@ fn another_agent_gets_the_picture_that_it_reads_over_mcp() {
     let kind = image::guess_format(&bytes).unwrap();
     assert_eq!(content[1]["mimeType"], kind.to_mime_type());
     assert!(!has(&bytes, PLACE), "it says where it was taken");
+}
+
+const REPORT: &[u8] = include_bytes!("../pdf/plain.pdf");
+const LOCKED: &[u8] = include_bytes!("../pdf/r6_locked.pdf");
+
+#[test]
+fn a_task_can_bring_a_picture_and_a_pdf() {
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "Seen."})]);
+    photo(&place);
+    std::fs::write(place.project().join("report.pdf"), REPORT).unwrap();
+    let shown = run(&place, &model, &["--file", "photo.jpg", "-f", "report.pdf"]);
+    assert!(shown.contains("Seen."), "{shown}");
+    let request = model.requests().remove(0);
+    let pictures = sent(&request);
+    assert_eq!(pictures.len(), 1);
+    assert!(!has(&pictures[0], PLACE), "it says where it was taken");
+    let body: Value = request.body_json().unwrap();
+    let asked = body["messages"].as_array().unwrap().last().unwrap();
+    let text = asked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("x\n\n[Picture photo.jpg, 64x48]\n\n[PDF report.pdf]"),
+        "{text}"
+    );
+    let file = &asked["content"][2]["file"];
+    assert_eq!(file["filename"], "report.pdf");
+    let data = file["file_data"].as_str().unwrap();
+    let data = data.strip_prefix("data:application/pdf;base64,").unwrap();
+    assert_eq!(STANDARD.decode(data).unwrap(), REPORT);
+}
+
+#[test]
+fn a_file_that_cannot_go_along_stops_the_task_before_anything_is_sent() {
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "Seen."})]);
+    photo(&place);
+    place.write("notes.txt", "text\n");
+    place.write("secret.png", "\u{89}PNG");
+    std::fs::write(place.project().join("broken.png"), b"\x89PNG\r\n\x1a\nno").unwrap();
+    std::fs::write(place.project().join("locked.pdf"), LOCKED).unwrap();
+    let large = std::fs::File::create(place.project().join("large.pdf")).unwrap();
+    large.set_len(20_000_001).unwrap();
+    place.config(&format!(
+        "[permissions]\ndeny = [\"read(secret.png)\"]\n[providers.lan]\nbase_url = \"{}/v1\"\n",
+        model.address()
+    ));
+    for (name, why) in [
+        ("notes.txt", "Name other files in the task"),
+        ("none.png", "No such file"),
+        ("broken.png", "could not be decoded"),
+        ("locked.pdf", "it needs a password"),
+        ("large.pdf", "it has 21 MB, and 20 MB is the most"),
+        ("secret.png", "is denied by the rule"),
+        (".", "it is no file"),
+    ] {
+        // The good one does not go alone either.
+        let args = [
+            "run",
+            "x",
+            "--model",
+            "lan/m",
+            "-f",
+            "photo.jpg",
+            "-f",
+            name,
+        ];
+        let out = place
+            .varuna(&args)
+            .args(["--output-format", "json"])
+            .output()
+            .unwrap();
+        let told = said(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {told}");
+        assert!(told.contains(&format!("{name}: ")), "{name}: {told}");
+        assert!(told.contains(why), "{name}: {told}");
+        assert!(said(&out.stdout).contains(why), "{name}, for a script");
+    }
+    assert!(model.requests().is_empty());
+}
+
+#[test]
+fn a_model_that_cannot_see_gets_no_question_about_a_picture() {
+    // The stand-in for Ollama can only use tools.
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "Seen."})]);
+    photo(&place);
+    std::fs::write(place.project().join("report.pdf"), REPORT).unwrap();
+    for (file, kind) in [("photo.jpg", "pictures"), ("report.pdf", "PDFs")] {
+        let out = model.run(&place, &["-f", file]).output().unwrap();
+        let told = said(&out.stdout);
+        assert_eq!(out.status.code(), Some(2), "{told}");
+        let why = format!("ollama/x takes no {kind}, so nothing was sent. Pick another model");
+        assert!(told.contains(&why), "{told}");
+    }
+    let requests = model.requests();
+    assert!(requests.iter().all(|one| one.url.path() == "/api/show"));
+}
+
+#[test]
+fn the_user_hears_once_what_the_model_no_longer_sees() {
+    // Two steps, so two requests without the picture.
+    let model = Model::with(|request: &Request| {
+        let asked = said(&request.body);
+        says(&match asked.contains("again") && !asked.contains("a.txt") {
+            true => call("read", json!({"path": "a.txt"})),
+            false => json!({"content": "Done."}),
+        })
+    });
+    let place = Place::new();
+    photo(&place);
+    place.write("a.txt", "text\n");
+    run(&place, &model, &["-f", "photo.jpg"]);
+    std::fs::remove_dir_all(place.project().join(".varuna/blobs")).unwrap();
+    let mut command = place.varuna(&["run", "again", "--model", "lan/m", "--resume"]);
+    let told = said(&command.output().unwrap().stderr);
+    assert_eq!(model.requests().len(), 3, "{told}");
+    assert_eq!(
+        told.matches("no longer sees photo.jpg").count(),
+        1,
+        "{told}"
+    );
+}
+
+#[test]
+fn another_agent_gets_a_pdf_over_mcp_as_a_file() {
+    let place = Place::new();
+    std::fs::write(place.project().join("a b.pdf"), REPORT).unwrap();
+    let result = over_mcp(&place, &[], "read", json!({"path": "a b.pdf"}));
+    let file = &result["content"][1]["resource"];
+    assert_eq!(file["uri"], "file:///a%20b.pdf");
+    assert_eq!(file["mimeType"], "application/pdf");
+    let bytes = STANDARD.decode(file["blob"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, REPORT);
 }

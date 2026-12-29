@@ -12,6 +12,8 @@ pub mod eval;
 pub mod extend;
 pub mod graph;
 pub mod mcp;
+pub mod media;
+pub mod pdf;
 mod pending;
 pub mod permissions;
 pub mod picture;

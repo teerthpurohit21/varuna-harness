@@ -42,7 +42,7 @@ impl Engine {
         }
         self.tell_instructions()?;
         while let Some(text) = reader.next() {
-            let files = self.attached(&text, cancel).await;
+            let files = self.contents(&text, cancel).await;
             self.said(&text, &files).await?;
             append(task, &text);
         }
@@ -85,7 +85,7 @@ impl Engine {
             Ok(now)
         });
         let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
-        push_user(&mut self.messages, &whole);
+        push_user(&mut self.messages, &whole, Vec::new());
         append(&mut self.goal, text);
         self.unanswered.push(Said {
             typed: text.into(),
@@ -109,7 +109,7 @@ impl Engine {
             return outcome;
         }
         unanswered.reverse();
-        unanswered.retain(|said| take_back(&mut self.messages, &said.whole));
+        unanswered.retain(|said| take_back(&mut self.messages, &said.whole, 0));
         unanswered
             .iter()
             .for_each(|said| self.pending.put_back(&said.typed));

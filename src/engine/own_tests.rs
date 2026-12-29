@@ -9,7 +9,7 @@ use crate::protocol::Message;
 /// The text of the last request, without what the tools gave.
 fn last_words(seen: &[crate::protocol::Request]) -> String {
     match seen.last().and_then(|request| request.messages.last()) {
-        Some(Message::User { text }) => text.clone(),
+        Some(Message::User { text, .. }) => text.clone(),
         other => panic!("{other:?}"),
     }
 }
@@ -50,7 +50,8 @@ async fn a_command_of_the_user_runs_without_a_question_and_the_model_reads_it() 
     );
 
     let events = &b.engine.session.now().events;
-    assert_eq!(rebuild(events)[0], Message::User { text });
+    let attachments = Vec::new();
+    assert_eq!(rebuild(events)[0], Message::User { text, attachments });
 }
 
 #[tokio::test]

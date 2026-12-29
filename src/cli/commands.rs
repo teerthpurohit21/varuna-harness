@@ -56,7 +56,7 @@ deny = []
 
 pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
     match command {
-        Command::Run { prompt } => return run_task(prompt, cx).await,
+        Command::Run { prompt, file } => return run_task(prompt, &file, cx).await,
         Command::Swarm {
             goal,
             tasks,
@@ -456,12 +456,13 @@ fn approver(cx: &Context, ui: &Ui) -> Arc<dyn Approver> {
     }
 }
 
-async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
+async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result<ExitCode> {
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let mut engine = cx.engine(ui.live.clone(), approver(&cx, &ui)).await?;
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
+    engine.attach_files(files, &cancel).await?;
     let outcome = engine.turn(&prompt, &cancel).await;
     let Settled { spoke, unchecked } = ui.settle().await;
     let outcome = match outcome {
@@ -482,14 +483,16 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
             let decision = e.payload["decision"].as_str().unwrap_or_default();
             decision.to_lowercase().starts_with("den")
         });
-        println!(
-            "{}",
-            json!({
-                "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
-                "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
-                "refused": refused.count(),
-            })
-        );
+        let cost = engine.session.whole_cost_usd();
+        let mut result = json!({
+            "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
+            "changed": outcome.changed, "checks": outcome.checks, "cost_usd": cost,
+            "refused": refused.count(),
+        });
+        if cost.is_none() {
+            result["cost_usd_at_least"] = engine.session.total_cost_usd().into();
+        }
+        println!("{result}");
     } else {
         // Why an agent failed is on screen already.
         if !spoke && outcome.stop != Stop::AgentFailed {
@@ -971,6 +974,9 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
                 "Saved {}. Check it with `varuna auth test {provider}`.",
                 saved.id
             );
+            if let Some(warning) = exposed(&saved, config) {
+                eprintln!("{warning}");
+            }
         }
         AuthCommand::Login { provider } => {
             let saved = auth::login(&provider, &|url| {
@@ -982,6 +988,9 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
         AuthCommand::Test { provider } => {
             let (mut works, mut refused) = (false, true);
             for credential in auth::resolve(&provider, None).await? {
+                if let Some(warning) = exposed(&credential.summary, config) {
+                    eprintln!("{warning}");
+                }
                 match probe(&credential, config).await {
                     Ok(()) => {
                         works = true;
@@ -1009,6 +1018,20 @@ async fn auth_command(command: AuthCommand, config: &config::Config) -> Result<(
         }
     }
     Ok(())
+}
+
+/// What to say before a key goes to the address in the config, if others can read it on the way.
+pub(super) fn exposed(
+    credential: &auth::CredentialSummary,
+    config: &config::Config,
+) -> Option<String> {
+    let provider = config.providers.get(&credential.provider)?;
+    // A login goes to its own provider only.
+    let base = provider
+        .base_url
+        .as_ref()
+        .filter(|_| !credential.is_login())?;
+    backends::model::exposed(&credential.id, base)
 }
 
 /// Try a credential where it will be used: at the provider, or a key at the address the config gives.
@@ -1158,7 +1181,7 @@ async fn doctor(cx: &Context) -> Result<()> {
     println!("{} skills {skills}", mark(skills > 0));
     let stored = cx.store().stored().div_ceil(1_000_000);
     println!(
-        "{} pictures and long texts of old chats: {stored} MB",
+        "{} pictures, PDFs and long texts of old chats: {stored} MB",
         mark(true)
     );
     println!(

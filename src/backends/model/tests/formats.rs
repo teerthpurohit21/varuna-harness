@@ -108,7 +108,7 @@ fn results(message: &Message, outcome: Outcome) -> Message {
 
 /// The next request after an answer: the question, the answer, and what its tools returned.
 fn after(answer: &Message) -> Request {
-    let go = Message::User { text: "go".into() };
+    let go = Message::user("go");
     asking(vec![go, answer.clone(), results(answer, Outcome::Success)])
 }
 
@@ -303,9 +303,7 @@ async fn call_ids_fit_every_provider() {
         native: None,
     };
     let mut request = after(&answer);
-    request.messages.push(Message::User {
-        text: "go on".into(),
-    });
+    request.messages.push(Message::user("go on"));
     let sent = async |to: To, spec: &str| {
         let body = said(to, spec, request.clone()).await;
         let messages = body["messages"].as_array().unwrap().clone();
@@ -445,7 +443,7 @@ async fn builds_a_chat_request() {
     };
     let mut request = after(&answer);
     request.messages.push(nothing("\n"));
-    request.messages.push(Message::User { text: " ".into() });
+    request.messages.push(Message::user(" "));
     let tool = json!({"type": "function",
         "function": {"name": "read", "description": "d", "parameters": {"type": "object"}}});
     assert_eq!(
@@ -794,7 +792,7 @@ async fn builds_a_cacheable_request() {
     let request = Request {
         system: ["stable", " ", "project", "today"].map(Into::into).into(),
         messages: vec![
-            Message::User { text: "go".into() },
+            Message::user("go"),
             answer.clone(),
             results(&answer, Outcome::Denied),
         ],
@@ -1462,12 +1460,9 @@ fn with_a_picture() -> Request {
         name: "a.png".into(),
         mime: "image/png".into(),
         bytes: 3,
-        width: 1,
-        height: 1,
+        ..Attachment::default()
     });
-    request
-        .pictures
-        .insert("f.png".into(), b"\x01\x02\x03".into());
+    request.media.insert("f.png".into(), b"\x01\x02\x03".into());
     request
 }
 
@@ -1536,7 +1531,7 @@ async fn an_answer_stands_between_a_tool_and_its_picture_for_mistral() {
 #[tokio::test]
 async fn a_picture_that_was_left_out_leaves_only_the_text() {
     let mut request = with_a_picture();
-    request.pictures.clear();
+    request.media.clear();
     let body = said(own, OPUS, request).await;
     assert_eq!(body["messages"][2]["content"][0]["content"], "out");
 }
@@ -1555,14 +1550,118 @@ async fn a_failure_with_a_picture_still_says_that_it_failed() {
 }
 
 #[test]
-fn a_model_that_cannot_see_has_no_room_for_pictures() {
-    let room = |spec: &str| {
+fn what_a_model_takes_is_known_before_anything_is_sent() {
+    let takes = |spec: &str| {
         let settings = ProviderConfig::default();
         let made = adapter(spec, &settings, vec![key("k")], None, "").unwrap();
-        ModelBackend::pictures(&made)
+        ModelBackend::takes(&made)
     };
-    assert_eq!(room("deepseek/deepseek-v4-pro"), 0);
-    assert!(room(OPUS) > 0);
-    assert!(room("openai/brand-new") > 0, "nobody knows that it cannot");
-    assert!(room("gemini/gemini-3.5-flash") < room(OPUS));
+    let both = |spec: &str| (takes(spec).pictures, takes(spec).pdfs);
+    assert_eq!(both("deepseek/deepseek-v4-pro"), (false, false));
+    assert_eq!(both(OPUS), (true, true));
+    assert_eq!(both("groq/qwen/qwen3.8-27b"), (true, false));
+    assert_eq!(both("openai/brand-new"), (true, true), "nobody knows");
+    // Without the model's own reading, OpenRouter would charge for another service.
+    assert_eq!(both("openrouter/some/brand-new"), (true, false));
+    assert!(takes("gemini/gemini-3.5-flash").room < takes(OPUS).room);
+}
+
+/// A question about a PDF, and a tool that has returned another one.
+fn with_pdfs() -> Request {
+    let pdf = |file: &str, name: &str| Attachment {
+        file: file.into(),
+        name: name.into(),
+        mime: "application/pdf".into(),
+        ..Attachment::default()
+    };
+    let mut request = with_a_picture();
+    for message in &mut request.messages {
+        match message {
+            Message::User { attachments, .. } => attachments.push(pdf("q.pdf", "docs/q.pdf")),
+            Message::Tool { results } => results[0].attachments = vec![pdf("t.pdf", "1 of look")],
+            Message::Assistant { .. } => {}
+        }
+    }
+    request.media = [("q.pdf", b"\x01\x02\x03"), ("t.pdf", b"\x04\x05\x06")]
+        .map(|(file, bytes)| (file.into(), bytes.into()))
+        .into();
+    request
+}
+
+#[tokio::test]
+async fn pdfs_are_said_in_every_format_that_has_them() {
+    let chat = |name: &str, data: &str| {
+        let url = format!("data:application/pdf;base64,{data}");
+        json!({"type": "file", "file": {"filename": name, "file_data": url}})
+    };
+    let input = |name: &str, data: &str| {
+        let url = format!("data:application/pdf;base64,{data}");
+        json!({"type": "input_file", "filename": name, "file_data": url})
+    };
+    let claude = |name: &str, data: &str| {
+        json!({"type": "document", "title": name, "source":
+            {"type": "base64", "media_type": "application/pdf", "data": data}})
+    };
+    let google =
+        |data: &str| json!({"type": "document", "mime_type": "application/pdf", "data": data});
+    let mistral = |data: &str| json!({"type": "document_url", "document_url": format!("data:application/pdf;base64,{data}")});
+    // With the name of the first, and that of the one from the tool, which had no ending.
+    let cases: [(To, &str, Value, Value); 5] = [
+        (
+            own,
+            OPUS,
+            claude("q.pdf", "AQID"),
+            claude("1 of look.pdf", "BAUG"),
+        ),
+        (
+            own,
+            "openai/gpt-6-luna",
+            input("q.pdf", "AQID"),
+            input("1 of look.pdf", "BAUG"),
+        ),
+        (
+            own,
+            "gemini/gemini-3.5-flash",
+            google("AQID"),
+            google("BAUG"),
+        ),
+        (
+            own,
+            "mistral/mistral-medium-latest",
+            mistral("AQID"),
+            mistral("BAUG"),
+        ),
+        (
+            gateway,
+            "lan/m",
+            chat("q.pdf", "AQID"),
+            chat("1 of look.pdf", "BAUG"),
+        ),
+    ];
+    for (to, spec, asked, returned) in cases {
+        let body = said(to, spec, with_pdfs()).await;
+        assert!(holds(&body, &asked), "{spec}, of the user: {body:#}");
+        assert!(holds(&body, &returned), "{spec}, of the tool: {body:#}");
+        assert!(body.get("plugins").is_none(), "{spec}");
+    }
+}
+
+fn holds(body: &Value, part: &Value) -> bool {
+    body == part
+        || match body {
+            Value::Array(all) => all.iter().any(|one| holds(one, part)),
+            Value::Object(all) => all.values().any(|one| holds(one, part)),
+            _ => false,
+        }
+}
+
+#[tokio::test]
+async fn openrouter_leaves_a_pdf_to_the_model_and_keeps_the_effort() {
+    let spec = "openrouter/anthropic/claude-opus-5.6:high";
+    let body = said(own, spec, with_pdfs()).await;
+    let native = json!([{"id": "file-parser", "pdf": {"engine": "native"}}]);
+    assert_eq!(body["plugins"], native);
+    assert_eq!(body["reasoning"]["effort"], "high");
+    let without = said(own, spec, with_a_picture()).await;
+    assert!(without.get("plugins").is_none(), "{without:#}");
 }

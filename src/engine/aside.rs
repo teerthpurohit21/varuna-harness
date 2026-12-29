@@ -11,7 +11,7 @@ use super::model::{Reply, room_for_reply, stream_reply};
 use super::purse::Purse;
 use super::router::{Router, Target};
 use super::team::{Gate, Work};
-use super::{Engine, MAX_CHAT, close_dangling, context, pictures, push_user, rebuild};
+use super::{Engine, MAX_CHAT, close_dangling, context, media, push_user, rebuild};
 use crate::backends::{self, split};
 use crate::protocol::*;
 use crate::session::back::Now;
@@ -104,16 +104,17 @@ impl Aside {
             // As many bytes as fit into half of it.
             let chat = context::transcript(&messages, window * 2);
             messages.clear();
-            push_user(&mut messages, &untrusted("chat", &chat));
+            push_user(&mut messages, &untrusted("chat", &chat), Vec::new());
         }
-        push_user(&mut messages, question);
-        let load = |one: &Attachment| self.store.picture(one);
-        let pictures = pictures::gather(&mut messages, backend.pictures(), usize::MAX, load);
+        push_user(&mut messages, question, Vec::new());
+        let load = |one: &Attachment| self.store.media(one);
+        // What does not go along is named in its place, and the answer says so.
+        let (media, _) = media::gather(&mut messages, backend.takes(), usize::MAX, load);
         let size = self.overhead + context::estimate(&messages);
         let request = Request {
             system: self.system.clone(),
             messages,
-            pictures,
+            media,
             tools: self.tools.clone(),
             max_tokens: room_for_reply(&caps, 0, size),
         };

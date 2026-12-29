@@ -63,15 +63,15 @@ impl Named {
 
 impl Engine {
     /// The same for the beginning of a turn, if a model is who reads it.
-    pub(super) async fn attached_to(&self, message: &str, cancel: &CancellationToken) -> String {
+    pub(super) async fn contents_for(&self, message: &str, cancel: &CancellationToken) -> String {
         match self.starts(message).await {
-            Starts::Nobody => self.attached(message, cancel).await,
+            Starts::Nobody => self.contents(message, cancel).await,
             Starts::One(_) | Starts::Several => String::new(),
         }
     }
 
     /// What to put after this message. The user hears what goes along, and why something does not.
-    pub(super) async fn attached(&self, message: &str, cancel: &CancellationToken) -> String {
+    pub(super) async fn contents(&self, message: &str, cancel: &CancellationToken) -> String {
         let mut text = String::new();
         let mut taken = Vec::new();
         for file in files(message, &self.workspace, &self.config) {
@@ -121,8 +121,8 @@ impl Engine {
         let output = tool
             .run(call.arguments.clone(), &self.tool_ctx(&call, cancel))
             .await?;
-        // A picture can only go along with the answer of a tool.
-        if !output.pictures.is_empty() {
+        // The model looks at a picture or a PDF itself, because this is only text.
+        if !output.media.is_empty() {
             return Ok(None);
         }
         if others.len() + output.content.len() > MAX_BYTES {

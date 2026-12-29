@@ -11,6 +11,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+use tokio_util::sync::CancellationToken;
+
+use crate::media::Media;
 
 const MAX_SIDE: u32 = 2000;
 const MAX_BYTES: usize = 5 * 1024 * 1024 / 4 * 3;
@@ -23,30 +26,6 @@ const MAX_DECODED: u64 = 200_000_000;
 /// xAI refuses a picture with a shorter side or fewer pixels.
 const MIN_SIDE: u32 = 8;
 const MIN_PIXELS: u32 = 512;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Picture {
-    /// What the user and the model know it by, such as a path.
-    pub name: String,
-    pub mime: &'static str,
-    pub bytes: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    /// Width and height before it was made to fit.
-    pub original: (u32, u32),
-}
-
-impl Picture {
-    /// The line that stands for it in a text.
-    pub fn label(&self) -> String {
-        let (name, (width, height)) = (&self.name, self.original);
-        if (width, height) == (self.width, self.height) {
-            return format!("[Picture {name}, {width}x{height}]");
-        }
-        let (now, high) = (self.width, self.height);
-        format!("[Picture {name}, {width}x{height}, shown as {now}x{high}]")
-    }
-}
 
 /// Told by the content, because a name can say anything.
 pub fn is_picture(bytes: &[u8]) -> bool {
@@ -64,22 +43,27 @@ pub fn tokens(width: u32, height: u32) -> usize {
     width.div_ceil(28) as usize * height.div_ceil(28) as usize
 }
 
-/// The error says why a model cannot get this one, without its name.
-pub async fn prepare(name: &str, bytes: Vec<u8>) -> Result<Picture, String> {
-    // Whoever made the file chose its name, and it goes into the text around the picture.
-    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+/// See `media::prepare`. When the caller drops this, the thread stops after the step it is at.
+pub(crate) async fn prepare(name: String, bytes: Vec<u8>) -> Result<Media, String> {
+    let stop = CancellationToken::new();
+    let _dropped = stop.clone().drop_guard();
     let work = tokio::task::spawn_blocking(move || {
         // One at a time, because each may need much memory.
         static TURN: Mutex<()> = Mutex::new(());
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        make(name, &bytes)
+        make(name, &bytes, &stop)
     });
     // A decoder that crashes over a file must not take more with it.
     let made = work.await;
     made.unwrap_or_else(|_| Err("the file is damaged".into()))
 }
 
-fn make(name: String, bytes: &[u8]) -> Result<Picture, String> {
+fn make(name: String, bytes: &[u8], stop: &CancellationToken) -> Result<Media, String> {
+    let go_on = || match stop.is_cancelled() {
+        true => Err(String::from("nobody waits for it any more")),
+        false => Ok(()),
+    };
+    go_on()?;
     let damaged = |error: image::ImageError| format!("it could not be decoded ({error})");
     let format = format(bytes).ok_or("it is no PNG, JPEG, GIF or WebP picture")?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
@@ -96,6 +80,7 @@ fn make(name: String, bytes: &[u8]) -> Result<Picture, String> {
     let mut original = decoder.dimensions();
     let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut picture = DynamicImage::from_decoder(decoder).map_err(damaged)?;
+    go_on()?;
     let longest = |picture: &DynamicImage| picture.width().max(picture.height());
     if longest(&picture) > 2 * MAX_SIDE {
         // Rough and lean, so that the good way needs little memory.
@@ -104,6 +89,7 @@ fn make(name: String, bytes: &[u8]) -> Result<Picture, String> {
     if longest(&picture) > MAX_SIDE {
         picture = picture.resize(MAX_SIDE, MAX_SIDE, FilterType::Lanczos3);
     }
+    go_on()?;
     let width = picture.width();
     picture.apply_orientation(turn);
     if picture.width() != width {
@@ -115,13 +101,14 @@ fn make(name: String, bytes: &[u8]) -> Result<Picture, String> {
     if bytes.len() > MAX_BYTES {
         return Err("it stays too large".into());
     }
-    Ok(Picture {
+    Ok(Media {
         name,
         mime,
         bytes,
         width,
         height,
         original,
+        ..Media::default()
     })
 }
 
@@ -139,7 +126,8 @@ fn enlarged(picture: DynamicImage) -> DynamicImage {
     picture.resize_exact(width, height, FilterType::Nearest)
 }
 
-/// As a PNG if that is small or parts can be seen through, else as the best JPEG that fits.
+/// As a PNG if that is small, parts can be seen through or a JPEG would be larger, else as the best JPEG
+/// that fits.
 fn written(picture: &DynamicImage) -> image::ImageResult<(&'static str, Vec<u8>)> {
     let clear = picture.color().has_alpha() && see_through(picture);
     let exact = match clear {
@@ -160,6 +148,9 @@ fn written(picture: &DynamicImage) -> image::ImageResult<(&'static str, Vec<u8>)
         if jpeg.len() <= MAX_BYTES {
             break;
         }
+    }
+    if png.len() <= jpeg.len().min(MAX_BYTES) {
+        return Ok(("image/png", png));
     }
     Ok(("image/jpeg", jpeg))
 }
@@ -188,6 +179,7 @@ fn on_white(picture: &DynamicImage) -> RgbImage {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::media::prepare;
     use image::{Rgba, RgbaImage};
 
     /// A PNG of this size in one colour.
@@ -214,7 +206,7 @@ pub(crate) mod tests {
         RgbImage::from_fn(width, height, |_, _| Rgb([next(), next(), next()])).into()
     }
 
-    fn decoded(picture: &Picture) -> DynamicImage {
+    fn decoded(picture: &Media) -> DynamicImage {
         image::load_from_memory(&picture.bytes).unwrap()
     }
 
@@ -314,6 +306,29 @@ pub(crate) mod tests {
         assert!(made.bytes.len() < photo.len());
         let drawing = prepare("x", png(600, 600)).await.unwrap();
         assert_eq!(drawing.mime, "image/png");
+    }
+
+    /// As a screenshot full of text does.
+    #[tokio::test]
+    async fn a_picture_that_a_jpeg_makes_larger_stays_exact() {
+        let sharp = noise(1_600, 1_600).to_luma8();
+        let sharp = RgbImage::from_fn(1_600, 1_600, |x, y| match sharp.get_pixel(x, y).0 {
+            [..128] => Rgb([0, 255, 0]),
+            _ => Rgb([255, 0, 255]),
+        });
+        let source = encoded(&sharp.clone().into(), ImageFormat::Png);
+        let made = prepare("x", source).await.unwrap();
+        assert!(made.bytes.len() > SMALL_PNG, "else it proves nothing");
+        assert_eq!(made.mime, "image/png");
+        assert_eq!(decoded(&made).to_rgb8(), sharp);
+    }
+
+    #[test]
+    fn the_work_ends_when_nobody_waits_for_it() {
+        let stop = CancellationToken::new();
+        assert!(make("x".into(), &png(40, 40), &stop).is_ok());
+        stop.cancel();
+        assert!(make("x".into(), &png(40, 40), &stop).is_err());
     }
 
     #[tokio::test]

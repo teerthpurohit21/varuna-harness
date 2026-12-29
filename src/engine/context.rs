@@ -1,8 +1,11 @@
 //! Context economics: drop what can be fetched again first, then rebuild from a typed packet.
 
 use crate::picture;
-use crate::protocol::{Message, ToolResult};
+use crate::protocol::{Attachment, Message, ToolResult};
 
+/// Of a PDF. Providers count its text and a picture of each page: 1,500 to 4,600 together. Too low is
+/// better than too high, which would drop the file before anybody has seen it.
+const TOKENS_OF_A_PAGE: usize = 1_500;
 /// Keep this many of the newest messages untouched.
 const KEEP_RECENT: usize = 8;
 const DROPPED: &str = "[output dropped to save space; run the tool again if you need it]";
@@ -15,7 +18,7 @@ pub fn estimate(messages: &[Message]) -> usize {
 
 fn size(message: &Message) -> usize {
     match message {
-        Message::User { text } => text.len(),
+        Message::User { text, attachments } => text.len() + seen(attachments),
         Message::Assistant {
             text,
             calls,
@@ -28,14 +31,23 @@ fn size(message: &Message) -> usize {
                     .sum::<usize>()
                 + native.as_ref().map_or(0, |n| n.value.to_string().len())
         }
-        Message::Tool { results } => results.iter().map(seen).sum(),
+        Message::Tool { results } => results
+            .iter()
+            .map(|result| result.content.len() + seen(&result.attachments))
+            .sum(),
     }
 }
 
-fn seen(result: &ToolResult) -> usize {
-    let pictures = result.attachments.iter();
-    let pictures = pictures.map(|one| 4 * picture::tokens(one.width, one.height));
-    result.content.len() + pictures.sum::<usize>()
+/// In characters, like the text.
+fn seen(attachments: &[Attachment]) -> usize {
+    4 * tokens(attachments)
+}
+
+pub(super) fn tokens(files: &[Attachment]) -> usize {
+    let each = files
+        .iter()
+        .map(|one| picture::tokens(one.width, one.height) + one.pages as usize * TOKENS_OF_A_PAGE);
+    each.sum()
 }
 
 /// Replace old tool output with a marker. Returns the calls whose output was dropped.
@@ -124,7 +136,7 @@ fn shorten(text: &str, max: usize) -> String {
 
 fn render(message: &Message) -> String {
     match message {
-        Message::User { text } => format!("USER: {text}"),
+        Message::User { text, .. } => format!("USER: {text}"),
         Message::Assistant { text, calls, .. } => {
             let calls: String = calls
                 .iter()
@@ -182,9 +194,9 @@ mod tests {
             file: "f.png".into(),
             name: "a.png".into(),
             mime: "image/png".into(),
-            bytes: 9,
             width: 2_000,
             height: 1_400,
+            ..Default::default()
         });
         assert!(estimate(&messages) >= 72 * 50);
         messages.extend((0..KEEP_RECENT).map(|_| tool("small".into())));
@@ -193,7 +205,7 @@ mod tests {
     }
 
     fn user(text: impl Into<String>) -> Message {
-        Message::User { text: text.into() }
+        Message::user(text)
     }
 
     fn assistant(text: impl Into<String>) -> Message {
@@ -272,9 +284,7 @@ mod tests {
     #[test]
     fn transcript_keeps_the_newest() {
         let messages: Vec<_> = (0..50)
-            .map(|i| Message::User {
-                text: format!("m{i} {}", "z".repeat(100)),
-            })
+            .map(|i| Message::user(format!("m{i} {}", "z".repeat(100))))
             .collect();
         let text = transcript(&messages, 1_000);
         assert!(text.contains("m49") && !text.contains("m0 "));

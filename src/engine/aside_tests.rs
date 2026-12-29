@@ -32,7 +32,7 @@ async fn it_is_answered_from_the_chat_and_leaves_nothing_in_it() {
     let [.., before, asked] = &seen[..] else {
         panic!("{seen:?}")
     };
-    let Some(Message::User { text }) = asked.messages.last() else {
+    let Some(Message::User { text, .. }) = asked.messages.last() else {
         panic!("{:?}", asked.messages)
     };
     assert!(
@@ -100,7 +100,7 @@ async fn a_chat_that_is_too_long_is_retold() {
     let seen = b.seen.lock().unwrap();
     let asked = seen.last().unwrap();
     assert!(context::estimate(&asked.messages) < 75_000);
-    let Some(Message::User { text }) = asked.messages.last() else {
+    let Some(Message::User { text, .. }) = asked.messages.last() else {
         panic!("{:?}", asked.messages.len())
     };
     assert!(text.ends_with("well?"));

@@ -49,7 +49,7 @@ impl Engine {
         let said = json!({"text": text, "source": OWN, "call": call, "result": result});
         self.live.send(LiveEvent::ToolEnd { result });
         self.session.append("user_message", said)?;
-        push_user(&mut self.messages, &text);
+        push_user(&mut self.messages, &text, Vec::new());
         Ok(())
     }
 }
