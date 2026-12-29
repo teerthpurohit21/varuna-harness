@@ -19,6 +19,7 @@ use crate::permissions::take_back::Change;
 use crate::process::clip;
 use crate::protocol::{AgentBackend, LiveSink};
 use crate::vcs::git;
+use crate::verify::Beside;
 use crate::workspace::Workspace;
 
 /// One agent's part.
@@ -53,6 +54,8 @@ pub struct TeamReport {
     pub landed: Vec<PathBuf>,
     /// The project right before and right after that. `None` when it could not be saved, too.
     pub change: Option<Change>,
+    /// What no snapshot holds, from right before that.
+    pub beside: Beside,
     /// Why finished work is still on the integration branch.
     pub kept: Option<String>,
 }
@@ -136,6 +139,7 @@ pub async fn team(
         swarm,
         landed: Vec::new(),
         change: None,
+        beside: Beside::default(),
         kept: None,
     };
     // What is left to do is said in the chat and retried there, not with `swarm --resume`.
@@ -149,6 +153,11 @@ pub async fn team(
             return Ok(report);
         }
         let save = |label| checkpoint::create(workspace, label, "unknown");
+        // That takes longer than a snapshot, so the one that counts is taken after it: what the user
+        // does until then is theirs.
+        if let Ok(now) = save("before the team's work").await {
+            report.beside = Beside::now(workspace, &now.id).await;
+        }
         let before = save("before the team's work").await;
         match git::land(repo, &base, &branch).await {
             Ok(files) => {

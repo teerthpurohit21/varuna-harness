@@ -17,7 +17,9 @@ mod findings;
 // Other systems offer no way to do it, so nobody reads its rules there.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod guard;
+mod history;
 mod leads;
+mod moved;
 mod old;
 mod reason;
 mod run;
@@ -26,8 +28,10 @@ mod trial;
 mod untracked;
 
 pub use before::Before;
+pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};
+pub use untracked::Beside;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most syntax errors that are shown.

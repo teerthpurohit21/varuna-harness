@@ -142,8 +142,10 @@ What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
   says so, and is never counted as passed. "Failed before this change too" means
-  that the check was already failing, so nobody is blamed for it. Say "repair
-  them" and an agent works on them; from then on they count as its own.
+  that the check was failing before this chat changed anything, or that your own
+  edit brought it, so nobody is blamed for it. What the chat broke stays its own
+  until it was repaired once, also after Esc, an error or `--resume`. Say "repair
+  them" and an agent works on the old ones; from then on they count as its own.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
