@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did};
 use super::commands::{self, ending, first_words, short};
+use super::complete;
 use super::consent::{self, Why};
+use super::input::SHELL;
 use super::line::Line;
 use super::menu::{Item, Menu};
 use super::panel::{Choice, Panel, Reply};
@@ -27,10 +29,9 @@ use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::{Ladder, Status};
-use crate::workspace::slashed;
 use crate::{Error, Result, backends, extend, swarm};
 
-const HELP: &[(&str, &str)] = &[
+pub(super) const HELP: &[(&str, &str)] = &[
     ("/model", "pick who answers and how hard it thinks"),
     ("/effort", "only how hard it thinks"),
     (
@@ -58,6 +59,14 @@ const HELP: &[(&str, &str)] = &[
         "/swarm",
         "split one goal across agents: /swarm port the tests",
     ),
+    (
+        "/btw",
+        "ask about the chat without adding to it, also during work",
+    ),
+    (
+        "/editor",
+        "write the message in your own editor, $VISUAL or $EDITOR",
+    ),
     ("/new", "start a fresh chat"),
     ("/resume", "go on with an earlier chat"),
     ("/cost", "what this chat has cost"),
@@ -75,7 +84,16 @@ const KEYS: &[(&str, &str)] = &[
         "ctrl-x enter",
         "while something runs: sends it when that is done",
     ),
+    (
+        "!",
+        "in an empty box: a command of your own, !git status. The model reads what it prints",
+    ),
+    ("ctrl-x e", "opens your editor with what is in the box"),
     ("up", "takes back the last message that waits"),
+    (
+        "ctrl-p",
+        "finds everything that can be done here by its name",
+    ),
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
@@ -99,7 +117,6 @@ const TEAM_HELP: &str = "
 
   claude, codex and agy are agents: they do a whole task alone and Varuna checks the result.
   openai/... and ollama/... are models: Varuna runs every step and checks every edit.";
-const MAX_FILES: usize = 5000;
 
 /// Everything one chat keeps between messages.
 struct Session {
@@ -217,7 +234,12 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     // A message that goes on after a question, and is on screen already.
     let mut again: Option<String> = None;
     let root = session.cx.workspace.root().to_path_buf();
-    let mut late = Some(tokio::spawn(late_names(root, session.cx.config.clone())));
+    let mut late = Some(tokio::spawn(late_names(session.cx.config.clone())));
+    let list = move || {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || complete::files(&root))
+    };
+    let mut files = Some(list());
     let mut here = place(session.cx.workspace.root()).await;
     let config = session.cx.config.clone();
     let mut newer = Some(tokio::spawn(async move { newer::notice(&config).await }));
@@ -231,6 +253,10 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.mode = session.engine.policy.mode();
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
+        chat.aside = Some(session.engine.aside());
+        // What a side question has cost. Without room to write that down, nothing else can be written either,
+        // and the next message says so.
+        let _ = session.engine.settle();
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
@@ -241,6 +267,10 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                 did = chat.next() => match did {
                     Did::Sent(message) => message,
                     Did::Leave => break,
+                    Did::Edit(words) => {
+                        chat.write_in_editor(words).await;
+                        continue;
+                    }
                     Did::NextMode => {
                         session.engine.set_mode(session.engine.policy.mode().next());
                         continue;
@@ -259,12 +289,21 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     }
                     continue;
                 }
+                found = async { files.as_mut().expect("checked").await }, if files.is_some() => {
+                    files = None;
+                    chat.files = found.unwrap_or_default();
+                    continue;
+                }
             },
         };
         if matches!(message.as_str(), "/exit" | "/quit") {
             break;
         }
-        if is_new {
+        if chat.ask_beside(&message) {
+            continue;
+        }
+        // A command shows itself.
+        if is_new && !message.starts_with(SHELL) {
             chat.echo(&message);
         }
         // A failed command or turn is shown and the session goes on.
@@ -288,6 +327,8 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         let begun = session.engine.session.events().iter().any(said);
         chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
+        // There may be new ones now.
+        files.get_or_insert_with(&list);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -347,6 +388,11 @@ impl Session {
     }
 
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
+        if let Some(command) = line.strip_prefix(SHELL) {
+            let cancel = CancellationToken::new();
+            let work = self.engine.run_own(command, &cancel);
+            return chat.during(&cancel, work).await;
+        }
         let Some(command) = line.strip_prefix('/') else {
             self.talk(chat, line, Order::Typed(line)).await?;
             return Ok(());
@@ -1030,41 +1076,24 @@ fn names(engine: &Engine, cx: &Context) -> Vec<Item> {
 
 /// Names again, with those that took long to find kept.
 fn rename(chat: &mut Chat, engine: &Engine, cx: &Context) {
-    let late = |name: &Item| name.note == FILE || name.label.starts_with(CLAUDE);
-    chat.names.retain(late);
+    chat.names.retain(|name| name.label.starts_with(CLAUDE));
     chat.names.splice(..0, names(engine, cx));
 }
 
-const FILE: &str = "file";
 const CLAUDE: &str = "@claude:";
 
-/// Claude's models and the project's files, which the chat does not wait for.
-async fn late_names(root: PathBuf, config: Config) -> Vec<Item> {
-    let files = tokio::task::spawn_blocking(move || files(&root));
-    let models = async {
-        match backends::agent("claude").is_some_and(|agent| agent.available()) {
-            true => backends::choices::models("claude", &config).await,
-            false => Vec::new(),
-        }
+/// Claude's models, which the chat does not wait for.
+async fn late_names(config: Config) -> Vec<Item> {
+    let models = match backends::agent("claude").is_some_and(|agent| agent.available()) {
+        true => backends::choices::models("claude", &config).await,
+        false => Vec::new(),
     };
-    let (files, models) = tokio::join!(files, models);
     let models = models
         .into_iter()
         .map(|m| (format!("@{}", m.name), m.title));
     models
         .filter(|(name, _)| name.starts_with(CLAUDE))
         .map(|(name, title)| Item::new(name, title))
-        .chain(files.unwrap_or_default())
-        .collect()
-}
-
-fn files(root: &Path) -> Vec<Item> {
-    let found = ignore::WalkBuilder::new(root).build().flatten();
-    found
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| Some(slashed(entry.path().strip_prefix(root).ok()?)))
-        .take(MAX_FILES)
-        .map(|path| Item::new(format!("@{}", plain(&path)), FILE))
         .collect()
 }
 

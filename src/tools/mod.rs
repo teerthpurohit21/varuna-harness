@@ -15,7 +15,7 @@ use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 pub mod ask;
-mod bash;
+pub(crate) mod bash;
 mod edit;
 mod fetch;
 mod read;

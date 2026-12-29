@@ -26,11 +26,11 @@ const MAX_CONTINUES: u32 = 3;
 
 /// What has arrived of a reply. It is filled in as it comes, so one that breaks off is not lost.
 #[derive(Default)]
-struct Reply {
-    text: String,
+pub(super) struct Reply {
+    pub(super) text: String,
     calls: Vec<ToolCall>,
     native: Option<Native>,
-    usage: Usage,
+    pub(super) usage: Usage,
 }
 
 /// The model in use for this turn.
@@ -708,7 +708,7 @@ fn escalation_packet(goal: &str, attempts: &[Attempt]) -> String {
     packet
 }
 
-async fn stream_reply(
+pub(super) async fn stream_reply(
     backend: &Arc<dyn ModelBackend>,
     request: Request,
     live: &LiveSink,
@@ -789,7 +789,7 @@ impl Repeats {
     }
 }
 
-fn room_for_reply(caps: &Capabilities, measured: usize, estimated: usize) -> u32 {
+pub(super) fn room_for_reply(caps: &Capabilities, measured: usize, estimated: usize) -> u32 {
     /// For what our own count leaves out.
     const MARGIN: u32 = 1_024;
     /// Our estimate runs low on dense text such as code. As in opencode's

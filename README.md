@@ -105,11 +105,14 @@ loads itself is not looked at.
 | Key | What it does |
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
-| `@` | names an agent, a model or a file |
+| `@` | names an agent, a model, a file or a folder. A model gets the file with your message, of `@src/main.rs#20-45` only those lines |
+| `!` | in an empty box: runs a command of yours, such as `!git status`, and shows it to the model with your next message |
 | Enter | sends. While a model or Codex works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
 | Ctrl-X, then Enter | while something runs: the message is sent when that is done |
+| Ctrl-X, then E | opens `$VISUAL` or `$EDITOR` with what is in the box, like `/editor` |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |
+| Ctrl-P | finds everything that can be done here by its name |
 | Shift-Tab | asks first, edits freely, or plan only |
 | Ctrl-O | shows thinking and whole outputs |
 | Ctrl-T | opens and folds the list of tasks, when the model keeps one |

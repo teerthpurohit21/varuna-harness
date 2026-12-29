@@ -10,17 +10,18 @@ use crate::{Error, Result};
 
 /// What each agent that the message names has to do.
 pub(super) fn named(message: &str, root: &Path, config: &Config) -> Result<Vec<Job>> {
-    // `@openai/client.py:12` is a file when the project has it.
-    let file = |name: &str| {
-        let line = |c: char| c.is_ascii_digit() || c == '-';
-        let path = name
-            .rsplit_once(':')
-            .filter(|(_, end)| end.chars().all(line));
-        let path = path.map_or(name, |(path, _)| path);
-        name.contains('/') && root.join(path).exists()
-    };
-    let known = |name: &str| super::team::knows(name, config) && !file(name);
-    jobs(message, &known)
+    jobs(message, &|name| is_agent(name, root, config))
+}
+
+/// `@openai/client.py:12` is a file when the project has it.
+pub(super) fn is_agent(name: &str, root: &Path, config: &Config) -> bool {
+    let line = |c: char| c.is_ascii_digit() || c == '-';
+    let path = name
+        .rsplit_once(':')
+        .filter(|(_, end)| end.chars().all(line));
+    let path = path.map_or(name, |(path, _)| path);
+    let is_file = name.contains('/') && root.join(path).exists();
+    super::team::knows(name, config) && !is_file
 }
 
 /// The parts of a message that name an agent, or nothing when it names none. An agent that is named alone
@@ -146,7 +147,7 @@ fn mentions(message: &str, known: &dyn Fn(&str) -> bool) -> Vec<Mention> {
 }
 
 /// The files and reports in a message. The user did not write them, so a name in them orders nothing.
-fn quoted(message: &str) -> Vec<Range<usize>> {
+pub(super) fn quoted(message: &str) -> Vec<Range<usize>> {
     let mut parts = Vec::new();
     let mut from = 0;
     while let Some(start) = message[from..].find("<untrusted ").map(|at| from + at) {

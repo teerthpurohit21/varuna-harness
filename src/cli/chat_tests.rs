@@ -785,6 +785,30 @@ async fn names_complete_and_escape_keeps_the_list_away() {
 }
 
 #[tokio::test]
+async fn a_file_is_completed_from_any_part_and_a_folder_opens() {
+    let (mut chat, keys) = chat();
+    chat.files = ["src/", "src/main.rs", "my notes.md"]
+        .map(String::from)
+        .into();
+    write(&keys, "see @main#3");
+    press(&keys, Enter);
+    write(&keys, "and @sr");
+    press(&keys, Tab);
+    catch_up(&mut chat).await;
+    assert_eq!(chat.input.text(), "see @src/main.rs#3 and @src/");
+    assert!(
+        seen(&mut chat).contains("@src/main.rs"),
+        "what is in it is offered"
+    );
+    press(&keys, Tab);
+    write(&keys, "@notes");
+    press(&keys, Tab);
+    catch_up(&mut chat).await;
+    let all = "see @src/main.rs#3 and @src/ @\"my notes.md\" ";
+    assert_eq!(chat.input.text(), all);
+}
+
+#[tokio::test]
 async fn a_bare_slash_shows_a_few_names_and_reaches_all_of_them() {
     let (mut chat, keys) = chat();
     let names = (0..200).map(|n| Item::new(format!("/name-{n}"), ""));

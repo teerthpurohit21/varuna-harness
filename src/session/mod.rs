@@ -279,6 +279,10 @@ impl SessionStore {
         Ok(name)
     }
 
+    pub(crate) fn picture(&self, attachment: &Attachment) -> Option<Vec<u8>> {
+        self.kept(&attachment.file, attachment.bytes)
+    }
+
     /// What is stored under a name, if it is what the name says.
     fn kept(&self, name: &str, bytes: usize) -> Option<Vec<u8>> {
         let path = self.root.join(BLOBS).join(name);
@@ -488,7 +492,12 @@ impl Session {
 
     /// The content of a stored picture. `None` when it is gone, or is not what was stored.
     pub fn picture(&self, attachment: &Attachment) -> Option<Vec<u8>> {
-        self.store.kept(&attachment.file, attachment.bytes)
+        self.store.picture(attachment)
+    }
+
+    /// Where it is kept.
+    pub fn store(&self) -> &SessionStore {
+        &self.store
     }
 
     fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {

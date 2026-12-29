@@ -27,6 +27,8 @@ use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
 mod allowed;
+mod aside;
+mod attached;
 pub mod context;
 mod delegate;
 mod graph_tool;
@@ -36,6 +38,7 @@ mod lead;
 mod mention;
 mod model;
 mod old;
+mod own;
 mod past;
 mod patience;
 mod pictures;
@@ -52,10 +55,13 @@ mod team;
 pub mod undo;
 mod worker;
 
+pub use aside::Aside;
 pub(crate) use delegate::installed;
 use instructions::Instructions;
 pub use lead::Starts;
+pub use own::is_own;
 use router::Router;
+use steer::Said;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -171,7 +177,7 @@ pub struct Engine {
     /// What the user writes meanwhile. The chat puts it in.
     pub(crate) pending: Pending,
     /// What was read of it and has no answer yet.
-    unanswered: Vec<String>,
+    unanswered: Vec<Said>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -358,7 +364,8 @@ impl Engine {
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         let jobs = self.jobs(input);
         self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(input, jobs, cancel).await
+        let files = self.attached_to(input, cancel).await;
+        self.turn_with(input, &files, jobs, cancel).await
     }
 
     /// What each agent that the message names has to do.
@@ -369,7 +376,7 @@ impl Engine {
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         self.purse.refill(self.config.max_turn_usd);
-        self.turn_with(text, Ok(Vec::new()), cancel).await
+        self.turn_with(text, "", Ok(Vec::new()), cancel).await
     }
 
     /// Does not fill the purse: a helper gets here with that of the turn it belongs to.
@@ -389,6 +396,8 @@ impl Engine {
         self.unsnapshotted = false;
         self.ran_commands = false;
         self.goal = input.to_string();
+        // What began as work is no plan, whatever the mode is at its end.
+        let planning = self.policy.only_reads();
         self.old = old::Old::NotAsked;
         self.before.release();
         self.hooks
@@ -516,8 +525,8 @@ impl Engine {
         owed.try_for_each(|cost| self.session.record_cost(&cost))
     }
 
-    pub fn set_mode(&mut self, mode: Mode) {
-        self.policy.mode = mode;
+    pub fn set_mode(&self, mode: Mode) {
+        self.policy.set_mode(mode);
     }
 
     /// The user's yes to a plan, which is what `require_plan` waits for. It holds for this session, also

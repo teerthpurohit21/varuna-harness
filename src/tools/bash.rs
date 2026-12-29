@@ -1,5 +1,7 @@
 //! Shell commands in their own session. What they leave running is killed when the call ends.
 
+use std::path::Path;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,6 +16,8 @@ use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 const KEEP: usize = super::SAVED_BYTES / 2 - 500;
+/// The user watches a command of their own and can stop it, so this is only so that none stays for ever.
+const OWN_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Takes what is complete out of `held`. A character that is only half here waits for its other half.
 fn whole_characters(held: &mut Vec<u8>) -> Vec<u8> {
     let whole = match std::str::from_utf8(held) {
@@ -67,58 +71,96 @@ impl Tool for Bash {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut process =
-            process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
-        process
-            .current_dir(&cwd)
-            .env("GIT_PAGER", "cat")
-            .env("TERM", "dumb")
-            // Its flags would make a harmless `rg` read hidden files, or start a program.
-            .env_remove("RIPGREP_CONFIG_PATH");
-        let mut capture = Ends::new(KEEP);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut show = |chunk: Vec<u8>| {
-            if !chunk.is_empty() {
-                ctx.live.send(LiveEvent::ToolOutput {
-                    call_id: ctx.call_id.clone(),
-                    chunk: String::from_utf8_lossy(&chunk).into_owned(),
-                });
-                capture.push(&chunk);
-            }
-        };
-        let limits = Limits::total(Duration::from_secs(timeout));
-        let ended = process::stream(process, None, limits, &ctx.cancel, |pipe, chunk| {
-            let held = if pipe == Pipe::Out {
-                &mut out
-            } else {
-                &mut err
-            };
-            held.extend_from_slice(chunk);
-            show(whole_characters(held));
-        })
-        .await;
-        let (end, status) = ended
-            .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
-        show(out);
-        show(err);
-        if end == End::Cancelled {
-            return Err(Error::Cancelled);
+        let ran = execute(command, &cwd, Duration::from_secs(timeout), ctx).await?;
+        match ran.end {
+            End::Cancelled => Err(Error::Cancelled),
+            _ => Ok(self.output(ran)),
         }
+    }
+}
 
-        let timed_out = end != End::Exited;
+/// Runs what the user typed for themselves. What it printed before they stopped it counts too.
+pub(crate) async fn run_own(command: &str, ctx: &ToolCtx) -> Result<ToolOutput> {
+    let ran = execute(command, ctx.workspace.root(), OWN_LIMIT, ctx).await?;
+    Ok(Bash::default().output(ran))
+}
+
+/// A command that is over.
+struct Ran {
+    /// What it printed, cut to what a model may read.
+    printed: String,
+    end: End,
+    status: ExitStatus,
+    limit: Duration,
+}
+
+async fn execute(command: &str, cwd: &Path, limit: Duration, ctx: &ToolCtx) -> Result<Ran> {
+    let mut process = process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
+    process
+        .current_dir(cwd)
+        .env("GIT_PAGER", "cat")
+        .env("TERM", "dumb")
+        // Its flags would make a harmless `rg` read hidden files, or start a program.
+        .env_remove("RIPGREP_CONFIG_PATH");
+    let mut capture = Ends::new(KEEP);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut show = |chunk: Vec<u8>| {
+        if !chunk.is_empty() {
+            ctx.live.send(LiveEvent::ToolOutput {
+                call_id: ctx.call_id.clone(),
+                chunk: String::from_utf8_lossy(&chunk).into_owned(),
+            });
+            capture.push(&chunk);
+        }
+    };
+    let limits = Limits::total(limit);
+    let ended = process::stream(process, None, limits, &ctx.cancel, |pipe, chunk| {
+        let held = if pipe == Pipe::Out {
+            &mut out
+        } else {
+            &mut err
+        };
+        held.extend_from_slice(chunk);
+        show(whole_characters(held));
+    })
+    .await;
+    let (end, status) = ended
+        .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
+    show(out);
+    show(err);
+    let printed = super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;
+    Ok(Ran {
+        printed,
+        end,
+        status,
+        limit,
+    })
+}
+
+impl Bash {
+    fn output(&self, ran: Ran) -> ToolOutput {
+        let Ran {
+            printed: mut content,
+            end,
+            status,
+            limit,
+        } = ran;
+        let timed_out = !matches!(end, End::Exited | End::Cancelled);
         let signal = process::signal(status);
         let exit_code = status.code();
-        let mut content =
-            super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
-        content.push_str(&match (timed_out, signal, exit_code) {
-            (true, ..) => format!("[timed out after {timeout}s; process group killed]"),
-            (_, Some(signal), _) => format!("[killed by signal {signal}]"),
-            (_, _, code) => format!("[exit code {}]", code.unwrap_or(-1)),
+        content.push_str(&match (end, signal, exit_code) {
+            (End::Cancelled, ..) => "[stopped by the user]".into(),
+            (End::Exited, Some(signal), _) => format!("[killed by signal {signal}]"),
+            (End::Exited, None, code) => format!("[exit code {}]", code.unwrap_or(-1)),
+            _ => format!(
+                "[timed out after {}s; process group killed]",
+                limit.as_secs()
+            ),
         });
-        let is_error = timed_out || !status.success();
+        let is_error = end != End::Exited || !status.success();
         // It may have failed for want of one. Once is enough, most failures have another reason.
         let withheld = process::withheld();
         if is_error && !withheld.is_empty() && !self.told.swap(true, Ordering::Relaxed) {
@@ -128,12 +170,12 @@ impl Tool for Bash {
                 process::PASS_ENV
             ));
         }
-        Ok(ToolOutput {
+        ToolOutput {
             content,
             data: json!({"exit_code": exit_code, "signal": signal, "timed_out": timed_out}),
             is_error,
             ..ToolOutput::default()
-        })
+        }
     }
 }
 

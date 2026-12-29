@@ -8,10 +8,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const REMEMBERED: usize = 1000;
+/// A line that begins with this is a command for the shell. Only typed into an empty box it makes one: pasted
+/// text can begin with it too, and goes out with a space before it.
+pub const SHELL: char = '!';
 
 #[derive(Default)]
 pub struct Input {
+    /// Without `SHELL`.
     text: String,
+    /// What is in the box is for the shell and not for the model.
+    shell: bool,
     /// Where the cursor is, in bytes.
     at: usize,
     history: Vec<String>,
@@ -55,10 +61,44 @@ impl Input {
         &self.text
     }
 
-    pub fn set(&mut self, text: &str) {
-        self.text = text.into();
+    /// Whether the user has begun nothing here, not even a command.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && !self.shell
+    }
+
+    pub fn is_for_shell(&self) -> bool {
+        self.shell
+    }
+
+    /// Back to a message, with the words that are there.
+    pub fn leave_shell(&mut self) {
+        self.shell = false;
+    }
+
+    /// A line as it was sent, or nothing.
+    pub fn set(&mut self, line: &str) {
+        let command = line.strip_prefix(SHELL);
+        self.shell = command.is_some();
+        self.text = command.unwrap_or(line).into();
         self.at = self.text.len();
         self.back = None;
+    }
+
+    /// Other text for the same purpose, as it came back from an editor.
+    pub fn rewrite(&mut self, text: &str) {
+        self.text.clear();
+        self.at = 0;
+        self.back = None;
+        self.paste(text.trim_end());
+    }
+
+    /// The text as a line that says what it is for.
+    fn line(&self, text: &str) -> String {
+        match self.shell {
+            true => format!("{SHELL}{text}"),
+            false if text.starts_with(SHELL) => format!(" {text}"),
+            false => text.into(),
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -116,7 +156,9 @@ impl Input {
             KeyCode::Char('w') if control => self.delete(self.word_left(), self.at),
             KeyCode::Char('u') if control => self.delete(self.line_start(), self.at),
             KeyCode::Char('k') if control => self.delete(self.at, self.line_end()),
+            KeyCode::Backspace if self.at == 0 => self.shell = false,
             KeyCode::Backspace => self.delete(self.left(), self.at),
+            KeyCode::Char(SHELL) if self.is_empty() => self.shell = true,
             KeyCode::Delete => self.delete(self.at, self.right()),
             // AltGr arrives as Control and Alt together and types ordinary characters.
             KeyCode::Char(c) if control == alt => self.insert(c.encode_utf8(&mut [0; 4])),
@@ -159,12 +201,14 @@ impl Input {
     }
 
     fn send(&mut self) -> Typed {
-        let text = std::mem::take(&mut self.text).trim().to_string();
+        let text = std::mem::take(&mut self.text);
         self.at = 0;
         self.back = None;
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Typed::Changed;
         }
+        let text = self.line(text.trim());
+        self.shell = false;
         if self.history.last() != Some(&text) {
             self.save(&text);
             self.history.push(text.clone());
@@ -246,7 +290,7 @@ impl Input {
             return Typed::Changed;
         }
         if self.back.is_none() {
-            self.draft = self.text.clone();
+            self.draft = self.line(&self.text);
         }
         self.look_back(Some(next - 1));
         Typed::Changed
@@ -311,6 +355,29 @@ mod tests {
         assert_eq!((sent, input.text()), (Typed::Send("fix it".into()), ""));
         let nothing = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(nothing, Typed::Changed);
+    }
+
+    #[test]
+    fn only_a_sign_typed_into_an_empty_box_makes_a_command() {
+        let plain = KeyModifiers::NONE;
+        let mut command = typed("!git status");
+        assert!(command.is_for_shell() && command.text() == "git status");
+        let sent = press(&mut command, KeyCode::Enter, plain);
+        assert_eq!(sent, Typed::Send("!git status".into()));
+        assert!(!command.is_for_shell());
+        press(&mut command, KeyCode::Up, plain);
+        assert!(command.is_for_shell(), "it is a command in the history too");
+        press(&mut command, KeyCode::Home, plain);
+        press(&mut command, KeyCode::Backspace, plain);
+        assert!(!command.is_for_shell() && command.text() == "git status");
+
+        let mut picture = Input::default();
+        picture.paste("![a picture](x.png)");
+        let sent = press(&mut picture, KeyCode::Enter, plain);
+        assert_eq!(sent, Typed::Send(" ![a picture](x.png)".into()));
+        press(&mut picture, KeyCode::Up, plain);
+        assert!(!picture.is_for_shell());
+        assert!(!typed("wow!").is_for_shell());
     }
 
     #[test]

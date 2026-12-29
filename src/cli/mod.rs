@@ -21,14 +21,18 @@ use crate::session::SessionStore;
 use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval, state};
 
+mod actions;
+mod aside;
 mod back;
 mod change;
 mod chat;
 mod choose;
 mod clipboard;
 mod commands;
+mod complete;
 mod consent;
 mod edge;
+mod editor;
 mod input;
 mod install;
 mod keys;

@@ -50,6 +50,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub struct Router {
     config: Config,
     main: Target,
