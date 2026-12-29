@@ -29,6 +29,9 @@ const MIN_PAGE: usize = 3;
 /// A window with fewer rows leaves all of them to a question.
 const SMALL: usize = 24;
 const KEYS: &str = "shift-tab mode   / commands   @ agents";
+const SHELL_KEYS: &str = "enter runs it   esc back to a message";
+/// Behind the mode that only reads. An agent gets its rights when it starts, and nothing here can take them.
+const STILL_WRITES: &str = ", but an agent that began before still changes files";
 const TEAM_KEYS: &str = "↓ open an agent   shift-tab mode   / commands";
 
 /// The logo and what stands beside it, until there is a conversation.
@@ -224,7 +227,7 @@ impl Chat {
         }
         self.areas.jump = Some(at);
         let lines = if below == 1 { "line" } else { "lines" };
-        let key = match self.input.text().is_empty() && matches!(self.seat, Seat::Typing) {
+        let key = match self.input.is_empty() && matches!(self.seat, Seat::Typing) {
             true => "end",
             false => "ctrl-end",
         };
@@ -240,7 +243,8 @@ impl Chat {
         // Nothing goes on while the user is being asked.
         let asked = matches!(self.seat, Seat::Asked(_));
         let quiet = self.opening.as_ref().is_some_and(Opening::moves);
-        let queue = self.waiting_rows(wide);
+        let mut queue = self.waiting_rows(wide);
+        queue.extend(self.beside_row(wide));
         let mut left = room.saturating_sub(queue.len());
         let mut busy = Vec::new();
         let now = Instant::now();
@@ -343,7 +347,11 @@ impl Chat {
         let (rows, (row, column)) = Input::rows(&self.input, room);
         let part = in_view(rows.len(), row, most);
         let from = part.start;
-        let tint = |text: &str| self.mode.tint(self.paint, text);
+        let shell = self.input.is_for_shell();
+        let tint = |text: &str| match shell {
+            true => self.paint.yellow(text),
+            false => self.mode.tint(self.paint, text),
+        };
         let mut shown = rows.get(part.clone()).unwrap_or_default().to_vec();
         if most >= MIN_MARKED {
             let more =
@@ -360,7 +368,11 @@ impl Chat {
             shown = vec![self.paint.dim(&text::cut(empty, room))];
         }
         let shown = shown.iter().enumerate().map(|(n, row)| {
-            let sign = if n == 0 { "❯" } else { " " };
+            let sign = match (n, shell) {
+                (0, true) => "!",
+                (0, false) => "❯",
+                _ => " ",
+            };
             format!("{} {row}", tint(sign))
         });
         let shown: Vec<String> = shown.collect();
@@ -403,17 +415,32 @@ impl Chat {
         let paint = self.paint;
         let left = match &self.hint {
             Some((hint, _)) => paint.yellow(hint),
+            None if self.input.is_for_shell() => {
+                paint.yellow("!") + &paint.dim(" your own command")
+            }
             None => format!(
-                "{} {}",
+                "{} {}{}",
                 self.mode.tint(paint, "●"),
-                paint.dim(self.mode.name())
+                paint.dim(self.mode.name()),
+                if self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.policy().leaves_a_writer())
+                {
+                    paint.yellow(STILL_WRITES)
+                } else {
+                    String::new()
+                }
             ),
         };
         let team = self.busy && self.view.team.size() > 0;
         Edge {
             left: vec![left],
             right: self
-                .ways_to_send()
+                .input
+                .is_for_shell()
+                .then(|| paint.keys(SHELL_KEYS))
+                .or_else(|| self.ways_to_send())
                 .unwrap_or_else(|| paint.keys(if team { TEAM_KEYS } else { KEYS })),
             gauge: None,
         }

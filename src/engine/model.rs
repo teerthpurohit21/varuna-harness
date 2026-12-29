@@ -26,11 +26,11 @@ const MAX_CONTINUES: u32 = 3;
 
 /// What has arrived of a reply. It is filled in as it comes, so one that breaks off is not lost.
 #[derive(Default)]
-struct Reply {
-    text: String,
+pub(super) struct Reply {
+    pub(super) text: String,
     calls: Vec<ToolCall>,
     native: Option<Native>,
-    usage: Usage,
+    pub(super) usage: Usage,
 }
 
 /// The model in use for this turn.
@@ -51,7 +51,7 @@ impl Engine {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
-        let role = if self.policy.mode == Mode::Plan {
+        let role = if self.policy.mode() == Mode::Plan {
             Role::Plan
         } else {
             Role::Edit
@@ -189,7 +189,10 @@ impl Engine {
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
             changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
-            if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
+            // The user may have changed the mode on the way, and then something was written after all.
+            let only_planned =
+                role == Role::Plan && self.policy.mode() == Mode::Plan && wrote.is_empty();
+            if (changed.is_empty() && !self.unsnapshotted) || only_planned {
                 return self.finish(done, text, Status::Skipped).await;
             }
             let evidence = self.check_all(&changed, cancel).await?;
@@ -761,7 +764,7 @@ fn escalation_packet(goal: &str, attempts: &[Attempt]) -> String {
     packet
 }
 
-async fn stream_reply(
+pub(super) async fn stream_reply(
     backend: &Arc<dyn ModelBackend>,
     request: Request,
     live: &LiveSink,
@@ -842,7 +845,7 @@ impl Repeats {
     }
 }
 
-fn room_for_reply(caps: &Capabilities, measured: usize, estimated: usize) -> u32 {
+pub(super) fn room_for_reply(caps: &Capabilities, measured: usize, estimated: usize) -> u32 {
     /// For what our own count leaves out.
     const MARGIN: u32 = 1_024;
     /// Our estimate runs low on dense text such as code. As in opencode's

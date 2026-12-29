@@ -1,4 +1,4 @@
-use crossterm::event::KeyCode::{Char, Enter, Up};
+use crossterm::event::KeyCode::{Char, Enter, Esc, Up};
 use crossterm::event::{Event, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +18,7 @@ fn keep(keys: &UnboundedSender<Event>) {
 /// Handles all keys that are there while something runs, and somebody reads messages if `reads`. The clock
 /// is paused, so the work ends only when no key is left.
 async fn during(chat: &mut Chat, reads: bool) -> Vec<String> {
-    let reader = reads.then(|| chat.pending.read_by(|text| !text.starts_with('/')));
+    let reader = reads.then(|| chat.pending.read_by(|text| !text.starts_with(['/', '!'])));
     let work = async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         std::iter::from_fn(|| reader.as_ref()?.next()).collect()
@@ -51,6 +51,54 @@ async fn enter_is_for_the_next_step_and_ctrl_x_enter_for_afterwards() {
     press(&keys, Enter);
     assert_eq!(during(&mut chat, true).await, ["no, b.txt"]);
     assert_eq!(all_that_wait(&mut chat), ["then the tests"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_of_the_user_waits_for_the_end_of_the_work() {
+    let (mut chat, keys) = chat();
+    working(&mut chat, "openai/x", "default");
+    write(&keys, "!git status");
+    catch_up(&mut chat).await;
+    let box_ = seen(&mut chat);
+    assert!(
+        box_.contains("! git status") && box_.contains("your own command"),
+        "{box_}"
+    );
+    press(&keys, Enter);
+    assert!(
+        during(&mut chat, true).await.is_empty(),
+        "no model may take it for a message"
+    );
+    assert_eq!(all_that_wait(&mut chat), ["!git status"]);
+}
+
+#[tokio::test]
+async fn ctrl_x_and_e_open_the_editor_with_or_without_work() {
+    let (mut chat, keys) = chat();
+    for busy in [false, true] {
+        chat.busy = busy;
+        write(&keys, "fix");
+        hold(&keys, Char('x'), KeyModifiers::CONTROL);
+        press(&keys, Char('e'));
+        assert_eq!(catch_up(&mut chat).await, Some(Did::Edit(None)));
+        assert!(
+            chat.input.text().ends_with("fix"),
+            "it stays until the editor is done"
+        );
+        write(&keys, "e");
+        catch_up(&mut chat).await;
+        assert!(chat.input.text().ends_with("fixe"), "alone it is a letter");
+    }
+}
+
+#[tokio::test]
+async fn esc_goes_back_from_a_command_to_a_message_and_stops_nothing() {
+    let (mut chat, keys) = chat();
+    working(&mut chat, "openai/x", "default");
+    write(&keys, "!/x");
+    press(&keys, Esc);
+    assert!(catch_up(&mut chat).await.is_none(), "the work goes on");
+    assert!(!chat.input.is_for_shell() && chat.input.text() == "/x");
 }
 
 /// Sent with Enter alone, the first stops the turn and the second takes effect in the middle of it.
@@ -111,11 +159,11 @@ async fn up_takes_back_the_last_one_until_it_was_read() {
 #[tokio::test(start_paused = true)]
 async fn ctrl_x_counts_only_for_the_key_after_it() {
     let (mut chat, keys) = chat();
-    write(&keys, "on");
+    write(&keys, "tw");
     hold(&keys, Char('x'), KeyModifiers::CONTROL);
-    write(&keys, "e");
+    write(&keys, "o");
     press(&keys, Enter);
-    assert_eq!(during(&mut chat, true).await, ["one"]);
+    assert_eq!(during(&mut chat, true).await, ["two"]);
 }
 
 #[tokio::test]
@@ -151,7 +199,7 @@ async fn a_message_that_waits_answers_no_question() {
 async fn every_message_says_when_it_is_read() {
     let (mut chat, _keys) = chat();
     working(&mut chat, "ollama/small", "default");
-    let reader = chat.pending.read_by(|text| !text.starts_with('/'));
+    let reader = chat.pending.read_by(|text| !text.starts_with(['/', '!']));
     let screen = seen(&mut chat);
     let invitation = "write on, ollama/small reads it at its next step";
     assert!(screen.contains(invitation), "{screen}");

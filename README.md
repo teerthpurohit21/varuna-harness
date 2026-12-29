@@ -21,6 +21,11 @@ varuna doctor                   # what is installed, signed in and ready
 
 From the source, with Rust 1.91 or newer: `cargo install --path . --root ~/.local`.
 
+When a newer version is out, the chat says so and names the command for it. It never
+installs one by itself. For that, a Varuna that a package manager installed asks npm at
+most once a day, with only the name of the package in the request. `update_check = false`
+in your settings turns this off, and so does `CI` in the environment.
+
 Then start `varuna` in a project. If nothing on your computer can work yet, it
 lists the ways to begin, and what works right now stands first: your ChatGPT
 account, a free model, a key of one of 22 providers, or a model on this
@@ -101,11 +106,14 @@ loads itself is not looked at.
 | Key | What it does |
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
-| `@` | names an agent, a model or a file |
+| `@` | names an agent, a model, a file or a folder. A model gets the file with your message, of `@src/main.rs#20-45` only those lines |
+| `!` | in an empty box: runs a command of yours, such as `!git status`, and shows it to the model with your next message |
 | Enter | sends. While a model or Codex works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
 | Ctrl-X, then Enter | while something runs: the message is sent when that is done |
+| Ctrl-X, then E | opens `$VISUAL` or `$EDITOR` with what is in the box, like `/editor` |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |
+| Ctrl-P | finds everything that can be done here by its name |
 | Shift-Tab | asks first, edits freely, or plan only |
 | Ctrl-O | shows thinking and whole outputs |
 | Ctrl-T | opens and folds the list of tasks, when the model keeps one |
@@ -316,7 +324,19 @@ those tools keep a login. Good to know:
 - Tool folders are only read. Codex is told to give a tool that has to write to its
   cache one in a temporary folder.
 - For a folder that is not on the list Codex can ask you, and the question names it.
-  After a yes its commands can read all of that folder, files with secrets included.
+  After a yes its commands can use that folder until Codex has answered, without the
+  files that hold secrets or that your rules close. While it plans, it can ask for
+  folders to read in and for nothing else.
+- "Always" for a folder counts in this project only. Your home folder, all above it and
+  the whole computer are asked for every time.
+- Some folders are refused without a question, and Varuna shows why: one whose files
+  with secrets cannot be kept closed or that is too large to look through, one that
+  Codex asks for through a link, and one to write in that lies inside or around a folder
+  where it can write already. A link or such a folder could lead somewhere else after
+  your yes. On Linux that also goes for a folder in which your account cannot write,
+  because Codex could run no command after that.
+- The whole computer is only opened to be read on Linux, and then files with secrets
+  are open too. The question says so.
 - Settings outside the project, such as `~/.gitconfig` and `~/.cargo/config.toml`,
   are not seen either. A private package registry named there needs your yes.
 - A `git push` that needs a key from `~/.ssh` only works with an ssh agent.
@@ -326,6 +346,8 @@ those tools keep a login. Good to know:
   its skills are, which is a path in your home folder, and it keeps the list in its
   own session files on your computer. A Codex version that cannot keep the list to
   itself ends before it sends anything, and Varuna shows why.
+- Other users of the same computer can see the list, with the names that your rules
+  close, while Codex runs a command: Codex passes it to its sandbox on the command line.
 - If the sandbox cannot run anything on your computer, Varuna says so at the start.
 
 This is measured on Linux with Codex 0.170 to 0.180. Versions up to 0.160 refuse every

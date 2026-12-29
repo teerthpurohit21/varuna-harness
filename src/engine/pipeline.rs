@@ -280,7 +280,7 @@ impl Engine {
         checked.unwrap_or(Ok(()))
     }
 
-    fn tool_ctx(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolCtx {
+    pub(super) fn tool_ctx(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolCtx {
         ToolCtx {
             workspace: self.workspace.clone(),
             state: self.state.clone(),
@@ -391,7 +391,7 @@ async fn execute(ready: Ready) -> Done {
     }
 }
 
-fn finished(id: &str, output: ToolOutput) -> ToolResult {
+pub(super) fn finished(id: &str, output: ToolOutput) -> ToolResult {
     let ToolOutput {
         content,
         diff,

@@ -168,7 +168,7 @@ impl Engine {
     /// A turn that nobody has asked for: a command in the background has ended. It is paid by the last
     /// message, and does not count as one.
     pub async fn go_on(&mut self, cancel: &CancellationToken) -> Result<TurnOutcome> {
-        self.turn_with("", Ok(Vec::new()), cancel).await
+        self.turn_with("", "", Ok(Vec::new()), cancel).await
     }
 
     /// Ends all that runs in the background, and names it.

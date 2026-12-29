@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
 
-use crate::harness::{LIMIT, Model, Place, call, says};
+use crate::harness::{LIMIT, Model, Place, Terminal, call, says};
 
 /// Runs what the user types behind `run `, in the background. Of a command that has ended it says so.
 fn runs(request: &wiremock::Request) -> ResponseTemplate {
@@ -134,13 +134,127 @@ fn nothing_is_left_after_a_varuna_that_was_killed() {
     wait_until("the guard goes on", || is_gone(guard));
 }
 
+/// The user types it behind `!`, and Varuna waits for it.
+#[test]
+fn a_command_of_the_user_ends_with_varuna() {
+    let killed = |terminal: &mut Terminal| terminal.child.kill().unwrap();
+    let left = |terminal: &mut Terminal| terminal.press("\u{4}");
+    let told = |terminal: &mut Terminal| {
+        let varuna = i32::try_from(terminal.child.id()).unwrap();
+        // SAFETY: a plain call. The test has started it.
+        unsafe { libc::kill(varuna, libc::SIGTERM) };
+    };
+    let ends: [(&str, &dyn Fn(&mut Terminal)); 3] =
+        [("killed", &killed), ("left", &left), ("told", &told)];
+    for (how, end) in ends {
+        let place = place();
+        let model = Model::with(runs);
+        let mut terminal = model.chat(&place);
+        terminal.press(&format!("!{COMMAND}\r"));
+        let command = number(&place.project().join("pid"));
+        end(&mut terminal);
+        wait_until(how, || is_gone(command));
+        terminal.end();
+    }
+}
+
+/// Runs a command for `run `, and then wants to write a file: at once, or when the command has ended.
+fn writes(at_once: bool) -> impl Fn(&wiremock::Request) -> ResponseTemplate {
+    move |request| {
+        let body: Value = request.body_json().unwrap();
+        let all = body["messages"].as_array().unwrap();
+        let has = |words: &str| all.iter().any(|one| one.to_string().contains(words));
+        let last = all.last().unwrap();
+        let ended = last.to_string().contains("ended in the background");
+        let due = match at_once {
+            true => last["role"] == "tool" && !has("new.txt"),
+            false => ended,
+        };
+        if due {
+            let file = json!({"path": "new.txt", "content": "written"});
+            return says(&call("write", file));
+        }
+        if has("new.txt") {
+            return says(&json!({"content": "That is all."}));
+        }
+        runs(request)
+    }
+}
+
+/// The name of the panel. Its choices are on screen too.
+const QUESTION: &str = "Permission required";
+const WAITS: &str = "run until [ -e go ]; do sleep 0.05; done\r";
+
+fn screen(terminal: &Terminal) -> String {
+    terminal.window(0, 80, 24).screen().contents()
+}
+
+#[test]
+fn a_command_that_ends_answers_no_open_question() {
+    let place = place();
+    let model = Model::with(writes(true));
+    let mut terminal = model.chat(&place);
+    terminal.press(WAITS);
+    let shown = terminal.press_until("", QUESTION);
+    assert!(shown.contains("1 in the background"), "{shown}");
+    let asked = model.requests().len();
+    place.write("go", "");
+    wait_until("it is still counted", || {
+        !screen(&terminal).contains("1 in the background")
+    });
+    // As long as somebody would take to read it.
+    std::thread::sleep(Duration::from_secs(1));
+    let shown = screen(&terminal);
+    assert!(shown.contains(QUESTION), "{shown}");
+    assert_eq!(model.requests().len(), asked);
+    let file = place.project().join("new.txt");
+    assert!(!file.exists());
+
+    terminal.press("y");
+    terminal.press_until("", "That is all.");
+    assert!(file.exists());
+}
+
+#[test]
+fn what_the_user_is_typing_answers_no_question_of_a_turn_that_begins_by_itself() {
+    let place = place();
+    let model = Model::with(writes(false));
+    let mut terminal = model.chat(&place);
+    terminal.press(WAITS);
+    terminal.press_until("", "It runs.");
+    let file = place.project().join("new.txt");
+    terminal.press("my next mess");
+    place.write("go", "");
+    // They go on typing until it is there, and a bit longer.
+    let begun = Instant::now();
+    while !screen(&terminal).contains(QUESTION) {
+        assert!(begun.elapsed() < LIMIT, "{}", screen(&terminal));
+        terminal.press("y");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    terminal.press("y\r");
+    std::thread::sleep(Duration::from_secs(1));
+    // By now they have seen it, but nothing is chosen.
+    terminal.press("\r");
+    std::thread::sleep(Duration::from_millis(300));
+    let shown = screen(&terminal);
+    assert!(shown.contains(QUESTION), "{shown}");
+    assert!(!shown.contains("[Allow once]"), "{shown}");
+    assert!(!file.exists());
+
+    terminal.press("n");
+    let shown = terminal.press_until("", "That is all.");
+    assert!(shown.contains("my next messy"), "{shown}");
+    assert!(!file.exists());
+}
+
 /// Only Linux tells who has started a program that has left its command.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_server_that_has_left_its_command_ends_with_varuna() {
-    let killed = |terminal: &mut crate::harness::Terminal| terminal.child.kill().unwrap();
-    let left = |terminal: &mut crate::harness::Terminal| terminal.press("\u{4}");
-    let ends: [&dyn Fn(&mut crate::harness::Terminal); 2] = [&killed, &left];
+    let killed = |terminal: &mut Terminal| terminal.child.kill().unwrap();
+    let left = |terminal: &mut Terminal| terminal.press("\u{4}");
+    let ends: [&dyn Fn(&mut Terminal); 2] = [&killed, &left];
     for end in ends {
         let place = place();
         let model = Model::with(runs);

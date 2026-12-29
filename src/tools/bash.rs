@@ -1,6 +1,8 @@
 //! Shell commands in their own session. One that takes too long goes on in the background, and what a
 //! command leaves running when it ends is killed.
 
+use std::path::Path;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,10 +10,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::background::{Commands, FOREVER, Said, Work, how, open};
+use super::background::{Commands, Ending, FOREVER, Said, Work, how, open};
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use super::{bool_arg, int_arg, opt_str, spec, str_arg};
-use crate::process;
+use crate::process::{self, End};
 use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -22,6 +24,8 @@ const IN_BACKGROUND: &str = " It goes on in the background when it takes longer 
 const TOLD: &str = "You are told when it ends, so go on with other work and do not ask for it again and again. End it with the tool `background` when nobody needs it any more";
 const NO_BACKGROUND: &str =
     " Processes still running when it returns are killed, so do not use & for servers.";
+/// The user watches a command of their own and can stop it, so this is only so that none stays for ever.
+const OWN_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) struct Bash {
     /// `None` where nobody could be told how a command ended that went on.
@@ -142,16 +146,7 @@ impl Tool for Bash {
         }
         // Nobody may have asked before.
         self.check(&args, ctx)?;
-        let mut process =
-            process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
-        process
-            .current_dir(&cwd)
-            .env("GIT_PAGER", "cat")
-            .env("TERM", "dumb")
-            // Its flags would make a harmless `rg` read hidden files, or start a program.
-            .env_remove("RIPGREP_CONFIG_PATH");
-        let live = Some((ctx.live.clone(), ctx.call_id.clone()));
-        let mut work = Work::start(process, FOREVER, Said::new(live));
+        let mut work = start(command, &cwd, FOREVER, ctx)?;
         let said = Arc::clone(&work.said);
         let ended = if on_purpose {
             None
@@ -179,14 +174,71 @@ impl Tool for Bash {
                 Err(mut work) => work.stop().await,
             },
         };
-        let (end, status) = ended
-            .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
+        let (end, status) = begun(ended, &cwd)?;
         let end = match timed_out {
-            true => format!("timed out after {timeout}s; process group killed"),
+            true => late(Duration::from_secs(timeout)),
             false => how(end, status),
         };
         let said = open(&said).take();
-        let mut content = with_end(said, &end, &ctx.workspace).await;
+        Ok(self.output(said, &end, status, timed_out, ctx).await)
+    }
+}
+
+/// Runs what the user typed for themselves. What it printed before they stopped it counts too.
+pub(crate) async fn run_own(command: &str, ctx: &ToolCtx) -> Result<ToolOutput> {
+    let dir = ctx.workspace.root();
+    let mut work = start(command, dir, OWN_LIMIT, ctx)?;
+    let ended = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => work.stop().await,
+        ended = work.ended() => ended,
+    };
+    let (end, status) = begun(ended, dir)?;
+    let how = match end {
+        End::Cancelled => "stopped by the user".to_owned(),
+        End::Exited => how(end, status),
+        _ => late(OWN_LIMIT),
+    };
+    let said = open(&work.said).take();
+    let timed_out = !matches!(end, End::Exited | End::Cancelled);
+    let tool = Bash::new(None);
+    let mut output = tool.output(said, &how, status, timed_out, ctx).await;
+    output.is_error |= end == End::Cancelled;
+    Ok(output)
+}
+
+fn start(command: &str, dir: &Path, limit: Duration, ctx: &ToolCtx) -> Result<Work> {
+    let mut process = process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
+    process
+        .current_dir(dir)
+        .env("GIT_PAGER", "cat")
+        .env("TERM", "dumb")
+        // Its flags would make a harmless `rg` read hidden files, or start a program.
+        .env_remove("RIPGREP_CONFIG_PATH");
+    let live = Some((ctx.live.clone(), ctx.call_id.clone()));
+    Ok(Work::start(process, limit, Said::new(live)))
+}
+
+fn begun(ended: Ending, dir: &Path) -> Result<(End, ExitStatus)> {
+    ended.map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", dir.display())))
+}
+
+fn late(limit: Duration) -> String {
+    let seconds = limit.as_secs();
+    format!("timed out after {seconds}s; process group killed")
+}
+
+impl Bash {
+    /// What the model reads about a command that is over.
+    async fn output(
+        &self,
+        said: String,
+        end: &str,
+        status: ExitStatus,
+        timed_out: bool,
+        ctx: &ToolCtx,
+    ) -> ToolOutput {
+        let mut content = with_end(said, end, &ctx.workspace).await;
         let is_error = timed_out || !status.success();
         // It may have failed for want of one. Once is enough, most failures have another reason.
         let withheld = process::withheld();
@@ -197,14 +249,14 @@ impl Tool for Bash {
                 process::PASS_ENV
             ));
         }
-        Ok(ToolOutput {
+        ToolOutput {
             content,
             data: json!({
                 "exit_code": status.code(), "signal": process::signal(status), "timed_out": timed_out,
             }),
             is_error,
             ..ToolOutput::default()
-        })
+        }
     }
 }
 

@@ -9,8 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::background;
 use super::chat::{Chat, Did};
-use super::commands::{self, ending, first_words, short, undoes};
+use super::commands::{self, ending, first_words, short};
+use super::complete;
 use super::consent::{self, Why};
+use super::input::SHELL;
 use super::line::Line;
 use super::menu::{Item, Menu};
 use super::panel::{Choice, Panel, Reply};
@@ -18,7 +20,7 @@ use super::recall::recall;
 use super::start::{open, opening_words};
 use super::ui::{Format, Paint, plain};
 use super::window::Opening;
-use super::{Context, back, choose, login};
+use super::{Context, back, choose, login, newer};
 use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
@@ -28,10 +30,9 @@ use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::{Ladder, Status};
-use crate::workspace::slashed;
 use crate::{Error, Result, backends, extend, swarm};
 
-const HELP: &[(&str, &str)] = &[
+pub(super) const HELP: &[(&str, &str)] = &[
     ("/model", "pick who answers and how hard it thinks"),
     ("/effort", "only how hard it thinks"),
     (
@@ -63,6 +64,14 @@ const HELP: &[(&str, &str)] = &[
         "/background",
         "what runs in the background, and how to end it",
     ),
+    (
+        "/btw",
+        "ask about the chat without adding to it, also during work",
+    ),
+    (
+        "/editor",
+        "write the message in your own editor, $VISUAL or $EDITOR",
+    ),
     ("/new", "start a fresh chat"),
     ("/resume", "go on with an earlier chat"),
     ("/cost", "what this chat has cost"),
@@ -80,7 +89,16 @@ const KEYS: &[(&str, &str)] = &[
         "ctrl-x enter",
         "while something runs: sends it when that is done",
     ),
+    (
+        "!",
+        "in an empty box: a command of your own, !git status. The model reads what it prints",
+    ),
+    ("ctrl-x e", "opens your editor with what is in the box"),
     ("up", "takes back the last message that waits"),
+    (
+        "ctrl-p",
+        "finds everything that can be done here by its name",
+    ),
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
@@ -104,7 +122,6 @@ const TEAM_HELP: &str = "
 
   claude, codex and agy are agents: they do a whole task alone and Varuna checks the result.
   openai/... and ollama/... are models: Varuna runs every step and checks every edit.";
-const MAX_FILES: usize = 5000;
 
 /// Everything one chat keeps between messages.
 struct Session {
@@ -225,8 +242,15 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     // A message that goes on after a question, and is on screen already.
     let mut again: Option<String> = None;
     let root = session.cx.workspace.root().to_path_buf();
-    let mut late = Some(tokio::spawn(late_names(root, session.cx.config.clone())));
+    let mut late = Some(tokio::spawn(late_names(session.cx.config.clone())));
+    let list = move || {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || complete::files(&root))
+    };
+    let mut files = Some(list());
     let mut here = place(session.cx.workspace.root()).await;
+    let config = session.cx.config.clone();
+    let mut newer = Some(tokio::spawn(async move { newer::notice(&config).await }));
 
     while !chat.leaving {
         if account != account::current() {
@@ -234,10 +258,14 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
             session.engine.rescan_skills();
             rename(&mut chat, &session.engine, &session.cx);
         }
-        chat.mode = session.engine.policy.mode;
+        chat.mode = session.engine.policy.mode();
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
         chat.commands = Some(session.engine.commands().clone());
+        chat.aside = Some(session.engine.aside());
+        // What a side question has cost. Without room to write that down, nothing else can be written either,
+        // and the next message says so.
+        let _ = session.engine.settle();
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
@@ -248,8 +276,12 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                 did = chat.next() => match did {
                     Did::Sent(message) => Some(message),
                     Did::Leave => break,
+                    Did::Edit(words) => {
+                        chat.write_in_editor(words).await;
+                        continue;
+                    }
                     Did::NextMode => {
-                        session.next_mode();
+                        session.engine.set_mode(session.engine.policy.mode().next());
                         continue;
                     }
                     _ => continue,
@@ -260,12 +292,33 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     continue;
                 }
                 () = session.engine.commands().news() => None,
+                line = async { newer.as_mut().expect("checked").await }, if newer.is_some() => {
+                    newer = None;
+                    if let Ok(Some(line)) = line {
+                        chat.say(&chat.paint.dim(&line));
+                    }
+                    continue;
+                }
+                found = async { files.as_mut().expect("checked").await }, if files.is_some() => {
+                    files = None;
+                    chat.files = found.unwrap_or_default();
+                    continue;
+                }
             },
         };
         if matches!(message.as_deref(), Some("/exit" | "/quit")) {
             break;
         }
-        if let Some(message) = message.as_ref().filter(|_| is_new) {
+        if message
+            .as_deref()
+            .is_some_and(|message| chat.ask_beside(message))
+        {
+            continue;
+        }
+        // A command shows itself.
+        if let Some(message) = message.as_ref().filter(|_| is_new)
+            && !message.starts_with(SHELL)
+        {
             chat.echo(message);
         }
         // A failed command or turn is shown and the session goes on.
@@ -293,6 +346,8 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         let begun = session.engine.session.events().iter().any(said);
         chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
+        // There may be new ones now.
+        files.get_or_insert_with(&list);
     }
     let ended = session.engine.end_commands().await;
     if !ended.is_empty() {
@@ -368,6 +423,11 @@ impl Session {
     }
 
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
+        if let Some(command) = line.strip_prefix(SHELL) {
+            let cancel = CancellationToken::new();
+            let work = self.engine.run_own(command, &cancel);
+            return chat.during(&cancel, work).await;
+        }
         let Some(command) = line.strip_prefix('/') else {
             self.talk(chat, line, Order::Typed(line)).await?;
             return Ok(());
@@ -565,6 +625,7 @@ impl Session {
         if !line.is_empty() {
             self.engine.typed(line);
         }
+        let planning = self.engine.policy.only_reads();
         let outcome = match order {
             Order::Background => chat.during(&cancel, self.engine.go_on(&cancel)).await,
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
@@ -607,20 +668,20 @@ impl Session {
         if !chat.view.spoke() && outcome.stop != Stop::AgentFailed {
             chat.answer(&outcome.text);
         }
-        let planning = self.engine.policy.mode == Mode::Plan || self.engine.policy.plan_pending;
+        let planning = planning && self.engine.policy.only_reads();
         let planned = outcome.stop == Stop::Done && !outcome.text.trim().is_empty();
         if planning && planned {
             self.last_plan = Some(outcome.text.clone());
             chat.hint("/approve carries out this plan");
         }
         let turn = self.engine.session.events().get(begun..);
-        let undo = undoes(written(turn.unwrap_or_default()));
+        let written = written(turn.unwrap_or_default());
         let unchecked = chat.view.unchecked();
         let line = ending(
             chat.paint,
             &self.cx.workspace,
             &outcome,
-            Some(undo),
+            Some(written),
             unchecked,
         );
         if let Some(line) = line {
@@ -679,7 +740,7 @@ impl Session {
     }
 
     async fn plan(&mut self, chat: &mut Chat, task: &str) -> Result<()> {
-        let before = self.engine.policy.mode;
+        let before = self.engine.policy.mode();
         self.set_mode(chat, Mode::Plan);
         let mut task = task.to_owned();
         let agreed = loop {
@@ -688,7 +749,7 @@ impl Session {
             let talked = self.talk(chat, &line, Order::Typed(&task)).await;
             if talked.is_err() || self.last_plan.is_none() || chat.leaving {
                 self.last_plan = self.last_plan.take().or(earlier);
-                self.set_mode(chat, before);
+                self.stop_planning(chat, before);
                 return talked.map(drop);
             }
             let choices = vec![
@@ -704,12 +765,19 @@ impl Session {
                 answer => break answer == Some(Reply::Picked(0)),
             }
         };
-        self.set_mode(chat, before);
+        self.stop_planning(chat, before);
         if agreed {
             return self.approve(chat).await;
         }
         chat.say(&chat.paint.dim("  /approve carries it out later"));
         Ok(())
+    }
+
+    /// The mode from before the plan again, unless the user has picked another one meanwhile.
+    fn stop_planning(&mut self, chat: &mut Chat, before: Mode) {
+        if self.engine.policy.mode() == Mode::Plan {
+            self.set_mode(chat, before);
+        }
     }
 
     async fn approve(&mut self, chat: &mut Chat) -> Result<()> {
@@ -718,7 +786,7 @@ impl Session {
             .take()
             .ok_or_else(|| Error::Config("there is no plan yet. Start with /plan <task>".into()))?;
         self.engine.approve_plan(&text)?;
-        if self.engine.policy.mode == Mode::Plan {
+        if self.engine.policy.mode() == Mode::Plan {
             self.set_mode(chat, Mode::Ask);
         }
         let order = format!("The plan is approved. Carry it out.\n\n{text}");
@@ -893,7 +961,7 @@ impl Session {
         chat: &mut Chat,
         mut global: super::Global,
     ) -> Result<Option<String>> {
-        let mode = self.engine.policy.mode;
+        let mode = self.engine.policy.mode();
         // It was for the start. By now it is part of the model's name, if the user kept it.
         global.effort = None;
         let mut cx = Context::load(global)?;
@@ -978,14 +1046,6 @@ impl Session {
                 names.join(", ")
             ),
         }))
-    }
-
-    fn next_mode(&mut self) {
-        self.engine.set_mode(match self.engine.policy.mode {
-            Mode::Ask => Mode::AcceptEdits,
-            Mode::AcceptEdits => Mode::Plan,
-            Mode::Plan => Mode::Ask,
-        });
     }
 
     fn trouble(&mut self, chat: &mut Chat, line: &str, error: &Error) {
@@ -1098,41 +1158,24 @@ fn names(engine: &Engine, cx: &Context) -> Vec<Item> {
 
 /// Names again, with those that took long to find kept.
 fn rename(chat: &mut Chat, engine: &Engine, cx: &Context) {
-    let late = |name: &Item| name.note == FILE || name.label.starts_with(CLAUDE);
-    chat.names.retain(late);
+    chat.names.retain(|name| name.label.starts_with(CLAUDE));
     chat.names.splice(..0, names(engine, cx));
 }
 
-const FILE: &str = "file";
 const CLAUDE: &str = "@claude:";
 
-/// Claude's models and the project's files, which the chat does not wait for.
-async fn late_names(root: PathBuf, config: Config) -> Vec<Item> {
-    let files = tokio::task::spawn_blocking(move || files(&root));
-    let models = async {
-        match backends::agent("claude").is_some_and(|agent| agent.available()) {
-            true => backends::choices::models("claude", &config).await,
-            false => Vec::new(),
-        }
+/// Claude's models, which the chat does not wait for.
+async fn late_names(config: Config) -> Vec<Item> {
+    let models = match backends::agent("claude").is_some_and(|agent| agent.available()) {
+        true => backends::choices::models("claude", &config).await,
+        false => Vec::new(),
     };
-    let (files, models) = tokio::join!(files, models);
     let models = models
         .into_iter()
         .map(|m| (format!("@{}", m.name), m.title));
     models
         .filter(|(name, _)| name.starts_with(CLAUDE))
         .map(|(name, title)| Item::new(name, title))
-        .chain(files.unwrap_or_default())
-        .collect()
-}
-
-fn files(root: &Path) -> Vec<Item> {
-    let found = ignore::WalkBuilder::new(root).build().flatten();
-    found
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| Some(slashed(entry.path().strip_prefix(root).ok()?)))
-        .take(MAX_FILES)
-        .map(|path| Item::new(format!("@{}", plain(&path)), FILE))
         .collect()
 }
 
@@ -1161,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_line_says_what_one_undo_takes_back() {
+    fn only_what_the_user_wrote_counts_as_a_message() {
         let mut event = numbered();
         let mut events = vec![
             event(
@@ -1173,15 +1216,12 @@ mod tests {
                 json!({"text": "a check failed", "source": "verify"}),
             ),
         ];
-        assert_eq!(undoes(written(&events)), "/undo puts them back");
+        assert_eq!(written(&events), 1);
         events.push(event(
             "user_message",
             json!({"text": "blue", "source": "user"}),
         ));
-        assert_eq!(
-            undoes(written(&events)),
-            "/undo goes back one message at a time"
-        );
+        assert_eq!(written(&events), 2);
     }
 
     #[test]

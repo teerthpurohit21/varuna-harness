@@ -526,19 +526,34 @@ impl Engine {
             else {
                 continue;
             };
-            let sees = |words: &str| {
+            let new = self.instructions_at(&path, |words| {
                 let mut answers = others.iter().chain([&*answer]);
                 answers.any(|other| other.result.content.contains(words))
-                    || self.messages.iter().any(|message| holds(message, words))
-            };
-            let warn = |warning| self.live.notice(warning);
-            for News { name, text } in self.instructions.below(&path, sees, &self.policy, warn) {
-                self.live
-                    .notice(format!("Read the instructions in {name}."));
+            });
+            for text in new {
                 self.add_note(&mut answer.result, &text)?;
             }
         }
         Ok(())
+    }
+
+    /// Those of the folders around `path` that are neither in the conversation nor `beside` this.
+    pub(super) fn instructions_at(
+        &self,
+        path: &Path,
+        beside: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let sees = |words: &str| {
+            beside(words) || self.messages.iter().any(|message| holds(message, words))
+        };
+        let warn = |warning| self.live.notice(warning);
+        let new = self.instructions.below(path, sees, &self.policy, warn);
+        let told = new.into_iter().map(|News { name, text }| {
+            self.live
+                .notice(format!("Read the instructions in {name}."));
+            text
+        });
+        told.collect()
     }
 }
 

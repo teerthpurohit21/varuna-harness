@@ -17,7 +17,7 @@ use background::Commands;
 
 pub mod ask;
 pub mod background;
-mod bash;
+pub(crate) mod bash;
 mod edit;
 mod fetch;
 mod read;

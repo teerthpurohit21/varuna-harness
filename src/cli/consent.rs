@@ -126,11 +126,11 @@ pub(super) async fn reopen(
 ) -> Result<Engine> {
     let id = engine.session.id().to_owned();
     let model = engine.router.main().label().to_owned();
-    let (mode, before) = (engine.policy.mode, engine.gate());
+    let (mode, before) = (engine.policy.mode(), engine.gate());
     let commands = engine.commands().clone();
     // The file of a chat is open for one writer only.
     drop(engine);
-    let mut engine = match again(chat, &cx, &id, &model).await {
+    let engine = match again(chat, &cx, &id, &model).await {
         Ok(engine) => {
             *old = cx;
             engine

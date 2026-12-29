@@ -13,7 +13,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::actions::Action;
+use super::aside::{self, Answered, Beside};
 use super::back::Undos;
+use super::complete::{self, Used};
+use super::editor;
 use super::input::{Input, Typed};
 use super::keys::{Keys, keys};
 use super::line::{Line, Lines};
@@ -29,7 +33,7 @@ use super::view::View;
 use super::window::{Areas, Opening};
 use super::{commands, stop_signal};
 use crate::config::Mode;
-use crate::engine::Gate;
+use crate::engine::{Aside, Gate};
 use crate::pending::{Pending, When};
 use crate::permissions::Approver;
 use crate::protocol::{LiveEvent, LiveSink};
@@ -46,6 +50,8 @@ const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const YOUR_TURN: &str = "now you can answer, your message waits in the box";
+/// An agent gets its rights once, when it starts.
+const BOUND: &str = "an agent that works already keeps what it may do, all others follow this now";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
 const STOP_ALL: &str = "esc again stops all the agents";
 /// How often something that moves is drawn again.
@@ -86,6 +92,15 @@ pub struct Chat {
     /// The word whose completions were closed with Escape.
     unwanted: String,
     pub names: Vec<Item>,
+    /// The project's, for after `@`.
+    pub files: Vec<String>,
+    used: Used,
+    /// For questions beside the work.
+    pub aside: Option<Aside>,
+    pub(super) beside: Option<Beside>,
+    pub(super) answered: Option<Answered>,
+    /// What each line of the open list does, when it is that of ctrl-p.
+    pub(super) actions: Option<Vec<Action>>,
     /// What the user wrote while something ran.
     pub pending: Pending,
     /// The turn before them was stopped or failed, so they wait for the user as well.
@@ -141,6 +156,8 @@ pub enum Did {
     Picked(Option<usize>),
     /// The answer to a question of the chat itself.
     Told(Option<Reply>),
+    /// Open the user's editor with these words, or with what is in the box.
+    Edit(Option<String>),
     /// Stop the running turn.
     Stop,
     /// Stop it, and do not wait for it.
@@ -155,13 +172,10 @@ impl Chat {
         let screen = Screen::open()?;
         let input = Input::with_history(history);
         let keys = keys();
-        Ok(Self::on(
-            screen,
-            keys,
-            Paint::detect(),
-            input,
-            workspace.root(),
-        ))
+        let used = crate::config::user_data_dir().join("files.jsonl");
+        let mut chat = Self::on(screen, keys, Paint::detect(), input, workspace.root());
+        chat.used = Used::in_file(used, workspace.root());
+        Ok(chat)
     }
 
     fn on(screen: Screen, keys: Keys, paint: Paint, input: Input, root: &Path) -> Self {
@@ -187,6 +201,12 @@ impl Chat {
             popup: None,
             unwanted: String::new(),
             names: Vec::new(),
+            files: Vec::new(),
+            used: Used::default(),
+            aside: None,
+            beside: None,
+            answered: None,
+            actions: None,
             pending: Pending::default(),
             held: false,
             turn: None,
@@ -282,6 +302,15 @@ impl Chat {
 
     /// Put the box back in its place. A question that nobody waits for any more ends here.
     fn clear_seat(&mut self) {
+        // These have nothing to do with the work that has ended.
+        let is_beside = match &self.seat {
+            Seat::Asked(asked) => asked.is_to_read(),
+            Seat::Picking(..) => self.actions.is_some(),
+            Seat::Typing => false,
+        };
+        if is_beside {
+            return;
+        }
         let seat = std::mem::replace(&mut self.seat, Seat::Typing);
         if let Seat::Asked(asked) = seat {
             let lines = asked.dropped(self.paint);
@@ -364,7 +393,7 @@ impl Chat {
                     }
                     Did::Sent(message) => {
                         self.go_to_end();
-                        if !self.permissions(&message) {
+                        if !self.permissions(&message) && !self.ask_beside(&message) {
                             self.pending.add(&message, When::NextStep);
                         }
                     }
@@ -379,7 +408,12 @@ impl Chat {
                         cancel.cancel();
                         self.hint("stopping, ctrl-c again to quit now");
                     }
-                    Did::NextMode => self.hint("change the mode when this is done"),
+                    Did::NextMode => self.next_mode(),
+                    Did::Edit(words) => {
+                        if let Some(result) = self.write_beside(words, &mut work).await {
+                            break result;
+                        }
+                    }
                     Did::Picked(_) | Did::Told(_) => {}
                 },
             }
@@ -399,6 +433,20 @@ impl Chat {
         self.held = !self.pending.is_empty() && (self.held || cancel.is_cancelled());
         self.turn = self.turn.filter(|_| self.undo_next);
         result
+    }
+
+    /// The next mode in the middle of a turn.
+    fn next_mode(&mut self) {
+        let Some(gate) = &self.gate else {
+            return;
+        };
+        let policy = gate.policy();
+        policy.set_mode(policy.mode().next());
+        self.mode = policy.mode();
+        // One that may still write is named as long as it does.
+        if policy.is_bound() && !policy.leaves_a_writer() {
+            self.hint(BOUND);
+        }
     }
 
     /// `/permissions` in the middle of a turn. A yes that is taken back must not hold until the end of it.
@@ -443,6 +491,7 @@ impl Chat {
 
     /// The list stays open until `picked` returns an answer, so that late items can be added to it.
     pub fn show_menu(&mut self, title: &str, menu: Menu) {
+        self.actions = None;
         self.seat = Seat::Picking(title.into(), menu);
     }
 
@@ -565,6 +614,10 @@ impl Chat {
                     self.asked(asking);
                     None
                 }
+                done = aside::answered(&mut self.beside), if matches!(self.seat, Seat::Typing) => {
+                    self.answered_beside(done);
+                    None
+                }
                 () = gone(&mut self.seat) => {
                     self.clear_seat();
                     None
@@ -659,7 +712,7 @@ impl Chat {
             Asking::Approval(question) => {
                 let who = self.view.asker(question.wish.who.as_deref()).to_owned();
                 self.tell(&format!("{who} needs your permission."));
-                let careful = !self.input.text().is_empty();
+                let careful = !self.input.is_empty();
                 Asked::permission(*question, &who, careful, paint)
             }
             Asking::Open {
@@ -728,7 +781,7 @@ impl Chat {
     }
 
     /// `quiet` is how long no key had been pressed before this one.
-    fn key(&mut self, key: &KeyEvent, quiet: Duration) -> Option<Did> {
+    pub(super) fn key(&mut self, key: &KeyEvent, quiet: Duration) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('o') {
             let shown = self.view.toggle_details();
@@ -775,6 +828,8 @@ impl Chat {
                     self.seat = Seat::Picking(title, menu);
                     None
                 }
+                Answer::Closed if self.actions.is_some() => self.act(None),
+                Answer::Picked(at) if self.actions.is_some() => self.act(Some(at)),
                 Answer::Closed => Some(Did::Picked(None)),
                 Answer::Picked(at) => {
                     let menu_answer = Did::Picked(Some(at));
@@ -799,7 +854,7 @@ impl Chat {
             }
         }
         let typing = matches!(self.seat, Seat::Typing);
-        let free = typing && self.input.text().is_empty();
+        let free = typing && self.input.is_empty();
         let page = isize::try_from(self.areas.page.len().saturating_sub(1).max(1)).unwrap_or(1);
         match key.code {
             KeyCode::PageUp => self.scroll(-page),
@@ -819,6 +874,9 @@ impl Chat {
     fn answering(&mut self, mut asked: Box<Asked>, key: &KeyEvent, quiet: Duration) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let stop = control && matches!(key.code, KeyCode::Char('c' | 'd'));
+        if stop && asked.is_to_read() {
+            return self.replied(asked, Some(Reply::Back));
+        }
         if stop {
             let who = asked.agent();
             let after = asked.stopped(self.paint);
@@ -847,7 +905,7 @@ impl Chat {
         }
         if !asked.settled(quiet) {
             // A hasty "y" with no message begun is not the start of one.
-            let writing = !self.input.text().is_empty() && !hidden;
+            let writing = !self.input.is_empty() && !hidden;
             let letter = match key.code {
                 KeyCode::Char(letter) if !control => Some(letter),
                 _ => None,
@@ -882,6 +940,11 @@ impl Chat {
         match after {
             After::Open(asked) => self.seat = Seat::Asked(asked),
             After::Told(answer) => return Some(Did::Told(answer)),
+            After::Read(text) => {
+                if let Some(text) = text {
+                    self.copy(text);
+                }
+            }
             After::Done {
                 lines,
                 call,
@@ -923,9 +986,13 @@ impl Chat {
             return None;
         }
         match key.code {
+            KeyCode::Char('p') if control => {
+                self.show_actions();
+                return None;
+            }
             KeyCode::Char('c') if control && self.busy => return Some(Did::Quit),
             KeyCode::Char('c') if control => {
-                if !self.input.text().is_empty() {
+                if !self.input.is_empty() {
                     self.input.set("");
                     self.popup = None;
                 } else if self.told(LEAVE) {
@@ -935,8 +1002,13 @@ impl Chat {
                 }
                 return None;
             }
-            KeyCode::Char('d') if control && self.input.text().is_empty() => {
+            KeyCode::Char('d') if control && self.input.is_empty() => {
                 return Some(Did::Leave);
+            }
+            KeyCode::Esc if self.input.is_for_shell() => {
+                self.input.leave_shell();
+                self.suggest();
+                return None;
             }
             // The work of several agents is a lot to throw away by mistake.
             KeyCode::Esc if self.busy && self.view.team.size() > 1 && !self.told(STOP_ALL) => {
@@ -948,7 +1020,11 @@ impl Chat {
                 self.page.go_to_end();
                 return None;
             }
-            KeyCode::BackTab => return Some(Did::NextMode),
+            KeyCode::BackTab => {
+                // It would cover the name of the new mode.
+                self.hint = None;
+                return Some(Did::NextMode);
+            }
             _ => {}
         }
         let typed = self.input.key(key);
@@ -958,6 +1034,9 @@ impl Chat {
         }
         match typed {
             Typed::Send(message) => {
+                if let Some(words) = editor::asked(&message) {
+                    return Some(Did::Edit(Some(words)));
+                }
                 if !self.busy {
                     self.pending.passed();
                 }
@@ -970,7 +1049,7 @@ impl Chat {
     /// Keys for the list of agents above the box, and for the page of one of them. Whether this was one.
     fn among_agents(&mut self, key: &KeyEvent) -> bool {
         let team = &self.view.team;
-        let empty = self.input.text().is_empty() && key.modifiers.is_empty();
+        let empty = self.input.is_empty() && key.modifiers.is_empty();
         let (first, last) = (team.first(), team.len().saturating_sub(1));
         match (self.pointed, self.opened, key.code) {
             (Some(at), _, KeyCode::Up) if at > first => self.pointed = Some(at - 1),
@@ -1001,8 +1080,10 @@ impl Chat {
     /// Keys for the list of completions. The outer `None` means the key was not for it.
     fn completing(&mut self, key: &KeyEvent) -> Option<Option<Did>> {
         let popup = self.popup.as_mut()?;
-        let current = popup.current().map(|at| popup.items[at].label.clone());
-        let exact = current.as_deref() == Some(self.input.word());
+        let current = popup.current().map(|at| popup.items[at].clone());
+        let exact = current
+            .as_ref()
+            .is_some_and(|item| item.label == self.input.word());
         match key.code {
             KeyCode::Up | KeyCode::Down => {
                 popup.key(key);
@@ -1011,30 +1092,38 @@ impl Chat {
                 self.popup = None;
                 self.unwanted = self.input.word().into();
             }
-            KeyCode::Tab => {
-                self.input.complete(&format!("{} ", current?));
-                self.popup = None;
+            // What is in a folder comes next.
+            KeyCode::Tab
+                if !exact && let Some(folder) = current.as_ref().filter(|item| opens(item)) =>
+            {
+                self.input.complete(&folder.label);
+                self.suggest();
             }
-            KeyCode::Enter if key.modifiers.is_empty() && !exact => {
-                self.input.complete(&format!("{} ", current?));
-                self.popup = None;
-            }
+            KeyCode::Tab => self.complete(&current?),
+            KeyCode::Enter if key.modifiers.is_empty() && !exact => self.complete(&current?),
             _ => return None,
         }
         Some(None)
     }
 
+    fn complete(&mut self, item: &Item) {
+        if let Some((path, _)) = complete::file_of(item) {
+            self.used.pick(path);
+        }
+        self.input.complete(&format!("{} ", item.label));
+        self.popup = None;
+    }
+
     fn suggest(&mut self) {
         let word = self.input.word().to_string();
         let command = word.starts_with('/') && self.input.at_first_word();
-        if !(command || word.starts_with('@')) || word == self.unwanted {
+        let known = command || word.starts_with('@');
+        if !known || word == self.unwanted || self.input.is_for_shell() {
             self.popup = None;
             return;
         }
         self.unwanted.clear();
-        let lower = word.to_lowercase();
-        let fits = |item: &&Item| item.label.to_lowercase().starts_with(&lower);
-        let items: Vec<Item> = self.names.iter().filter(fits).cloned().collect();
+        let items = complete::offered(&self.names, &self.files, &self.used, &word);
         self.popup = (!items.is_empty()).then(|| Menu::new(items, 0));
     }
 
@@ -1068,6 +1157,12 @@ impl Chat {
             false => "copied, if your terminal allows it. shift and drag always works",
         });
     }
+}
+
+/// A folder whose name can be typed on. In quotes it could not.
+fn opens(item: &Item) -> bool {
+    let is_folder = complete::file_of(item).is_some_and(|(_, is_folder)| is_folder);
+    is_folder && !item.label.ends_with('"')
 }
 
 impl Drop for Chat {

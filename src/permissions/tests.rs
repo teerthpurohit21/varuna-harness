@@ -1574,11 +1574,72 @@ fn what_was_saved_loses_to_everything_that_forbids_or_asks() {
     ] {
         assert!(asks(&asked), "{asked:?}");
     }
-    p.mode = Mode::Plan;
+    p.set_mode(Mode::Plan);
     assert!(denied(&write(&p, "src/a.rs")) && denied(&exec(&p, &f.ws, "make")));
-    p.mode = Mode::Ask;
+    p.set_mode(Mode::Ask);
     p.plan_pending = true;
     assert!(denied(&write(&p, "src/a.rs")) && denied(&exec(&p, &f.ws, "make")));
+}
+
+#[test]
+fn a_new_mode_holds_at_once_for_everybody_but_those_with_their_own() {
+    let f = fixture();
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let (copy, own) = (p.clone(), p.clone().in_mode(Mode::AcceptEdits));
+    let file = [Subject::Write(f.ws.root().join("src/a.rs"))];
+    let write = |policy: &Policy| policy.decide("edit", &file, &f.ws);
+    assert!(matches!(write(&copy), Decision::Ask(_)));
+    p.set_mode(Mode::AcceptEdits);
+    assert_eq!(write(&copy), Decision::Allow);
+    p.set_mode(Mode::Plan);
+    assert!(matches!(write(&copy), Decision::Deny(_)));
+    assert_eq!(write(&own), Decision::Allow);
+}
+
+#[test]
+fn it_is_known_whether_somebody_works_with_what_was_said_before() {
+    let p = policy(Mode::Ask, &[], &[], &[]);
+    let copy = p.clone();
+    let (reader, writer) = (copy.bind(false), copy.bind(true));
+    assert!(!p.leaves_a_writer());
+    p.set_mode(Mode::Plan);
+    assert!(p.leaves_a_writer());
+    drop(writer);
+    assert!(p.is_bound() && !p.leaves_a_writer());
+    drop(reader);
+    assert!(!p.is_bound());
+}
+
+/// The mode is shared by everybody who has a copy of the policy, so any of them could change it.
+#[test]
+fn only_the_chat_itself_changes_the_mode() {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut callers = Vec::new();
+    for file in ignore::Walk::new(&sources).map(|file| file.unwrap().into_path()) {
+        let name = file
+            .strip_prefix(&sources)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !name.ends_with(".rs") || name.ends_with("tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let own = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let mut lines = own.lines().filter(|line| !line.contains("PermissionsExt"));
+        if lines.any(|line| line.contains(".set_mode(")) {
+            callers.push(name);
+        }
+    }
+    callers.sort();
+    // `Engine::set_mode` only hands it on, and those in `cli` answer a key or a command of the user.
+    let chat = [
+        "cli/chat.rs",
+        "cli/consent.rs",
+        "cli/repl.rs",
+        "engine/mod.rs",
+    ];
+    assert_eq!(callers, chat);
 }
 
 #[test]

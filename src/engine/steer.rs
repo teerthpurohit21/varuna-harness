@@ -9,15 +9,22 @@ use crate::pending::Reader;
 use crate::protocol::LiveEvent;
 use crate::{Error, Result};
 
+/// Words that nobody has answered yet.
+pub(super) struct Said {
+    typed: String,
+    /// With the files that went along.
+    whole: String,
+}
+
 impl Engine {
-    /// Opens the user's messages to whoever works in this turn. A command is for the chat, and one that
-    /// names an agent starts that agent, so both wait for a turn of their own.
+    /// Opens the user's messages to whoever works in this turn. A command, for the chat or for the shell, and
+    /// one that names an agent and so starts it, wait until the turn is over.
     pub(super) fn reader(&self) -> Reader {
         let root = self.workspace.root().to_path_buf();
         let config = self.config.clone();
         self.pending.read_by(move |text| {
             let named = mention::named(text, &root, &config);
-            !text.starts_with('/') && named.is_ok_and(|jobs| jobs.is_empty())
+            !text.starts_with(['/', '!']) && named.is_ok_and(|jobs| jobs.is_empty())
         })
     }
 
@@ -35,7 +42,8 @@ impl Engine {
         }
         self.tell_instructions()?;
         while let Some(text) = reader.next() {
-            self.said(&text).await?;
+            let files = self.contents(&text, cancel).await;
+            self.said(&text, &files).await?;
             append(task, &text);
         }
         self.hear_commands().await
@@ -45,7 +53,7 @@ impl Engine {
     pub(super) async fn interrupted(&mut self, text: &str) -> Result<()> {
         let saved = self.save_words();
         saved.inspect_err(|_| self.pending.put_back(text))?;
-        self.said(text).await
+        self.said(text, "").await
     }
 
     /// What the agent that leads has said and done so far.
@@ -60,22 +68,29 @@ impl Engine {
 
     /// Whoever works has read this. It goes into the conversation here, and what is done from now on can
     /// be taken back without what was done before.
-    pub(super) async fn said(&mut self, text: &str) -> Result<()> {
+    pub(super) async fn said(&mut self, text: &str, files: &str) -> Result<()> {
         // At once, because the snapshot below takes a moment.
         self.live.send(LiveEvent::Message {
             text: text.into(),
             events: self.session.events().len() as u64,
         });
         let changes = self.note_changes().await;
-        let words = json!({"text": text, "source": "user", "mid_turn": true});
+        let whole = format!("{text}{files}");
+        let mut words = json!({"text": whole, "source": "user", "mid_turn": true});
+        if !files.is_empty() {
+            words["typed"] = text.into();
+        }
         let recorded = changes.and_then(|now| {
             self.session.append("user_message", words)?;
             Ok(now)
         });
         let now = recorded.inspect_err(|_| self.pending.put_back(text))?;
-        push_user(&mut self.messages, text, Vec::new());
+        push_user(&mut self.messages, &whole, Vec::new());
         append(&mut self.goal, text);
-        self.unanswered.push(text.into());
+        self.unanswered.push(Said {
+            typed: text.into(),
+            whole,
+        });
         match now {
             Some(snapshot) => self.begin_changes(snapshot).await,
             // An agent goes on changing files without asking for a snapshot again.
@@ -94,13 +109,13 @@ impl Engine {
             return outcome;
         }
         unanswered.reverse();
-        unanswered.retain(|text| take_back(&mut self.messages, text, 0));
+        unanswered.retain(|said| take_back(&mut self.messages, &said.whole, 0));
         unanswered
             .iter()
-            .for_each(|text| self.pending.put_back(text));
-        for text in unanswered {
+            .for_each(|said| self.pending.put_back(&said.typed));
+        for said in unanswered {
             self.session
-                .append("message_dropped", json!({"text": text}))?;
+                .append("message_dropped", json!({"text": said.whole}))?;
         }
         outcome
     }

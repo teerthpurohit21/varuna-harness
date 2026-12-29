@@ -42,6 +42,30 @@ fn a_question_is_seen_when_the_output_goes_to_a_file() {
     );
 }
 
+/// Only the box of the chat makes a command of the user's own.
+#[test]
+fn a_task_that_begins_like_a_command_is_text_for_the_model() {
+    let place = Place::new();
+    let model = Model::saying(vec![json!({"content": "All done."})]);
+    let task = "!echo hi > made.txt";
+    let mut command = place.varuna(&["run", task, "--model", "ollama/x"]);
+    let done = command.env("OLLAMA_HOST", model.address()).output();
+    let done = done.unwrap();
+    assert!(done.status.success(), "{}", said(&done.stderr));
+    let requests = model.requests();
+    let asked = requests
+        .iter()
+        .find(|request| request.url.path().ends_with("/completions"));
+    let asked: Value = serde_json::from_slice(&asked.unwrap().body).unwrap();
+    let last = asked["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"], task);
+
+    // A chat takes no first message, so this starts nothing.
+    let chat = place.varuna(&[task]).output().unwrap();
+    assert!(!chat.status.success());
+    assert!(!place.project().join("made.txt").exists());
+}
+
 #[test]
 fn a_question_is_seen_when_the_errors_go_to_a_file() {
     let place = Place::new();

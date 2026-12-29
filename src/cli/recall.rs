@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use super::chat::Chat;
-use super::commands::{ending, undoes};
+use super::commands::ending;
 use crate::engine::Engine;
 use crate::engine::shown::{Shown, shown};
 use crate::protocol::LiveEvent;
@@ -43,9 +43,16 @@ pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
             }
             Shown::Ended(outcome) => {
                 end(chat, time);
-                let undo = Some(undoes(messages));
                 let (paint, unchecked) = (chat.paint, chat.view.unchecked());
-                let line = |outcome| ending(paint, &engine.workspace, &outcome, undo, unchecked);
+                let line = |outcome| {
+                    ending(
+                        paint,
+                        &engine.workspace,
+                        &outcome,
+                        Some(messages),
+                        unchecked,
+                    )
+                };
                 if let Some(line) = outcome.and_then(line) {
                     chat.say(&line);
                 }

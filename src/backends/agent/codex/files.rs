@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use globset::{GlobBuilder, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::open::{self, Home};
 use crate::backends::agent::deny;
 use crate::config::{Mode, PermissionConfig};
-use crate::permissions::{Decision, Policy};
+use crate::permissions::{Consent, Decision, Policy};
 use crate::protocol::Delegation;
 use crate::tools::Subject;
 use crate::vcs::git;
@@ -34,6 +35,16 @@ const FRAME: usize = 60;
 /// How far down a folder is looked through that codex would search as well.
 const DEEP: usize = 32;
 const SEARCH_LIMIT: Duration = Duration::from_secs(10);
+/// For a folder that codex asks for, before the user hears of it.
+const LOOK_LIMIT: Duration = Duration::from_secs(3);
+/// Why codex does not get a folder. The user reads this and so does codex's model, so it says nothing about what
+/// is in there.
+const STAYS_CLOSED: &str = "It holds files that stay closed, and in there codex cannot be kept from them. A smaller folder in it can be asked for.";
+const TOO_LARGE: &str = "It is too large to look for files with secrets first. A smaller folder in it can be asked for.";
+pub(super) const BREAKS_ALL: &str = "This account cannot write there, and with it codex's sandbox would run no command at all any more. The folder that the work needs can be asked for.";
+pub(super) const IS_LINK: &str = "The way to it is a link or has a `..`, and a link can lead somewhere else later. The folder that it leads to can be asked for by its own path.";
+pub(super) const IS_IN_OPEN: &str = "The folder around it is open for writing already, so what a yes opens could be swapped afterwards. A single command that needs more can be asked for.";
+pub(super) const HAS_OPEN: &str = "A folder in it is open for writing already and could be swapped afterwards. The other folders in it can be asked for one by one.";
 /// How codex calls the folder that it works in.
 pub(super) const PROJECT: &str = ":workspace_roots";
 
@@ -109,6 +120,75 @@ impl Files {
         };
         changes.insert(name.into(), may);
     }
+}
+
+/// Patterns for what stays closed in a folder that codex asks for. They are the same for every folder, so codex
+/// may hear them. `Err` when they would leave something open that a rule or its name closes. Dropping this ends
+/// the search.
+pub(super) async fn closed_in(
+    folder: &Path,
+    consent: &Consent,
+) -> Result<Vec<String>, &'static str> {
+    if !is_told(folder) {
+        return Err(STAYS_CLOSED);
+    }
+    let stop = CancellationToken::new();
+    let _ends = stop.clone().drop_guard();
+    let search = Search {
+        stop,
+        until: Instant::now() + LOOK_LIMIT,
+    };
+    let root = consent.workspace.root();
+    let project = [Some(root), deny::copied_from(root)];
+    let project: Vec<PathBuf> = project.into_iter().flatten().map(real).collect();
+    let (within, deny) = (folder.to_owned(), consent.policy.rules.deny.clone());
+    let found = tokio::task::spawn_blocking(move || search.refused(&within, &project, &deny)).await;
+    let found = found.map_err(|_| TOO_LARGE)?;
+    if found.is_cut {
+        return Err(TOO_LARGE);
+    }
+    if found.is_locked && cfg!(target_os = "linux") {
+        // There it refuses every command that comes after a pattern.
+        return match found.files.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(STAYS_CLOSED),
+        };
+    }
+    let folder = deny::literal(&slashed(folder));
+    let patterns: Vec<String> = deny::secrets()
+        .map(|file| format!("{folder}/**/{file}"))
+        .collect();
+    let mut closed = GlobSetBuilder::new();
+    for pattern in &patterns {
+        let glob = GlobBuilder::new(pattern).literal_separator(true).build();
+        closed.add(glob.map_err(|_| STAYS_CLOSED)?);
+    }
+    let closed = closed.build().map_err(|_| STAYS_CLOSED)?;
+    match found.files.iter().all(|file| closed.is_match(file)) {
+        true => Ok(patterns),
+        false => Err(STAYS_CLOSED),
+    }
+}
+
+/// Whether codex can work on once it may write in this folder. On Linux its sandbox makes what `apart` clears
+/// away there before each command, and where it cannot, it runs none any more.
+#[cfg(target_os = "linux")]
+pub(super) fn can_be_written(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !folder.is_dir() {
+        return true;
+    }
+    let Ok(name) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: the name ends with a zero and lives until the call is over.
+    unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn can_be_written(_: &Path) -> bool {
+    true
 }
 
 /// What belongs to a project and lies outside its folder.

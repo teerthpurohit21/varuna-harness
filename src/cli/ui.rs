@@ -478,6 +478,8 @@ pub fn preview(wish: &Wish) -> Option<String> {
         "agent" if call.arguments["agents"].is_array() && call.arguments.get("tasks").is_none() => {
             return None;
         }
+        // All of it is in the sentence, in words.
+        "codex_permissions" => return None,
         _ => format!("  {}", call.arguments),
     };
     Some(visible(&text).trim_end().into())
