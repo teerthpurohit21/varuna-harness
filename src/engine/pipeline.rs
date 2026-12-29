@@ -85,11 +85,7 @@ impl Engine {
                 }
             });
             let finished = self.meanwhile(join_all(work)).await?;
-            for Done {
-                mut answer,
-                media,
-            } in finished
-            {
+            for Done { mut answer, media } in finished {
                 self.keep(&media, &mut answer.result);
                 self.wrote.extend(answer.wrote.iter().cloned());
                 self.session.record_result(&answer.result)?;
