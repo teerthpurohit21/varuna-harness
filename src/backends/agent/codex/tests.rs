@@ -525,7 +525,9 @@ async fn a_stop_during_a_question_refuses_it_and_keeps_the_conversation() {
 
 #[tokio::test]
 async fn a_stop_counts_although_codex_has_not_begun_with_the_turn_yet() {
+    // An answer to this shows that the start of the turn has arrived at our end.
     let script = r#"
+tell '{"id":99,"method":"test/unknown","params":{}}'; hear
 : > "$0.stop"; hear
 tell "{\"id\":$(number),\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}"
 news turn/started '"turn":{"id":"turn-1","status":"inProgress"}'
