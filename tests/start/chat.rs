@@ -169,18 +169,23 @@ while read -r line; do echo "$line"; done <<'END'
 END
 "#;
 
+/// The window as soon as it shows all of this. What was only there before does not count.
+fn window_with(terminal: &Terminal, wanted: &[&str]) -> String {
+    let begun = Instant::now();
+    loop {
+        let shown = terminal.window(0, 100, 60).screen().contents();
+        if wanted.iter().all(|text| shown.contains(text)) {
+            return shown;
+        }
+        assert!(begun.elapsed() < LIMIT, "{wanted:?} was not shown: {shown}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The conversation in a window that is high enough for all of it, once the work is done. Without the
 /// times, which are never the same.
 fn conversation(terminal: &Terminal, last: &str) -> String {
-    let begun = Instant::now();
-    let shown = loop {
-        let shown = terminal.window(0, 100, 60).screen().contents();
-        if shown.contains(last) && shown.contains("what shall we make?") {
-            break shown;
-        }
-        assert!(begun.elapsed() < LIMIT, "{last:?} was not shown: {shown}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let shown = window_with(terminal, &[last, "what shall we make?"]);
     let is_time = |word: &str| {
         word.strip_suffix('s')
             .is_some_and(|n| n.parse::<f64>().is_ok())
@@ -295,8 +300,7 @@ fn undo_puts_back_an_ignored_file_that_an_agent_named_alone_changed() {
     );
     terminal.press("/undo\r");
     // The message is in the box again, so the window is not as `conversation` expects it.
-    terminal.wait_for("brings");
-    let undone = terminal.window(0, 100, 60).screen().contents();
+    let undone = window_with(&terminal, &["the message is in the box"]);
     assert_eq!(file("notes.local"), "mine\n", "{undone}");
     assert_eq!(file(".env"), "its\n");
     assert!(
