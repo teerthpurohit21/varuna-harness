@@ -21,6 +21,8 @@ use crate::verify::{Evidence, Rung, Status, failed_tests};
 use crate::workspace::without_root;
 
 const MAX_DIFF: usize = 16;
+/// Stands between two places of a file that changed.
+const BETWEEN: &str = "⋮";
 const MAX_FAILURE: usize = 10;
 /// Lines that say why a read, an edit or the like did not work.
 const MAX_REASON: usize = 2;
@@ -70,6 +72,11 @@ pub struct View {
     checks: Vec<String>,
     /// Checks this project does not have, already mentioned.
     told: HashSet<&'static str>,
+    /// Checks that the project has not set up, until the end of the turn names them.
+    missing: Vec<&'static str>,
+    /// A check has run in this turn.
+    checked: bool,
+    unchecked: bool,
     /// The last thing that was shortened, in full.
     hidden: String,
     /// Whether the reply had any text.
@@ -115,6 +122,9 @@ impl View {
             todos: Todos::default(),
             checks: Vec::new(),
             told: HashSet::new(),
+            missing: Vec::new(),
+            checked: false,
+            unchecked: false,
             hidden: String::new(),
             spoke: false,
             context: None,
@@ -250,6 +260,7 @@ impl View {
 
     /// Returns the last lines of the turn. A step that has not ended was stopped with it.
     pub fn end(&mut self, now: Instant) -> Lines {
+        self.name_missing();
         let mut out = self.pause();
         for running in std::mem::take(&mut self.lead.running) {
             let result = ToolResult::unfinished(running.call.id.clone());
@@ -665,14 +676,12 @@ impl View {
             return self.work(head);
         };
         let totals = totals(paint, diff);
-        let mut hunks = 0;
-        let lines = changed_lines(diff).filter(|line| {
-            let hunk = line.starts_with("@@");
-            hunks += usize::from(hunk);
-            // Where it is matters only between two places.
-            !(hunk && hunks == 1)
+        let lines = changed_lines(diff).map(|line| match line.starts_with("@@") {
+            true => BETWEEN,
+            false => line,
         });
-        let lines: Vec<&str> = lines.collect();
+        let lines = lines.enumerate().filter(|line| *line != (0, BETWEEN));
+        let lines: Vec<&str> = lines.map(|(_, line)| line).collect();
         let most = if self.details { usize::MAX } else { MAX_DIFF };
         let mut out = self.open_frame(Rail::Quiet, head);
         for line in lines.iter().take(most) {
@@ -680,7 +689,6 @@ impl View {
             let shown = match line.as_bytes().first() {
                 Some(b'+') => paint.green(&shown),
                 Some(b'-') => paint.red(&shown),
-                Some(b'@') => paint.dim("⋮"),
                 _ => paint.dim(&shown),
             };
             out.push(self.railed(Rail::Quiet, &shown));
@@ -728,6 +736,32 @@ impl View {
         (out, more)
     }
 
+    /// The last turn has ended with the words that nothing checked it.
+    pub fn unchecked(&self) -> bool {
+        self.unchecked
+    }
+
+    /// Said once: the project will not get a linter during the chat.
+    fn name_missing(&mut self) {
+        let missing = std::mem::take(&mut self.missing);
+        let checked = std::mem::take(&mut self.checked);
+        self.unchecked = !checked && !missing.is_empty();
+        let names = match missing.as_slice() {
+            [] => return,
+            all if checked => all.join(", "),
+            [one] => (*one).into(),
+            [most @ .., last] => format!("{} or {last}", most.join(", ")),
+        };
+        self.checks.push(match checked {
+            true => self.paint.dim(&format!("? not set up here: {names}")),
+            false => {
+                let line = format!("? nothing checked it: no {names} set up here");
+                self.paint.yellow(&line)
+            }
+        });
+        self.told.extend(missing);
+    }
+
     fn check(&mut self, evidence: &Evidence) -> Lines {
         let paint = self.paint;
         let name = match evidence.rung {
@@ -737,18 +771,18 @@ impl View {
             Rung::Diagnostics => "types",
             Rung::Test => "tests",
         };
+        self.checked |= evidence.status != Status::Skipped;
         match evidence.status {
-            // Said once: the project will not get a linter during the chat.
             Status::Skipped => {
-                if self.told.insert(name) {
-                    let line = format!("? {name} not checked, none set up here");
-                    self.checks.push(paint.dim(&line));
+                if !self.told.contains(name) && !self.missing.contains(&name) {
+                    self.missing.push(name);
                 }
                 Lines::new()
             }
             Status::Passed => {
-                // So a later run with nothing to look at does not say that it is not set up.
+                // So another run with nothing to look at does not say that it is not set up.
                 self.told.insert(name);
+                self.missing.retain(|missing| *missing != name);
                 self.checks.push(paint.green(&format!("✓ {name}")));
                 Lines::new()
             }

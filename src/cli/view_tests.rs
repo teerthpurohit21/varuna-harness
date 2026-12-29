@@ -297,11 +297,49 @@ fn checks_share_a_line_and_say_what_was_not_checked() {
         .send(&verified(Rung::Test, Status::Failed));
     assert_eq!(
         turn.end(),
-        "  ✓ syntax  ? lint not checked, none set up here\n  ? types not checked, tool missing\n╭ ✗ tests failed\n│ error: it broke\n╰ cargo test\n"
+        "  ✓ syntax  ? types not checked, tool missing\n╭ ✗ tests failed\n│ error: it broke\n╰ cargo test\n  ? not set up here: lint\n"
     );
     turn.out.clear();
     turn.send(&verified(Rung::Lint, Status::Skipped));
     assert_eq!(turn.end(), "", "said once is enough");
+}
+
+#[test]
+fn checks_that_are_not_set_up_are_named_in_one_go() {
+    let mut turn = Turn::new();
+    turn.send(&verified(Rung::Syntax, Status::Skipped))
+        .send(&verified(Rung::Lint, Status::Skipped))
+        .say("Now the second file.\n")
+        .send(&verified(Rung::Syntax, Status::Passed))
+        .send(&verified(Rung::Lint, Status::Skipped))
+        .say("Done.\n")
+        .send(&verified(Rung::Test, Status::Skipped));
+    let rest =
+        "● Now the second file.\n\n  ✓ syntax\n\n● Done.\n\n  ? not set up here: lint, tests\n";
+    assert_eq!(turn.end(), rest);
+    assert!(!turn.view.unchecked());
+}
+
+#[test]
+fn a_project_without_any_check_is_told_in_one_line() {
+    let mut turn = Turn::new();
+    let rungs = [
+        Rung::Syntax,
+        Rung::Format,
+        Rung::Lint,
+        Rung::Diagnostics,
+        Rung::Test,
+    ];
+    for rung in rungs {
+        turn.send(&verified(rung, Status::Skipped));
+    }
+    let line = "  ? nothing checked it: no syntax, format, lint, types or tests set up here\n";
+    assert_eq!(turn.end(), line);
+    assert!(turn.view.unchecked());
+    turn.out.clear();
+    turn.send(&verified(Rung::Test, Status::Skipped));
+    assert_eq!(turn.end(), "", "said once is enough");
+    assert!(!turn.view.unchecked(), "so the line below has to say it");
 }
 
 #[test]
@@ -595,6 +633,20 @@ fn places_in_one_file_are_told_apart() {
         turn.end(),
         "╭ ± a.rs\n│ -a\n│ +b\n│ ⋮\n│ -c\n│ +d\n╰ +2 -2\n"
     );
+}
+
+#[test]
+fn the_rest_of_a_long_change_has_no_line_numbers_of_the_diff_either() {
+    let mut turn = Turn::new();
+    turn.start("edit", json!({"path": "a.rs"}));
+    let long = "+x\n".repeat(MAX_DIFF);
+    let diff = format!("@@ -0,0 +1,60 @@\n{long}@@ -9 +69 @@\n-c\n+d");
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(&diff)),
+    });
+    turn.end();
+    let all = printed(&turn.view.toggle_details(), turn.width);
+    assert!(all.contains("⋮\n    -c\n") && !all.contains("@@"), "{all}");
 }
 
 #[test]

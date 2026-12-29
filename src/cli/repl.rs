@@ -553,7 +553,15 @@ impl Session {
         }
         let turn = self.engine.session.events().get(begun..);
         let undo = undoes(written(turn.unwrap_or_default()));
-        if let Some(line) = ending(chat.paint, &self.cx.workspace, &outcome, Some(undo)) {
+        let unchecked = chat.view.unchecked();
+        let line = ending(
+            chat.paint,
+            &self.cx.workspace,
+            &outcome,
+            Some(undo),
+            unchecked,
+        );
+        if let Some(line) = line {
             chat.say(&line);
         }
         let changed = &outcome.changed;

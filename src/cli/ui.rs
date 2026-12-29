@@ -38,7 +38,7 @@ pub struct Question {
 pub struct Ui {
     pub live: LiveSink,
     questions: mpsc::UnboundedSender<Asking>,
-    flush: mpsc::UnboundedSender<oneshot::Sender<bool>>,
+    flush: mpsc::UnboundedSender<oneshot::Sender<Settled>>,
     /// It takes lines on the terminal back, so nobody else may write there.
     pub redraws: bool,
 }
@@ -47,7 +47,7 @@ impl Ui {
     pub fn start(format: Format, root: &Path) -> Self {
         let (live, mut events) = mpsc::unbounded_channel();
         let (questions, mut asked) = mpsc::unbounded_channel::<Asking>();
-        let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+        let (flush, mut flushes) = mpsc::unbounded_channel::<oneshot::Sender<Settled>>();
         let mut painter = Painter::new(format, root);
         let redraws = painter.live.is_some();
         tokio::spawn(async move {
@@ -81,7 +81,10 @@ impl Ui {
                     Some(done) = flushes.recv() => {
                         let last = painter.view.end(Instant::now());
                         painter.show(&last);
-                        let _ = done.send(painter.view.spoke());
+                        let _ = done.send(Settled {
+                            spoke: painter.view.spoke(),
+                            unchecked: painter.view.unchecked(),
+                        });
                     }
                     _ = beat.tick(), if painter.moves() => painter.show(&Lines::new()),
                     else => break,
@@ -100,10 +103,12 @@ impl Ui {
         Arc::new(Prompter(self.questions.clone()))
     }
 
-    /// Wait until everything sent so far is on screen. Returns whether there was a reply.
-    pub async fn settle(&self) -> bool {
+    /// Wait until everything sent so far is on screen.
+    pub async fn settle(&self) -> Settled {
         let (done, wait) = oneshot::channel();
-        self.flush.send(done).is_ok() && wait.await.unwrap_or(false)
+        // The painter only ends with this, and then nothing was shown.
+        let _ = self.flush.send(done);
+        wait.await.unwrap_or_default()
     }
 
     /// Show a reply that did not arrive piece by piece.
@@ -111,6 +116,15 @@ impl Ui {
         self.live.send(LiveEvent::Text { text: text.into() });
         self.settle().await;
     }
+}
+
+/// What stands on the screen after a turn.
+#[derive(Default)]
+pub struct Settled {
+    /// There was a reply.
+    pub spoke: bool,
+    /// It says that nothing checked the work.
+    pub unchecked: bool,
 }
 
 pub struct Prompter(pub mpsc::UnboundedSender<Asking>);
