@@ -235,7 +235,7 @@ impl Engine {
             Some(id) => store.resume(id)?,
             None => store.create()?,
         };
-        let past = past::Past::of(session.events());
+        let past = past::Past::of(&session);
         // Also of what was taken back: a call is in the ledger for good.
         let call_ids = session
             .events()

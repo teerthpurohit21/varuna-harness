@@ -410,6 +410,20 @@ pub(crate) fn run_untrusted_now(dir: &Path, args: &[&str], limit: Duration) -> R
     now(answer, limit)
 }
 
+/// The names of the files that end like this and are kept in the repository around `dir`, in small letters: a
+/// disk can take both for the same. None where there is no repository.
+pub(crate) fn kept_now(dir: &Path, ending: &str, limit: Duration) -> Result<HashSet<String>> {
+    let has_git = |at: &Path| at.join(".git").symlink_metadata().is_ok();
+    if !dir.ancestors().any(has_git) {
+        return Ok(HashSet::new());
+    }
+    // From the top, because the folder can have other letters in the index than on the disk.
+    let all = format!(":(top,icase,glob)**/*{ending}");
+    let kept = run_now(dir, &["ls-files", "-z", "--", &all], limit)?;
+    let names = kept.split('\0').filter_map(|path| path.rsplit('/').next());
+    Ok(names.map(str::to_ascii_lowercase).collect())
+}
+
 /// `submodules` in the same way.
 pub(crate) fn submodules_now(dir: &Path, limit: Duration) -> Result<Vec<PathBuf>> {
     now(submodules(dir), limit)

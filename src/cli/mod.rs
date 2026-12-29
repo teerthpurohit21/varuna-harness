@@ -17,9 +17,9 @@ use crate::engine::router::Target;
 use crate::engine::{Engine, Options, last_model};
 use crate::permissions::{Approver, Consent, DenyAll, Policy, Saved, trust};
 use crate::protocol::LiveSink;
-use crate::session::SessionStore;
+use crate::session::{Origin, SessionStore};
 use crate::workspace::Workspace;
-use crate::{Error, Result, auth, eval, state};
+use crate::{Result, auth, eval, state};
 
 mod back;
 mod change;
@@ -309,16 +309,12 @@ impl Context {
         self.prepare_state()?;
         let store = self.store();
         let resume = match self.global.resume.as_deref() {
-            Some("latest") => Some(
-                store
-                    .latest()?
-                    .map(|s| s.id)
-                    .ok_or_else(|| Error::Other("there is no session to resume here".into()))?,
-            ),
+            Some("latest") => Some(store.latest()?.id),
             other => other.map(String::from),
         };
         let mut config = self.config.clone();
         if let (Some(id), None) = (&resume, &self.global.model)
+            && store.origin(id) == Origin::Here
             && let Some(model) = last_model(&store.read(id)?)
         {
             config.model = Some(model);

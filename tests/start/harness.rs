@@ -76,18 +76,19 @@ impl Place {
 
     /// The project becomes a repository with one commit.
     pub fn has_git(&self) {
-        let run = |args: &[&str]| {
-            let mut command = Command::new(self.0.path().join("bin/git"));
-            let done = command
-                .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
-                .args(args)
-                .current_dir(self.project())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output();
-            assert!(done.unwrap().status.success());
-        };
-        run(&["init", "--quiet"]);
-        run(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        self.git(&["init", "--quiet"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    }
+
+    pub fn git(&self, args: &[&str]) {
+        let mut command = Command::new(self.0.path().join("bin/git"));
+        let done = command
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args(args)
+            .current_dir(self.project())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output();
+        assert!(done.unwrap().status.success());
     }
 
     pub fn trusted(self) -> Self {

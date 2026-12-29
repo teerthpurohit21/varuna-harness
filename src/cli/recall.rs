@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use super::chat::Chat;
 use super::commands::{ending, undoes};
+use super::ui::plain;
 use crate::engine::Engine;
 use crate::engine::shown::{Shown, shown};
 use crate::protocol::LiveEvent;
@@ -57,6 +58,10 @@ pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
         chat.say("");
         let text = "  what followed was taken back, and /redo brings it again";
         chat.say(&chat.paint.dim(text));
+    }
+    if let Some(warning) = engine.warning() {
+        chat.say("");
+        chat.say(&chat.paint.yellow(&format!("  {}", plain(&warning))));
     }
 }
 

@@ -23,8 +23,8 @@ use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
 use crate::engine::{Engine, Starts, Stop, installed};
-use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
+use crate::session::{Event, Origin};
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::{Ladder, Status};
 use crate::workspace::slashed;
@@ -800,7 +800,11 @@ impl Session {
             }
             let items = sessions.iter().map(|s| {
                 let when = s.updated_at.with_timezone(&chrono::Local);
-                let note = format!("{}  {}", when.format("%d %b %H:%M"), short(&s.id));
+                let from = match s.origin {
+                    Origin::Project => "  came with the project",
+                    _ => "",
+                };
+                let note = format!("{}  {}{from}", when.format("%d %b %H:%M"), short(&s.id));
                 Item::new(first_words(&s.title, 60), note)
             });
             let menu = Menu::new(items.collect(), 0);

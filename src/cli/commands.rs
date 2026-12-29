@@ -23,6 +23,7 @@ use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, Holds, Policy, check_agent, checkpoint, trust};
 use crate::protocol::{AgentBackend, Asks, LiveSink};
+use crate::session::Origin;
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
@@ -221,9 +222,7 @@ async fn print_checkpoints(cx: &Context) -> Result<()> {
 
 async fn undo_change(cx: &Context, checkpoint: Option<&str>) -> Result<()> {
     let store = cx.store();
-    let latest = store
-        .latest()?
-        .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
+    let latest = store.latest()?;
     let undone = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, checkpoint).await?;
     println!("{}", plain(&undone.told("varuna undo")));
     if undone.message.is_some() {
@@ -234,9 +233,7 @@ async fn undo_change(cx: &Context, checkpoint: Option<&str>) -> Result<()> {
 
 async fn redo_change(cx: &Context) -> Result<()> {
     let store = cx.store();
-    let latest = store
-        .latest()?
-        .ok_or_else(|| Error::Other("there is no session here".into()))?;
+    let latest = store.latest()?;
     let undone = undo::redo(&cx.workspace, &mut store.resume(&latest.id)?).await?;
     println!("{}", plain(&undone.told("varuna undo")));
     Ok(())
@@ -460,6 +457,9 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let mut engine = cx.engine(ui.live.clone(), approver(&cx, &ui)).await?;
+    if let Some(warning) = engine.warning() {
+        ui.live.notice(warning);
+    }
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     engine.attach_files(files, &cancel).await?;
@@ -939,11 +939,15 @@ fn print_sessions(cx: &Context) -> Result<()> {
     let sessions = cx.store().list()?;
     for s in sessions.iter().take(30) {
         println!(
-            "{}  {}  ${:<8} {}",
+            "{}  {}  ${:<8} {}{}",
             plain(&s.id),
             s.updated_at.format("%Y-%m-%d %H:%M"),
             s.cost_usd,
-            first_words(&s.title, 70)
+            first_words(&s.title, 70),
+            match s.origin {
+                Origin::Project => "  (came with the project)",
+                _ => "",
+            }
         );
     }
     let damaged = sessions.iter().filter(|s| s.unreadable).count();

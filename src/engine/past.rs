@@ -2,6 +2,7 @@
 //! opened again, and when the user went back in it.
 
 use super::*;
+use crate::session::Origin;
 use crate::session::back::Now;
 
 pub(super) struct Past {
@@ -16,17 +17,19 @@ pub(super) struct Past {
 }
 
 impl Past {
-    pub fn of(events: &[Event]) -> Self {
-        let mut now = Now::of(events);
+    pub fn of(session: &Session) -> Self {
+        let mut now = Now::of(session.events());
+        let ours = now.events.iter().copied();
+        let ours: Vec<&Event> = ours.filter(|e| session.is_ours(e)).collect();
         // Whoever goes on is told anew what is different from the beginning of the chat now.
         now.events.retain(|event| !instructions::is_news(event));
         let mut past = Self {
             messages: rebuild(&now.events),
-            agent_sessions: agent_sessions(&now.events),
+            agent_sessions: agent_sessions(&ours),
             agent_skills: agent_skills(&now.events),
             agents_seen: agents_seen(&now.events),
             todos: todos(&now.events),
-            approved: now.events.iter().any(|e| e.kind == PLAN_APPROVED),
+            approved: ours.iter().any(|e| e.kind == PLAN_APPROVED),
         };
         // An agent keeps its own conversation, where nothing can be taken back. It starts anew with ours.
         for agent in remembering(&now) {
@@ -77,6 +80,21 @@ fn todos(events: &[&Event]) -> Vec<Todo> {
 }
 
 impl Engine {
+    /// What the user has to know before they go on with a chat that somebody else may have written.
+    pub fn warning(&self) -> Option<String> {
+        let begin = match self.session.origin() {
+            Origin::Here => return None,
+            Origin::Project => "This chat came with the project.".to_owned(),
+            Origin::Unknown(why) => {
+                format!("Git could not tell whether this chat came with the project ({why}).")
+            }
+        };
+        Some(format!(
+            "{begin} Somebody else can have written it, and the model reads all of it. An approved plan in it \
+             does not count, nor does the model that it names."
+        ))
+    }
+
     /// The conversation is another one now, because the user went back in it or forward again.
     pub(super) fn begin_from(&mut self, past: Past) {
         self.messages = past.messages;
@@ -108,7 +126,7 @@ impl Engine {
             match event.kind.as_str() {
                 "assistant_message" => said = text(&event.payload, "text"),
                 "turn_ended" if event.payload["planned"] == true => plan.clone_from(&said),
-                PLAN_APPROVED => plan = None,
+                PLAN_APPROVED if self.session.is_ours(event) => plan = None,
                 _ => {}
             }
         }

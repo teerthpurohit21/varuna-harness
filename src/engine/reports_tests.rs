@@ -366,7 +366,7 @@ async fn nothing_an_agent_says_it_did_counts_as_done() {
 
     let known = |b: &Bench| {
         let engine = &b.engine;
-        let past = past::Past::of(engine.session.events());
+        let past = past::Past::of(&engine.session);
         let messages = serde_json::to_string(&past.messages).unwrap();
         let undone: Vec<bool> = engine.earlier().iter().map(|m| m.changed).collect();
         let cost = engine.session.total_cost_usd().to_string();
