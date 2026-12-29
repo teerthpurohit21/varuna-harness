@@ -12,7 +12,6 @@ use serde_json::json;
 use super::Engine;
 use crate::Result;
 use crate::permissions::held::{self, Earlier};
-use crate::permissions::is_secret;
 use crate::verify::{Beside, Was};
 
 /// What this turn has to do with files that no snapshot has. All paths are relative to the root.
@@ -22,6 +21,8 @@ pub(super) struct Unsaved {
     copies: HashMap<PathBuf, Earlier>,
     /// Those that are changed for this message without a copy, and how they are before that.
     lost: HashMap<PathBuf, Option<Mark>>,
+    /// The same after the work for a message, as far as they were changed.
+    said: BTreeSet<PathBuf>,
     /// All of this turn that undo cannot bring back.
     pub changed: BTreeSet<PathBuf>,
     /// The user knows that nobody can say which those are.
@@ -37,6 +38,18 @@ fn mark(file: &Path) -> Option<Mark> {
 }
 
 impl Unsaved {
+    fn lost_now<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        let lost = self.lost.iter();
+        let changed = lost.filter(|(path, before)| mark(&root.join(path)) != **before);
+        changed.map(|(path, _)| path)
+    }
+
+    /// What this turn is known to have changed although no snapshot shows it.
+    pub fn known(&self, root: &Path) -> BTreeSet<PathBuf> {
+        let all = self.said.iter().chain(self.lost_now(root));
+        all.map(|path| root.join(path)).collect()
+    }
+
     pub fn begin_turn(&mut self) {
         *self = Self {
             is_told: self.is_told,
@@ -132,7 +145,7 @@ impl Engine {
             let was = self.before.was(path, is_for_message).await;
             let earlier = match was {
                 Was::There => self.unsaved.copies.get(path).cloned(),
-                Was::Absent if is_left_out && !is_secret(path) => {
+                Was::Absent if is_left_out && held::is_open(self.workspace.root(), path) => {
                     Some(Earlier::absent(path.clone()))
                 }
                 _ => None,
@@ -172,13 +185,14 @@ impl Engine {
         };
         // Our own tools say what they change.
         let is_part = self.ran_commands && seen.is_none();
-        let root = self.workspace.root();
-        let lost = std::mem::take(&mut self.unsaved.lost).into_iter();
-        let lost = lost.filter(|(path, before)| mark(&root.join(path)) != *before);
+        let lost = self.unsaved.lost_now(self.workspace.root()).cloned();
+        let lost: Vec<PathBuf> = lost.collect();
+        self.unsaved.lost.clear();
+        self.unsaved.said.extend(lost.iter().cloned());
         let mut files: BTreeSet<PathBuf> = seen.into_iter().flatten().collect();
         let named = files.clone();
         let is_named = |path: &PathBuf| path.ancestors().any(|path| named.contains(path));
-        files.extend(lost.map(|(path, _)| path).filter(|path| !is_named(path)));
+        files.extend(lost.into_iter().filter(|path| !is_named(path)));
         self.unsaved.changed.extend(files.iter().cloned());
         if is_part && !self.helper && !std::mem::replace(&mut self.unsaved.is_told, true) {
             self.live.notice("Varuna cannot see here which files that git ignores are changed by commands and agents. Undo does not put those back.");

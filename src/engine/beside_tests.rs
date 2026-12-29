@@ -361,7 +361,7 @@ async fn an_ignored_file_that_an_agent_says_it_changed_goes_back_too() {
     let done = agent_turn(&mut b, agent).await;
     let (mut changed, uncovered) = names(&b, &done);
     changed.sort();
-    assert_eq!(changed, ["out/a.js", "out/new.js", "set.local"]);
+    assert_eq!(changed, [".env", "out/a.js", "out/new.js", "set.local"]);
     assert_eq!(uncovered, [".env", "other.local"]);
     let told = undo(&mut b).await;
     assert!(
@@ -374,6 +374,69 @@ async fn an_ignored_file_that_an_agent_says_it_changed_goes_back_too() {
     assert!(read(&b, "out/new.js").is_none());
     assert_eq!(read(&b, ".env").unwrap(), "KEY=2\n");
     assert!(!is_kept(&b, "KEY=").await);
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_an_ignored_file_that_an_agent_changed() {
+    let mut config = commands();
+    config.permissions.deny = vec!["edit(kept.local)".into()];
+    let mut b = chat(config, &[("kept.local", "mine\n"), (".env", "KEY=1\n")]).await;
+    let agent = Agent {
+        does: |project| {
+            for name in ["kept.local", ".env"] {
+                std::fs::write(project.join(name), "its\n").unwrap();
+            }
+        },
+        says: &["kept.local", ".env"],
+    };
+    let done = agent_turn(&mut b, agent).await;
+    assert_eq!(names(&b, &done), (only(".env"), only(".env")));
+    assert_eq!(read(&b, "kept.local").unwrap(), "mine\n");
+    // Nobody can put that one back, so nobody says so.
+    let mut events = b.engine.session.events().iter();
+    let refused = events
+        .find(|event| event.kind == "changes_refused")
+        .unwrap();
+    assert_eq!(refused.payload["restored"], false);
+    let sent = context::transcript(&b.engine.messages, 100_000);
+    let left = "NOT put back, because there is no copy from before: .env\n";
+    assert!(
+        sent.contains(left) && sent.contains("Some were put back"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn a_failure_after_a_change_that_has_no_copy_is_unclear() {
+    let mut config = commands();
+    config.verify.test = Some("grep -q KEY=1 .env || { echo 'not ok 1 - key'; exit 1; }".into());
+    let mut b = chat(config, &[(".env", "KEY=1\n")]).await;
+    let agent = Agent {
+        does: |project| std::fs::write(project.join(".env"), "KEY=2\n").unwrap(),
+        says: &[".env"],
+    };
+    let done = agent_turn(&mut b, agent).await;
+    assert_eq!((done.checks, done.unclear), (Status::Inconclusive, true));
+}
+
+#[tokio::test]
+async fn a_session_that_did_not_look_for_ignored_files_says_so() {
+    let mut b = chat(test_config(), &[]).await;
+    turn(&mut b, vec![write("b.txt", "b")]).await;
+    let file = b.engine.session.path().to_owned();
+    let text = std::fs::read_to_string(&file).unwrap();
+    // As an older version wrote it.
+    std::fs::write(&file, text.replace(r#""uncovered":[],"#, "")).unwrap();
+    let mut b = reopened(b, test_config()).await;
+    let told = undo(&mut b).await;
+    assert!(
+        told.starts_with("1 message taken back, 1 file put back."),
+        "{told}"
+    );
+    assert!(
+        told.contains("Nobody knows whether files that git ignores"),
+        "{told}"
+    );
 }
 
 /// Says yes, and has a message for whoever works the first time.

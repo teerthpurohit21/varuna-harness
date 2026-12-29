@@ -1239,6 +1239,38 @@ mod tests {
     }
 
     #[test]
+    fn what_undo_does_not_cover_is_named_and_never_said_to_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let all = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| workspace.root().join(name))
+                .collect()
+        };
+        let line = |changed: &[&str], uncovered: &[&str]| {
+            let outcome = TurnOutcome {
+                stop: Stop::Done,
+                text: String::new(),
+                changed: all(changed),
+                checks: Status::Passed,
+                unclear: false,
+                uncovered: all(uncovered),
+            };
+            ending(Paint::none(), &workspace, &outcome, Some(undoes(1)))
+        };
+        let undo = "/undo puts them back";
+        assert_eq!(line(&[], &[]), None);
+        let covered = format!("\n  a  checks passed  {undo}");
+        assert_eq!(line(&["a"], &[]).unwrap(), covered);
+        let both = format!("\n  a, big  checks passed  not covered by undo: big, .env  {undo}");
+        assert_eq!(line(&["a", "big"], &["big", ".env"]).unwrap(), both);
+        let none = "\n  big  checks passed  not covered by undo: big";
+        assert_eq!(line(&["big"], &["big"]).unwrap(), none);
+        assert_eq!(line(&[], &["x"]).unwrap(), "\n  not covered by undo: x");
+    }
+
+    #[test]
     fn only_a_swarm_that_merged_everything_succeeds() {
         let result = |tasks| {
             swarm_code(&SwarmReport {

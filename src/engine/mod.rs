@@ -713,7 +713,8 @@ impl Engine {
         self.before.start(snapshot, history).await
     }
 
-    /// Every file changed since this turn's checkpoint, including by shell commands and agents.
+    /// Every file changed since this turn's checkpoint, including by shell commands and agents. Of those
+    /// that no snapshot shows only what a tool or an agent named.
     async fn changed_this_turn(&mut self) -> Vec<PathBuf> {
         if let Err(error) = self.hold_reported().await {
             self.live
@@ -725,9 +726,12 @@ impl Engine {
         let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
             return Vec::new();
         };
-        let changed = checkpoint::changed(&self.workspace, before, &after.id)
+        let mut changed = checkpoint::changed(&self.workspace, before, &after.id)
             .await
             .unwrap_or_default();
+        let mut unseen = self.unsaved.known(self.workspace.root());
+        unseen.retain(|file| !changed.contains(file));
+        changed.extend(unseen);
         self.tested = Some(after.id);
         changed
     }

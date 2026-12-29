@@ -80,13 +80,21 @@ impl Earlier {
     }
 }
 
-/// A file of its own, not too large, and without secrets by its name.
+/// A file of its own, not too large, and in a place that is open to checkpoints.
 pub(super) fn can_be_held(root: &Path, path: &Path) -> bool {
     let is_file = |m: std::fs::Metadata| m.is_file() && m.len() <= MAX_UNTRACKED;
-    // Git takes nothing that is behind a link.
+    is_open(root, path) && root.join(path).symlink_metadata().is_ok_and(is_file)
+}
+
+/// Whether a file with this name, relative to the root, may be in a checkpoint: it holds no secrets by
+/// its name, and git takes nothing that is behind a link or in a repository of its own.
+pub fn is_open(root: &Path, path: &Path) -> bool {
     let mut folders = path.ancestors().skip(1).filter(|f| *f != Path::new(""));
-    let is_linked = folders.any(|f| root.join(f).is_symlink());
-    !is_secret(path) && !is_linked && root.join(path).symlink_metadata().is_ok_and(is_file)
+    let is_other = |folder: &Path| {
+        let folder = root.join(folder);
+        folder.is_symlink() || folder.join(".git").symlink_metadata().is_ok()
+    };
+    !is_secret(path) && !folders.any(is_other)
 }
 
 /// The same checkpoint with these files as they were then, for a file that turns out to matter although
@@ -131,14 +139,21 @@ pub async fn hold(workspace: &Workspace, id: &str, files: &[Earlier]) -> Result<
     Ok(commit(workspace, &tree, &point).await?.id)
 }
 
-/// Those of these files, relative to the root, that git ignores and that this checkpoint says nothing of.
+/// Those of these files, relative to the root, that this checkpoint says nothing of: git ignores them, or
+/// they have no place in one.
 pub async fn left_out(workspace: &Workspace, id: &str, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
     verify_id(workspace, id).await?;
     let mut paths: Vec<String> = files.iter().map(|file| slashed(file)).collect();
     let held = one(workspace, id).await?.held.here;
     paths.retain(|path| !held.contains(path));
+    // Git gives no answer about these, and none has them.
+    let root = workspace.root();
+    let (paths, closed): (Vec<String>, Vec<String>) = paths
+        .into_iter()
+        .partition(|path| is_open(root, Path::new(path)));
+    let mut left_out: Vec<PathBuf> = closed.into_iter().map(PathBuf::from).collect();
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(left_out);
     }
     let mut args = vec![
         "--literal-pathspecs",
@@ -157,7 +172,7 @@ pub async fn left_out(workspace: &Workspace, id: &str, files: &[PathBuf]) -> Res
         .filter(|p| !there.contains(p.as_bytes()))
         .collect();
     let ignored = ignored(workspace, &rest).await?;
-    let mut left_out: Vec<PathBuf> = ignored.into_iter().map(PathBuf::from).collect();
+    left_out.extend(ignored.into_iter().map(PathBuf::from));
     left_out.sort();
     Ok(left_out)
 }
@@ -315,6 +330,13 @@ mod tests {
         let files = ["a", "new", "a.local", "b.local", ".env"].map(PathBuf::from);
         let left = left_out(&folder.ws, &id, &files).await.unwrap();
         assert_eq!(left, [".env", "b.local"].map(PathBuf::from));
+        // A repository of its own keeps its files itself.
+        folder.put("nested/.git/HEAD", "x");
+        folder.put("nested/a", "1");
+        assert!(Earlier::read(folder.ws.root(), "nested/a".into()).is_none());
+        let nested = [PathBuf::from("nested/a")];
+        let left = left_out(&folder.ws, &id, &nested).await.unwrap();
+        assert_eq!(left, nested);
         assert!(left_out(&folder.ws, "main", &files).await.is_err());
     }
 }

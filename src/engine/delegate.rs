@@ -1,6 +1,7 @@
 //! Whole tasks handed to a vendor agent. Varuna owns trust, scope, cancellation and the checks afterwards.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -281,25 +282,50 @@ impl Engine {
             return Ok(None);
         };
         let refused = permissions::refused(rules, &changed, &self.workspace);
-        let Some((first, _)) = refused.first() else {
+        if refused.is_empty() {
             return Ok(None);
-        };
+        }
         let kept = kept.get(..12).unwrap_or(&kept);
-        let example = self.workspace.relative(first).display().to_string();
         let reasons: Vec<&str> = refused.iter().map(|(_, why)| why.as_str()).collect();
         let paths: Vec<_> = refused.iter().map(|(path, _)| path.clone()).collect();
         let back = checkpoint::restore_only(&self.workspace, &before, &paths).await;
-        let done = match &back {
-            Ok(_) => "They were put back".to_owned(),
-            Err(error) => format!("They could NOT be put back ({error})"),
+        let name = |path: &PathBuf| self.workspace.relative(path).display().to_string();
+        let root = self.workspace.root();
+        // One that no snapshot has stays as it is.
+        let is_back = |path: &&PathBuf| {
+            let mut files = back.iter().flatten();
+            files.any(|file| root.join(file) == **path)
         };
-        let text = format!(
-            "{who} changed files that a rule protects. {done}:\n- {}\nIts version is kept. To see it: git --git-dir=.varuna/checkpoints show \"{kept}:{example}\"",
+        let (done, stays): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(is_back);
+        let said = match &back {
+            Err(error) => format!(". They could NOT be put back ({error})"),
+            Ok(_) if done.is_empty() => String::new(),
+            Ok(_) if stays.is_empty() => ". They were put back".to_owned(),
+            Ok(_) => ". Some were put back".to_owned(),
+        };
+        let mut text = format!(
+            "{who} changed files that a rule protects{said}:\n- {}",
             reasons.join("\n- ")
         );
+        if back.is_ok() && !stays.is_empty() {
+            let stays: Vec<String> = stays.iter().map(|path| name(path)).collect();
+            let stays = stays.join(", ");
+            text += &format!("\nNOT put back, because there is no copy from before: {stays}");
+        }
+        let kept_one = if back.is_ok() {
+            done.first().copied()
+        } else {
+            paths.first()
+        };
+        if let Some(example) = kept_one.map(name) {
+            text += &format!(
+                "\nIts version is kept. To see it: git --git-dir=.varuna/checkpoints show \"{kept}:{example}\""
+            );
+        }
+        let is_restored = back.is_ok() && stays.is_empty();
         self.session.append(
             "changes_refused",
-            json!({"agent": who, "files": paths, "restored": back.is_ok(), "kept": kept}),
+            json!({"agent": who, "files": paths, "restored": is_restored, "kept": kept}),
         )?;
         self.live.notice(text.clone());
         Ok(Some(text))
