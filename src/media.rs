@@ -4,6 +4,7 @@ use crate::{pdf, picture};
 
 /// A file from outside may be this large.
 pub const MAX_FILE: u64 = 20_000_000;
+const ENDINGS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "pdf"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Media {
@@ -22,17 +23,37 @@ pub struct Media {
 
 impl Media {
     /// The line that stands for it in a text.
-    pub fn label(&self) -> String {
-        let (name, (width, height)) = (&self.name, self.original);
+    pub fn line(&self) -> String {
+        let kind = if self.mime == pdf::MIME {
+            "PDF"
+        } else {
+            "Picture"
+        };
+        format!("[{kind} {}{}]", self.name, self.size())
+    }
+
+    /// What follows its name: nothing for a PDF.
+    pub fn size(&self) -> String {
+        let (width, height) = self.original;
         if self.mime == pdf::MIME {
-            return format!("[PDF {name}]");
+            return String::new();
         }
         if (width, height) == (self.width, self.height) {
-            return format!("[Picture {name}, {width}x{height}]");
+            return format!(", {width}x{height}");
         }
         let (now, high) = (self.width, self.height);
-        format!("[Picture {name}, {width}x{height}, shown as {now}x{high}]")
+        format!(", {width}x{height}, shown as {now}x{high}")
     }
+}
+
+/// By its ending, because a message must not open every file it names.
+pub fn is_ours(path: &str) -> bool {
+    let ending = path.rsplit_once('.').map(|(_, ending)| ending);
+    ending.is_some_and(|ending| {
+        ENDINGS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ending))
+    })
 }
 
 /// Told by the content, because a name can say anything.

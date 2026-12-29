@@ -130,7 +130,7 @@ pub(super) async fn reopen(
     let commands = engine.commands().clone();
     // The file of a chat is open for one writer only.
     drop(engine);
-    let engine = match again(chat, &cx, &id, &model).await {
+    let mut engine = match again(chat, &cx, &id, &model).await {
         Ok(engine) => {
             *old = cx;
             engine

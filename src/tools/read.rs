@@ -77,7 +77,7 @@ impl Tool for Read {
                 .ok_or(Error::Cancelled)?
                 .map_err(|why| Error::tool(format!("{name} cannot be shown: {why}.")))?;
             return Ok(ToolOutput {
-                content: made.label(),
+                content: made.line(),
                 media: vec![made],
                 ..ToolOutput::default()
             });

@@ -3,6 +3,7 @@
 use super::tests::{Script, assert_ledger_closed, bench, call, calls, fails, say, test_config};
 use super::*;
 use crate::BackendErrorKind::InvalidRequest;
+use crate::media::Media;
 
 fn look(names: &[&str]) -> Script {
     let paths: Vec<_> = names
@@ -10,6 +11,31 @@ fn look(names: &[&str]) -> Script {
         .map(|name| ("read", json!({"path": name})))
         .collect();
     calls(&paths)
+}
+
+/// What the box does with a file that the user drops on it. Returns the label.
+fn drop_in(engine: &Engine, name: &str) -> String {
+    let (width, height) = (40 + u32::from(name.as_bytes()[0] - b'0'), 30);
+    let media = Media {
+        name: name.into(),
+        bytes: crate::picture::tests::png(width, height),
+        mime: "image/png",
+        original: (width, height),
+        width,
+        height,
+        ..Media::default()
+    };
+    format!("[{}]", engine.files.add(media, name))
+}
+
+/// The text of the last message of the user, and how many pictures went along with all of it.
+fn asked(request: &Request) -> (&str, usize) {
+    let said = request.messages.iter().rev();
+    let mut said = said.filter_map(|message| match message {
+        Message::User { text, .. } => Some(&text[..]),
+        _ => None,
+    });
+    (said.next().unwrap(), request.media.len())
 }
 
 fn result(request: &Request) -> &ToolResult {
@@ -149,7 +175,7 @@ async fn an_agent_is_told_where_our_copy_is() {
     std::fs::write(&picture, crate::picture::tests::png(40, 30)).unwrap();
     let never = CancellationToken::new();
     b.engine.attach_files(&[picture], &never).await.unwrap();
-    let line = b.engine.attached_lines(true);
+    let line = media::attached_lines(&b.engine.attached, None, Some(b.engine.session.store()));
     let path = line.split_once("It is this file: ").unwrap().1;
     assert!(std::path::Path::new(path).is_absolute());
     assert!(crate::picture::is_picture(&std::fs::read(path).unwrap()));
@@ -194,4 +220,61 @@ async fn a_pdf_that_no_model_of_this_size_can_hold_is_not_sent() {
     assert_eq!(error.exit_code(), 2);
     assert!(b.seen.lock().unwrap().is_empty());
     assert_eq!(media::count(&b.engine.messages), 0);
+}
+
+#[tokio::test]
+async fn only_a_file_whose_label_is_in_the_message_goes_along() {
+    let mut b = bench(test_config(), vec![say("Seen."), say("Again.")], vec![]).await;
+    let never = CancellationToken::new();
+    let (first, second) = (drop_in(&b.engine, "1.png"), drop_in(&b.engine, "2.png"));
+    assert_eq!((&first[..], &second[..]), ("[Image 1]", "[Image 2]"));
+    b.engine
+        .turn("why is [Image 2] cut?", &never)
+        .await
+        .unwrap();
+    b.engine.turn("and now?", &never).await.unwrap();
+    {
+        let seen = b.seen.lock().unwrap();
+        let text = "why is [Image 2] cut?\n\n[Image 2 is 2.png, 42x30]";
+        assert_eq!(asked(&seen[0]), (text, 1));
+        assert_eq!(asked(&seen[1]), ("and now?", 1), "it stays in the history");
+    }
+    // Opened again: the same conversation, and the numbers go on.
+    let labels = b.engine.labelled().into_iter().map(|file| file.label);
+    assert_eq!(labels.collect::<Vec<_>>(), ["Image 2"]);
+    let again = rebuild(&b.engine.session.now().events);
+    assert_eq!(format!("{again:?}"), format!("{:?}", b.engine.messages));
+}
+
+/// A plan or a skill has words that the user did not write.
+#[tokio::test]
+async fn a_label_counts_only_in_what_the_user_typed() {
+    let mut b = bench(test_config(), vec![say("Done.")], vec![]).await;
+    drop_in(&b.engine, "1.png");
+    b.engine.typed = Some("/approve".into());
+    let never = CancellationToken::new();
+    b.engine
+        .turn("The plan: look at [Image 1]", &never)
+        .await
+        .unwrap();
+    let seen = b.seen.lock().unwrap();
+    assert_eq!(asked(&seen[0]), ("The plan: look at [Image 1]", 0));
+}
+
+#[test]
+fn each_agent_gets_the_files_that_its_part_names() {
+    let file = |label: &str| {
+        let file = Attachment {
+            label: label.into(),
+            ..Attachment::default()
+        };
+        (format!("[{label} is x]"), file)
+    };
+    let all = [file("Image 1"), file("Image 2"), file("")];
+    let lines = |task| media::attached_lines(&all, task, None);
+    assert_eq!(
+        lines(Some("use [Image 2]")),
+        "\n\n[Image 2 is x]\n\n[ is x]"
+    );
+    assert_eq!(lines(None).matches(" is x]").count(), 3);
 }

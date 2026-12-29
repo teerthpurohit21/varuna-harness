@@ -13,8 +13,9 @@ use super::mention::{is_agent, quoted};
 use super::{Engine, Starts};
 use crate::config::Config;
 use crate::extend::hooks::HookVerdict;
+use crate::media;
 use crate::permissions::Decision;
-use crate::protocol::ToolCall;
+use crate::protocol::{Attachment, ToolCall};
 use crate::tools::MAX_OUTPUT_BYTES;
 use crate::vcs::forge::untrusted;
 use crate::workspace::Workspace;
@@ -61,46 +62,52 @@ impl Named {
     }
 }
 
+/// What a message brings along.
+#[derive(Default)]
+pub(super) struct Brought {
+    /// What its files say, to put after it.
+    pub text: String,
+    /// Its pictures and PDFs, with a line about each.
+    pub media: Vec<(String, Attachment)>,
+}
+
 impl Engine {
     /// The same for the beginning of a turn, if a model is who reads it.
-    pub(super) async fn contents_for(&self, message: &str, cancel: &CancellationToken) -> String {
+    pub(super) async fn contents_for(&self, message: &str, cancel: &CancellationToken) -> Brought {
         match self.starts(message).await {
             Starts::Nobody => self.contents(message, cancel).await,
-            Starts::One(_) | Starts::Several => String::new(),
+            Starts::One(_) | Starts::Several => Brought::default(),
         }
     }
 
-    /// What to put after this message. The user hears what goes along, and why something does not.
-    pub(super) async fn contents(&self, message: &str, cancel: &CancellationToken) -> String {
-        let mut text = String::new();
+    /// The user hears what goes along with this message, and why something does not.
+    pub(super) async fn contents(&self, message: &str, cancel: &CancellationToken) -> Brought {
+        let mut brought = Brought::default();
         let mut taken = Vec::new();
         for file in files(message, &self.workspace, &self.config) {
-            match self.look_at(&file, &text, cancel).await {
-                Ok(Some(said)) => {
-                    text += &said;
-                    taken.push(file.to_string());
-                }
-                Ok(None) => {}
+            match self.look_at(&file, &mut brought, cancel).await {
+                Ok(true) => taken.push(file.to_string()),
+                Ok(false) => {}
                 Err(why) => self.live.notice(format!("{file} was not attached: {why}")),
             }
         }
         if !taken.is_empty() {
             self.live.notice(format!("Attached: {}", taken.join("; ")));
         }
-        text
+        brought
     }
 
-    /// `None` when only the name stays, and the model asks for the file if it needs it.
+    /// Whether more than the name goes along. If not, the model asks for the file when it needs it.
     async fn look_at(
         &self,
         file: &Named,
-        others: &str,
+        brought: &mut Brought,
         cancel: &CancellationToken,
-    ) -> Result<Option<String>> {
+    ) -> Result<bool> {
         let path = self.workspace.resolve(&file.path)?;
         let name = if path.is_dir() { "ls" } else { "read" };
         let Some(tool) = self.registry.get(name) else {
-            return Ok(None);
+            return Ok(false);
         };
         let call = ToolCall {
             id: "attached".into(),
@@ -115,28 +122,41 @@ impl Engine {
         }
         match self.policy.decide(name, &subjects, &self.workspace) {
             Decision::Allow => {}
-            Decision::Ask(_) => return Ok(None),
+            Decision::Ask(_) => return Ok(false),
             Decision::Deny(why) => return Err(Error::Permission(why)),
+        }
+        if media::is_ours(&file.path) {
+            let one = self.open_media(&path, cancel).await?;
+            let one = one.map_err(Error::tool)?;
+            let kept = self.session.put_media(&one)?;
+            // It can be named twice, or be attached already.
+            let mut known = self.attached.iter().chain(&brought.media);
+            let is_new = known.all(|(_, known)| known.file != kept.file);
+            if is_new {
+                brought.media.push((one.line(), kept));
+            }
+            return Ok(is_new);
         }
         let output = tool
             .run(call.arguments.clone(), &self.tool_ctx(&call, cancel))
             .await?;
-        // The model looks at a picture or a PDF itself, because this is only text.
+        // One without the ending of a picture. The model looks at it itself.
         if !output.media.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
-        if others.len() + output.content.len() > MAX_BYTES {
+        if brought.text.len() + output.content.len() > MAX_BYTES {
             return Err(Error::tool(
                 "together with the others it is too long, so the model has to read it itself",
             ));
         }
         let said = untrusted(&file.path.replace('"', "'"), &output.content);
         let mut said = format!("\n\nThe user attached {file}:\n{said}");
-        let rules = self.instructions_at(&path, |words| others.contains(words));
+        let rules = self.instructions_at(&path, |words| brought.text.contains(words));
         rules
             .iter()
             .for_each(|rules| said += &format!("\n\n{rules}"));
-        Ok(Some(said))
+        brought.text += &said;
+        Ok(true)
     }
 }
 

@@ -126,7 +126,7 @@ async fn the_model_gets_the_lines_and_the_chat_shows_what_was_typed() {
         .find(|e| e.kind == "user_message");
     assert_eq!(typed(said.unwrap()).as_deref(), Some(message));
     let again = shown(&b.engine.session.now().events);
-    let asked = |moment: &Moment| matches!(&moment.what, Shown::Asked(text) if text == message);
+    let asked = |moment: &Moment| matches!(&moment.what, Shown::Asked(text, _) if text == message);
     assert!(again.iter().any(asked));
     let Message::User { text, .. } = &rebuild(&b.engine.session.now().events)[0] else {
         panic!("the user began")
@@ -248,6 +248,49 @@ async fn a_plan_that_names_a_file_attaches_nothing() {
     let never = CancellationToken::new();
     b.engine.follow("change @a.txt", &never).await.unwrap();
     assert_eq!(first_message(&b), "change @a.txt");
+}
+
+#[tokio::test]
+async fn a_picture_that_is_named_goes_along_as_one() {
+    let mut b = bench(test_config(), vec![say("ok")], vec![]).await;
+    for (name, width) in [("one.png", 40), ("my two.PNG", 50)] {
+        let picture = crate::picture::tests::png(width, 30);
+        std::fs::write(b.dir.path().join(name), picture).unwrap();
+    }
+    let mut events = listen(&mut b.engine);
+    b.engine.pending.add("and @\"my two.PNG\"", When::NextStep);
+    let never = CancellationToken::new();
+    let done = b.engine.turn("what is on @one.png? And @one.png?", &never);
+    assert_eq!(done.await.unwrap().stop, Stop::Done);
+
+    assert_eq!(b.seen.lock().unwrap()[0].media.len(), 2);
+    let said = b.engine.session.events().iter();
+    let said: Vec<_> = said.filter(|e| e.kind == "user_message").collect();
+    for (said, name) in said.iter().zip(["one.png", "my two.PNG"]) {
+        let text = said.payload["text"].as_str().unwrap();
+        assert!(
+            text.contains(name) && !text.contains("The user attached"),
+            "{text}"
+        );
+        assert_eq!(said.payload["attachments"][0]["name"], name);
+    }
+    assert_eq!(said.len(), 2);
+    assert_eq!(
+        notices(&mut events),
+        ["Attached: one.png", "Attached: my two.PNG"]
+    );
+}
+
+#[tokio::test]
+async fn a_named_picture_that_cannot_be_read_stays_a_name() {
+    let mut b = bench(test_config(), vec![say("ok")], vec![]).await;
+    std::fs::write(b.dir.path().join("half.png"), b"\x89PNG\r\n\x1a\nno").unwrap();
+    let mut events = listen(&mut b.engine);
+    let never = CancellationToken::new();
+    b.engine.turn("see @half.png", &never).await.unwrap();
+    assert_eq!(first_message(&b), "see @half.png");
+    let told = notices(&mut events).join("\n");
+    assert!(told.starts_with("half.png was not attached: "), "{told}");
 }
 
 #[tokio::test]

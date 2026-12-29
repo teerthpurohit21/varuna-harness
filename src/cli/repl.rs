@@ -105,6 +105,10 @@ const KEYS: &[(&str, &str)] = &[
     ("ctrl-t", "opens and folds the list of tasks"),
     ("alt-enter", "new line"),
     (
+        "@shot.png",
+        "sends a picture or a PDF along, and so does dropping one here. A click on it opens it",
+    ),
+    (
         "pgup pgdn",
         "back and forth in the conversation, end goes back down",
     ),
@@ -243,11 +247,11 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     let mut again: Option<String> = None;
     let root = session.cx.workspace.root().to_path_buf();
     let mut late = Some(tokio::spawn(late_names(session.cx.config.clone())));
-    let list = move || {
+    let look = move || {
         let root = root.clone();
         tokio::task::spawn_blocking(move || complete::files(&root))
     };
-    let mut files = Some(list());
+    let mut files = Some(look());
     let mut here = place(session.cx.workspace.root()).await;
     let config = session.cx.config.clone();
     let mut newer = Some(tokio::spawn(async move { newer::notice(&config).await }));
@@ -262,6 +266,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
         chat.commands = Some(session.engine.commands().clone());
+        session.engine.files = chat.input.files.clone();
         chat.aside = Some(session.engine.aside());
         // What a side question has cost. Without room to write that down, nothing else can be written either,
         // and the next message says so.
@@ -347,7 +352,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
         // There may be new ones now.
-        files.get_or_insert_with(&list);
+        files.get_or_insert_with(&look);
     }
     let ended = session.engine.end_commands().await;
     if !ended.is_empty() {
@@ -817,8 +822,9 @@ impl Session {
         );
         let (cancel, live) = (CancellationToken::new(), chat.live());
         let cx = &self.cx;
+        let goal = self.engine.with_files(goal)?;
         let work = swarm::plan(
-            goal,
+            &goal,
             &planner,
             &cx.workspace,
             &cx.config,
@@ -946,12 +952,19 @@ impl Session {
         } else {
             id.to_owned()
         };
+        if let Some(file) = chat.waiting_file() {
+            return Err(Error::Other(format!(
+                "a message that you have not sent yet has {file} with it, and in the other chat that is \
+                 another file. Send it first, or empty the box"
+            )));
+        }
         let mut global = self.cx.global.clone();
         global.resume = Some(id);
         // The session's own model, not the one this chat was started with.
         global.model = None;
         let ended = self.restart(chat, global).await?;
         chat.clear();
+        chat.input.files.clear();
         recall(chat, &self.engine);
         if let Some(line) = ended {
             chat.say(&chat.paint.dim(&line));

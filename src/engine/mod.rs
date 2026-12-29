@@ -13,6 +13,7 @@ use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
+use crate::files::Files;
 use crate::pending::Pending;
 use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
@@ -151,6 +152,8 @@ pub struct Engine {
     media_limits: HashMap<String, usize>,
     /// For the next message of the user, each with the line that stands for it in the text.
     attached: Vec<(String, Attachment)>,
+    /// All that the user has put into messages of this chat. The chat holds the same list.
+    pub(crate) files: Files,
     /// The files of the request at hand. They outlive a summary and go to a stronger model.
     own: Vec<Attachment>,
     /// What the user knows does not go along.
@@ -366,6 +369,7 @@ impl Engine {
             messages: past.messages,
             call_ids,
             media_limits: HashMap::new(),
+            files: Files::default(),
             attached: Vec::new(),
             own: Vec::new(),
             told: HashSet::new(),
@@ -399,8 +403,9 @@ impl Engine {
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         let jobs = self.jobs(input);
         self.purse.refill(self.config.max_turn_usd);
-        let contents = self.contents_for(input, cancel).await;
-        self.turn_with(input, &contents, jobs, cancel).await
+        let brought = self.contents_for(input, cancel).await;
+        self.attached.extend(brought.media);
+        self.turn_with(input, &brought.text, jobs, cancel).await
     }
 
     /// What each agent that the message names has to do.
@@ -464,10 +469,12 @@ impl Engine {
         if context.is_some() {
             self.given_context.clone_from(&context);
         }
-        if !goes_on {
-            self.typed.get_or_insert_with(|| input.to_string());
-        }
         let mut jobs = jobs;
+        if !goes_on {
+            let typed = self.typed.get_or_insert_with(|| input.to_string());
+            let files = media::named_in(typed, &self.files, self.session.store());
+            jobs = files.map(|files| self.attached.extend(files)).and(jobs);
+        }
         let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
         let to_agent = match &*named {
             [] => matches!(self.router.main(), router::Target::Agent(_)),
@@ -475,12 +482,16 @@ impl Engine {
             [job] => !router::is_model(&job.agent),
             _ => true,
         };
-        let files = self.attached_lines(to_agent);
-        named.iter_mut().for_each(|job| job.task += &files);
+        let place = to_agent.then_some(self.session.store());
+        for job in named {
+            let files = media::attached_lines(&self.attached, Some(&job.task), place);
+            job.task += &files;
+        }
         let with_context = |text: &str| match &context {
             Some(context) => text.to_owned() + &context_block(context),
             None => text.to_string(),
         };
+        let files = media::attached_lines(&self.attached, None, place);
         let input = with_context(&(input.to_owned() + &files)) + contents;
         let attached = self.attached.len();
         let outcome = match jobs {

@@ -155,6 +155,7 @@ async fn what_the_user_said_in_the_middle_is_taken_back_without_what_came_before
     chat.take(&LiveEvent::Message {
         text: "no, the other one".into(),
         events: engine.session.events().len() as u64,
+        files: Vec::new(),
     });
     let said = json!({"text": "no, the other one", "source": "user"});
     engine.session.append("user_message", said).unwrap();

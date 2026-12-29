@@ -71,7 +71,7 @@ impl Engine {
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
         self.push_user(message, "user")?;
         let asks = agent.asks().await;
-        let reader = agent.takes_messages().then(|| self.reader());
+        let reader = agent.takes_messages().then(|| self.reader(true));
         self.route(Role::Edit, name, trigger)?;
         let gate = self.gate();
         let access = gate.lead_access(name, asks != Asks::No, cancel).await;

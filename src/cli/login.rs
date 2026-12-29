@@ -581,8 +581,13 @@ async fn browser(chat: &mut Chat, provider: &str) -> Result<Option<Ready>> {
     Ok(Some(Ready::any_of(provider)))
 }
 
-/// Open a page in the user's browser. The address is on screen too, so failing here is no problem.
-fn show(address: &str) {
+/// Open a page in the user's browser, or a file with the program for it. The address is on screen too, so
+/// failing here is no problem.
+pub(super) fn show(address: &str) {
+    // A test must not open anything on the user's screen.
+    if cfg!(test) {
+        return;
+    }
     let quiet = std::process::Stdio::null;
     // A browser started here is the user's, and must not end with Varuna. So a program starts it that
     // ends at once, or on Windows one that runs already.

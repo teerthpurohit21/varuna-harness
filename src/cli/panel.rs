@@ -249,7 +249,7 @@ impl Panel {
     /// Something else that was typed or pasted is words of the user's own, if they are wanted.
     pub fn paste(&mut self, text: &str) {
         match &mut self.line {
-            Some(line) => line.input.paste(text),
+            Some(line) => drop(line.input.paste(text)),
             None => {
                 let typed = std::mem::take(&mut self.typed);
                 self.words(&(typed + text));

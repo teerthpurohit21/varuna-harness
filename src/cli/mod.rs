@@ -23,6 +23,7 @@ use crate::{Result, auth, eval, state};
 
 mod actions;
 mod aside;
+mod attach;
 mod back;
 mod background;
 mod change;
@@ -32,6 +33,7 @@ mod clipboard;
 mod commands;
 mod complete;
 mod consent;
+mod dropped;
 mod edge;
 mod editor;
 mod input;

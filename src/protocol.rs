@@ -86,6 +86,9 @@ pub struct ToolResult {
 /// A picture or a PDF in the conversation. Its content is in the session store, never in the history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
+    /// What stands for it in the user's message, such as `Image 1`. Empty when it came another way.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// Its name in the store: the SHA-256 of the content and an ending.
     pub file: String,
     /// What the user and the model know it by, such as a path.
@@ -98,6 +101,21 @@ pub struct Attachment {
     /// Of a PDF. 0 when they could not be counted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pages: u32,
+}
+
+impl Attachment {
+    /// Its label as the message has it.
+    pub fn mark(&self) -> String {
+        format!("[{}]", self.label)
+    }
+
+    /// What to call it in a sentence.
+    pub fn title(&self) -> String {
+        match &self.label[..] {
+            "" => self.name.clone(),
+            label => format!("{label} ({})", self.name),
+        }
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde wants it so.
@@ -527,6 +545,9 @@ pub enum LiveEvent {
         text: String,
         /// How many events the session had before it.
         events: u64,
+        /// What came with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Attachment>,
     },
     Error {
         message: String,

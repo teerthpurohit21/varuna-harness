@@ -10,7 +10,9 @@ use std::sync::{Mutex, PoisonError};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+use image::{
+    DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, Rgb, RgbImage,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::media::Media;
@@ -64,13 +66,18 @@ fn make(name: String, bytes: &[u8], stop: &CancellationToken) -> Result<Media, S
         false => Ok(()),
     };
     go_on()?;
-    let damaged = |error: image::ImageError| format!("it could not be decoded ({error})");
+    let failed = |error: ImageError| match error {
+        ImageError::Unsupported(_) | ImageError::Limits(_) => {
+            String::from("Varuna cannot read this kind of picture. Save it anew as PNG or JPEG")
+        }
+        _ => "it is damaged".into(),
+    };
     let format = format(bytes).ok_or("it is no PNG, JPEG, GIF or WebP picture")?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODED);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(damaged)?;
+    let mut decoder = reader.into_decoder().map_err(failed)?;
     // The limit above holds inside a decoder. Nothing checks it for the picture itself on this way, the
     // only one that also tells how the camera was held.
     if decoder.total_bytes() > MAX_DECODED {
@@ -79,7 +86,7 @@ fn make(name: String, bytes: &[u8], stop: &CancellationToken) -> Result<Media, S
     }
     let mut original = decoder.dimensions();
     let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut picture = DynamicImage::from_decoder(decoder).map_err(damaged)?;
+    let mut picture = DynamicImage::from_decoder(decoder).map_err(failed)?;
     go_on()?;
     let longest = |picture: &DynamicImage| picture.width().max(picture.height());
     if longest(&picture) > 2 * MAX_SIDE {
@@ -97,7 +104,7 @@ fn make(name: String, bytes: &[u8], stop: &CancellationToken) -> Result<Media, S
     }
     let picture = enlarged(picture);
     let (width, height) = (picture.width(), picture.height());
-    let (mime, bytes) = written(&picture).map_err(damaged)?;
+    let (mime, bytes) = written(&picture).map_err(failed)?;
     if bytes.len() > MAX_BYTES {
         return Err("it stays too large".into());
     }
@@ -285,7 +292,7 @@ pub(crate) mod tests {
     async fn a_large_picture_is_made_smaller_and_keeps_its_shape() {
         let made = prepare("x", png(5_000, 1_000)).await.unwrap();
         assert_eq!((made.width, made.height), (2_000, 400));
-        assert_eq!(made.label(), "[Picture x, 5000x1000, shown as 2000x400]");
+        assert_eq!(made.line(), "[Picture x, 5000x1000, shown as 2000x400]");
         assert_eq!(decoded(&made).width(), 2_000);
     }
 
@@ -373,7 +380,7 @@ pub(crate) mod tests {
         let place = |bytes: &[u8]| bytes.windows(8).any(|part| part == b"48.8584N");
         assert!(place(&photo));
         let made = prepare("x", photo).await.unwrap();
-        assert_eq!(made.label(), "[Picture x, 32x64]");
+        assert_eq!(made.line(), "[Picture x, 32x64]");
         assert!(!place(&made.bytes));
         assert!(
             !made

@@ -798,7 +798,7 @@ impl View {
     /// The same updates for a chat that is opened again, for `session/load`.
     fn replay(&mut self, what: Shown) -> Option<Value> {
         match what {
-            Shown::Asked(text) => Some(chunk("user_message_chunk", &text)),
+            Shown::Asked(text, _) => Some(chunk("user_message_chunk", &text)),
             Shown::Live(event) => self.show(event),
             Shown::Answered { .. } | Shown::Ended(_) => None,
         }

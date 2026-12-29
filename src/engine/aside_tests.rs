@@ -54,6 +54,26 @@ async fn it_is_answered_from_the_chat_and_leaves_nothing_in_it() {
 }
 
 #[tokio::test]
+async fn it_can_be_about_a_picture() {
+    let b = after_one_turn(vec![say("A cat.")]).await;
+    let picture = crate::media::Media {
+        name: "cat.png".into(),
+        bytes: crate::picture::tests::png(40, 30),
+        mime: "image/png",
+        width: 40,
+        height: 30,
+        ..Default::default()
+    };
+    let label = b.engine.files.add(picture, "cat.png");
+    let never = CancellationToken::new();
+    let question = format!("who is on [{label}]?");
+    let answer = b.engine.aside().answer(&question, &never).await;
+    assert_eq!(answer.unwrap(), "A cat.");
+    let seen = b.seen.lock().unwrap();
+    assert_eq!(seen.last().unwrap().media.len(), 1);
+}
+
+#[tokio::test]
 async fn it_is_answered_while_a_tool_runs() {
     let mut b = after_one_turn(vec![say("Yes.")]).await;
     let call = ToolCall {

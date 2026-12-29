@@ -15,10 +15,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::actions::Action;
 use super::aside::{self, Answered, Beside};
+use super::attach::{self, Reading};
 use super::back::Undos;
 use super::complete::{self, Used};
-use super::editor;
-use super::input::{Input, Typed};
+use super::input::Input;
 use super::keys::{Keys, keys};
 use super::line::{Line, Lines};
 use super::menu::{Answer, Item, Menu};
@@ -36,7 +36,7 @@ use crate::config::Mode;
 use crate::engine::{Aside, Gate};
 use crate::pending::{Pending, When};
 use crate::permissions::Approver;
-use crate::protocol::{LiveEvent, LiveSink};
+use crate::protocol::{Attachment, LiveEvent, LiveSink};
 use crate::tools::background::Commands;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
@@ -50,6 +50,7 @@ const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const YOUR_TURN: &str = "now you can answer, your message waits in the box";
+const IN_THE_BOX: &str = "what you pasted waits in the box";
 /// An agent gets its rights once, when it starts.
 const BOUND: &str = "an agent that works already keeps what it may do, all others follow this now";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
@@ -86,6 +87,8 @@ pub struct Chat {
     /// Copied text on its way to the clipboard.
     pub(super) copying: Option<JoinHandle<bool>>,
     pub(super) input: Input,
+    /// Files for the message in it.
+    pub(super) reading: Reading,
     pub(super) seat: Seat,
     /// Completions for the word being typed.
     pub(super) popup: Option<Menu>,
@@ -197,6 +200,7 @@ impl Chat {
             drag: None,
             copying: None,
             input,
+            reading: Reading::default(),
             seat: Seat::Typing,
             popup: None,
             unwanted: String::new(),
@@ -265,13 +269,21 @@ impl Chat {
 
     /// What the user wrote, as part of the conversation.
     pub fn echo(&mut self, message: &str) {
+        let held = self.input.files.named_in(message).into_iter();
+        self.echo_with(message, &held.map(|held| held.file).collect::<Vec<_>>());
+    }
+
+    pub(super) fn echo_with(&mut self, message: &str, files: &[Attachment]) {
         self.opening = None;
-        let gap = !self.page.ends_blank();
+        let gap = (!self.page.ends_blank()).then(Line::blank);
         let message = Line::message(message);
         self.view.shown(&message);
         self.view.next_reply();
-        self.show(gap.then(Line::blank).into_iter().chain([message]).collect());
-        self.echoed = 1 + usize::from(gap);
+        let lines = gap.into_iter().chain([message]);
+        let lines: Lines = lines.chain(attach::lines(self.paint, files)).collect();
+        let count = lines.len();
+        self.show(lines);
+        self.echoed = count;
         self.go_to_end();
     }
 
@@ -622,6 +634,10 @@ impl Chat {
                     self.clear_seat();
                     None
                 }
+                // A message that waits for it goes to whoever reads what the user types.
+                (text, found) = self.reading.next(), if matches!(self.seat, Seat::Typing) => {
+                    self.has_read(&text, found)
+                }
                 taken = copied(&mut self.copying) => {
                     self.copied(taken);
                     None
@@ -666,8 +682,13 @@ impl Chat {
             self.page.answer(at, lines);
             return;
         }
-        if let LiveEvent::Message { text, events } = event {
-            let (before, said) = self.view.heard(text);
+        if let LiveEvent::Message {
+            text,
+            events,
+            files,
+        } = event
+        {
+            let (before, said) = self.view.heard(text, files);
             self.show(before);
             // It can be taken back without what came before it.
             self.page.mark(self.page.len(), *events);
@@ -740,20 +761,27 @@ impl Chat {
             Event::Paste(text) => {
                 let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed();
                 match &mut self.seat {
-                    Seat::Asked(asked) if asked.panel.hears_a_message() => self.input.paste(&text),
+                    Seat::Asked(asked) if asked.panel.hears_a_message() => self.paste(&text),
                     Seat::Asked(asked) => match asked.settled(quiet) {
                         true => {
                             asked.panel.paste(&text);
-                            self.input.paste(&asked.panel.stray());
+                            let stray = asked.panel.stray();
+                            if !stray.is_empty() {
+                                self.paste(&stray);
+                                self.hint(IN_THE_BOX);
+                            }
                         }
                         // The box would show it.
                         false if asked.panel.hidden() => self.hint(TOO_EARLY),
-                        false => self.input.paste(&text),
+                        false => {
+                            self.paste(&text);
+                            self.hint(IN_THE_BOX);
+                        }
                     },
                     Seat::Picking(..) => {}
                     Seat::Typing => {
                         self.pointed = None;
-                        self.input.paste(&text);
+                        self.paste(&text);
                         self.suggest();
                     }
                 }
@@ -986,6 +1014,8 @@ impl Chat {
             return None;
         }
         match key.code {
+            _ if self.input.sends(key) => return self.send(false),
+            KeyCode::Esc if self.stop_reading() => return None,
             KeyCode::Char('p') if control => {
                 self.show_actions();
                 return None;
@@ -993,6 +1023,7 @@ impl Chat {
             KeyCode::Char('c') if control && self.busy => return Some(Did::Quit),
             KeyCode::Char('c') if control => {
                 if !self.input.is_empty() {
+                    self.stop_reading();
                     self.input.set("");
                     self.popup = None;
                 } else if self.told(LEAVE) {
@@ -1027,23 +1058,14 @@ impl Chat {
             }
             _ => {}
         }
-        let typed = self.input.key(key);
+        self.go_on_writing();
+        self.input.key(key);
         // The arrows go through earlier messages, and a list would take them over.
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
             self.suggest();
         }
-        match typed {
-            Typed::Send(message) => {
-                if let Some(words) = editor::asked(&message) {
-                    return Some(Did::Edit(Some(words)));
-                }
-                if !self.busy {
-                    self.pending.passed();
-                }
-                Some(Did::Sent(message))
-            }
-            _ => None,
-        }
+        self.read_mentions(false);
+        None
     }
 
     /// Keys for the list of agents above the box, and for the page of one of them. Whether this was one.
@@ -1112,6 +1134,7 @@ impl Chat {
         }
         self.input.complete(&format!("{} ", item.label));
         self.popup = None;
+        self.read_mention(&item.label);
     }
 
     fn suggest(&mut self) {

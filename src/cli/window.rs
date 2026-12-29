@@ -367,6 +367,13 @@ impl Chat {
         if self.input.text().is_empty() {
             shown = vec![self.paint.dim(&text::cut(empty, room))];
         }
+        for held in self.input.files.named_in(self.input.text()) {
+            let mark = held.file.mark();
+            let label = self.paint.accent(&mark);
+            shown
+                .iter_mut()
+                .for_each(|row| *row = row.replace(&mark, &label));
+        }
         let shown = shown.iter().enumerate().map(|(n, row)| {
             let sign = match (n, shell) {
                 (0, true) => "!",
@@ -379,7 +386,10 @@ impl Chat {
         let edges = [self.facts(), self.keys_line()];
         let rows = framed(&shown, wide, edges, self.paint, &tint);
         let cursor = (1 + row - from, SIDES / 2 + SIGN + column);
-        (rows.into_iter().map(Row::new).collect(), Some(cursor))
+        let mut rows: Vec<Row> = rows.into_iter().map(Row::new).collect();
+        let room = high.saturating_sub(rows.len() + MIN_PAGE);
+        rows.extend(self.file_rows(wide, room));
+        (rows, Some(cursor))
     }
 
     /// Who works where, how full the conversation is, and what it costs.

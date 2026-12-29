@@ -8,7 +8,7 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::media::{self, LeftOut};
+use super::media::{self, LeftOut, too_long};
 use super::patience::Patience;
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
@@ -60,7 +60,7 @@ impl Engine {
         if !input.is_empty() {
             self.push_user(input, "user")?;
         }
-        let reader = self.reader();
+        let reader = self.reader(false);
         // Reading a key can wait for the user to unlock the keyring.
         let ready = cancel.run_until_cancelled(self.router.for_role(role));
         let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
@@ -81,7 +81,7 @@ impl Engine {
         let mut repeats = Repeats::default();
 
         for step in 1..=self.config.max_steps {
-            self.hear(&reader, &mut task, cancel).await?;
+            self.hear(&reader, &tier, &mut task, cancel).await?;
             let Some((reply, stop)) = self.call_model(&mut tier, role, cancel).await? else {
                 // A helper reports it as the reason why it stopped.
                 if !self.helper {
@@ -628,7 +628,7 @@ impl Engine {
         self.reset_context(&packet)?;
         if self.context_size() >= limit {
             if !self.own.is_empty() {
-                return Err(self.too_long(tier));
+                return Err(too_long(tier, &self.own));
             }
             // Summarising again would cost the same and change nothing.
             return Err(Error::Config(format!(

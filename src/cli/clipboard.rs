@@ -13,7 +13,7 @@ const LIMIT: Duration = Duration::from_secs(2);
 /// do not reach. None on Windows either: its `clip` spoils every letter that is not English, and its
 /// terminal does what `Screen::copy` asks.
 fn tools(env: impl Fn(&str) -> bool) -> &'static [&'static [&'static str]] {
-    if env("SSH_CONNECTION") || env("SSH_TTY") {
+    if is_remote(&env) {
         return &[];
     }
     if cfg!(target_os = "macos") {
@@ -31,13 +31,26 @@ fn tools(env: impl Fn(&str) -> bool) -> &'static [&'static [&'static str]] {
     &[]
 }
 
+fn is_remote(env: impl Fn(&str) -> bool) -> bool {
+    env("SSH_CONNECTION") || env("SSH_TTY")
+}
+
+fn is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Whether the user sits at another computer.
+pub fn is_far_away() -> bool {
+    is_remote(is_set)
+}
+
 /// Whether one of them took the text.
 pub async fn copy(text: &str) -> bool {
     // A test must not write over what the user has copied.
     if cfg!(test) {
         return false;
     }
-    for tool in tools(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())) {
+    for tool in tools(is_set) {
         if let Ok(true) = tokio::time::timeout(LIMIT, hand_over(tool, text)).await {
             return true;
         }

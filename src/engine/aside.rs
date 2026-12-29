@@ -13,6 +13,7 @@ use super::router::{Router, Target};
 use super::team::{Gate, Work};
 use super::{Engine, MAX_CHAT, close_dangling, context, media, push_user, rebuild};
 use crate::backends::{self, split};
+use crate::files::Files;
 use crate::protocol::*;
 use crate::session::back::Now;
 use crate::session::{CostRecord, SessionStore};
@@ -31,6 +32,8 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 pub struct Aside {
     workspace: Workspace,
     store: SessionStore,
+    /// The question can have pictures too.
+    files: Files,
     session: String,
     router: Router,
     trusted: bool,
@@ -47,6 +50,7 @@ impl Engine {
         Aside {
             workspace: self.workspace.clone(),
             store: self.session.store().clone(),
+            files: self.files.clone(),
             session: self.session.id().into(),
             router: self.router.clone(),
             trusted: self.trusted,
@@ -76,10 +80,21 @@ impl Aside {
         }
         // Calls that run now have no result yet.
         close_dangling(&mut messages);
-        let question = format!("{ASK}\n\n{question}");
+        let attached = media::named_in(question, &self.files, &self.store)?;
+        let question = |place| {
+            let files = media::attached_lines(&attached, None, place);
+            format!("{ASK}\n\n{question}{files}")
+        };
         let answer = match self.router.main().clone() {
-            Target::Model(_) => self.ask_model(messages, &question, cancel).await?,
-            Target::Agent(name) => self.ask_agent(&name, &messages, question, cancel).await?,
+            Target::Model(_) => {
+                let question = question(None);
+                let files = attached.into_iter().map(|(_, file)| file).collect();
+                self.ask_model(messages, &question, files, cancel).await?
+            }
+            Target::Agent(name) => {
+                let question = question(Some(&self.store));
+                self.ask_agent(&name, &messages, question, cancel).await?
+            }
         };
         match answer.trim() {
             "" => Err(Error::Other(
@@ -94,6 +109,7 @@ impl Aside {
         &mut self,
         mut messages: Vec<Message>,
         question: &str,
+        files: Vec<Attachment>,
         cancel: &CancellationToken,
     ) -> Result<String> {
         let ready = cancel.run_until_cancelled(self.router.for_role(Role::Edit));
@@ -106,7 +122,7 @@ impl Aside {
             messages.clear();
             push_user(&mut messages, &untrusted("chat", &chat), Vec::new());
         }
-        push_user(&mut messages, question, Vec::new());
+        push_user(&mut messages, question, files);
         let load = |one: &Attachment| self.store.media(one);
         // What does not go along is named in its place, and the answer says so.
         let (media, _) = media::gather(&mut messages, backend.takes(), usize::MAX, load);

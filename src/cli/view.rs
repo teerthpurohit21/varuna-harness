@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use super::attach;
 use super::line::{Line, Lines};
 use super::logo::{self, Colours, SMALL_WIDTH};
 use super::reply::{MARGIN, Reply};
@@ -16,7 +17,7 @@ use super::text::{self, Fit};
 use super::todo::Todos;
 use super::ui::{Paint, helpers, plain};
 use crate::engine::is_own;
-use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
+use crate::protocol::{Attachment, LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::swarm::TaskState;
 use crate::verify::{Evidence, Rung, Status, failed_tests};
 use crate::workspace::without_root;
@@ -366,8 +367,8 @@ impl View {
             }
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
-            LiveEvent::Message { text, .. } => {
-                let (before, said) = self.heard(text);
+            LiveEvent::Message { text, files, .. } => {
+                let (before, said) = self.heard(text, files);
                 before.into_iter().chain(said).collect()
             }
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
@@ -529,13 +530,17 @@ impl View {
 
     /// The user's own words, at the place where whoever works has read them, and what was still to be
     /// shown before them.
-    pub fn heard(&mut self, message: &str) -> (Lines, Lines) {
+    pub fn heard(&mut self, message: &str, files: &[Attachment]) -> (Lines, Lines) {
         let before = self.pause();
         let gap = self.reply.apart().then(Line::blank);
         let message = Line::message(message);
         self.shown(&message);
         self.next_reply();
-        (before, gap.into_iter().chain([message]).collect())
+        let said = gap.into_iter().chain([message]);
+        (
+            before,
+            said.chain(attach::lines(self.paint, files)).collect(),
+        )
     }
 
     /// Why a model is not answering. Without a live row this has to say that it goes on by itself.
@@ -592,6 +597,7 @@ impl View {
         let kind = Kind::of(&running.call);
         if result.outcome == Outcome::Success {
             return match kind {
+                _ if !result.attachments.is_empty() => self.saw(&head, &result.attachments),
                 Kind::Read => self.quietly("read"),
                 Kind::Search => self.quietly("searched"),
                 Kind::Other => self.quietly("other"),
@@ -618,6 +624,17 @@ impl View {
             _ => format!("failed {time}"),
         };
         self.output(running, result, &paint.red(&how))
+    }
+
+    /// The model has looked at these. Each has a line of its own, for a click.
+    fn saw(&mut self, head: &str, files: &[Attachment]) -> Lines {
+        let mut lines = self.close_work();
+        for file in files {
+            let seen = self.paint.dim(&attach::kind_and_size(file));
+            let line = self.indented(&joined(&[head, &seen])).into_iter();
+            lines.extend(line.map(|line| line.of_file(file)));
+        }
+        lines
     }
 
     /// The list of tasks stands below the conversation, and goes into it once everything is done.

@@ -12,6 +12,7 @@ use crate::session::Event;
 
 /// Show an earlier conversation: all that was said and done in it, and the tasks that remained.
 pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
+    chat.input.files.bring_back(engine.labelled());
     let now = engine.session.now();
     let moments = shown(&now.events);
     let first = moments.first().map(|moment| moment.at);
@@ -23,10 +24,10 @@ pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
         let since = first.and_then(|first| (moment.at - first).to_std().ok());
         time = begun.checked_add(since.unwrap_or_default()).unwrap_or(time);
         match moment.what {
-            Shown::Asked(text) => {
+            Shown::Asked(text, files) => {
                 end(chat, time);
                 messages = 1;
-                chat.echo(&text);
+                chat.echo_with(&text, &files);
                 chat.mark(moment.sequence.saturating_sub(1));
                 chat.view.begin(time);
             }

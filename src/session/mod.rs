@@ -326,12 +326,32 @@ impl SessionStore {
     }
 
     /// Under the name of its content, which is returned.
-    fn keep(&self, content: &[u8], ending: &str) -> Result<String> {
-        let name = digest(content) + ending;
-        if self.kept(&name, content.len()).is_none() {
-            state::write(&self.root.join(BLOBS).join(&name), content)?;
+    fn put(&self, name: &str, content: &[u8]) -> Result<()> {
+        if self.kept(name, content.len()).is_none() {
+            state::write(&self.root.join(BLOBS).join(name), content)?;
         }
-        Ok(name)
+        Ok(())
+    }
+
+    /// The same for whoever opens it, so only when it is what was stored.
+    pub fn whole_media(&self, attachment: &Attachment) -> Option<PathBuf> {
+        // The history may have come with a repository, and other endings can start a program.
+        let (_, ending) = attachment.file.split_once('.')?;
+        let is_shown = ["png", "jpg", "pdf"].contains(&ending);
+        self.kept(&attachment.file, attachment.bytes)
+            .filter(|_| is_shown)?;
+        Some(self.media_path(attachment))
+    }
+
+    pub(crate) fn media_path(&self, attachment: &Attachment) -> PathBuf {
+        self.root.join(BLOBS).join(&attachment.file)
+    }
+
+    /// Store a picture or a PDF as it is, because hiding a secret in it would break it.
+    pub(crate) fn put_media(&self, media: &Media) -> Result<Attachment> {
+        let one = attachment(media);
+        self.put(&one.file, &media.bytes)?;
+        Ok(one)
     }
 
     pub(crate) fn media(&self, attachment: &Attachment) -> Option<Vec<u8>> {
@@ -543,26 +563,14 @@ impl Session {
 
     /// Store large content by SHA-256; returns the digest. Durable before it is referenced.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
-        self.store.keep(&self.store.redact_bytes(bytes), "")
+        let content = self.store.redact_bytes(bytes);
+        let name = digest(&content);
+        self.store.put(&name, &content)?;
+        Ok(name)
     }
 
-    /// Store a picture or a PDF as it is, because hiding a secret in it would break it. The ending lets
-    /// other programs open it.
     pub fn put_media(&self, media: &Media) -> Result<Attachment> {
-        let ending = match media.mime {
-            "image/png" => ".png",
-            pdf::MIME => ".pdf",
-            _ => ".jpg",
-        };
-        Ok(Attachment {
-            file: self.store.keep(&media.bytes, ending)?,
-            name: media.name.clone(),
-            mime: media.mime.into(),
-            bytes: media.bytes.len(),
-            width: media.width,
-            height: media.height,
-            pages: media.pages,
-        })
+        self.store.put_media(media)
     }
 
     /// Where it is kept.
@@ -577,7 +585,7 @@ impl Session {
 
     /// Where other programs find it.
     pub fn media_path(&self, attachment: &Attachment) -> PathBuf {
-        self.store.root.join(BLOBS).join(&attachment.file)
+        self.store.media_path(attachment)
     }
 
     fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -585,6 +593,25 @@ impl Session {
             .iter()
             .filter(move |e| e.kind == kind)
             .map(|e| &e.payload)
+    }
+}
+
+/// How it will be known once it is in the store. The ending lets other programs open it.
+pub fn attachment(media: &Media) -> Attachment {
+    let ending = match media.mime {
+        "image/png" => ".png",
+        pdf::MIME => ".pdf",
+        _ => ".jpg",
+    };
+    Attachment {
+        label: String::new(),
+        file: digest(&media.bytes) + ending,
+        name: media.name.clone(),
+        mime: media.mime.into(),
+        bytes: media.bytes.len(),
+        width: media.width,
+        height: media.height,
+        pages: media.pages,
     }
 }
 

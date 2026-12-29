@@ -776,7 +776,7 @@ impl Conn {
                     let name = format!("{} of {}", media.len() + 1, tool.name);
                     match decoded(&name, data).await {
                         Ok(made) => {
-                            let label = made.label();
+                            let label = made.line();
                             media.push(made);
                             label
                         }
