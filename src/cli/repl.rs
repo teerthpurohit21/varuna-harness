@@ -22,7 +22,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Starts, Stop, installed};
+use crate::engine::{Client, Engine, Starts, Stop, in_a_line, installed};
 use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
@@ -110,6 +110,8 @@ struct Session {
     need: Option<Need>,
     /// The user was asked about running the project's checks.
     asked_checks: bool,
+    /// The last turn was stopped or failed, so the next one is for the user to begin.
+    stopped: bool,
 }
 
 /// Something that waits for trust in this folder.
@@ -213,6 +215,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         engine,
         need: None,
         asked_checks: false,
+        stopped: false,
     };
     // A message that goes on after a question, and is on screen already.
     let mut again: Option<String> = None;
@@ -234,10 +237,10 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
         let is_new = again.is_none();
         let message = match again.take().or_else(|| chat.waiting()) {
-            Some(message) => message,
+            Some(message) => Some(message),
             None => tokio::select! {
                 did = chat.next() => match did {
-                    Did::Sent(message) => message,
+                    Did::Sent(message) => Some(message),
                     Did::Leave => break,
                     Did::NextMode => {
                         session.next_mode();
@@ -250,17 +253,22 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
                     chat.names.extend(found.unwrap_or_default());
                     continue;
                 }
+                () = session.engine.commands().news() => None,
             },
         };
-        if matches!(message.as_str(), "/exit" | "/quit") {
+        if matches!(message.as_deref(), Some("/exit" | "/quit")) {
             break;
         }
-        if is_new {
-            chat.echo(&message);
+        if let Some(message) = message.as_ref().filter(|_| is_new) {
+            chat.echo(message);
         }
         // A failed command or turn is shown and the session goes on.
-        if let Err(error) = session.step(&mut chat, &message).await {
-            session.trouble(&mut chat, &message, &error);
+        let done = match &message {
+            Some(message) => session.step(&mut chat, message).await,
+            None => session.go_on(&mut chat).await,
+        };
+        if let Err(error) = done {
+            session.trouble(&mut chat, message.as_deref().unwrap_or_default(), &error);
         }
         let trusted = std::mem::take(&mut chat.trusted);
         let need = session.need.take().or_else(|| trusted.then(Need::trust));
@@ -280,7 +288,23 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.parting = begun.then(|| session.way_back(chat.paint));
         here = place(session.cx.workspace.root()).await;
     }
+    let ended = session.engine.end_commands().await;
+    if !ended.is_empty() {
+        let ended = chat
+            .paint
+            .dim(&format!("ended with the chat: {}", list(&ended)));
+        let parting = chat.parting.take().map(|line| format!("\n{line}"));
+        chat.parting = Some(ended + &parting.unwrap_or_default());
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Commands in the background, for one line.
+fn list(commands: &[String]) -> String {
+    let each = commands
+        .iter()
+        .map(|command| format!("`{}`", plain(&in_a_line(command))));
+    each.collect::<Vec<_>>().join(", ")
 }
 
 /// The folder, its branch, and whether something in it is not committed.
@@ -424,6 +448,12 @@ impl Session {
             "undo" => {
                 back::undo(chat, &mut self.engine, rest).await?;
                 self.last_plan = self.engine.open_plan();
+                let running = self.engine.commands().running();
+                if !running.is_empty() {
+                    let running: Vec<String> = running.into_iter().map(|(_, it)| it).collect();
+                    let line = format!("  still running: {}", list(&running));
+                    chat.say(&chat.paint.dim(&line));
+                }
             }
             "redo" => {
                 back::redo(chat, &mut self.engine).await?;
@@ -439,13 +469,16 @@ impl Session {
                 let mut global = self.cx.global.clone();
                 global.resume = None;
                 global.model = Some(self.engine.router.main().label().to_owned());
-                self.restart(chat, global).await?;
+                let ended = self.restart(chat, global).await?;
                 chat.clear();
                 let mut words = opening_words(chat.paint);
                 words.tip = chat
                     .paint
                     .dim("a fresh chat. /resume goes back to an earlier one");
                 chat.opening = Some(Opening::new(words));
+                if let Some(line) = ended {
+                    chat.say(&chat.paint.dim(&line));
+                }
             }
             "cost" => {
                 let session = &self.engine.session;
@@ -485,12 +518,20 @@ impl Session {
         Ok(with_skill(name, &body, rest))
     }
 
+    /// A command in the background has ended.
+    async fn go_on(&mut self, chat: &mut Chat) -> Result<()> {
+        if self.stopped || !self.engine.may_go_on() {
+            return self.engine.hear_commands().await;
+        }
+        self.talk(chat, "", Order::Background).await.map(drop)
+    }
+
     /// One turn. When it cannot even begin, `line` is held, so it must be what the user would type to
     /// get the same again. `false` then.
     async fn talk(&mut self, chat: &mut Chat, line: &str, order: Order<'_>) -> Result<bool> {
         let starts = match &order {
             Order::Typed(text) => self.engine.starts(text).await,
-            Order::Written(_) => self.engine.leader(),
+            Order::Written(_) | Order::Background => self.engine.leader(),
         };
         let agent = match &starts {
             Starts::Nobody => None,
@@ -508,8 +549,12 @@ impl Session {
         chat.parting = Some(self.way_back(chat.paint));
         let begun = self.engine.session.events().len();
         chat.begin_turn(begun);
-        self.engine.typed(line);
+        self.stopped = true;
+        if !line.is_empty() {
+            self.engine.typed(line);
+        }
         let outcome = match order {
+            Order::Background => chat.during(&cancel, self.engine.go_on(&cancel)).await,
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
             Order::Written(text) => {
                 chat.during(&cancel, self.engine.follow(text, &cancel))
@@ -519,7 +564,9 @@ impl Session {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                chat.give_back(line);
+                if !line.is_empty() {
+                    chat.give_back(line);
+                }
                 chat.cut_short();
                 // The engine has already shown it as an event.
                 if let (true, Starts::One(name)) = (login::is_refused(&error), &starts) {
@@ -539,7 +586,8 @@ impl Session {
                 return Ok(false);
             }
         };
-        if outcome.stop != Stop::Done {
+        self.stopped = outcome.stop != Stop::Done;
+        if self.stopped {
             chat.hold();
             chat.cut_short();
         }
@@ -818,13 +866,21 @@ impl Session {
         global.resume = Some(id);
         // The session's own model, not the one this chat was started with.
         global.model = None;
-        self.restart(chat, global).await?;
+        let ended = self.restart(chat, global).await?;
         chat.clear();
         recall(chat, &self.engine);
+        if let Some(line) = ended {
+            chat.say(&chat.paint.dim(&line));
+        }
         Ok(())
     }
 
-    async fn restart(&mut self, chat: &mut Chat, mut global: super::Global) -> Result<()> {
+    /// Another chat. Returns the line about what ended with this one.
+    async fn restart(
+        &mut self,
+        chat: &mut Chat,
+        mut global: super::Global,
+    ) -> Result<Option<String>> {
         let mode = self.engine.policy.mode;
         // It was for the start. By now it is part of the model's name, if the user kept it.
         global.effort = None;
@@ -835,13 +891,20 @@ impl Session {
         {
             cx = trusted;
         }
-        self.engine = chat.wait(cx.engine(chat.live(), chat.approver())).await?;
+        let engine = chat
+            .wait(cx.engine(Client::Chat, chat.live(), chat.approver()))
+            .await?;
+        // What ran in the background belongs to the chat that is left.
+        let ended = self.engine.end_commands().await;
+        self.engine = engine;
+        self.stopped = false;
         chat.view.context = None;
         self.engine.set_mode(mode);
         rename(chat, &self.engine, &cx);
         self.cx = cx;
         self.last_plan = self.engine.open_plan();
-        Ok(())
+        let line = || format!("  ended with the chat before: {}", list(&ended));
+        Ok((!ended.is_empty()).then(line))
     }
 
     async fn effort(&self, chat: &mut Chat, current: &str, level: &str) -> Result<String> {
@@ -944,6 +1007,8 @@ enum Order<'a> {
     Typed(&'a str),
     /// A skill, a plan or a report. A name in it is only text.
     Written(&'a str),
+    /// Nobody's: a command in the background has ended.
+    Background,
 }
 
 /// A setting that decides again at the next start, whatever was picked now.

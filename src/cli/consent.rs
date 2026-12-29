@@ -12,7 +12,7 @@ use super::ui::{Paint, plain, visible};
 use super::{Context, OUTDATED};
 use crate::Result;
 use crate::backends::{self, install as programs};
-use crate::engine::Engine;
+use crate::engine::{Client, Engine};
 use crate::permissions::trust::{self, Seen};
 use crate::workspace::slashed;
 
@@ -127,6 +127,7 @@ pub(super) async fn reopen(
     let id = engine.session.id().to_owned();
     let model = engine.router.main().label().to_owned();
     let (mode, before) = (engine.policy.mode, engine.gate());
+    let commands = engine.commands().clone();
     // The file of a chat is open for one writer only.
     drop(engine);
     let mut engine = match again(chat, &cx, &id, &model).await {
@@ -144,6 +145,7 @@ pub(super) async fn reopen(
     old.config.model = Some(model);
     engine.set_mode(mode);
     engine.go_on_from(&before);
+    engine.take_over(commands);
     chat.view.context = None;
     Ok(engine)
 }
@@ -156,7 +158,7 @@ async fn again(chat: &mut Chat, cx: &Context, id: &str, model: &str) -> Result<E
     cx.global.effort = None;
     cx.config.model = Some(model.into());
     // Not to be stopped half way: there is no chat without it.
-    let work = cx.engine(chat.live(), chat.approver());
+    let work = cx.engine(Client::Chat, chat.live(), chat.approver());
     chat.during(&CancellationToken::new(), work).await
 }
 

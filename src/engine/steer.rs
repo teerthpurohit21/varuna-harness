@@ -37,7 +37,7 @@ impl Engine {
             self.said(&text).await?;
             append(task, &text);
         }
-        Ok(())
+        self.hear_commands().await
     }
 
     /// An agent has read this in the middle of what it says.

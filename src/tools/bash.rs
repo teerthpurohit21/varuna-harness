@@ -1,48 +1,112 @@
-//! Shell commands in their own session. What they leave running is killed when the call ends.
+//! Shell commands in their own session. One that takes too long goes on in the background, and what a
+//! command leaves running when it ends is killed.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use super::background::{Commands, FOREVER, Said, Work, how, open};
 use super::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
-use super::{int_arg, opt_str, spec, str_arg};
-use crate::process::{self, End, Ends, Limits, Pipe};
-use crate::protocol::{LiveEvent, ToolSpec};
+use super::{bool_arg, int_arg, opt_str, spec, str_arg};
+use crate::process;
+use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
-const KEEP: usize = super::SAVED_BYTES / 2 - 500;
-/// Takes what is complete out of `held`. A character that is only half here waits for its other half.
-fn whole_characters(held: &mut Vec<u8>) -> Vec<u8> {
-    let whole = match std::str::from_utf8(held) {
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        _ => held.len(),
-    };
-    let rest = held.split_off(whole);
-    std::mem::replace(held, rest)
-}
+const USUAL: &str =
+    "Run a command with `bash -c`. No stdin and no terminal. Prefer read, grep and edit for files.";
+const IN_BACKGROUND: &str = " It goes on in the background when it takes longer than `timeout_secs`, and you are told when it ends. Set `background` for what does not end by itself, such as a server. What a command leaves running with & is killed when it ends.";
+const TOLD: &str = "You are told when it ends, so go on with other work and do not ask for it again and again. End it with the tool `background` when nobody needs it any more";
+const NO_BACKGROUND: &str =
+    " Processes still running when it returns are killed, so do not use & for servers.";
 
-#[derive(Default)]
 pub(super) struct Bash {
+    /// `None` where nobody could be told how a command ended that went on.
+    commands: Option<Commands>,
     /// Said which variables a command does not get.
     told: AtomicBool,
+}
+
+impl Bash {
+    pub(super) fn new(commands: Option<Commands>) -> Self {
+        Self {
+            commands,
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the model wants it in the background from the start.
+    fn is_on_purpose(&self, args: &Value) -> Result<bool> {
+        let wanted = bool_arg(args, "background")?;
+        if wanted && self.commands.is_none() {
+            return Err(Error::tool("`background` does not work here."));
+        }
+        Ok(wanted)
+    }
+
+    /// Lets it go on in the background, under the name that this gives, or gives it back.
+    fn keep(
+        &self,
+        work: Work,
+        command: &str,
+        on_purpose: bool,
+    ) -> std::result::Result<String, Work> {
+        match &self.commands {
+            Some(commands) => commands.keep(work, command, on_purpose),
+            None => Err(work),
+        }
+    }
+
+    /// What the model reads about a command that goes on. `after` is how long it was waited for.
+    async fn goes_on(
+        &self,
+        said: String,
+        name: &str,
+        after: Option<u64>,
+        workspace: &Workspace,
+    ) -> ToolOutput {
+        let end = match after {
+            Some(after) => format!(
+                "It still runs after {after}s, and goes on in the background as {name}. {TOLD}"
+            ),
+            None if self
+                .commands
+                .as_ref()
+                .is_some_and(Commands::end_with_the_answer) =>
+            {
+                format!(
+                    "It runs in the background as {name}, until you have answered. If your answer needs its result, run it without `background`"
+                )
+            }
+            None => format!("It runs in the background as {name}. {TOLD}"),
+        };
+        ToolOutput {
+            data: json!({"background": name}),
+            ..ToolOutput::text(with_end(said, &end, workspace).await)
+        }
+    }
 }
 
 #[async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
-        spec(
-            "bash",
-            "Run a command with `bash -c`. No stdin and no terminal. Processes still running when it returns are killed, so do not use & for servers. Prefer read, grep and edit for files.",
-            json!({
-                "command": {"type": "string"},
-                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Default 120"},
-                "cwd": {"type": "string", "description": "Directory inside the workspace, default its root"},
-            }),
-            &["command"],
-        )
+        let mut properties = json!({
+            "command": {"type": "string"},
+            "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Default 120"},
+            "cwd": {"type": "string", "description": "Directory inside the workspace, default its root"},
+        });
+        let more = match self.commands {
+            Some(_) => {
+                let about = "Return at once and let it run. You are told when it ends";
+                properties["background"] = json!({"type": "boolean", "description": about});
+                IN_BACKGROUND
+            }
+            None => NO_BACKGROUND,
+        };
+        spec("bash", &format!("{USUAL}{more}"), properties, &["command"])
     }
 
     fn subjects(&self, args: &Value, workspace: &Workspace) -> Result<Vec<Subject>> {
@@ -50,6 +114,7 @@ impl Tool for Bash {
         if command.trim().is_empty() {
             return Err(Error::tool("`command` is empty."));
         }
+        self.is_on_purpose(args)?;
         let mut subjects = vec![Subject::Exec(command.into())];
         // The policy resolves the command's paths against this directory.
         if let Some(cwd) = opt_str(args, "cwd")? {
@@ -58,15 +123,25 @@ impl Tool for Bash {
         Ok(subjects)
     }
 
+    fn check(&self, args: &Value, _: &ToolCtx) -> Result<()> {
+        match &self.commands {
+            Some(commands) if self.is_on_purpose(args)? => commands.has_room(),
+            _ => Ok(()),
+        }
+    }
+
     async fn run(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         let command = str_arg(&args, "command")?;
         let timeout = int_arg(&args, "timeout_secs", 120, 1, 600)?;
+        let on_purpose = self.is_on_purpose(&args)?;
         let cwd = ctx
             .workspace
             .resolve(opt_str(&args, "cwd")?.unwrap_or("."))?;
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // Nobody may have asked before.
+        self.check(&args, ctx)?;
         let mut process =
             process::shell("bash", command).map_err(|e| Error::tool(e.to_string()))?;
         process
@@ -75,49 +150,43 @@ impl Tool for Bash {
             .env("TERM", "dumb")
             // Its flags would make a harmless `rg` read hidden files, or start a program.
             .env_remove("RIPGREP_CONFIG_PATH");
-        let mut capture = Ends::new(KEEP);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut show = |chunk: Vec<u8>| {
-            if !chunk.is_empty() {
-                ctx.live.send(LiveEvent::ToolOutput {
-                    call_id: ctx.call_id.clone(),
-                    chunk: String::from_utf8_lossy(&chunk).into_owned(),
-                });
-                capture.push(&chunk);
+        let live = Some((ctx.live.clone(), ctx.call_id.clone()));
+        let mut work = Work::start(process, FOREVER, Said::new(live));
+        let said = Arc::clone(&work.said);
+        let ended = if on_purpose {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    // What it started is gone too when this returns.
+                    let _ = work.stop().await;
+                    return Err(Error::Cancelled);
+                }
+                ended = work.ended() => Some(ended),
+                () = tokio::time::sleep(Duration::from_secs(timeout)) => None,
             }
         };
-        let limits = Limits::total(Duration::from_secs(timeout));
-        let ended = process::stream(process, None, limits, &ctx.cancel, |pipe, chunk| {
-            let held = if pipe == Pipe::Out {
-                &mut out
-            } else {
-                &mut err
-            };
-            held.extend_from_slice(chunk);
-            show(whole_characters(held));
-        })
-        .await;
+        let timed_out = ended.is_none();
+        let ended = match ended {
+            Some(ended) => ended,
+            None => match self.keep(work, command, on_purpose) {
+                Ok(name) => {
+                    let said = open(&said).take();
+                    let long = (!on_purpose).then_some(timeout);
+                    return Ok(self.goes_on(said, &name, long, &ctx.workspace).await);
+                }
+                Err(mut work) => work.stop().await,
+            },
+        };
         let (end, status) = ended
             .map_err(|e| Error::tool(format!("Could not start bash in {}: {e}", cwd.display())))?;
-        show(out);
-        show(err);
-        if end == End::Cancelled {
-            return Err(Error::Cancelled);
-        }
-
-        let timed_out = end != End::Exited;
-        let signal = process::signal(status);
-        let exit_code = status.code();
-        let mut content =
-            super::bounded(capture.text(), MAX_OUTPUT_BYTES - 200, &ctx.workspace).await;
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&match (timed_out, signal, exit_code) {
-            (true, ..) => format!("[timed out after {timeout}s; process group killed]"),
-            (_, Some(signal), _) => format!("[killed by signal {signal}]"),
-            (_, _, code) => format!("[exit code {}]", code.unwrap_or(-1)),
-        });
+        let end = match timed_out {
+            true => format!("timed out after {timeout}s; process group killed"),
+            false => how(end, status),
+        };
+        let said = open(&said).take();
+        let mut content = with_end(said, &end, &ctx.workspace).await;
         let is_error = timed_out || !status.success();
         // It may have failed for want of one. Once is enough, most failures have another reason.
         let withheld = process::withheld();
@@ -130,11 +199,22 @@ impl Tool for Bash {
         }
         Ok(ToolOutput {
             content,
-            data: json!({"exit_code": exit_code, "signal": signal, "timed_out": timed_out}),
+            data: json!({
+                "exit_code": status.code(), "signal": process::signal(status), "timed_out": timed_out,
+            }),
             is_error,
             ..ToolOutput::default()
         })
     }
+}
+
+/// What a command said, and below it how it stands.
+async fn with_end(said: String, end: &str, workspace: &Workspace) -> String {
+    let mut content = super::bounded(said, MAX_OUTPUT_BYTES - 200, workspace).await;
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content + &format!("[{end}]")
 }
 
 #[cfg(test)]
@@ -144,12 +224,12 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::extend::{SLEEP_IN_OWN_SESSION, process_gone};
-    use crate::protocol::LiveSink;
+    use crate::extend::{SLEEP_IN_OWN_SESSION, eventually, process_gone};
+    use crate::protocol::{LiveEvent, LiveSink};
     use crate::tools::test_ctx;
 
     async fn run(ctx: &ToolCtx, command: &str) -> ToolOutput {
-        Bash::default()
+        Bash::new(None)
             .run(json!({"command": command}), ctx)
             .await
             .unwrap()
@@ -176,7 +256,7 @@ mod tests {
         if cfg!(unix) {
             assert!(killed.data["signal"] == 15 && killed.data["exit_code"].is_null());
         }
-        let slow = Bash::default()
+        let slow = Bash::new(None)
             .run(json!({"command": "sleep 30", "timeout_secs": 1}), &ctx)
             .await
             .unwrap();
@@ -205,7 +285,7 @@ mod tests {
             assert!(!env.content.contains(&format!("{key}=")));
         }
         let outside = json!({"command": "ls", "cwd": ".."});
-        assert!(Bash::default().subjects(&outside, &ctx.workspace).is_err());
+        assert!(Bash::new(None).subjects(&outside, &ctx.workspace).is_err());
     }
 
     #[tokio::test]
@@ -234,7 +314,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
         let args = json!({"command": format!("{SLEEP_IN_OWN_SESSION} & wait"), "timeout_secs": 2});
-        let out = Bash::default().run(args, &ctx).await.unwrap();
+        let out = Bash::new(None).run(args, &ctx).await.unwrap();
         assert!(out.data["timed_out"] == true);
         assert_dead(out.content.lines().next().unwrap());
     }
@@ -245,10 +325,10 @@ mod tests {
         let ctx = test_ctx(dir.path());
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let args = json!({"command": "true", "cwd": "sub"});
-        Bash::default().subjects(&args, &ctx.workspace).unwrap();
+        Bash::new(None).subjects(&args, &ctx.workspace).unwrap();
         // Removed while the user was still deciding.
         std::fs::remove_dir(dir.path().join("sub")).unwrap();
-        let error = Bash::default()
+        let error = Bash::new(None)
             .run(args, &ctx)
             .await
             .unwrap_err()
@@ -256,7 +336,7 @@ mod tests {
         assert!(error.contains("Could not start bash in") && error.contains("sub"));
 
         let started = Instant::now();
-        let bash = Bash::default();
+        let bash = Bash::new(None);
         let (result, ()) = tokio::join!(bash.run(json!({"command": "sleep 30"}), &ctx), async {
             ctx.cancel.cancel()
         });
@@ -273,7 +353,7 @@ mod tests {
             ctx.live = LiveSink::new(sender);
             let cancel = ctx.cancel.clone();
             let task = tokio::spawn(async move {
-                Bash::default().run(
+                Bash::new(None).run(
                     json!({"command": format!("sleep 30 & echo $!; {SLEEP_IN_OWN_SESSION} & wait")}),
                     &ctx,
                 )
@@ -294,19 +374,9 @@ mod tests {
                 cancel.cancel();
                 assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
             }
-            pids.lines().for_each(assert_dead);
+            for pid in pids.lines() {
+                eventually(|| process_gone(pid)).await;
+            }
         }
-    }
-
-    #[test]
-    fn a_character_split_between_two_reads_stays_whole() {
-        let text = "é".as_bytes();
-        let mut held = text[..1].to_vec();
-        assert!(whole_characters(&mut held).is_empty());
-        held.extend_from_slice(&text[1..]);
-        assert_eq!(whole_characters(&mut held), text);
-        // What is no text at all is not held back.
-        held.push(0xff);
-        assert_eq!(whole_characters(&mut held), b"\xff");
     }
 }

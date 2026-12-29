@@ -14,7 +14,7 @@ use crate::backends::agent::{self, account};
 use crate::backends::effort;
 use crate::config::{self, Config};
 use crate::engine::router::Target;
-use crate::engine::{Engine, Options, last_model};
+use crate::engine::{Client, Engine, Options, last_model};
 use crate::permissions::{Approver, Consent, DenyAll, Policy, Saved, trust};
 use crate::protocol::LiveSink;
 use crate::session::SessionStore;
@@ -300,7 +300,12 @@ impl Context {
         SessionStore::new(self.workspace.state_dir(), auth::known_secrets())
     }
 
-    async fn engine(&self, live: LiveSink, approver: Arc<dyn Approver>) -> Result<Engine> {
+    async fn engine(
+        &self,
+        client: Client,
+        live: LiveSink,
+        approver: Arc<dyn Approver>,
+    ) -> Result<Engine> {
         self.prepare_state()?;
         let store = self.store();
         let resume = match self.global.resume.as_deref() {
@@ -329,6 +334,7 @@ impl Context {
             live,
         })
         .await?;
+        engine.set_client(client);
         if let Some(level) = &self.global.effort {
             let spec = effort::set(engine.router.main().label(), Some(level));
             engine.router.set_main(Target::parse(&spec)?);

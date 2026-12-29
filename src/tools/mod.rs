@@ -13,8 +13,10 @@ use crate::picture::Picture;
 use crate::protocol::{LiveSink, ToolSpec};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
+use background::Commands;
 
 pub mod ask;
+pub mod background;
 mod bash;
 mod edit;
 mod fetch;
@@ -158,7 +160,7 @@ pub fn builtin(rules: &PermissionConfig, research: &ResearchConfig) -> Registry 
         Arc::new(search::Grep { rules: kept }),
         Arc::new(edit::Edit),
         Arc::new(edit::Write),
-        Arc::new(bash::Bash::default()),
+        Arc::new(bash::Bash::new(None)),
         Arc::new(todo::TodoTool),
         Arc::new(fetch::Fetch::default()),
         Arc::new(web_search::WebSearch::new(research)),
@@ -167,6 +169,15 @@ pub fn builtin(rules: &PermissionConfig, research: &ResearchConfig) -> Registry 
         registry.register(tool);
     }
     registry
+}
+
+/// A `bash` that lets a command go on in the background, and `background` to look after those. For
+/// whoever tells the model how they ended.
+pub fn for_commands(commands: &Commands) -> [Arc<dyn Tool>; 2] {
+    [
+        Arc::new(bash::Bash::new(Some(commands.clone()))),
+        Arc::new(background::Background(commands.clone())),
+    ]
 }
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
@@ -296,7 +307,7 @@ async fn saved_note(text: String, workspace: &Workspace) -> String {
 }
 
 /// `cut_middle`, but nothing is lost: longer text is saved to a file that the result names.
-async fn bounded(text: String, max: usize, workspace: &Workspace) -> String {
+pub(crate) async fn bounded(text: String, max: usize, workspace: &Workspace) -> String {
     if text.len() <= max {
         return text;
     }
