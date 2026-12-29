@@ -1937,3 +1937,37 @@ or copied folder for (1).
 modes: none started anything, and an ordinary repository is still read without a question.
 Twelve projects with links to private files, with the requests recorded that the model got:
 six sent something out before, none does now.
+
+## 2026-12-29 - A chat as good as opencode's, and every agent asks
+
+**Did:** The chat is a full window of its own: the input stays at the bottom, the talk scrolls above, answers appear while
+they are written (`src/cli/{chat,panel,page,view,screen}.rs`). Questions are answered with the arrow keys and Enter: once,
+always, no with words. Claude and Codex ask through the same panel as our own models; Codex runs through `codex app-server`
+(`src/backends/agent/codex/`). 22 model providers through opencode's library `opencode-ai`, pinned, behind `ModelBackend`.
+Somebody who has no agent installed is led to a first answer. `/undo` and `/redo` take whole messages back. A message can be
+written while work goes on. `!command`, `/btw`, `/editor`, line ranges after `@file` and a list of all actions are in the box.
+The chat says when a newer version is out. Pictures reach models that can see. A lost network is waited out. A failed check says whether it
+failed before the change too, from a run on a copy of the project.
+**Why:** The owner's wish of 2026-12-28 and 2026-12-29: opencode is the baseline, no shortcuts.
+**Gotchas:**
+- "Failed before" is a claim and needs proof. Without it the answer is "unclear", and `varuna run` then ends with an error.
+  What the chat broke stays its own until it was repaired once (`src/verify/history.rs`), also after `--continue`.
+- `Tool::check` runs before anybody is asked: a write that would be refused anyway is never a question. A new tool that can
+  fail on its arguments belongs there.
+- Changes of a team are written down BEFORE the checks run. Else a session that ends in the middle makes them look like the user's.
+- An agent's text is not ours. What it says goes into the question set apart, and the command stands before its reason.
+- An agent keeps its own conversation. After `/undo` it starts a new one, because nothing can be taken back in the old one.
+- Codex leaves empty `.git`, `.agents`, `.aws` and `.codex` in folders it may write. `src/process/placeholders.rs` removes only those
+  that it made.
+- `opencode-ai` 0.1 changes its interface: do not loosen the pin without running the format tests.
+- Two branches that merge without a conflict can still not fit. Compile the merged result before anything else, and look at cargo's
+  own exit code: an `echo` behind it says 0.
+- Git is only run where the `.git` belongs to these files (`src/vcs/git/checkout.rs`). A folder that came from elsewhere can name
+  another one in its settings, and `varuna review` or codex then read that.
+- `crossterm` 0.29 reads without end when the terminal is gone. `src/cli/keys.rs` looks for that itself.
+- The trust check runs git, and git asks about trust: `run_untrusted_now` keeps that from going round for ever.
+- Our tests once wrote to the owner's real clipboard. `clipboard::copy` does nothing in tests. Whatever reaches out of the process
+  needs the same guard.
+**Checked:** 1,659 library and 84 start tests, 16 against the real codex with a made-up model, clippy and fmt. On the program itself:
+0 leaks, 0 of the prepared attacks worked, and it ended 25 of 25 times when its terminal was closed. Not tried: real accounts and
+providers, Windows, Mac.

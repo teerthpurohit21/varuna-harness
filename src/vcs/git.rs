@@ -420,8 +420,7 @@ pub(crate) fn run_untrusted_now(dir: &Path, args: &[&str], limit: Duration) -> R
 /// The names of the files that end like this and are kept in the repository around `dir`, in small letters: a
 /// disk can take both for the same. None where there is no repository.
 pub(crate) fn kept_now(dir: &Path, ending: &str, limit: Duration) -> Result<HashSet<String>> {
-    let has_git = |at: &Path| at.join(".git").symlink_metadata().is_ok();
-    if !dir.ancestors().any(has_git) {
+    if !dir.ancestors().any(is_repository) {
         return Ok(HashSet::new());
     }
     // From the top, because the folder can have other letters in the index than on the disk.
@@ -842,6 +841,18 @@ pub(crate) mod tests {
 
     fn write(dir: &Path, name: &str, content: &str) {
         std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    #[test]
+    fn where_only_an_empty_git_folder_is_nothing_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        write(dir.path(), "a.jsonl", "");
+        let limit = Duration::from_secs(60);
+        assert_eq!(
+            kept_now(dir.path(), ".jsonl", limit).unwrap(),
+            HashSet::new()
+        );
     }
 
     /// A folder that somebody packed or copied can bring any git folder.

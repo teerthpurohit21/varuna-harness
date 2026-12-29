@@ -342,8 +342,7 @@ impl Policy {
         let allow = [seen.clone(), given.saved.iter().collect()].concat();
         // On another computer nobody looks before the user has allowed it.
         let is_agreed = || {
-            let is_open = self.mode != Mode::Plan && !self.plan_pending;
-            is_open
+            !self.only_reads()
                 && hit(&self.rules.deny).is_none()
                 && hit(&self.rules.ask).is_none()
                 && match subject {
