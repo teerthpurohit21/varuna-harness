@@ -78,7 +78,9 @@ same.
 Whether you trust the folder is asked once, when it matters: before an agent
 works there, when the folder brings settings, hooks or servers of its own, or
 when an answer of yours is to be kept for later chats. Until you say yes, none
-of them is used and nothing is kept.
+of them is used and nothing is kept. If these files change later, or a script of
+the project that they start by name, you are asked again. What such a script
+loads itself is not looked at.
 
 | Key | What it does |
 |---|---|

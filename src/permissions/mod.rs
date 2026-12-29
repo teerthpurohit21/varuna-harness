@@ -25,6 +25,7 @@ pub mod checkpoint;
 mod consent;
 mod git_config;
 mod git_files;
+mod named;
 mod reads;
 mod replaced;
 mod saved;
@@ -1023,6 +1024,11 @@ fn covers(pattern: &str, path: &Path, ws: &Workspace) -> bool {
 
 /// The same for a path from a shell command: as written, and where its symlinks lead.
 fn covers_word(pattern: &str, path: &Path, ws: &Workspace) -> bool {
+    covers(pattern, &plain(path), ws) || covers(pattern, &ws.place(path), ws)
+}
+
+/// Without `.` and `..`, as far as that goes without looking at links.
+fn plain(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {
@@ -1031,7 +1037,7 @@ fn covers_word(pattern: &str, path: &Path, ws: &Workspace) -> bool {
             part => plain.push(part),
         }
     }
-    covers(pattern, &plain, ws) || covers(pattern, &ws.place(path), ws)
+    plain
 }
 
 /// Whether the pattern names something below `path`, which goes when `path` does.
