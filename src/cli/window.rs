@@ -14,6 +14,7 @@ use super::text::{self, Fit, Row};
 use super::todo::Todos;
 use super::ui::Paint;
 use crate::config::Mode;
+use crate::tools::background::Commands;
 
 const MAX_MENU: usize = 12;
 /// Every built-in command fits.
@@ -383,8 +384,15 @@ impl Chat {
         });
         let cost = (!self.cost.is_empty()).then(|| paint.dim(&self.cost));
         let right: Vec<String> = full.into_iter().chain(cost).collect();
+        let mut left = self.status.clone();
+        let commands = self.commands.as_ref().map(Commands::running);
+        if let Some(commands) = commands.filter(|all| !all.is_empty()) {
+            let running = format!("{} in the background", commands.len());
+            // More telling than where it works, which the user knows.
+            left.insert(left.len().min(1), paint.accent(&running));
+        }
         Edge {
-            left: self.status.clone(),
+            left,
             right: right.join(&paint.dim(BETWEEN)),
             gauge: used.map(|(percent, _)| percent),
         }

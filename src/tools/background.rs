@@ -5,6 +5,7 @@
 use std::io;
 use std::pin::pin;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ const KEEP: usize = super::SAVED_BYTES / 2 - 500;
 /// The output of a command, as far as nobody has read it.
 pub(super) struct Said {
     ends: Ends,
+    /// The end of all that it has said, for the user.
+    tail: Vec<u8>,
     out: Vec<u8>,
     err: Vec<u8>,
     /// Where it is shown while it comes, and for which call.
@@ -43,6 +46,7 @@ impl Said {
     pub(super) fn new(live: Option<(LiveSink, String)>) -> Self {
         Self {
             ends: Ends::new(KEEP),
+            tail: Vec::new(),
             out: Vec::new(),
             err: Vec::new(),
             live,
@@ -79,6 +83,7 @@ impl Said {
             });
         }
         self.ends.push(text);
+        process::keep_end(&mut self.tail, text);
     }
 
     /// All that came since the last time.
@@ -108,6 +113,7 @@ pub(super) type Ending = io::Result<(End, ExitStatus)>;
 pub(super) struct Work {
     pub said: Arc<Mutex<Said>>,
     cancel: CancellationToken,
+    ends_windows: Arc<AtomicBool>,
     task: JoinHandle<Ending>,
 }
 
@@ -115,13 +121,24 @@ impl Work {
     pub(super) fn start(command: Command, limit: Duration, said: Said) -> Self {
         let (said, cancel) = (Arc::new(Mutex::new(said)), CancellationToken::new());
         let (heard, stop) = (Arc::clone(&said), cancel.clone());
+        let ends_windows = Arc::new(AtomicBool::new(false));
+        let with_windows = Arc::clone(&ends_windows);
         let task = tokio::spawn(async move {
             let hear = |pipe, chunk: &[u8]| open(&heard).hear(pipe, chunk);
-            let ended = process::stream(command, None, Limits::total(limit), &stop, hear).await;
+            let limits = Limits {
+                ends_windows: &|| with_windows.load(Ordering::Relaxed),
+                ..Limits::total(limit)
+            };
+            let ended = process::stream(command, None, limits, &stop, hear).await;
             open(&heard).finish();
             ended
         });
-        Self { said, cancel, task }
+        Self {
+            said,
+            cancel,
+            ends_windows,
+            task,
+        }
     }
 
     pub(super) async fn ended(&mut self) -> Ending {
@@ -159,6 +176,7 @@ struct Running {
     on_purpose: bool,
     said: Arc<Mutex<Said>>,
     cancel: CancellationToken,
+    ends_windows: Arc<AtomicBool>,
     /// Why it was told to end.
     why: Option<&'static str>,
 }
@@ -286,6 +304,7 @@ impl Commands {
             on_purpose,
             said: Arc::clone(&work.said),
             cancel: work.cancel.clone(),
+            ends_windows: Arc::clone(&work.ends_windows),
             why: None,
         });
         let (shared, name) = (Arc::downgrade(&self.0), id.clone());
@@ -361,6 +380,19 @@ impl Commands {
             .collect()
     }
 
+    /// How long this one has been running, and the end of what it has said. `None` when it has ended.
+    pub fn look(&self, id: &str) -> Option<(Duration, String)> {
+        let list = self.list();
+        let one = list.running.iter().find(|one| one.id == id)?;
+        let said = String::from_utf8_lossy(&open(&one.said).tail).into_owned();
+        Some((one.since.elapsed(), said))
+    }
+
+    /// For the user: ends one and waits until it is gone. The model is still to be told.
+    pub async fn end_one(&self, id: &str) {
+        self.tell_to_end(id, "ended by the user").await;
+    }
+
     /// The commands that somebody still waits for, because they only took too long.
     pub fn unfinished(&self) -> Vec<String> {
         let list = self.list();
@@ -403,16 +435,24 @@ impl Commands {
 
     /// Ends one and waits until it is gone. `None` when there is none with this name.
     async fn stop(&self, id: &str) -> Option<Ended> {
+        self.tell_to_end(id, "stopped").await;
+        let mut list = self.list();
+        let at = list.ended.iter().position(|one| one.id == id)?;
+        Some(list.ended.remove(at))
+    }
+
+    async fn tell_to_end(&self, id: &str, why: &'static str) {
         self.list()
             .running
             .iter_mut()
             .filter(|one| one.id == id)
-            .for_each(|one| one.stop("stopped"));
+            .for_each(|one| {
+                // It can be a program with a window that is being built here.
+                one.ends_windows.store(true, Ordering::Relaxed);
+                one.stop(why);
+            });
         self.until(|list| list.running.iter().all(|one| one.id != id))
             .await;
-        let mut list = self.list();
-        let at = list.ended.iter().position(|one| one.id == id)?;
-        Some(list.ended.remove(at))
     }
 
     /// Ends all of them, waits until they are gone, and names them. Nobody is told of them any more.

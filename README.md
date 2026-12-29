@@ -103,6 +103,18 @@ Drag with the mouse to copy: the text is on the clipboard when you let go. Hold
 Shift while you drag to select as your terminal does it. A click opens an agent
 or folds the list of tasks.
 
+A command that takes longer than two minutes goes on in the background, and so
+does a server that the model starts for you. The bar at the bottom says how many
+there are; `/background` shows what each one says and can end it. When one ends,
+the model reads how and goes on by itself, within what your last message may
+cost. After Esc it waits for you instead. All of them end with the chat, even if
+Varuna is killed. Only what you may be using by then stays, such as a browser
+that a command opened, a tmux session or a program that works outside the
+project, and Varuna names it when you leave. (On a Mac a program that has cut
+itself loose from its command is not found, and on Windows a window that a
+command opened closes with it.) `varuna run` waits for a command that only took
+too long, and ends a server when the work is done.
+
 When you are in another window, a message on your desktop says that the work is
 done, has stopped, or needs an answer. It never says what is in the chat. The
 terminal shows it, so it must be one that can: kitty, foot, Ghostty, WezTerm,

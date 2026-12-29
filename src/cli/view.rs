@@ -583,7 +583,10 @@ impl View {
     fn finished(&mut self, running: &Running, result: &ToolResult, now: Instant) -> Lines {
         let paint = self.paint;
         let head = self.head(&running.call);
-        let time = took(now - running.since);
+        let time = match result.data["background"].as_str() {
+            Some(name) => format!("goes on in the background as {}", plain(name)),
+            None => took(now - running.since),
+        };
         let kind = Kind::of(&running.call);
         if result.outcome == Outcome::Success {
             return match kind {

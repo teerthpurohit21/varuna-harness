@@ -1,5 +1,6 @@
 //! Linux and macOS: a session of its own, and signals.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -7,6 +8,16 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+#[path = "guard.rs"]
+mod guard;
+#[path = "leftover.rs"]
+mod leftover;
+
+use leftover::Handles;
+
+pub use guard::was_guard;
+pub(crate) use guard::{clear, guard, work_in};
 
 /// For a child to stop its own helpers.
 const GRACE: Duration = Duration::from_secs(2);
@@ -42,10 +53,13 @@ pub(crate) fn signal(status: ExitStatus) -> Option<i32> {
     std::os::unix::process::ExitStatusExt::signal(&status)
 }
 
-/// Only Windows needs it: `kill_all` finds the children here.
-pub(crate) fn guard() {}
+/// So that what it starts is found again when nobody knows any more who started it.
+pub(super) fn mark(command: &mut Command) {
+    command.env(leftover::MARK, guard::mark());
+}
 
-pub(super) fn own_session(command: &mut Command) {
+pub(super) fn own_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe and touches only the new child.
     unsafe {
         command.pre_exec(|| match libc::setsid() {
@@ -56,17 +70,23 @@ pub(super) fn own_session(command: &mut Command) {
 }
 
 /// One running process. Numbers are given away again, so it is only the same one when it also started then.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Process {
     pub pid: i32,
     pub parent: i32,
+    pub session: i32,
+    /// It has a terminal, which we never give a child. Not known on macOS.
+    pub terminal: bool,
     /// Compared, never read.
     pub started: String,
+    /// macOS adds how it was started.
+    pub name: String,
 }
 
-/// A child started after `detach`. Dropping it kills everything the child left running.
+/// A child started after `detach`. Dropping it kills what the child left running, except a program with a
+/// window: the user may be using the browser that it opened.
 // shortcut: a process that left the session and whose own parent has exited is known only if `look` saw it
-// before; make Varuna the parent of orphans (PR_SET_CHILD_SUBREAPER) if one is ever missed.
+// before. The others are ended together with Varuna, see `leftover`.
 pub(crate) struct Group {
     id: Option<u32>,
     /// What was found below the child so far.
@@ -75,10 +95,12 @@ pub(crate) struct Group {
 
 impl Group {
     pub(crate) fn of(child: &Child) -> Self {
-        Self {
+        let group = Self {
             id: child.id(),
             seen: Vec::new(),
-        }
+        };
+        group.pid().into_iter().for_each(guard::started);
+        group
     }
 
     /// Remembers what the child has started. Once its parent has ended a process cannot be traced any more.
@@ -103,49 +125,60 @@ impl Group {
             .filter(|pid| *pid > 1)
     }
 
-    fn signal(&self, signal: i32) {
-        if let Some(pid) = self.pid() {
-            // SAFETY: kill(2) takes plain integers; a gone group only yields ESRCH.
-            unsafe { libc::kill(-pid, signal) };
-        }
-    }
-
-    /// Collected before a kill: once the parent dies its detached children cannot be traced.
-    fn strays(&self) -> Vec<i32> {
-        let Some(pid) = self.pid() else {
-            return Vec::new();
-        };
+    /// What ends now. Collected before a kill: once the parent dies its detached children cannot be traced.
+    fn doomed(&self, pid: i32, windows_too: bool) -> Doomed {
         let table = processes();
-        let mut strays = left_of(&self.seen, &table);
-        strays.extend(below(pid, &table));
-        strays
+        let mut all: BTreeSet<i32> = left_of(&self.seen, &table).into_iter().collect();
+        all.extend(below(pid, &table));
+        let session = table.iter().filter(|one| one.session == pid);
+        all.extend(session.map(|one| one.pid));
+        // The guard of a Varuna that runs in there ends what that one leaves.
+        all.retain(|pid| !table.iter().any(|one| one.pid == *pid && is_guard(one)));
+        let leave = match windows_too {
+            true => BTreeSet::new(),
+            false => leftover::with_command(pid, &all, &table).leave,
+        };
+        let end = |one: &&Process| all.contains(&one.pid) && !leave.contains(&one.pid);
+        Doomed {
+            // The whole group also has what was started a moment ago.
+            group: leave.is_empty().then_some(pid),
+            each: Handles::of(table.iter().filter(end)),
+        }
     }
 
     /// The group, and descendants that left it.
     pub(crate) fn kill(&self) {
-        let strays = self.strays();
-        self.signal(libc::SIGKILL);
-        kill_each(&strays);
+        let Some(pid) = self.pid() else {
+            return;
+        };
+        // SAFETY: signal 0 only asks whether the group is there.
+        let is_gone = unsafe { libc::kill(-pid, 0) == -1 };
+        if !is_gone || !self.seen.is_empty() {
+            self.doomed(pid, false).send(libc::SIGKILL);
+        }
     }
 
     /// The child has ended, and what it left behind goes too.
-    pub(super) fn finish(mut self) {
-        self.signal(libc::SIGKILL);
-        if !self.seen.is_empty() {
-            kill_each(&left_of(&self.seen, &processes()));
-        }
-        // The number may soon be another process's.
-        self.id = None;
+    pub(super) fn finish(self) {
+        self.kill();
+        self.forget();
     }
 
     /// TERM, a grace period so the child can stop its own helpers, then KILL.
-    pub(super) async fn stop(mut self, child: &mut Child) {
-        let strays = self.strays();
-        self.signal(libc::SIGTERM);
-        let _ = timeout(GRACE, child.wait()).await;
-        self.signal(libc::SIGKILL);
-        kill_each(&strays);
+    pub(super) async fn stop(self, child: &mut Child, windows_too: bool) {
+        if let Some(pid) = self.pid() {
+            let doomed = self.doomed(pid, windows_too);
+            doomed.send(libc::SIGTERM);
+            let _ = timeout(GRACE, child.wait()).await;
+            doomed.send(libc::SIGKILL);
+        }
         let _ = child.kill().await;
+        self.forget();
+    }
+
+    /// The number may soon be another process's.
+    fn forget(mut self) {
+        self.pid().into_iter().for_each(guard::ended);
         self.id = None;
     }
 }
@@ -153,6 +186,21 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         self.kill();
+        self.pid().into_iter().for_each(guard::ended);
+    }
+}
+
+struct Doomed {
+    group: Option<i32>,
+    each: Handles,
+}
+
+impl Doomed {
+    fn send(&self, signal: i32) {
+        if let Some(leader) = self.group {
+            send(-leader, signal);
+        }
+        self.each.send(signal);
     }
 }
 
@@ -176,25 +224,34 @@ impl Kin {
     }
 }
 
-/// For an exit that runs no destructors: nothing Varuna started may go on without it.
+/// For an exit that runs no destructors: nothing Varuna started may go on without it. What cannot be found
+/// from here is left to the guard.
 pub(crate) fn kill_all() {
     let own = i32::try_from(std::process::id()).unwrap_or(0);
-    if own > 1 {
-        let children = below(own, &processes());
-        for child in &children {
-            // SAFETY: as in `Group::signal`. Only a child that leads a group has one with its number,
-            // and the group still holds helpers whose own parent has already ended.
-            unsafe { libc::kill(-child, libc::SIGKILL) };
-        }
-        kill_each(&children);
+    if own <= 1 {
+        return;
+    }
+    let children = processes().into_iter().filter(|one| one.parent == own);
+    for child in children.filter(|one| !is_guard(one)) {
+        let mut group = Group {
+            id: u32::try_from(child.pid).ok(),
+            // Also one that shares our session.
+            seen: vec![child],
+        };
+        group.kill();
+        group.id = None;
     }
 }
 
-fn kill_each(pids: &[i32]) {
-    for pid in pids {
-        // SAFETY: as in `Group::signal`.
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
-    }
+fn is_guard(process: &Process) -> bool {
+    // Only one of these is known: Linux gives the name, and macOS how it was started.
+    process.name == guard::NAME || process.name.ends_with(&format!(" {}", guard::ARGUMENT))
+}
+
+/// To one process, or to a group when the number is negative.
+fn send(to: i32, signal: i32) {
+    // SAFETY: kill(2) takes plain integers. That nobody is there any more is only an error.
+    unsafe { libc::kill(to, signal) };
 }
 
 /// A process without a terminal, so not the user's shell, whose working directory is in `dir`.
@@ -245,32 +302,47 @@ fn printed_by(program: &str, args: &[&str]) -> String {
 fn processes() -> Vec<Process> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         // macOS has no /proc.
-        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid,lstart"]));
+        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid,lstart,command"]));
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            // See proc_pid_stat(5): `ppid` is the second field after the name, `starttime` the twentieth.
-            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-            Some(Process {
-                pid,
-                parent: fields.nth(1)?.parse().ok()?,
-                started: fields.nth(17)?.to_owned(),
-            })
-        })
-        .collect()
+    let numbers = entries.flatten();
+    let numbers = numbers.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    numbers.filter_map(look_at).collect()
+}
+
+/// `None` when it has ended, also when nobody has waited for it yet.
+fn look_at(pid: i32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // See proc_pid_stat(5). The name can have anything in it, so the fields are counted from behind it.
+    let (before, after) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let [state, parent, _, session, terminal, ..] = fields[..] else {
+        return None;
+    };
+    let process = Process {
+        pid,
+        parent: parent.parse().ok()?,
+        session: session.parse().ok()?,
+        terminal: terminal != "0",
+        started: (*fields.get(19)?).to_owned(),
+        name: before.split_once('(')?.1.to_owned(),
+    };
+    (!matches!(state, "Z" | "X")).then_some(process)
 }
 
 pub(super) fn parse_ps(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
             Some(Process {
-                pid: words.next()?.parse().ok()?,
+                pid,
                 parent: words.next()?.parse().ok()?,
-                started: words.collect::<Vec<_>>().join(" "),
+                // SAFETY: takes a plain integer. -1 when it has ended meanwhile, which is nobody's.
+                session: unsafe { libc::getsid(pid) },
+                // Such as "Tue Dec 29 01:02:03 2026".
+                started: words.by_ref().take(5).collect::<Vec<_>>().join(" "),
+                name: words.collect::<Vec<_>>().join(" "),
+                ..Process::default()
             })
         })
         .collect()

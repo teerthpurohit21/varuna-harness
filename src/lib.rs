@@ -28,3 +28,4 @@ pub mod verify;
 pub mod workspace;
 
 pub use error::{BackendErrorKind, Error, Result};
+pub use process::was_guard;

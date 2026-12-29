@@ -51,12 +51,7 @@ pub(super) fn server_args(task: &Delegation) -> Vec<OsString> {
 
 /// Whether this codex takes a conversation. An older one does not know the command.
 pub(super) async fn greets(command: Command, limit: Duration) -> bool {
-    let limits = process::Limits {
-        total: limit,
-        idle: None,
-        busy: &|| false,
-        family: None,
-    };
+    let limits = process::Limits::total(limit);
     // It has to be waited for: codex leaves without an answer when its input ends too early.
     let greet = async |peer: &mut Peer| peer.ask("initialize", about_us(), limit).await.is_ok();
     let talked = rpc::converse(command, limits, |_| {}, greet).await;

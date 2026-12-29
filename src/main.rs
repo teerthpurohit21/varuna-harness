@@ -4,6 +4,9 @@ use std::process::ExitCode;
 const STACK: usize = 8 << 20;
 
 fn main() -> std::io::Result<ExitCode> {
+    if varuna::was_guard() {
+        return Ok(ExitCode::SUCCESS);
+    }
     // The name matters: a crash there ends the program, and one in any other thread does not.
     let main = std::thread::Builder::new()
         .name("main".into())

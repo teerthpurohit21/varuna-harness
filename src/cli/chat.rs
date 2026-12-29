@@ -33,6 +33,7 @@ use crate::engine::Gate;
 use crate::pending::{Pending, When};
 use crate::permissions::Approver;
 use crate::protocol::{LiveEvent, LiveSink};
+use crate::tools::background::Commands;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -99,6 +100,8 @@ pub struct Chat {
     pub status: Vec<String>,
     /// What it costs.
     pub cost: String,
+    /// What runs in the background.
+    pub commands: Option<Commands>,
     /// What the user has allowed, to look at and take back also during a turn.
     pub gate: Option<Gate>,
     pub(super) hint: Option<(String, Instant)>,
@@ -191,6 +194,7 @@ impl Chat {
             mode: Mode::Ask,
             status: Vec::new(),
             cost: String::new(),
+            commands: None,
             gate: None,
             hint: None,
             last_key: Instant::now(),

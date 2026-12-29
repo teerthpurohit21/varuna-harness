@@ -22,6 +22,7 @@ use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval, state};
 
 mod back;
+mod background;
 mod change;
 mod chat;
 mod choose;
@@ -417,7 +418,7 @@ pub async fn main() -> ExitCode {
     }
     let is_run = matches!(cli.command, Some(Command::Run { .. }));
     let for_script = is_run && cli.global.output_format == Format::Json;
-    match dispatch(cli).await {
+    let code = match dispatch(cli).await {
         Ok(code) => code,
         Err(error) => {
             if for_script {
@@ -426,7 +427,17 @@ pub async fn main() -> ExitCode {
             eprintln!("{}", ui::plain(&error.to_string()));
             ExitCode::from(error.exit_code())
         }
+    };
+    let left = crate::process::clear();
+    for (what, programs) in [
+        ("Ended with Varuna", left.ended),
+        ("Still running, because you may be using it", left.running),
+    ] {
+        for program in programs {
+            eprintln!("{what}: {}", ui::plain(&program));
+        }
     }
+    code
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {

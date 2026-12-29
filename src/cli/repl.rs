@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use super::background;
 use super::chat::{Chat, Did};
 use super::commands::{self, ending, first_words, short, undoes};
 use super::consent::{self, Why};
@@ -57,6 +58,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "/swarm",
         "split one goal across agents: /swarm port the tests",
+    ),
+    (
+        "/background",
+        "what runs in the background, and how to end it",
     ),
     ("/new", "start a fresh chat"),
     ("/resume", "go on with an earlier chat"),
@@ -232,6 +237,7 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         chat.mode = session.engine.policy.mode;
         chat.cost = cost(&session.engine);
         chat.gate = Some(session.engine.gate());
+        chat.commands = Some(session.engine.commands().clone());
         let paint = chat.paint;
         chat.status = who(paint, &session.engine);
         chat.status.extend(here.iter().map(|fact| paint.dim(fact)));
@@ -478,6 +484,12 @@ impl Session {
                 chat.opening = Some(Opening::new(words));
                 if let Some(line) = ended {
                     chat.say(&chat.paint.dim(&line));
+                }
+            }
+            "background" => {
+                if background::look(chat, self.engine.commands()).await {
+                    // The user has ended it, so nothing has to begin for that.
+                    self.engine.hear_commands().await?;
                 }
             }
             "cost" => {

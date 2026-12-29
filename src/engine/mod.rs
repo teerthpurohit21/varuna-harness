@@ -244,6 +244,7 @@ impl Engine {
         let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
         let (graph, repo_map) =
             graph_tool::open(&workspace, REPO_MAP_TOKENS, INDEX_WAIT, &rules).await;
+        crate::process::work_in(workspace.root());
         let mut registry = tools::builtin(&config.permissions, &config.research);
         let commands = Commands::new(past.left.count);
         commands.set_end(true);

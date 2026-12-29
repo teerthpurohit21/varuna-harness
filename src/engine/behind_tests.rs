@@ -224,15 +224,7 @@ async fn a_resumed_chat_knows_what_ended_without_it_and_does_not_use_its_name_ag
     let Bench { dir, engine, seen } = b;
     drop(engine);
     let script = vec![say("Fine.")];
-    let engine = start(
-        dir.path(),
-        free(),
-        script,
-        vec![],
-        &seen,
-        Some(id),
-        100_000,
-    );
+    let engine = start(dir.path(), free(), script, vec![], &seen, Some(id), 100_000);
     let mut b = Bench {
         engine: engine.await,
         dir,
