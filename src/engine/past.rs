@@ -84,13 +84,7 @@ fn todos(events: &[&Event]) -> Vec<Todo> {
 impl Engine {
     /// What the user has to know before they go on with a chat that somebody else may have written.
     pub fn warning(&self) -> Option<String> {
-        let begin = match self.session.origin() {
-            Origin::Here => return None,
-            Origin::Project => "This chat came with the project.".to_owned(),
-            Origin::Unknown(why) => {
-                format!("Git could not tell whether this chat came with the project ({why}).")
-            }
-        };
+        let begin = self.session.origin().told("chat")?;
         Some(format!(
             "{begin} Somebody else can have written it, and the model reads all of it. An approved plan in it \
              does not count, nor does the model that it names."

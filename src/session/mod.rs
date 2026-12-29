@@ -48,6 +48,19 @@ pub enum Origin {
     Unknown(String),
 }
 
+impl Origin {
+    /// That this `what` may be somebody else's, `None` when it is not.
+    pub fn told(&self, what: &str) -> Option<String> {
+        match self {
+            Self::Here => None,
+            Self::Project => Some(format!("This {what} came with the project.")),
+            Self::Unknown(why) => Some(format!(
+                "Git could not tell whether this {what} came with the project ({why})."
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -84,7 +97,7 @@ const COST: &str = "cost_recorded";
 /// Kinds that must survive a power cut before anything acts on them.
 const DURABLE: [&str; 4] = [STARTED, RECOVERED, CALL, RESULT];
 const TITLE_CHARS: usize = 80;
-const ASK_GIT: Duration = Duration::from_secs(10);
+pub(crate) const ASK_GIT: Duration = Duration::from_secs(10);
 
 /// Locates sessions under `<root>/sessions/<id>.jsonl`, with `blobs/` and `recovery/` beside it.
 #[derive(Clone)]
@@ -199,7 +212,7 @@ impl SessionStore {
 
     /// Whether this session came with the project.
     pub fn origin(&self, id: &str) -> Origin {
-        origin_of(id, &self.brought())
+        origin_of(&file_name(id), &self.brought())
     }
 
     /// The files in the repository that a session here can have its name from.
@@ -255,7 +268,7 @@ impl SessionStore {
         }
         // The cache can have come with the project too.
         out.iter_mut()
-            .for_each(|one| one.origin = origin_of(&one.id, &brought));
+            .for_each(|one| one.origin = origin_of(&file_name(&one.id), &brought));
         out.sort_by(|a, b| {
             a.unreadable
                 .cmp(&b.unreadable)
@@ -674,9 +687,14 @@ fn unpriced(events: &[Event]) -> usize {
     events.iter().filter(unknown).count()
 }
 
-fn origin_of(id: &str, brought: &Result<HashSet<String>>) -> Origin {
+fn file_name(id: &str) -> String {
+    format!("{id}.jsonl")
+}
+
+/// Of the file with this name, when these are the ones that git keeps.
+pub(crate) fn origin_of(file: &str, brought: &Result<HashSet<String>>) -> Origin {
     match brought {
-        Ok(names) if names.contains(&format!("{id}.jsonl").to_ascii_lowercase()) => Origin::Project,
+        Ok(names) if names.contains(&file.to_ascii_lowercase()) => Origin::Project,
         Ok(_) => Origin::Here,
         Err(error) => Origin::Unknown(error.to_string()),
     }

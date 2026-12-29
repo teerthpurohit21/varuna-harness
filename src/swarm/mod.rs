@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::protocol::{AgentBackend, DelegateStatus, DelegationResult, LiveSink, Usage};
+use crate::session::Origin;
 use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
@@ -263,11 +264,29 @@ pub async fn run(
 
 /// A swarm that did not finish. Holds its lock, so no other process can resume it meanwhile.
 #[derive(Debug)]
-pub struct Interrupted(journal::Journal);
+pub struct Interrupted(journal::Journal, Origin);
 
 impl Interrupted {
     pub fn id(&self) -> String {
         self.0.state().id
+    }
+
+    /// Whose it is. Of another one than the user's, show `orders` before resuming.
+    pub fn origin(&self) -> &Origin {
+        &self.1
+    }
+
+    /// What the agents of the tasks that are left are told, by the id of the task.
+    pub fn orders(&self) -> Vec<(String, String)> {
+        let tasks = self.0.state().tasks.into_iter();
+        let left = tasks.filter(|record| !record.finished());
+        left.map(|record| {
+            let task = record.task;
+            let more = task.context.into_iter().chain(record.feedback);
+            let all: Vec<String> = std::iter::once(task.objective).chain(more).collect();
+            (task.id, all.join("\n\n"))
+        })
+        .collect()
     }
 
     /// One line per task: what `resume` will do with it. Show it before resuming.
@@ -283,7 +302,7 @@ impl Interrupted {
 
 /// Open a saved swarm by id, or with "latest" the newest one that still has work to do.
 pub fn interrupted(id: &str, workspace: &Workspace) -> Result<Interrupted> {
-    journal::Journal::open(workspace, id).map(Interrupted)
+    journal::Journal::open(workspace, id).map(|(journal, origin)| Interrupted(journal, origin))
 }
 
 /// Carry on where the swarm stopped. Merged tasks are kept as they are; the others continue
