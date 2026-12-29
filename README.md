@@ -171,6 +171,20 @@ computer (`~/.claude`, `~/.claude-work`, ...) it also lists them, and the choice
 is remembered. When a sign-in has run out, the list opens by itself and your
 message is sent again afterwards.
 
+In a folder that you trust, what the model writes is formatted as your project
+does it. Varuna knows the usual formatters, such as `rustfmt`, `gofmt`, `prettier`,
+`biome`, `ruff`, `black`, `clang-format` and `shfmt`. It uses the one that your
+project names, for example in `package.json`, or that belongs to the language. A
+file that was not formatted before stays as it is around the change. In
+the settings, `after_edit = false` under `[format]` switches this off. A command
+of your own works too, on the file itself:
+
+```toml
+[format.programs.deno]
+command = ["deno", "fmt", "$FILE"]
+extensions = [".md"]
+```
+
 What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
