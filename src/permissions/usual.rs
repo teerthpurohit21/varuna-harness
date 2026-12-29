@@ -9,7 +9,21 @@ use super::shell::{self, Segment};
 use super::{is_protected, trust, wildcard, word_paths};
 use crate::workspace::Workspace;
 
+/// How the words after the command are read.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// As paths, which stay in the project and away from what starts programs.
+    Build,
+    /// The same, with options that have one dash or two.
+    Go,
+    /// As paths that are only recorded.
+    Record,
+    /// As targets: every word is one more, and `X=y` changes what it runs.
+    Make,
+}
+
 struct Tool {
+    kind: Kind,
     /// The commands, without what may follow.
     commands: &'static [&'static str],
     /// The options that do no more than the command itself. Left out are those that name a program or a
@@ -19,7 +33,8 @@ struct Tool {
     texts: &'static [&'static str],
 }
 
-static CARGO: Tool = Tool {
+const CARGO: Tool = Tool {
+    kind: Kind::Build,
     commands: &[
         "cargo test",
         "cargo build",
@@ -39,8 +54,8 @@ static CARGO: Tool = Tool {
     },
     texts: &[],
 };
-/// With one dash or two, which is the same to go.
-static GO: Tool = Tool {
+const GO: Tool = Tool {
+    kind: Kind::Go,
     commands: &["go test", "go build", "go vet"],
     options: Flags {
         short: "",
@@ -51,7 +66,8 @@ static GO: Tool = Tool {
     texts: &["run", "skip", "bench", "list"],
 };
 /// npm reads an option as its own also after the name of the script. After `--` it is the script's.
-static NPM: Tool = Tool {
+const NPM: Tool = Tool {
+    kind: Kind::Build,
     commands: &["npm test", "pnpm test", "yarn test", "bun test"],
     options: Flags {
         short: "shvuw:t:F:",
@@ -64,7 +80,8 @@ static NPM: Tool = Tool {
     },
     texts: &["t", "testNamePattern", "grep"],
 };
-static PYTEST: Tool = Tool {
+const PYTEST: Tool = Tool {
+    kind: Kind::Build,
     commands: &["pytest", "python -m pytest", "uv run pytest"],
     options: Flags {
         short: "vqsxlhk:m:n:r:",
@@ -78,7 +95,8 @@ static PYTEST: Tool = Tool {
     },
     texts: &["k", "m"],
 };
-static GIT: Tool = Tool {
+const GIT: Tool = Tool {
+    kind: Kind::Record,
     commands: &["git add", "git commit"],
     options: Flags {
         short: "AuvqasoiNm:C:S::",
@@ -89,7 +107,8 @@ static GIT: Tool = Tool {
     },
     texts: &["m", "message", "author", "date", "trailer"],
 };
-static GH: Tool = Tool {
+const GH: Tool = Tool {
+    kind: Kind::Build,
     commands: &[
         "gh pr view",
         "gh pr list",
@@ -109,7 +128,7 @@ static GH: Tool = Tool {
     },
     texts: &["q", "jq", "t", "template", "S", "search"],
 };
-static TOOLS: [&Tool; 6] = [&CARGO, &GO, &NPM, &PYTEST, &GIT, &GH];
+const TOOLS: [&Tool; 6] = [&CARGO, &GO, &NPM, &PYTEST, &GIT, &GH];
 
 /// What builds and tests a project under these names does not publish it.
 pub(crate) const SCRIPTS: [&str; 8] = [
@@ -122,8 +141,9 @@ pub(crate) const SCRIPTS: [&str; 8] = [
     "format",
     "fmt",
 ];
-/// Only for its `SCRIPTS`: every word after them is one more target, and `X=y` changes what it runs.
-static MAKE: Tool = Tool {
+/// Only with `SCRIPTS`.
+const MAKE: Tool = Tool {
+    kind: Kind::Make,
     commands: &[],
     options: Flags {
         short: "BiknsSqj::l::O::",
@@ -194,22 +214,22 @@ pub(super) fn is_usual_script(part: &Segment, places: &[PathBuf], ws: &Workspace
 }
 
 fn is_usual(tool: &Tool, part: &Segment, from: usize, places: &[PathBuf], ws: &Workspace) -> bool {
-    let is_git = std::ptr::eq(tool, &GIT);
+    let only_records = tool.kind == Kind::Record;
     // A file can be called like an option. Git only knows harmless ones.
     let hides_option =
         |(at, glob): &(Option<usize>, String)| at.is_some() && glob.starts_with(['*', '?', '[']);
-    if !is_git && part.globs.iter().any(hides_option) {
+    if !only_records && part.globs.iter().any(hides_option) {
         return false;
     }
     let mut args = part.words.get(from..).unwrap_or_default().to_vec();
-    if std::ptr::eq(tool, &GO) {
+    if tool.kind == Kind::Go {
         args.iter_mut().for_each(|word| *word = two_dashes(word));
     }
     let words = tool.options.read(&args);
     if !words.unknown.is_empty() {
         return false;
     }
-    if std::ptr::eq(tool, &MAKE) {
+    if tool.kind == Kind::Make {
         let is_number = |word: &str| word.chars().all(|c| c.is_ascii_digit());
         let mut targets = words.operands.iter();
         return targets.all(|word| SCRIPTS.contains(word) || is_number(word));
@@ -226,7 +246,7 @@ fn is_usual(tool: &Tool, part: &Segment, from: usize, places: &[PathBuf], ws: &W
         // `./...` is go's word for all that is below.
         let path = path.strip_suffix("...").unwrap_or(path);
         let mut paths = places.iter().map(|place| shell::place(place, path));
-        path == "/dev/null" || paths.all(|path| is_ordinary(&path, is_git, ws))
+        path == "/dev/null" || paths.all(|path| is_ordinary(&path, only_records, ws))
     })
 }
 
