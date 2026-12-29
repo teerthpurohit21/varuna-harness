@@ -396,6 +396,17 @@ fn a_number_or_a_click_allows_nothing_that_was_not_in_view() {
 }
 
 #[test]
+fn a_letter_before_an_early_enter_is_not_the_start_of_the_next_words() {
+    let mut panel = script(40);
+    show(&mut panel, 60, 12);
+    write(&mut panel, "y");
+    press(&mut panel, Enter);
+    write(&mut panel, "please wait");
+    let line = panel.line.as_ref().map(|line| line.input.text());
+    assert_eq!(line, Some("please wait"));
+}
+
+#[test]
 fn a_no_needs_no_reading() {
     for keys in [vec![Char('n'), Enter], vec![Esc], vec![Enter]] {
         let mut panel = script(40);
