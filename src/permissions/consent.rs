@@ -65,10 +65,13 @@ impl Consent {
         };
         let call = request.call;
         let reason = self.named(call, &reason) + request.more;
-        let rule = self
-            .policy
-            .useful_rule(&call.name, request.subjects, &self.workspace)
-            .unwrap_or_default();
+        let (name, subjects) = (&call.name, request.subjects);
+        // What a run that nobody watches says is how to allow it before the next one.
+        let rule = match self.approver.attended() {
+            true => self.policy.useful_rule(name, subjects, &self.workspace),
+            false => self.policy.useful_setting(name, subjects, &self.workspace),
+        };
+        let rule = rule.unwrap_or_default();
         let wish = Wish {
             who: self.who.clone(),
             call: call.clone(),

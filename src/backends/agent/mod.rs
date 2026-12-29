@@ -392,7 +392,7 @@ pub async fn read_trace(workdir: &Path, id: &str) -> Result<String> {
 
 async fn open_trace(workdir: &Path, agent: &str) -> Option<(PathBuf, std::fs::File)> {
     let dir = trace_dir(workdir).await;
-    std::fs::create_dir_all(&dir).ok()?;
+    crate::state::folder(&dir).ok()?;
     let path = dir.join(format!("{agent}-{}.ndjson", uuid::Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

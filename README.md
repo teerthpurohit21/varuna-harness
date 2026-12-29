@@ -227,6 +227,16 @@ Varuna puts it back and keeps the agent's version for you.
 In a folder you have not trusted, `varuna verify` only checks syntax, because the
 other checks are the project's own programs.
 
+Git starts programs that a repository names in its own `.git/config` or hooks,
+even for `git status`. A clone never brings any, but an unpacked or copied folder
+can. Varuna names the setting and asks before such a command, once in every chat.
+If the setting is yours, as with `git-crypt`, move it to your own `~/.gitconfig`,
+and the question is gone.
+
+What Varuna keeps in `.varuna/` is written for you alone, and never through a
+link: one that came with a project could lead to your own files. If you moved the
+folder and left a link, put the folder itself back.
+
 ## What it does not protect you from
 
 Permissions stop mistakes, not attacks: there is no sandbox yet. A trusted

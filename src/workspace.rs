@@ -303,6 +303,7 @@ impl FileLock {
 
     /// Never emptied: a project can come with a link in its place.
     fn open(path: &Path) -> std::io::Result<File> {
+        crate::state::check(path)?;
         let mut options = File::options();
         options.write(true).create(true).truncate(false).open(path)
     }

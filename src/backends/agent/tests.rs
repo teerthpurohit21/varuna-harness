@@ -970,3 +970,16 @@ fn a_new_task_of_claude_comes_with_its_number() {
     };
     assert_eq!(result.data["task"]["id"], "7");
 }
+
+#[tokio::test]
+async fn a_trace_is_not_written_through_a_link() {
+    let Some(theirs) = crate::state::tests::Theirs::new() else {
+        return;
+    };
+    for link in [".varuna", ".varuna/traces"] {
+        let dir = tempfile::tempdir().unwrap();
+        theirs.link("sub", &dir.path().join(link));
+        assert!(open_trace(dir.path(), "claude").await.is_none(), "{link}");
+        theirs.assert_untouched(link);
+    }
+}

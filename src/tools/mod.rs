@@ -244,12 +244,7 @@ fn save_output(text: &str, workspace: &Workspace, secrets: &[String]) -> Result<
     use std::io::Write;
 
     let dir = workspace.state_dir().join("outputs");
-    std::fs::create_dir_all(&dir)?;
-    // Old files are deleted below, so a symlink must not lead somewhere else.
-    if crate::workspace::real_path(&dir)? != dir {
-        return Err(Error::tool("The outputs directory is a symlink."));
-    }
-    std::fs::write(dir.join(".gitignore"), "*\n")?;
+    crate::state::ignored_folder(&dir)?;
     let text = cut_middle(crate::redaction::redact_text(text, secrets), SAVED_BYTES);
     // tempfile creates it with mode 0600. The name sorts by time.
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%6f-").to_string();
@@ -397,6 +392,21 @@ mod tests {
         assert!(shown.starts_with("aaa") && shown.contains("omitted") && shown.len() <= 200);
         assert!(!shown.contains("outputs/"));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn saving_an_output_leaves_the_file_behind_a_link_alone() {
+        let Some(theirs) = crate::state::tests::Theirs::new() else {
+            return;
+        };
+        for target in ["notes.txt", "missing"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = Workspace::at(dir.path()).unwrap();
+            theirs.link(target, &ws.state_dir().join("outputs/.gitignore"));
+            let shown = bounded("a".repeat(500), 200, &ws).await;
+            assert!(shown.contains("outputs/"), "{shown}");
+            theirs.assert_untouched(target);
+        }
     }
 
     #[test]

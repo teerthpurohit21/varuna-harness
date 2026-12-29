@@ -1,6 +1,8 @@
 use super::*;
 use crate::workspace::slashed;
 
+mod git_config;
+
 struct Fixture {
     _dir: tempfile::TempDir,
     ws: Workspace,

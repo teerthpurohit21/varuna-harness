@@ -19,6 +19,7 @@ pub(crate) use state::{Place, State};
 
 pub mod checkpoint;
 mod consent;
+mod git_config;
 mod git_files;
 mod reads;
 mod saved;
@@ -305,6 +306,21 @@ impl Policy {
             return Decision::Ask(format!("{what}, {why}"));
         }
         let given = self.allowed().clone();
+        // A rule from before knows nothing of what is set in this folder.
+        if let Subject::Exec(command) = subject {
+            let answers: Vec<&String> = given.session.iter().collect();
+            let answers = exec_patterns(&answers, tool);
+            let whole = |p: &Option<&str>| p.is_none_or(|p| names_exactly(p, command));
+            let known = |part: &Segment| {
+                let text = part.words.join(" ");
+                answers.iter().flatten().any(|p| wildcard(p, &text))
+            };
+            if !answers.iter().any(whole)
+                && let Some(why) = git_config::starts(command, base, known)
+            {
+                return Decision::Ask(format!("{what}, {why}"));
+            }
+        }
         let seen: Vec<&String> = self.rules.allow.iter().chain(&given.session).collect();
         if let Subject::Exec(command) = subject
             && !exec_patterns(&seen, tool)
@@ -462,6 +478,20 @@ impl Policy {
         let rule = self.suggest_rule(tool, subjects, workspace);
         let then = self.with(rule.clone()).decide(tool, subjects, workspace);
         (then == Decision::Allow).then_some(rule)
+    }
+
+    /// The same for a rule in the user's own settings. That answers less: it is older than what this
+    /// folder holds.
+    pub fn useful_setting(
+        &self,
+        tool: &str,
+        subjects: &[Subject],
+        workspace: &Workspace,
+    ) -> Option<String> {
+        let rule = self.suggest_rule(tool, subjects, workspace);
+        let mut then = self.clone();
+        then.rules.allow.push(rule.clone());
+        (then.decide(tool, subjects, workspace) == Decision::Allow).then_some(rule)
     }
 
     /// The narrowest rule that would allow this call next time, e.g. `bash(cargo test*)`.
@@ -805,14 +835,20 @@ fn secret_word(program: &str, segment: &Segment, base: &Path) -> Option<String> 
 /// Words after `git`, past its global options.
 fn git_command(args: &[String]) -> &[String] {
     let mut rest = args;
-    while let Some(first) = rest.first().filter(|a| a.starts_with('-')) {
-        let takes_value =
-            ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(&first.as_str());
-        rest = rest
-            .get(if takes_value { 2 } else { 1 }..)
-            .unwrap_or_default();
+    while rest.first().is_some_and(|first| first.starts_with('-')) {
+        rest = after_option(rest);
     }
     rest
+}
+
+/// Without the first word, a global option of git, and its value.
+fn after_option(args: &[String]) -> &[String] {
+    let with_value = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+    let takes_value = args
+        .first()
+        .is_some_and(|a| with_value.contains(&a.as_str()));
+    args.get(if takes_value { 2 } else { 1 }..)
+        .unwrap_or_default()
 }
 
 fn git_deny(args: &[String]) -> Option<String> {

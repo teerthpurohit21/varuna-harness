@@ -25,7 +25,7 @@ use crate::vcs::forge::untrusted;
 use crate::vcs::git;
 use crate::verify::{self, Before, Evidence, Ladder, Rung, Status};
 use crate::workspace::{STATE_DIR, Workspace, slashed};
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 const AGENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -260,6 +260,7 @@ pub(super) fn verdict(review: &str) -> Option<std::result::Result<(), String>> {
 
 /// Check `branch` out at `path`, creating whatever an interruption left missing.
 async fn open_worktree(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    state::check(path)?;
     if std::fs::read_dir(path).is_ok_and(|mut files| files.next().is_some()) {
         return git::own_git_dir(path).map(drop);
     }
@@ -354,7 +355,7 @@ impl Swarm {
             );
         }
         let root = workspace.state_dir().join(git::COPIES).join(&state.id);
-        std::fs::create_dir_all(&root)?;
+        state::folder(&root)?;
         let integration = root.join("_integration");
         if integration.exists() {
             // From an interrupted run. Everything confirmed is on the branch.
@@ -764,7 +765,7 @@ impl Swarm {
     }
 
     async fn attempt(&self, work: &mut Work, integration_head: &str) -> Result<Attempt> {
-        std::fs::create_dir_all(&work.workdir)?;
+        state::folder(&work.workdir)?;
         // An agent that had finished before an interruption is not paid for twice.
         if !work.record.agent_done()
             && let Some(failure) = self.implement(work, None).await?
@@ -1094,7 +1095,7 @@ impl Swarm {
             return Ok(failed(TaskState::Conflict, why, false));
         }
         let dir = self.integration.join(&self.prefix);
-        std::fs::create_dir_all(&dir)?;
+        state::folder(&dir)?;
         let evidence = self.check(work, &dir, before).await.evidence;
         tidy(&self.integration, &self.branch).await?;
         let why = evidence
@@ -1232,6 +1233,12 @@ pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
     };
     if text.lines().any(|l| l.trim() == line) {
         return Ok(());
+    }
+    if exclude.is_symlink() {
+        return Err(Error::Config(format!(
+            "{} is a link, so Varuna does not change what it leads to. Please add `{line}` to it, or put a file in its place",
+            exclude.display()
+        )));
     }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');

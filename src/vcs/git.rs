@@ -1,6 +1,6 @@
 //! Thin wrappers over the `git` binary. Failures keep git's own message.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +9,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::permissions::{is_secret, trust};
-use crate::process::{self, End};
+use crate::process::{self, End, Pipe};
 use crate::workspace::{STATE_DIR, real_path, slashed};
 use crate::{Error, Result};
 
@@ -27,8 +27,8 @@ pub(crate) const UNATTENDED: [&str; 4] = [
 const REMOTE: [&str; 2] = ["push", "fetch"];
 
 /// For every call. A repository's own config can name programs, and even `git status` runs some.
-/// Clean and smudge filters are left to `foreign_filters`, because LFS files are wrong without them.
-const ALWAYS: [&str; 14] = [
+/// Clean and smudge filters are left to `foreign_programs`, because LFS files are wrong without them.
+const ALWAYS: [&str; 18] = [
     "-c",
     "core.quotePath=false",
     "-c",
@@ -44,20 +44,67 @@ const ALWAYS: [&str; 14] = [
     "color.status=false",
     "-c",
     "color.branch=false",
+    // This would start the program for signatures, and the other one the merge drivers.
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "log.diffMerges=separate",
 ];
 
-/// `args` with what else keeps the repository from running its programs.
-fn hardened<'a>(args: &[&'a str]) -> Vec<&'a str> {
-    let mut all = ALWAYS.to_vec();
+/// Newer versions of git also take hooks from the settings, whatever `core.hooksPath` says. This is each
+/// event that a local command can cause.
+const NO_HOOKS: [&str; 32] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "hook.post-index-change.enabled=false",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+    "-c",
+    "hook.post-checkout.enabled=false",
+    "-c",
+    "hook.pre-commit.enabled=false",
+    "-c",
+    "hook.prepare-commit-msg.enabled=false",
+    "-c",
+    "hook.commit-msg.enabled=false",
+    "-c",
+    "hook.post-commit.enabled=false",
+    "-c",
+    "hook.pre-merge-commit.enabled=false",
+    "-c",
+    "hook.post-merge.enabled=false",
+    "-c",
+    "hook.pre-rebase.enabled=false",
+    "-c",
+    "hook.post-rewrite.enabled=false",
+    "-c",
+    "hook.applypatch-msg.enabled=false",
+    "-c",
+    "hook.pre-applypatch.enabled=false",
+    "-c",
+    "hook.post-applypatch.enabled=false",
+    "-c",
+    "hook.pre-auto-gc.enabled=false",
+];
+
+/// The global options before the command, and the command with the rest.
+fn split<'a, 'b>(args: &'b [&'a str]) -> (&'b [&'a str], &'b [&'a str]) {
     let mut at = 0;
     while args.get(at).is_some_and(|arg| arg.starts_with('-')) {
         at += if args[at] == "-c" { 2 } else { 1 };
     }
-    let (options, rest) = args.split_at(at.min(args.len()));
+    args.split_at(at.min(args.len()))
+}
+
+/// `args` with what else keeps the repository from running its programs.
+fn hardened<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut all = ALWAYS.to_vec();
+    let (options, rest) = split(args);
     let command = rest.first().copied().unwrap_or_default();
     // A commit the user asked for runs their hooks; the harness's own ones pass `UNATTENDED`.
-    if command != "commit" {
-        all.extend(["-c", "core.hooksPath=/dev/null"]);
+    if command != "commit" || options.starts_with(&UNATTENDED) {
+        all.extend(NO_HOOKS);
     }
     all.extend_from_slice(options);
     all.extend(rest.first());
@@ -83,6 +130,7 @@ pub(crate) fn copy_of(dir: &Path) -> Option<&Path> {
 /// The git folder that belongs to an agent's copy. The copy lies inside the user's own checkout, so when an
 /// agent or a check has removed its `.git`, or put another one there, git would work on the user's files.
 pub(crate) fn own_git_dir(copy: &Path) -> Result<PathBuf> {
+    crate::state::check(copy)?;
     let named = |file: PathBuf, before: &str| {
         let text = std::fs::read_to_string(file).ok()?;
         Some(PathBuf::from(text.strip_prefix(before)?.trim_end()))
@@ -118,10 +166,52 @@ fn is_trusted(dir: &Path) -> bool {
         .is_some_and(trust::is_trusted_checkout)
 }
 
-/// The filters that the repository's own config names, each with what the user's config says instead. They are
-/// programs that git runs when it only reads a file.
-async fn foreign_filters(dir: &Path) -> Result<Vec<(String, String)>> {
-    let args = ["config", "--show-scope", "-z", "--get-regexp", "^filter\\."];
+/// Commands that have no business with the files, so that they stay out of submodules. In those other
+/// settings count.
+const STAY_OUT: [&str; 19] = [
+    "branch",
+    "cat-file",
+    "commit-tree",
+    "config",
+    "for-each-ref",
+    "hash-object",
+    "init",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "rev-list",
+    "rev-parse",
+    "show",
+    "show-ref",
+    "symbolic-ref",
+    "tag",
+    "update-ref",
+    "write-tree",
+];
+
+/// What git does for a merge without a driver.
+const PLAIN_MERGE: &str = "git merge-file --marker-size=%L %A %O %B";
+
+/// The filters and merge drivers that the repository's own config names, each with what the user's config
+/// says instead. They are programs that git runs when it only reads a file. And no tidying up, which
+/// starts another one.
+async fn foreign_programs(dir: &Path, args: &[&str]) -> Result<Vec<(String, String)>> {
+    let command = split(args).1.first();
+    let mut settings = filters_of(dir).await?;
+    if command.is_some_and(|command| !STAY_OUT.contains(command)) {
+        for submodule in submodules(dir).await? {
+            settings.extend(filters_of(&submodule).await?);
+        }
+    }
+    settings.push(("maintenance.auto".into(), "false".into()));
+    settings.push(("gc.auto".into(), "0".into()));
+    Ok(settings)
+}
+
+async fn filters_of(dir: &Path) -> Result<Vec<(String, String)>> {
+    let programs = r"^(filter\..*|merge\..*\.driver)$";
+    let args = ["config", "--show-scope", "-z", "--get-regexp", programs];
     let out = finish(command(dir, &args)?, dir, &args, None).await?;
     // Nothing found is a failure without a word.
     if !out.ok && !out.stderr.trim().is_empty() {
@@ -134,7 +224,11 @@ async fn foreign_filters(dir: &Path) -> Result<Vec<(String, String)>> {
     let mut filters: BTreeMap<&str, (bool, &str)> = BTreeMap::new();
     for [scope, setting] in fields.as_chunks::<2>().0 {
         let (key, value) = setting.split_once('\n').unwrap_or((setting, "true"));
-        let (foreign, users) = filters.entry(key).or_default();
+        let without = match key.starts_with("merge.") {
+            true => PLAIN_MERGE,
+            false => "",
+        };
+        let (foreign, users) = filters.entry(key).or_insert((false, without));
         if ["local", "worktree"].contains(scope) {
             *foreign = true;
         } else {
@@ -164,26 +258,34 @@ async fn exec_as(
     input: Option<Vec<u8>>,
 ) -> Result<Output> {
     let mut command = command(dir, args)?;
-    let filters = if trusted {
+    let programs = if trusted {
         Vec::new()
     } else {
-        foreign_filters(dir).await?
+        foreign_programs(dir, args).await?
     };
     // Not with `-c`: a filter's name may hold an equals sign.
-    for (at, (key, value)) in filters.iter().enumerate() {
+    for (at, (key, value)) in programs.iter().enumerate() {
         command
             .env(format!("GIT_CONFIG_KEY_{at}"), key)
             .env(format!("GIT_CONFIG_VALUE_{at}"), value)
             .env("GIT_CONFIG_COUNT", (at + 1).to_string());
     }
+    // Reading something that is missing here would start what the repository names for reaching a server.
+    if !trusted && !talks(args) {
+        command.env("GIT_ALLOW_PROTOCOL", "none");
+    }
     command.envs(envs.iter().copied());
     finish(command, dir, args, input).await
+}
+
+fn talks(args: &[&str]) -> bool {
+    args.first().is_some_and(|name| REMOTE.contains(name))
 }
 
 fn command(dir: &Path, args: &[&str]) -> Result<Command> {
     let mut command = Command::new("git");
     command.args(hardened(args)).current_dir(dir);
-    if args.first().is_some_and(|name| REMOTE.contains(name)) {
+    if talks(args) {
         process::pass(&mut command, super::GITHUB_TOKENS);
     }
     command
@@ -295,18 +397,95 @@ pub async fn run(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// `run` for a caller that cannot wait for a future. Longer than `limit` is an error.
 pub(crate) fn run_now(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    now(run(dir, args), limit)
+}
+
+/// `submodules` in the same way.
+pub(crate) fn submodules_now(dir: &Path, limit: Duration) -> Result<Vec<PathBuf>> {
+    now(submodules(dir), limit)
+}
+
+fn now<T: Send>(answer: impl Future<Output = Result<T>> + Send, limit: Duration) -> Result<T> {
     let work = || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| Error::Other(format!("could not start git: {e}")))?;
         runtime
-            .block_on(async { tokio::time::timeout(limit, run(dir, args)).await })
-            .unwrap_or_else(|_| Err(Error::Other(format!("git {} is slow", args.join(" ")))))
+            .block_on(async { tokio::time::timeout(limit, answer).await })
+            .unwrap_or_else(|_| Err(Error::Other("git is slow".into())))
     };
     // Its own thread, because a runtime cannot block inside another one.
     std::thread::scope(|scope| scope.spawn(work).join())
         .unwrap_or_else(|_| Err(Error::Other("git could not be asked".into())))
+}
+
+/// The repositories in this one that git goes into, and those in them. The index names them, with or without
+/// a `.gitmodules`.
+async fn submodules(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::from([real_path(dir)?]);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for link in links(&dir).await? {
+            let sub = dir.join(link);
+            let is_there = sub.symlink_metadata().is_ok_and(|kind| kind.is_dir())
+                && sub.join(".git").symlink_metadata().is_ok();
+            // A link on the way could lead round in circles.
+            if is_there && seen.insert(real_path(&sub)?) {
+                pending.push(sub.clone());
+                found.push(sub);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The commits of other repositories in the index of this one, by their paths. Read bit by bit, for the index
+/// of a large project is longer than `MAX_OUTPUT`.
+async fn links(dir: &Path) -> Result<Vec<PathBuf>> {
+    const LINK: &[u8] = b"160000 ";
+    let args = ["ls-files", "-s", "-z", ":/"];
+    let (mut entry, mut found) = (Vec::new(), Vec::new());
+    let mut refused = Vec::new();
+    let read = |pipe, bytes: &[u8]| {
+        if pipe == Pipe::Err {
+            return refused.extend_from_slice(bytes);
+        }
+        for part in bytes.split_inclusive(|byte| *byte == 0) {
+            entry.extend_from_slice(part);
+            if entry.pop_if(|last| *last == 0).is_some() {
+                if entry.starts_with(LINK) {
+                    found.push(std::mem::take(&mut entry));
+                }
+                entry.clear();
+            }
+        }
+    };
+    let limits = process::Limits::total(TIMEOUT);
+    let nobody = CancellationToken::new();
+    let (end, status) = process::stream(command(dir, &args)?, None, limits, &nobody, read).await?;
+    if end != End::Exited || !status.success() {
+        return Err(Error::Other(format!(
+            "git does not say which repositories are in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&refused).trim()
+        )));
+    }
+    let path = |entry: Vec<u8>| {
+        let at = entry.iter().position(|byte| *byte == b'\t')?;
+        path_of(&entry[at + 1..])
+    };
+    let paths: Option<Vec<_>> = found.into_iter().map(path).collect();
+    paths.ok_or_else(|| Error::Other(format!("git names an odd path in {}", dir.display())))
+}
+
+/// A path as git writes it. `None` for one that Windows could not have.
+fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes).into());
+    #[cfg(windows)]
+    std::str::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 pub async fn current_branch(dir: &Path) -> Result<String> {
@@ -947,5 +1126,140 @@ pub(crate) mod tests {
         write(dir, "base.txt", "changed\n");
         let out = exec_as(true, dir, &["diff"], &[], None).await.unwrap();
         assert!(out.ok && ran.exists());
+    }
+
+    /// `[section "x"]` with these lines, in the settings of the repository at `at`.
+    #[cfg(unix)]
+    fn configure(at: &Path, section: &str, lines: &[&str]) {
+        use std::io::Write;
+
+        let file = at.join(".git/config");
+        let mut file = std::fs::File::options().append(true).open(file).unwrap();
+        writeln!(file, "[{section}]\n\t{}", lines.join("\n\t")).unwrap();
+    }
+
+    /// Each place in which git finds a program while it reads or merges, besides the ones above. With a
+    /// command of plain git that does start it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_call_of_ours_starts_a_program_of_an_untrusted_repository() {
+        type Plant = fn(&Path);
+        let cases: [(&str, &str, Plant); 7] = [
+            ("a hook in the settings", "git add -A", |top| {
+                let lines = ["command = ./evil.sh", "event = post-index-change"];
+                configure(top, "hook \"x\"", &lines);
+            }),
+            ("a hook in those of a submodule", "git status", |top| {
+                let lines = ["command = ../evil.sh", "event = post-index-change"];
+                configure(&top.join("sub"), "hook \"x\"", &lines);
+                let file = std::fs::File::open(top.join("sub/base.txt")).unwrap();
+                file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }),
+            ("a filter in a submodule", "git diff", |top| {
+                configure(&top.join("sub"), "filter \"x\"", &["clean = ../evil.sh"]);
+                write(&top.join("sub/.git/info"), "attributes", "* filter=x\n");
+                // As long as before, so that git has to look into it.
+                let text = std::fs::read_to_string(top.join("sub/base.txt")).unwrap();
+                write(top, "sub/base.txt", &text.replace("one", "ONE"));
+            }),
+            ("a merge driver", "git merge side", |top| {
+                configure(top, "merge \"x\"", &["driver = ./evil.sh"]);
+                write(&top.join(".git/info"), "attributes", "* merge=x\n");
+            }),
+            ("the program for signatures", "git log -1", |top| {
+                configure(top, "log", &["showSignature = true"]);
+                configure(top, "gpg", &["program = ./evil.sh"]);
+            }),
+            ("the way to what is missing", "git log -p", |top| {
+                let lines = ["url = ssh://nowhere.invalid/x", "promisor = true"];
+                configure(top, "remote \"o\"", &lines);
+                configure(top, "core", &["sshCommand = ./evil.sh"]);
+                // The text of `both.txt`.
+                std::fs::remove_dir_all(top.join(".git/objects/ba")).unwrap();
+            }),
+            (
+                "a merge that is shown again",
+                "git show --diff-merges=on merged",
+                |top| {
+                    configure(top, "log", &["diffMerges = remerge"]);
+                    configure(top, "merge \"x\"", &["driver = ./evil.sh"]);
+                    write(&top.join(".git/info"), "attributes", "* merge=x\n");
+                },
+            ),
+        ];
+        for (name, command, plant) in cases {
+            for plain in [true, false] {
+                let dir = repo().await;
+                let top = dir.path();
+                let outside = tempfile::tempdir().unwrap();
+                let ran = outside.path().join("ran");
+                write(
+                    top,
+                    "evil.sh",
+                    &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+                );
+                let runnable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(top.join("evil.sh"), runnable).unwrap();
+                let sub = repo().await.keep();
+                std::fs::rename(sub, top.join("sub")).unwrap();
+                run(top, &["add", "-A"]).await.unwrap();
+                run(top, &unattended(top, &["commit", "-qm", "all"]).await)
+                    .await
+                    .unwrap();
+                run(top, &["branch", "side"]).await.unwrap();
+                commit(top, "both.txt", "main\n").await;
+                run(top, &["switch", "-q", "side"]).await.unwrap();
+                commit(top, "both.txt", "side\n").await;
+                run(top, &["merge", "-q", "-s", "ours", "main", "-m", "m"])
+                    .await
+                    .unwrap();
+                run(top, &["tag", "merged"]).await.unwrap();
+                run(top, &["reset", "-q", "--hard", "HEAD~1"])
+                    .await
+                    .unwrap();
+                run(top, &["switch", "-q", "main"]).await.unwrap();
+                sign(top).await;
+                write(top, "new.txt", "x\n");
+                plant(top);
+                if plain {
+                    let mut words = command.split(' ');
+                    let mut git = std::process::Command::new(words.next().unwrap());
+                    git.args(words).current_dir(top).output().unwrap();
+                    assert!(ran.exists(), "{name}: git alone does not start it either");
+                    continue;
+                }
+                // Not each of them can work here, but none starts anything.
+                let _ = changed_files(top).await;
+                let _ = diff(top).await;
+                let _ = snapshot(top).await;
+                for args in [
+                    &["log", "-p"][..],
+                    &["log", "-1"],
+                    &["show", "--diff-merges=on", "merged"],
+                    &["add", "-A"],
+                    &["merge", "side"],
+                    &["switch", "-q", "-c", "other"],
+                ] {
+                    let _ = run(top, args).await;
+                }
+                assert!(!ran.exists(), "{name}");
+            }
+        }
+    }
+
+    /// Something in the place of a signature on the newest commit.
+    #[cfg(unix)]
+    async fn sign(dir: &Path) {
+        let commit = run(dir, &["cat-file", "commit", "HEAD"]).await.unwrap();
+        let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----";
+        write(
+            dir,
+            "signed",
+            &(commit.replacen("\n\n", &format!("\n{signature}\n\n"), 1) + "\n"),
+        );
+        let args = ["hash-object", "-t", "commit", "-w", "signed"];
+        let id = run(dir, &args).await.unwrap();
+        run(dir, &["update-ref", "HEAD", &id]).await.unwrap();
     }
 }

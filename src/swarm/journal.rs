@@ -1,7 +1,6 @@
 //! The swarm on disk: `.varuna/swarms/<id>.json`, replaced whole on every transition.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,7 +16,7 @@ use crate::redaction::redact_value;
 use crate::session::{Session, SessionStore};
 use crate::vcs::git::COPIES;
 use crate::workspace::Workspace;
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -102,7 +101,7 @@ fn branch(id: &str) -> String {
 impl Journal {
     pub fn create(workspace: &Workspace, tasks: Vec<Record>, team: bool) -> Result<Self> {
         let dir = workspace.state_dir().join("swarms");
-        std::fs::create_dir_all(&dir)?;
+        state::folder(&dir)?;
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
         let lock = lock(&dir, &id)?;
         let state = State {
@@ -171,12 +170,10 @@ impl Journal {
         let mut state = locked(&self.state);
         change(&mut state);
         let value = redact_value(&serde_json::to_value(&*state)?, &[]);
-        // Created readable by the user only.
-        let mut file = tempfile::NamedTempFile::new_in(self.dir())?;
-        file.write_all(&serde_json::to_vec_pretty(&value)?)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|e| e.error)?;
-        Ok(())
+        Ok(state::write(
+            &self.path,
+            &serde_json::to_vec_pretty(&value)?,
+        )?)
     }
 
     pub fn record_cost(&self, run: &AgentRun, took: Duration) -> Result<()> {
@@ -203,12 +200,14 @@ pub(super) fn forget(workspace: &Workspace, id: &str) {
 }
 
 fn lock(dir: &Path, id: &str) -> Result<File> {
+    let path = dir.join(format!("{id}.lock"));
+    state::check(&path)?;
     // Windows does not lock a file that is open for appending only.
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!("{id}.lock")))?;
+        .open(path)?;
     // A child that is just being started holds a copy until it runs its program.
     for _ in 0..50 {
         match file.try_lock() {

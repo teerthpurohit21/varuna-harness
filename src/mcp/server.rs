@@ -33,7 +33,7 @@ pub async fn serve_stdio(registry: Registry, workspace: Workspace, policy: Polic
             Decision::Deny(why) => Some(format!("Permission denied: {why}")),
             // There is nobody to ask here, so this is a refusal too.
             Decision::Ask(why) => {
-                let way_out = match policy.useful_rule(tool, subjects, &root) {
+                let way_out = match policy.useful_setting(tool, subjects, &root) {
                     Some(rule) => format!(
                         ". The user can allow it with permissions.allow = [\"{rule}\"] in {}; a rule in the project's own settings does not count here",
                         config::user_config_dir().join("config.toml").display()

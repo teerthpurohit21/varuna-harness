@@ -1,6 +1,6 @@
 //! One function per command.
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -365,10 +365,14 @@ async fn run_eval(cx: &Context, args: eval::Args) -> Result<ExitCode> {
 
 fn write_starter_config(cx: &Context) -> Result<()> {
     let path = cx.workspace.root().join(config::SHARED_FILE);
-    if path.exists() {
-        return Err(Error::Config(format!("{} already exists", path.display())));
-    }
-    std::fs::write(&path, STARTER_CONFIG)?;
+    // Not through a link that leads to nothing yet either.
+    let mut file = match std::fs::File::create_new(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::Config(format!("{} already exists", path.display())));
+        }
+        file => file?,
+    };
+    file.write_all(STARTER_CONFIG.as_bytes())?;
     // Our own template is no reason to ask for trust again.
     if cx.trusted {
         trust::set_trusted(&cx.workspace, true)?;
