@@ -13,6 +13,7 @@ use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
+use crate::pending::Pending;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -31,12 +32,14 @@ mod graph_tool;
 mod mention;
 mod model;
 mod old;
+mod past;
 mod patience;
 mod pipeline;
 pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod steer;
 mod team;
 pub mod undo;
 mod worker;
@@ -124,8 +127,14 @@ pub struct Engine {
     agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
+    /// The last of it that a message was given.
+    given_context: Option<String>,
+    /// What the user typed to get the next turn, when that is not its text.
+    typed: Option<String>,
     /// Snapshot taken before the first change of this turn.
     checkpoint: Option<String>,
+    /// Snapshot from before the first change for the user's last message, which undo goes back to.
+    undo_from: Option<String>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -134,6 +143,10 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    /// What the user writes meanwhile. The chat puts it in.
+    pub(crate) pending: Pending,
+    /// What was read of it and has no answer yet.
+    unanswered: Vec<String>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -186,21 +199,14 @@ impl Engine {
             Some(id) => store.resume(id)?,
             None => store.create()?,
         };
-        let messages = rebuild(session.events());
+        let past = past::Past::of(session.events());
+        // Also of what was taken back: a call is in the ledger for good.
         let call_ids = session
             .events()
             .iter()
             .filter(|e| e.kind == "tool_call_emitted")
             .filter_map(call_id)
             .collect();
-        let agent_sessions = session
-            .events()
-            .iter()
-            .filter(|e| e.kind == "delegation")
-            .filter_map(|e| Some((text(&e.payload, "agent")?, text(&e.payload, "session_ref")?)))
-            .collect();
-        let agents_seen = agents_seen(session.events());
-        let agent_skills = agent_skills(session.events());
 
         let skills = Arc::new(SkillSet::discover(&workspace, &config, trusted));
         let rules = [&config.permissions.deny[..], &config.permissions.ask].concat();
@@ -219,8 +225,7 @@ impl Engine {
                 registry.register(tool);
             }
         }
-        let approved = session.events().iter().any(|e| e.kind == PLAN_APPROVED);
-        let plan_pending = config.require_plan && !approved;
+        let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
         let (records, decided) = unbounded_channel();
         let consent = Consent {
@@ -257,13 +262,19 @@ impl Engine {
             policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             before: Before::new(workspace.clone(), live.clone()),
-            state: Arc::default(),
+            state: Arc::new(Mutex::new(SharedState {
+                todos: past.todos,
+                ..SharedState::default()
+            })),
             agents_allowed: Arc::default(),
             checkpoint: None,
+            undo_from: None,
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            pending: Pending::default(),
+            unanswered: Vec::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: None,
@@ -281,12 +292,14 @@ impl Engine {
             decided,
             hooks,
             live,
-            messages,
+            messages: past.messages,
             call_ids,
-            agent_sessions,
-            agent_skills,
-            agents_seen,
+            agent_sessions: past.agent_sessions,
+            agent_skills: past.agent_skills,
+            agents_seen: past.agents_seen,
             pending_context,
+            given_context: None,
+            typed: None,
         })
     }
 
@@ -320,19 +333,8 @@ impl Engine {
         named || matches!(self.router.main(), Target::Agent(_))
     }
 
-    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
-        // `@openai/client.py:12` is a file when the project has it.
-        let file = |name: &str| {
-            let line = |c: char| c.is_ascii_digit() || c == '-';
-            let path = name
-                .rsplit_once(':')
-                .filter(|(_, end)| end.chars().all(line));
-            let path = path.map_or(name, |(path, _)| path);
-            name.contains('/') && self.workspace.root().join(path).exists()
-        };
-        let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        mention::jobs(input, &known)
+        mention::named(input, self.workspace.root(), &self.config)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -349,6 +351,7 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
+        self.undo_from = None;
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -371,8 +374,12 @@ impl Engine {
             self.logged_model = model;
         }
         let context = self.pending_context.take();
+        if context.is_some() {
+            self.given_context.clone_from(&context);
+        }
+        self.typed.get_or_insert_with(|| input.to_string());
         let input = match &context {
-            Some(context) => format!("{input}\n\n<context>\n{context}\n</context>"),
+            Some(context) => input.to_owned() + &context_block(context),
             None => input.to_string(),
         };
         let outcome = match (jobs, self.router.main().clone()) {
@@ -381,6 +388,9 @@ impl Engine {
             (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
+        let outcome = self.give_back(outcome);
+        // It belongs to a message that did not get as far as the session.
+        self.typed = None;
         let outcome = match outcome {
             Err(Error::Cancelled) => {
                 self.drop_question()?;
@@ -408,9 +418,11 @@ impl Engine {
         let outcome = self.record_decided().and(outcome);
         match &outcome {
             Ok(done) => {
+                let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
+                let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
                 self.session.append(
                     "turn_ended",
-                    json!({"stop": done.stop, "checks": done.checks}),
+                    json!({"stop": done.stop, "checks": done.checks, "planned": planned}),
                 )?;
             }
             Err(error) => {
@@ -440,7 +452,7 @@ impl Engine {
     fn close_interrupted(&mut self) -> Result<()> {
         if close_dangling(&mut self.messages) || !self.session.pending_calls().is_empty() {
             self.session.close_interrupted()?;
-            self.messages = rebuild(self.session.events());
+            self.messages = rebuild(&self.session.now().events);
             self.measured = None;
         }
         Ok(())
@@ -467,37 +479,40 @@ impl Engine {
         Ok(())
     }
 
-    /// Put files back to before the last turn that changed them, or to a chosen checkpoint.
-    pub async fn undo(&mut self, id: Option<&str>) -> Result<undo::Undone> {
-        let undone = undo::undo(&self.workspace, &mut self.session, id).await?;
-        if let Ok(mut state) = self.state.lock() {
-            state.seen.clear();
-        }
-        push_user(&mut self.messages, undo::NOTE);
-        Ok(undone)
+    /// What the user typed to get the next turn. That comes back into the box when they undo it.
+    pub fn typed(&mut self, line: &str) {
+        self.typed = Some(line.into());
     }
 
-    /// What undo needs, recorded however the turn ended.
-    async fn note_changes(&mut self) -> Result<()> {
-        let Some(before) = self.checkpoint.clone() else {
-            return Ok(());
+    /// What undo needs, recorded when the work for a message is over, however it ended. Gives the
+    /// snapshot of the files as they are now, if there was something to compare it with.
+    async fn note_changes(&mut self) -> Result<Option<String>> {
+        let Some(before) = self.undo_from.take() else {
+            return Ok(None);
         };
-        let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
-            return Ok(());
-        };
-        if checkpoint::changed(&self.workspace, &before, &after.id)
-            .await
-            .is_ok_and(|files| !files.is_empty())
+        // Without it nothing shows what was changed, and undo has to say so.
+        let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
+        let mut after = after.ok().map(|point| point.id);
+        if let Some(now) = &after
+            && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
+            && files.is_empty()
         {
-            self.session
-                .append("turn_changed", json!({"before": before, "after": after.id}))?;
+            // Said with the same snapshot twice, because work that says nothing counts as cut off.
+            after = Some(before.clone());
         }
-        Ok(())
+        self.session
+            .append("turn_changed", json!({"before": before, "after": after}))?;
+        Ok(after)
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
-        self.session
-            .append("user_message", json!({"text": message, "source": source}))?;
+        let mut said = json!({"text": message, "source": source});
+        if let Some(typed) = self.typed.take_if(|_| source == "user")
+            && typed != message
+        {
+            said["typed"] = typed.into();
+        }
+        self.session.append("user_message", said)?;
         push_user(&mut self.messages, message);
         Ok(())
     }
@@ -531,25 +546,37 @@ impl Engine {
     }
 
     async fn ensure_checkpoint(&mut self, label: &str) -> Result<()> {
-        if self.checkpoint.is_some() {
+        if self.undo_from.is_some() {
             return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => {
-                self.session.append("checkpoint", json!({"id": point.id}))?;
-                // After a change that no snapshot was taken for, this is not how the files were.
-                let is_start = !self.unsnapshotted;
-                self.before.start(is_start.then_some(&*point.id)).await;
-                self.checkpoint = Some(point.id);
-            }
+            Ok(point) => self.begin_changes(point.id).await?,
             Err(error) => {
-                self.before.start(None).await;
+                if self.checkpoint.is_none() {
+                    self.before.start(None).await;
+                }
+                let why = json!({"error": error.to_string()});
+                self.session.append(undo::NO_CHECKPOINT, why)?;
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
                     self.live
                         .notice(format!("No undo point for this change: {error}"));
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Undo of the last message goes back to this snapshot. The first one of a turn is also what its
+    /// checks compare with, whatever the user says in the middle.
+    async fn begin_changes(&mut self, snapshot: String) -> Result<()> {
+        self.session.append("checkpoint", json!({"id": snapshot}))?;
+        if self.checkpoint.is_none() {
+            // After a change that no snapshot was taken for, this is not how the files were.
+            let is_start = !self.unsnapshotted;
+            self.before.start(is_start.then_some(&*snapshot)).await;
+            self.checkpoint = Some(snapshot.clone());
+        }
+        self.undo_from = Some(snapshot);
         Ok(())
     }
 
@@ -858,8 +885,13 @@ fn call_id(event: &Event) -> Option<String> {
     text(&event.payload, "id")
 }
 
+/// How a message ends that carries the words of a hook.
+fn context_block(context: &str) -> String {
+    format!("\n\n<context>\n{context}\n</context>")
+}
+
 /// Conversation state from durable events only.
-fn rebuild(events: &[Event]) -> Vec<Message> {
+fn rebuild(events: &[&Event]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     for event in events {
         let payload = &event.payload;
@@ -922,7 +954,7 @@ fn rebuild(events: &[Event]) -> Vec<Message> {
     messages
 }
 
-fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
+fn agent_skills(events: &[&Event]) -> HashMap<String, BTreeSet<String>> {
     let told = events.iter().filter(|e| e.kind == "delegation");
     told.filter_map(|e| {
         let skills = e.payload.get("skills")?.clone();
@@ -935,7 +967,7 @@ fn agent_skills(events: &[Event]) -> HashMap<String, BTreeSet<String>> {
 }
 
 /// Every agent has read the chat up to its own last answer, unless a summary took its place since.
-fn agents_seen(events: &[Event]) -> HashMap<String, usize> {
+fn agents_seen(events: &[&Event]) -> HashMap<String, usize> {
     let mut ends = HashMap::new();
     for (at, event) in events.iter().enumerate() {
         if event.kind == "context_reset" {
@@ -1032,6 +1064,10 @@ mod old_tests;
 #[cfg(test)]
 mod patience_tests;
 #[cfg(test)]
+mod steer_tests;
+#[cfg(test)]
 mod team_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_tests;

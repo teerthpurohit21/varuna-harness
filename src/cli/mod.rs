@@ -19,6 +19,7 @@ use crate::session::SessionStore;
 use crate::workspace::Workspace;
 use crate::{Error, Result, auth, eval, state};
 
+mod back;
 mod chat;
 mod choose;
 mod clipboard;
@@ -28,6 +29,7 @@ mod edge;
 mod input;
 mod install;
 mod keys;
+mod later;
 mod line;
 mod live;
 mod login;
@@ -135,12 +137,16 @@ enum Command {
     Verify,
     /// Local static security scan of the current changes
     Security,
-    /// Go back to how the files were
+    /// Take the last message back, with what it did to the files
     Undo {
+        /// Put all files back to this checkpoint instead, and leave the conversation
         checkpoint: Option<String>,
+        /// Show the checkpoints
         #[arg(long)]
         list: bool,
     },
+    /// Cancel the last undo, until something new is sent
+    Redo,
     /// Ask the code index
     #[command(visible_alias = "repo-map")]
     Graph { question: Vec<String> },

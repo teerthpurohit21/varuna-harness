@@ -27,6 +27,7 @@ mod secrets;
 mod shell;
 mod state;
 mod store;
+pub mod take_back;
 pub mod trust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

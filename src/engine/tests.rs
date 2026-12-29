@@ -200,9 +200,9 @@ async fn undo_names_the_files_it_could_not_save() {
         .turn("add b", &CancellationToken::new())
         .await
         .unwrap();
-    let undone = b.engine.undo(None).await.unwrap().to_string();
+    let undone = b.engine.undo(None).await.unwrap().told("undo");
     assert!(
-        undone.starts_with("1 file put back.") && undone.contains("too large: big.bin"),
+        undone.contains("1 file put back.") && undone.contains("too large: big.bin"),
         "{undone}"
     );
 }
@@ -667,16 +667,14 @@ async fn undo_goes_back_one_turn_at_a_time_and_never_over_later_edits() {
     let file = b.dir.path().join("b.txt");
     let mine = b.dir.path().join("mine.txt");
     std::fs::write(&mine, "my own edit").unwrap();
-    let error = b.engine.undo(None).await.unwrap_err().to_string();
-    assert!(error.contains("mine.txt"), "{error}");
+    b.engine.undo(None).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
-
-    std::fs::remove_file(&mine).unwrap();
     b.engine.undo(None).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
     b.engine.undo(None).await.unwrap();
     assert!(!file.exists());
     assert!(b.engine.undo(None).await.is_err());
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "my own edit");
 }
 
 #[tokio::test]
@@ -1495,12 +1493,12 @@ async fn after_a_crash_undo_names_what_it_would_take_and_takes_nothing() {
     let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
     let mine = b.dir.path().join("mine.txt");
     std::fs::write(&mine, "an hour of my work").unwrap();
-    let said = b.engine.undo(None).await.map(|u| u.to_string());
-    assert!(mine.exists(), "{said:?}");
-    let error = said.unwrap_err().to_string();
+    let said = b.engine.undo(None).await.unwrap().told("undo");
+    let there = |name: &str| b.dir.path().join(name).exists();
+    assert!(there("mine.txt") && there("b.txt"), "{said}");
     assert!(
-        error.contains("b.txt") && error.contains("mine.txt"),
-        "{error}"
+        said.contains("b.txt") && said.contains("mine.txt") && !said.contains("put back"),
+        "{said}"
     );
 }
 
@@ -1509,9 +1507,10 @@ async fn a_turn_cut_off_by_a_crash_can_be_undone_later_and_so_can_those_before_i
     let mut b = crashed(write("b.txt", "by the agent"), vec![say("hi")]).await;
     let never = CancellationToken::new();
     b.engine.turn("what did you do?", &never).await.unwrap();
-    let error = b.engine.undo(None).await.unwrap_err().to_string();
-    assert!(error.contains("b.txt"), "{error}");
-    let id = error.rsplit(' ').next().unwrap();
+    b.engine.undo(None).await.unwrap();
+    let said = b.engine.undo(None).await.unwrap().told("undo");
+    assert!(said.contains("b.txt"), "{said}");
+    let id = said.rsplit(' ').next().unwrap();
     b.engine.undo(Some(id)).await.unwrap();
     let there = |name: &str| b.dir.path().join(name).exists();
     assert!(there("one.txt") && !there("b.txt"));
@@ -1526,17 +1525,19 @@ async fn a_message_that_fails_at_once_does_not_hide_the_turn_that_was_cut_off() 
     b.engine.router.set_main(nowhere);
     let never = CancellationToken::new();
     b.engine.turn("hello", &never).await.unwrap_err();
-    let error = b.engine.undo(None).await.unwrap_err().to_string();
-    let id = error.rsplit(' ').next().unwrap();
+    let said = b.engine.undo(None).await.unwrap().told("undo");
+    let id = said.rsplit(' ').next().unwrap();
     b.engine.undo(Some(id)).await.unwrap();
     let there = |name: &str| b.dir.path().join(name).exists();
-    assert!(there("one.txt") && !there("b.txt"), "{error}");
+    assert!(there("one.txt") && !there("b.txt"), "{said}");
 }
 
 #[tokio::test]
-async fn a_crash_that_changed_nothing_is_no_turn_to_undo() {
+async fn a_crash_that_changed_nothing_leaves_no_doubt_about_files() {
     let miss = json!({"path": "a.txt", "old": "nowhere", "new": "x"});
     let mut b = crashed(call("edit", miss), vec![]).await;
+    let undone = b.engine.undo(None).await.unwrap();
+    assert!(undone.left.is_empty(), "{undone:?}");
     b.engine.undo(None).await.unwrap();
     assert!(!b.dir.path().join("one.txt").exists());
 }
@@ -1674,7 +1675,7 @@ async fn a_call_whose_result_was_never_saved_is_closed_by_the_next_message() {
         panic!("{sent:?}")
     };
     assert_eq!(results[0].outcome, Outcome::Interrupted);
-    assert_eq!(sent, rebuild(b.engine.session.events())[..sent.len()]);
+    assert_eq!(sent, rebuild(&b.engine.session.now().events)[..sent.len()]);
 }
 
 #[tokio::test]
@@ -1772,8 +1773,8 @@ async fn a_turn_that_was_dropped_is_still_known_after_the_next_one() {
     b.engine.undo(None).await.unwrap();
     let there = |name: &str| b.dir.path().join(name).exists();
     assert!(there("b.txt") && !there("c.txt"));
-    let error = b.engine.undo(None).await.unwrap_err().to_string();
-    assert!(error.contains("b.txt"), "{error}");
+    let said = b.engine.undo(None).await.unwrap().told("undo");
+    assert!(there("b.txt") && said.contains("b.txt"), "{said}");
 }
 
 #[tokio::test]

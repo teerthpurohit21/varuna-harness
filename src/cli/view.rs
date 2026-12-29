@@ -346,6 +346,10 @@ impl View {
             }
             LiveEvent::Notice { text } => self.remark(&paint.dim(&plain(text))),
             LiveEvent::Error { message } => self.remark(&paint.red(&plain(message))),
+            LiveEvent::Message { text, .. } => {
+                let (before, said) = self.heard(text);
+                before.into_iter().chain(said).collect()
+            }
             LiveEvent::Agent { agent, event } => self.helper(agent, event, now),
             LiveEvent::Answer { agent, text } => {
                 let before = self.pause();
@@ -499,6 +503,17 @@ impl View {
             _ => format!("now using {backend}, the other one is not answering"),
         };
         self.remark(&self.paint.yellow(&line))
+    }
+
+    /// The user's own words, at the place where whoever works has read them, and what was still to be
+    /// shown before them.
+    pub fn heard(&mut self, message: &str) -> (Lines, Lines) {
+        let before = self.pause();
+        let gap = self.reply.apart().then(Line::blank);
+        let message = Line::message(message);
+        self.shown(&message);
+        self.next_reply();
+        (before, gap.into_iter().chain([message]).collect())
     }
 
     /// Why a model is not answering. Without a live row this has to say that it goes on by itself.

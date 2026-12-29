@@ -522,6 +522,7 @@ fn brief(root: &Path, shown: &str, left_out: &[String], context: Vec<String>) ->
         resume: None,
         started: None,
         tools: None,
+        messages: None,
     }
 }
 

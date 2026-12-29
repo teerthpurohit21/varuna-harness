@@ -79,6 +79,7 @@ pub(super) async fn run(command: Command, cx: Context) -> Result<ExitCode> {
         }
         Command::Undo { list: true, .. } => print_checkpoints(&cx).await?,
         Command::Undo { checkpoint, .. } => undo_change(&cx, checkpoint.as_deref()).await?,
+        Command::Redo => redo_change(&cx).await?,
         Command::Graph { question } => ask_graph(&cx, &question.join(" "))?,
         Command::Commit { message, paths } => commit(&cx, &message, &paths).await?,
         Command::Pr {
@@ -221,7 +222,20 @@ async fn undo_change(cx: &Context, checkpoint: Option<&str>) -> Result<()> {
         .latest()?
         .ok_or_else(|| Error::Other("there is no session here to undo".into()))?;
     let undone = undo::undo(&cx.workspace, &mut store.resume(&latest.id)?, checkpoint).await?;
-    println!("{}", plain(&undone.to_string()));
+    println!("{}", plain(&undone.told("varuna undo")));
+    if undone.message.is_some() {
+        println!("`varuna redo` cancels that");
+    }
+    Ok(())
+}
+
+async fn redo_change(cx: &Context) -> Result<()> {
+    let store = cx.store();
+    let latest = store
+        .latest()?
+        .ok_or_else(|| Error::Other("there is no session here".into()))?;
+    let undone = undo::redo(&cx.workspace, &mut store.resume(&latest.id)?).await?;
+    println!("{}", plain(&undone.told("varuna undo")));
     Ok(())
 }
 

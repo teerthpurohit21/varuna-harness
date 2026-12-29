@@ -12,6 +12,7 @@ pub mod eval;
 pub mod extend;
 pub mod graph;
 pub mod mcp;
+mod pending;
 pub mod permissions;
 pub(crate) mod process;
 pub mod protocol;

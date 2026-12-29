@@ -17,13 +17,14 @@ use super::start::{open, opening_words};
 use super::todo::Todos;
 use super::ui::{Format, Paint, plain};
 use super::window::Opening;
-use super::{Context, choose, login};
+use super::{Context, back, choose, login};
 use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, installed};
+use crate::engine::{Engine, Stop, installed, undo};
 use crate::session::Event;
+use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
 use crate::verify::{Ladder, Status};
 use crate::workspace::slashed;
@@ -37,7 +38,15 @@ const HELP: &[(&str, &str)] = &[
         "another way in: an agent, an account, a key, a free model",
     ),
     ("/review", "another vendor's agent reviews the changes"),
-    ("/undo", "put the files back to before the last change"),
+    (
+        "/undo",
+        "take the last message back, and what it did to the files",
+    ),
+    ("/redo", "cancel that, until something new is sent"),
+    (
+        "/back",
+        "the same for an earlier message, picked from a list",
+    ),
     ("/verify", "run every check"),
     ("/plan", "plan first, change nothing: /plan add dark mode"),
     ("/approve", "carry out the last plan"),
@@ -58,6 +67,15 @@ const HELP: &[(&str, &str)] = &[
 /// Longer than this and the box does without the branch.
 const GIT_LIMIT: Duration = Duration::from_millis(300);
 const KEYS: &[(&str, &str)] = &[
+    (
+        "enter",
+        "sends. A model that works reads it at its next step. Alone: the first that waits goes there",
+    ),
+    (
+        "ctrl-x enter",
+        "while something runs: sends it when that is done",
+    ),
+    ("up", "takes back the last message that waits"),
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
@@ -182,13 +200,13 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     if cx.global.resume.is_some() {
-        recall(&mut chat, &cx, &engine)?;
+        recall(&mut chat, &engine);
     }
     chat.names = names(&engine, &cx);
     let mut session = Session {
         cx,
+        last_plan: engine.open_plan(),
         engine,
-        last_plan: None,
         need: None,
         asked_checks: false,
     };
@@ -276,32 +294,65 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
+/// Every agent and model that worked in this chat, also for another one.
+fn workers(events: &[Event]) -> Vec<String> {
+    // Work that was taken back in the chat only can still be in the files.
+    let stays = events.iter().any(|e| {
+        let left = e.payload["left"].as_array();
+        e.kind == WENT_BACK
+            && (e.payload["with_files"] == false || left.is_some_and(|left| !left.is_empty()))
+    });
+    let events = match stays {
+        true => events.iter().collect(),
+        false => Now::of(events).events,
+    };
+    let mut names: Vec<String> = events
+        .into_iter()
+        .filter(|e| matches!(e.kind.as_str(), "routing" | "cost_recorded"))
+        .filter_map(|e| e.payload["backend"].as_str())
+        .flat_map(|names| names.split(" + ").map(String::from))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Show an earlier conversation, all that was said in it and the tasks that remained.
-fn recall(chat: &mut Chat, cx: &Context, engine: &Engine) -> Result<()> {
-    let events = cx.store().read(engine.session.id())?;
-    chat.view.todos = Todos::of(&events);
-    for said in conversation(&events) {
+pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
+    let now = engine.session.now();
+    chat.view.todos = Todos::of(now.events.iter().copied());
+    for said in conversation(&now.events) {
         match said {
-            Said::User(text) => chat.echo(&text),
+            Said::User(text, at) => {
+                chat.echo(&text);
+                chat.mark(at.saturating_sub(1));
+            }
             Said::Agent(text) => chat.answer(&text),
         }
     }
-    Ok(())
+    if !now.open.is_empty() {
+        chat.say("");
+        let text = "  what followed was taken back, and /redo brings it again";
+        chat.say(&chat.paint.dim(text));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Said {
-    User(String),
+    /// With its number in the session.
+    User(String, u64),
     Agent(String),
 }
 
 /// What the user and the agents said, without the notes that Varuna wrote to a model.
-fn conversation(events: &[Event]) -> Vec<Said> {
+fn conversation(events: &[&Event]) -> Vec<Said> {
     let said = events.iter().filter_map(|event| {
-        let text = event.payload["text"].as_str().filter(|t| !t.is_empty())?;
+        let text = undo::typed(event).filter(|text| !text.is_empty())?;
         match event.kind.as_str() {
-            "user_message" if event.payload["source"] == "user" => Some(Said::User(text.into())),
-            "assistant_message" => Some(Said::Agent(text.into())),
+            "user_message" if event.payload["source"] == "user" => {
+                Some(Said::User(text, event.sequence))
+            }
+            "assistant_message" => Some(Said::Agent(text)),
             _ => None,
         }
     });
@@ -330,12 +381,12 @@ impl Session {
         match name {
             "help" => {
                 /// Below the key, where the explanations go on.
-                const COLUMN: &str = "             ";
+                const COLUMN: &str = "               ";
                 let paint = chat.paint;
                 for list in [HELP, KEYS] {
                     chat.say("");
                     for (key, what) in list {
-                        let key = paint.accent(&format!("{key:<10}"));
+                        let key = paint.accent(&format!("{key:<12}"));
                         let line = Line::words(paint.dim(what));
                         chat.show(vec![line.behind(&format!("  {key} "), COLUMN)]);
                     }
@@ -403,8 +454,16 @@ impl Session {
                 });
             }
             "undo" => {
-                let undone = self.engine.undo((!rest.is_empty()).then_some(rest)).await?;
-                chat.say(&format!("  {}", plain(&undone.to_string())));
+                back::undo(chat, &mut self.engine, rest).await?;
+                self.last_plan = self.engine.open_plan();
+            }
+            "redo" => {
+                back::redo(chat, &mut self.engine).await?;
+                self.last_plan = self.engine.open_plan();
+            }
+            "back" => {
+                back::pick(chat, &mut self.engine).await?;
+                self.last_plan = self.engine.open_plan();
             }
             "permissions" => chat.say(&commands::permissions(&self.engine.gate(), rest)?),
             "resume" | "sessions" => self.resume(chat, rest).await?,
@@ -472,8 +531,11 @@ impl Session {
             return Ok(false);
         }
         let cancel = CancellationToken::new();
+        self.engine.pending = chat.pending.clone();
         // Before the turn, which a second ctrl-c or a crash can end at any time.
         chat.parting = Some(self.way_back(chat.paint));
+        chat.begin_turn(self.engine.session.events().len());
+        self.engine.typed(line);
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
             Order::Written(text) => {
@@ -687,7 +749,7 @@ impl Session {
         let by = (!by.is_empty()).then(|| by.to_owned());
         let author = self.engine.router.main().label().to_owned();
         let in_charge = [author.clone()];
-        let mut used = self.workers();
+        let mut used = workers(self.engine.session.events());
         if used.is_empty() {
             used = in_charge.to_vec();
         }
@@ -738,19 +800,6 @@ impl Session {
         Ok(())
     }
 
-    /// Every agent and model that worked in this chat, also for another one.
-    fn workers(&self) -> Vec<String> {
-        let events = self.engine.session.events().iter();
-        let mut names: Vec<String> = events
-            .filter(|e| matches!(e.kind.as_str(), "routing" | "cost_recorded"))
-            .filter_map(|e| e.payload["backend"].as_str())
-            .flat_map(|names| names.split(" + ").map(String::from))
-            .collect();
-        names.sort();
-        names.dedup();
-        names
-    }
-
     async fn resume(&mut self, chat: &mut Chat, id: &str) -> Result<()> {
         let id = if id.is_empty() {
             let now = self.engine.session.id().to_owned();
@@ -781,7 +830,8 @@ impl Session {
         global.model = None;
         self.restart(chat, global).await?;
         chat.clear();
-        recall(chat, &self.cx, &self.engine)
+        recall(chat, &self.engine);
+        Ok(())
     }
 
     async fn restart(&mut self, chat: &mut Chat, mut global: super::Global) -> Result<()> {
@@ -800,7 +850,7 @@ impl Session {
         self.engine.set_mode(mode);
         rename(chat, &self.engine, &cx);
         self.cx = cx;
-        self.last_plan = None;
+        self.last_plan = self.engine.open_plan();
         Ok(())
     }
 
@@ -1026,21 +1076,51 @@ mod tests {
     use super::*;
     use crate::BackendErrorKind;
 
+    /// A session of these events, with numbers from 1 on.
+    fn numbered() -> impl FnMut(&str, serde_json::Value) -> Event {
+        let mut sequence = 0;
+        move |kind, payload| {
+            sequence += 1;
+            Event {
+                schema_version: 1,
+                event_id: String::new(),
+                session_id: String::new(),
+                sequence,
+                recorded_at: chrono::Utc::now(),
+                kind: kind.into(),
+                payload,
+            }
+        }
+    }
+
+    #[test]
+    fn who_wrote_what_was_taken_back_may_review_unless_it_is_still_in_the_files() {
+        for (with_files, left, worked) in [
+            (true, json!([]), &["claude"][..]),
+            (true, json!(["a.txt"]), &["claude", "codex"]),
+            (false, json!([]), &["claude", "codex"]),
+        ] {
+            let mut event = numbered();
+            let back = json!({"to": 2, "with_files": with_files, "left": left});
+            let events = [
+                event("routing", json!({"backend": "claude"})),
+                event("routing", json!({"backend": "codex"})),
+                event("went_back", back),
+            ];
+            assert_eq!(workers(&events), worked);
+        }
+    }
+
     #[test]
     fn a_resumed_chat_shows_all_that_was_said() {
-        let event = |kind: &str, payload| Event {
-            schema_version: 1,
-            event_id: String::new(),
-            session_id: String::new(),
-            sequence: 0,
-            recorded_at: chrono::Utc::now(),
-            kind: kind.into(),
-            payload,
-        };
+        let mut event = numbered();
         let events = [
             event("user_message", json!({"text": "first", "source": "user"})),
             event("assistant_message", json!({"text": "one"})),
-            event("user_message", json!({"text": "second", "source": "user"})),
+            event(
+                "user_message",
+                json!({"text": "a long text of a skill", "typed": "/second", "source": "user"}),
+            ),
             event("assistant_message", json!({"text": "two"})),
             event(
                 "user_message",
@@ -1049,10 +1129,16 @@ mod tests {
             event("assistant_message", json!({"text": ""})),
         ];
         let (user, agent) = (
-            |t: &str| Said::User(t.into()),
+            |t: &str, at| Said::User(t.into(), at),
             |t: &str| Said::Agent(t.into()),
         );
-        let all = [user("first"), agent("one"), user("second"), agent("two")];
+        let all = [
+            user("first", 1),
+            agent("one"),
+            user("/second", 3),
+            agent("two"),
+        ];
+        let events: Vec<&Event> = events.iter().collect();
         assert_eq!(conversation(&events), all);
     }
 

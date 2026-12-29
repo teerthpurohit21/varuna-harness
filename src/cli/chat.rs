@@ -1,7 +1,6 @@
 //! The terminal side of a chat: what the user does, and what agents say meanwhile. How it looks is in
 //! `window`, and what the mouse does in `mouse`.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
@@ -14,6 +13,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::back::Undos;
 use super::input::{Input, Typed};
 use super::keys::{Keys, keys};
 use super::line::{Line, Lines};
@@ -30,6 +30,7 @@ use super::window::{Areas, Opening};
 use super::{commands, stop_signal};
 use crate::config::Mode;
 use crate::engine::Gate;
+use crate::pending::{Pending, When};
 use crate::permissions::Approver;
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::Workspace;
@@ -41,6 +42,7 @@ const PICTURE: Duration = Duration::from_millis(20);
 const LEAVE_LIMIT: Duration = Duration::from_secs(12);
 /// What another program gets to end by itself after the terminal closed.
 const GUEST_LIMIT: Duration = Duration::from_secs(2);
+const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
 const STOP_ALL: &str = "esc again stops all the agents";
@@ -59,6 +61,9 @@ pub struct Chat {
     pub view: View,
     /// The conversation.
     pub(super) page: Page,
+    /// So many lines at its end are the last message as it was typed, with nothing after them yet.
+    pub(super) echoed: usize,
+    pub(super) undone: Undos,
     /// So many agents have their section in it.
     seated: usize,
     /// The agent whose own page is in its place.
@@ -79,10 +84,14 @@ pub struct Chat {
     /// The word whose completions were closed with Escape.
     unwanted: String,
     pub names: Vec<Item>,
-    /// Messages for after the running turn.
-    pub(super) queue: VecDeque<String>,
+    /// What the user wrote while something ran.
+    pub pending: Pending,
     /// The turn before them was stopped or failed, so they wait for the user as well.
     pub(super) held: bool,
+    /// So many events the session had before the turn that runs, or that `/undo` has stopped.
+    pub(super) turn: Option<u64>,
+    /// The user wants that turn undone, and that comes before anything that waits.
+    undo_next: bool,
     /// What agents may do now.
     pub mode: Mode,
     /// Who works, and where: in the top edge of the box, the most important first.
@@ -123,6 +132,8 @@ pub(super) enum Seat {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Did {
     Sent(String),
+    /// The same for after what runs now.
+    Kept(String),
     Picked(Option<usize>),
     /// The answer to a question of the chat itself.
     Told(Option<Reply>),
@@ -158,6 +169,8 @@ impl Chat {
             keys: Some(keys),
             paint,
             page: Page::default(),
+            echoed: 0,
+            undone: Undos::new(),
             seated: 0,
             opened: None,
             pointed: None,
@@ -170,8 +183,10 @@ impl Chat {
             popup: None,
             unwanted: String::new(),
             names: Vec::new(),
-            queue: VecDeque::new(),
+            pending: Pending::default(),
             held: false,
+            turn: None,
+            undo_next: false,
             mode: Mode::Ask,
             status: Vec::new(),
             cost: String::new(),
@@ -202,6 +217,9 @@ impl Chat {
 
     /// Put lines at the end of the conversation.
     pub fn show(&mut self, lines: Lines) {
+        if !lines.is_empty() {
+            self.echoed = 0;
+        }
         self.page.add(lines);
     }
 
@@ -228,6 +246,7 @@ impl Chat {
         self.view.shown(&message);
         self.view.next_reply();
         self.show(gap.then(Line::blank).into_iter().chain([message]).collect());
+        self.echoed = 1 + usize::from(gap);
         self.go_to_end();
     }
 
@@ -240,6 +259,8 @@ impl Chat {
     /// Begin again with an empty window.
     pub fn clear(&mut self) {
         self.page = Page::default();
+        self.echoed = 0;
+        self.undone.clear();
         self.seated = 0;
         self.view.clear();
         self.opened = None;
@@ -279,15 +300,18 @@ impl Chat {
 
     /// The next message: one that was waiting, or what the user sends now. `None` means leave.
     pub fn waiting(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.undo_next) {
+            return Some(UNDO.into());
+        }
         if self.held {
             return None;
         }
-        self.queue.pop_front()
+        self.pending.take_first()
     }
 
     /// Give back a message whose turn did not run. It goes again when the user says so.
     pub fn give_back(&mut self, message: &str) {
-        self.queue.push_front(message.into());
+        self.pending.put_back(message);
         self.held = true;
     }
 
@@ -298,7 +322,7 @@ impl Chat {
 
     /// Whatever is waiting was written for after a finished turn, and this one is not.
     pub fn hold(&mut self) {
-        self.held = !self.queue.is_empty();
+        self.held = !self.pending.is_empty();
     }
 
     /// `during`, for work that may be dropped half way.
@@ -328,12 +352,18 @@ impl Chat {
                         self.leaving = true;
                         cancel.cancel();
                     }
+                    Did::Sent(message) if message == UNDO && self.turn.is_some() => {
+                        self.undo_next = true;
+                        cancel.cancel();
+                        self.hint("stopping, and then this goes back");
+                    }
                     Did::Sent(message) => {
                         self.go_to_end();
                         if !self.permissions(&message) {
-                            self.queue.push_back(message);
+                            self.pending.add(&message, When::NextStep);
                         }
                     }
+                    Did::Kept(message) => self.pending.add(&message, When::Afterwards),
                     Did::Quit if cancel.is_cancelled() => self.quit(),
                     Did::Leave => {
                         self.leaving = true;
@@ -360,7 +390,9 @@ impl Chat {
         }
         self.ended = (!cancel.is_cancelled()).then_some("It is done.");
         self.clear_seat();
-        self.held = !self.queue.is_empty() && (self.held || cancel.is_cancelled());
+        self.pending.settle();
+        self.held = !self.pending.is_empty() && (self.held || cancel.is_cancelled());
+        self.turn = self.turn.filter(|_| self.undo_next);
         result
     }
 
@@ -453,7 +485,7 @@ impl Chat {
         if let Some(how) = self
             .ended
             .take()
-            .filter(|_| self.queue.is_empty() || self.held)
+            .filter(|_| self.pending.is_empty() || self.held)
         {
             self.tell(how);
         }
@@ -561,7 +593,7 @@ impl Chat {
         moves.then_some(FRAME)
     }
 
-    fn take(&mut self, event: &LiveEvent) {
+    pub(super) fn take(&mut self, event: &LiveEvent) {
         let now = Instant::now();
         // The agents get their places when the first of them begins, and not when they are named: the
         // user may have to allow it first.
@@ -571,6 +603,14 @@ impl Chat {
         if let LiveEvent::Answer { agent, text } = event {
             let (at, lines) = self.view.answer(agent, text, now);
             self.page.answer(at, lines);
+            return;
+        }
+        if let LiveEvent::Message { text, events } = event {
+            let (before, said) = self.view.heard(text);
+            self.show(before);
+            // It can be taken back without what came before it.
+            self.page.mark(self.page.len(), *events);
+            self.show(said);
             return;
         }
         let lines = self.view.event(event, now);
@@ -585,6 +625,7 @@ impl Chat {
             let before = self.view.pause();
             self.show(before);
             self.page.add_agent(self.seated);
+            self.echoed = 0;
             self.view.team_shown();
             self.seated += 1;
         }
@@ -816,7 +857,7 @@ impl Chat {
     }
 
     /// Whether this is what the user was last told, a moment ago.
-    fn told(&self, hint: &str) -> bool {
+    pub(super) fn told(&self, hint: &str) -> bool {
         self.hint.as_ref().is_some_and(|(shown, _)| shown == hint)
     }
 
@@ -833,7 +874,7 @@ impl Chat {
 
     fn typing(&mut self, key: &KeyEvent) -> Option<Did> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(did) = self.completing(key) {
+        if let Some(did) = self.about_waiting(key).or_else(|| self.completing(key)) {
             return did;
         }
         if self.among_agents(key) {
@@ -866,17 +907,6 @@ impl Chat {
                 return None;
             }
             KeyCode::BackTab => return Some(Did::NextMode),
-            KeyCode::Enter if self.input.text().is_empty() && self.held && !self.busy => {
-                self.held = false;
-                return self.queue.pop_front().map(Did::Sent);
-            }
-            // Take back the last one that is still waiting.
-            KeyCode::Up if self.input.text().is_empty() && !self.queue.is_empty() => {
-                let message = self.queue.pop_back()?;
-                self.input.set(&message);
-                self.held &= !self.queue.is_empty();
-                return None;
-            }
             _ => {}
         }
         let typed = self.input.key(key);

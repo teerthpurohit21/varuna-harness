@@ -427,7 +427,7 @@ impl Agent {
         let id = engine.session.id().to_owned();
         if resume.is_some() {
             let mut view = View::new(engine.workspace.root());
-            for event in engine.session.events() {
+            for event in engine.session.now().events {
                 if let Some(update) = view.replay(event) {
                     self.update(&id, update);
                 }
@@ -769,6 +769,7 @@ impl View {
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
+            LiveEvent::Message { text, .. } => chunk("user_message_chunk", &text),
             LiveEvent::Task { id, state } => thought(&format!("Task {id}: {state}")),
             LiveEvent::Agent { agent, event } => match *event {
                 LiveEvent::ToolStart { call } => thought(&format!("[{agent}] {}", title(&call))),
@@ -794,7 +795,8 @@ impl View {
         match event.kind.as_str() {
             // Other sources are notes from Varuna to the model.
             "user_message" if payload["source"] == "user" => {
-                Some(chunk("user_message_chunk", text))
+                let typed = payload["typed"].as_str().unwrap_or(text);
+                Some(chunk("user_message_chunk", typed))
             }
             "assistant_message" if !text.is_empty() => Some(chunk("agent_message_chunk", text)),
             "tool_call_emitted" => {
@@ -1142,6 +1144,21 @@ mod tests {
             reply["result"]["sessionId"].as_str().unwrap().to_owned()
         }
 
+        async fn load(&mut self, id: u64, cwd: &Path, session: &str) -> Vec<Value> {
+            let params = json!({"cwd": cwd, "sessionId": session, "mcpServers": []});
+            // A child another test is just starting can hold a copy of the session lock for a moment.
+            let mut seen = Vec::new();
+            for _ in 0..200 {
+                self.request(id, "session/load", params.clone()).await;
+                seen = self.until(id).await;
+                if seen.last().unwrap()["error"].is_null() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            seen
+        }
+
         async fn leave(self) -> Result<()> {
             drop((self.write, self.lines));
             tokio::time::timeout(Duration::from_secs(20), self.server)
@@ -1378,17 +1395,7 @@ mod tests {
         assert!(!dir.path().join("a.txt").exists());
 
         let mut editor = Editor::start(vec![say("Still here.")]).await;
-        let params = json!({"cwd": dir.path(), "sessionId": session, "mcpServers": []});
-        // A child another test is just starting can hold a copy of the session lock for a moment.
-        let mut seen = Vec::new();
-        for _ in 0..200 {
-            editor.request(4, "session/load", params.clone()).await;
-            seen = editor.until(4).await;
-            if seen.last().unwrap()["error"].is_null() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let seen = editor.load(4, dir.path(), &session).await;
         assert_eq!(seen.last().unwrap()["result"], json!({}));
         let kinds: Vec<&str> = seen
             .iter()
@@ -1405,6 +1412,37 @@ mod tests {
         editor.prompt(5, &session, "hello?").await;
         let reply = editor.until(5).await.pop().unwrap();
         assert_eq!(reply["result"]["stopReason"], "end_turn");
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_editor_is_not_shown_what_the_user_took_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::start(vec![say("One."), say("Two.")]).await;
+        let session = editor.session(dir.path()).await;
+        for (id, text) in [(2, "first"), (3, "second")] {
+            editor.prompt(id, &session, text).await;
+            editor.until(id).await;
+        }
+        editor.leave().await.unwrap();
+
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let store = SessionStore::new(workspace.state_dir(), Vec::new());
+        let mut open = store.resume(&session);
+        for _ in 0..200 {
+            if open.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            open = store.resume(&session);
+        }
+        let undone = crate::engine::undo::undo(&workspace, &mut open.unwrap(), None).await;
+        assert_eq!(undone.unwrap().message.unwrap().said, "second");
+
+        let mut editor = Editor::start(vec![]).await;
+        let seen = json!(editor.load(4, dir.path(), &session).await).to_string();
+        assert!(seen.contains("first") && seen.contains("One."), "{seen}");
+        assert!(!seen.contains("second") && !seen.contains("Two."), "{seen}");
         editor.leave().await.unwrap();
     }
 
