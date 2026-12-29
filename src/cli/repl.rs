@@ -22,7 +22,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, installed, undo};
+use crate::engine::{Compacted, Engine, SUMMARY, Stop, installed, undo};
 use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
@@ -46,6 +46,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "/back",
         "the same for an earlier message, picked from a list",
+    ),
+    (
+        "/compact",
+        "shorten what the model has to read, with your words on what to keep",
     ),
     ("/verify", "run every check"),
     ("/plan", "plan first, change nothing: /plan add dark mode"),
@@ -361,6 +365,7 @@ impl Session {
     }
 
     async fn step(&mut self, chat: &mut Chat, line: &str) -> Result<()> {
+        self.engine.settle()?;
         let Some(command) = line.strip_prefix('/') else {
             self.talk(chat, line, Order::Typed(line)).await?;
             return Ok(());
@@ -456,6 +461,18 @@ impl Session {
                 back::pick(chat, &mut self.engine).await?;
                 self.last_plan = self.engine.open_plan();
             }
+            "compact" => {
+                let cancel = CancellationToken::new();
+                let work = self.engine.compact(rest, &cancel);
+                match chat.during(&cancel, work).await? {
+                    // The engine says so itself, with what it cost.
+                    Compacted::Done => {}
+                    Compacted::Nothing => chat.say("  There is nothing to shorten yet."),
+                    Compacted::Alone(agent) => chat.say(&format!(
+                        "  {agent} keeps this conversation on its own side, and decides itself when to shorten it."
+                    )),
+                }
+            }
             "permissions" => chat.say(&commands::permissions(&self.engine.gate(), rest)?),
             "resume" | "sessions" => self.resume(chat, rest).await?,
             "new" => {
@@ -476,6 +493,9 @@ impl Session {
                     "  ${} paid by the token. Subscriptions are not counted.",
                     session.total_cost_usd()
                 );
+                if let Some(cost) = session.cost_of(SUMMARY) {
+                    line += &format!(" ${cost} of it was for shortening the conversation.");
+                }
                 if session.unpriced() > 0 {
                     line += &format!(
                         " {} replies have no known price, so the real cost is higher.",

@@ -829,7 +829,7 @@ async fn an_ask_rule_for_an_agent_holds_in_every_mode() {
 #[tokio::test]
 async fn an_agent_is_told_the_summary_that_took_the_place_of_the_chat() {
     let dir = repo().await;
-    let script = vec![say("## Goal\nSUMMARY OF DECISIONS")];
+    let script = vec![say("## Objective\nSUMMARY OF DECISIONS")];
     let mut engine = chat(dir.path(), test_config(), script).await;
     engine.push_user("first", "user").unwrap();
     let mark = json!({"agent": "claude", "session_ref": "s"});
@@ -844,7 +844,10 @@ async fn an_agent_is_told_the_summary_that_took_the_place_of_the_chat() {
     let (spec, backend) = engine.router.for_role(Role::Edit).await.unwrap();
     let tier = model::Tier { spec, backend };
     let never = CancellationToken::new();
-    engine.free_context(&tier, true, &never).await.unwrap();
+    engine
+        .free_context(&tier, Role::Edit, true, &never)
+        .await
+        .unwrap();
     engine.push_answer("AN ANSWER SINCE").unwrap();
     engine.push_user("later", "user").unwrap();
 

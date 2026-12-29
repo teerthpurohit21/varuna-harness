@@ -19,7 +19,7 @@ use crate::verify::{Status, verdict};
 use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
-const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// What claude says when it is to go on with a conversation it does not have.
 const LOST: &str = "No conversation found";
 
@@ -34,13 +34,17 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
         let id = split(name).0;
+        self.may_start(id)?;
+        self.work_of(installed(id)?, name, input, cancel).await
+    }
+
+    pub(super) fn may_start(&self, id: &str) -> Result<()> {
         if !self.trusted {
             return Err(Error::Trust(format!(
                 "{id} loads this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it"
             )));
         }
-        still_trusted(&self.workspace)?;
-        self.work_of(installed(id)?, name, input, cancel).await
+        still_trusted(&self.workspace)
     }
 
     /// The agent works on the task until its checks pass or it had all its tries.

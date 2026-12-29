@@ -301,7 +301,7 @@ async fn bounded(text: String, max: usize, workspace: &Workspace) -> String {
     cut_middle(text, max.saturating_sub(note.len())) + &note
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
         .iter()

@@ -37,6 +37,12 @@ impl Purse {
         state.limit > 0.0 && state.spent > state.limit
     }
 
+    /// What the turn may still cost. `None` when there is no limit.
+    pub fn left(&self) -> Option<f64> {
+        let state = self.state();
+        (state.limit > 0.0).then(|| (state.limit - state.spent).max(0.0))
+    }
+
     /// A limit does not need exact decimals. The session keeps those.
     pub fn pay(&self, cost: &CostRecord, live: &LiveSink) {
         let usd = cost.cost_usd.as_ref().and_then(|usd| usd.parse().ok());

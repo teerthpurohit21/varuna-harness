@@ -24,9 +24,11 @@ use crate::verify::{Before, Evidence, Ladder, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
+mod ahead;
 mod allowed;
 pub mod context;
 mod delegate;
+mod facts;
 mod graph_tool;
 mod mention;
 mod model;
@@ -38,12 +40,18 @@ pub mod prompt;
 mod purse;
 pub mod review;
 pub mod router;
+mod shorten;
+mod size;
+mod summary;
 mod team;
 pub mod undo;
 mod worker;
 
 pub(crate) use delegate::installed;
 use router::{Router, Target};
+pub use shorten::Compacted;
+use size::Measured;
+pub use summary::PURPOSE as SUMMARY;
 pub use team::Gate;
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -144,8 +152,9 @@ pub struct Engine {
     failed_tests: Vec<Evidence>,
     /// Tokens every request carries besides the messages: instructions and tool schemas.
     overhead: usize,
-    /// Real size of the last request: how many messages it had, and its tokens.
-    measured: Option<(usize, usize)>,
+    measured: Option<Measured>,
+    /// The summary that is written before it is needed.
+    ahead: ahead::Ahead,
     /// The model last written to the log, so a resumed session keeps using it.
     logged_model: String,
     purse: purse::Purse,
@@ -266,7 +275,8 @@ impl Engine {
             goal: String::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
-            measured: None,
+            measured: past.measured,
+            ahead: ahead::Ahead::default(),
             logged_model: String::new(),
             purse,
             helper: false,
@@ -312,6 +322,7 @@ impl Engine {
     /// `@claude ... @codex ...` in it gives each named agent its part, all at the same time.
     pub async fn turn(&mut self, input: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
         let jobs = self.jobs(input);
+        self.settle()?;
         self.purse.refill(self.config.max_turn_usd);
         self.turn_with(input, jobs, cancel).await
     }
@@ -339,6 +350,7 @@ impl Engine {
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
     pub async fn follow(&mut self, text: &str, cancel: &CancellationToken) -> Result<TurnOutcome> {
+        self.settle()?;
         self.purse.refill(self.config.max_turn_usd);
         self.turn_with(text, Ok(Vec::new()), cancel).await
     }
@@ -411,7 +423,11 @@ impl Engine {
             }
             other => other,
         };
-        let outcome = self.note_changes().await.and(outcome);
+        let mut outcome = self.note_changes().await.and(outcome);
+        if cancel.is_cancelled() || !self.consent.approver.attended() {
+            outcome = self.stop_unfinished().and(outcome);
+        }
+        let outcome = self.settle().and(outcome);
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
         match &outcome {
@@ -450,8 +466,7 @@ impl Engine {
     fn close_interrupted(&mut self) -> Result<()> {
         if close_dangling(&mut self.messages) || !self.session.pending_calls().is_empty() {
             self.session.close_interrupted()?;
-            self.messages = rebuild(&self.session.now().events);
-            self.measured = None;
+            (self.messages, self.measured) = replay(&self.session.now().events);
         }
         Ok(())
     }
@@ -876,17 +891,39 @@ fn context_block(context: &str) -> String {
     format!("\n\n<context>\n{context}\n</context>")
 }
 
-/// Conversation state from durable events only.
 fn rebuild(events: &[&Event]) -> Vec<Message> {
+    replay(events).0
+}
+
+/// What a request of ours had, if this is the bill for it.
+fn asked_with(event: &Event) -> Option<Usage> {
+    let is_step = event.kind == "cost_recorded"
+        // A wrapped agent has a conversation of its own.
+        && event.payload["backend"].as_str().is_some_and(|name| name.contains('/'));
+    is_step.then(|| serde_json::from_value(event.payload["usage"].clone()).ok())?
+}
+
+/// Conversation state from durable events only, and how large it was when a provider last counted it.
+fn replay(events: &[&Event]) -> (Vec<Message>, Option<Measured>) {
     let mut messages: Vec<Message> = Vec::new();
+    let mut measured = None;
+    let mut asked = None;
     for event in events {
         let payload = &event.payload;
+        if event.kind == "cost_recorded" && payload["purpose"] == SUMMARY {
+            continue;
+        }
+        // Every answer of a model comes right after its bill.
+        let answered = std::mem::replace(&mut asked, asked_with(event));
         match event.kind.as_str() {
             "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
             "message_dropped" => {
                 take_back(&mut messages, &text(payload, "text").unwrap_or_default());
             }
             "assistant_message" => {
+                if let Some(usage) = answered {
+                    measured = Measured::next(measured, messages.len(), usage);
+                }
                 let calls = payload
                     .get("calls")
                     .cloned()
@@ -927,17 +964,27 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
                     result.content.push_str(&format!("\n\n{note}"));
                 }
             }
-            "context_evicted" => drop(context::evict(&mut messages)),
+            "context_evicted" => {
+                let calls: Vec<String> =
+                    serde_json::from_value(payload["calls"].clone()).unwrap_or_default();
+                let saved = context::drop_outputs(&mut messages, &calls);
+                measured = measured.map(|measured: Measured| measured.without(saved));
+            }
             "context_reset" => {
-                messages = vec![Message::User {
-                    text: text(payload, "packet").unwrap_or_default(),
-                }];
+                // It was closed when that happened, and what stayed is counted from the end.
+                close_dangling(&mut messages);
+                let packet = text(payload, "packet").unwrap_or_default();
+                let kept: context::Kept =
+                    serde_json::from_value(payload["kept"].clone()).unwrap_or_default();
+                context::replace(&mut messages, &packet, &kept);
+                let tokens = payload["tokens"].as_u64().and_then(|n| n.try_into().ok());
+                measured = tokens.map(|tokens| Measured::anew(messages.len(), tokens));
             }
             _ => {}
         }
     }
     close_dangling(&mut messages);
-    messages
+    (messages, measured)
 }
 
 fn agent_skills(events: &[&Event]) -> HashMap<String, BTreeSet<String>> {
@@ -1049,6 +1096,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod shorten_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

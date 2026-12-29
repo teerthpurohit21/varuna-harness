@@ -1,5 +1,7 @@
-//! Context economics: drop what can be fetched again first, then rebuild from a typed packet.
+//! What becomes of the messages of a conversation that gets too long: which are emptied, which stay word
+//! for word beside a summary, and how they read as text.
 
+use super::{prompt, push_user};
 use crate::protocol::{Message, ToolResult};
 
 /// Keep this many of the newest messages untouched.
@@ -7,9 +9,8 @@ const KEEP_RECENT: usize = 8;
 const DROPPED: &str = "[output dropped to save space; run the tool again if you need it]";
 const MIN_DROP_BYTES: usize = 400;
 
-/// About four characters per token. Real usage from the provider corrects it.
-pub fn estimate(messages: &[Message]) -> usize {
-    messages.iter().map(size).sum::<usize>() / 4
+pub fn bytes(messages: &[Message]) -> usize {
+    messages.iter().map(size).sum()
 }
 
 fn size(message: &Message) -> usize {
@@ -31,34 +32,127 @@ fn size(message: &Message) -> usize {
     }
 }
 
-/// Replace old tool output with a marker. Returns the calls whose output was dropped.
-pub fn evict(messages: &mut [Message]) -> Vec<String> {
-    let end = messages.len().saturating_sub(KEEP_RECENT);
-    let mut dropped = Vec::new();
-    for message in &mut messages[..end] {
+/// The calls whose output can go: it is old, and not among the newest `room` bytes.
+pub fn old_outputs(messages: &[Message], room: usize) -> Vec<String> {
+    let recent = newest(messages, room).len().max(KEEP_RECENT);
+    let old = &messages[..messages.len().saturating_sub(recent)];
+    let results = old.iter().flat_map(|message| match message {
+        Message::Tool { results } => results.as_slice(),
+        _ => &[],
+    });
+    results
+        .filter(|r| r.content.len() > MIN_DROP_BYTES)
+        .map(|r| r.call_id.clone())
+        .collect()
+}
+
+/// Put a marker in the place of what these calls gave. Returns how many bytes that saved.
+pub fn drop_outputs(messages: &mut [Message], calls: &[String]) -> usize {
+    let before = bytes(messages);
+    for message in messages.iter_mut() {
         let Message::Tool { results } = message else {
             continue;
         };
-        for result in results
-            .iter_mut()
-            .filter(|r| r.content.len() > MIN_DROP_BYTES)
-        {
+        for result in results.iter_mut().filter(|r| calls.contains(&r.call_id)) {
             result.content = DROPPED.into();
-            dropped.push(result.call_id.clone());
         }
     }
-    dropped
+    before.saturating_sub(bytes(messages))
 }
 
-pub const COMPACT_PROMPT: &str = "\
-Write a handoff for a fresh worker who cannot see this conversation. Use exactly these headings and only facts seen here:
-## Goal
-## Done (with the evidence for each)
-## Files changed
-## Decisions and constraints
-## Known failures and risks
-## Next action
-Keep exact paths, names and commands. Do not guess. Under 600 words.";
+/// The newest messages, which stay beside a summary: for each of them the most bytes that a result in it
+/// may have.
+pub type Kept = Vec<Option<usize>>;
+
+/// The most of an older result that stays, as in opencode's `packages/core/src/session/recent-text.ts`
+/// (Copyright (c) 2025 opencode, MIT, see `licenses/opencode.txt`).
+const OLDER_RESULT: usize = 1_250;
+
+/// The newest messages that fit into `room` bytes, in whole steps: a call is never without its result.
+/// When the last step alone is too large, its longest results are cut.
+pub fn newest(messages: &[Message], room: usize) -> Kept {
+    let mut start = messages.len();
+    let mut used = 0;
+    while let Some(begin) = messages[..start]
+        .iter()
+        .rposition(|m| !matches!(m, Message::Tool { .. }))
+    {
+        used += bytes(&messages[begin..start]);
+        if used > room {
+            break;
+        }
+        start = begin;
+    }
+    if start < messages.len() {
+        return vec![None; messages.len() - start];
+    }
+    let [.., call, Message::Tool { results }] = messages else {
+        return Kept::new();
+    };
+    let left = room.checked_sub(size(call));
+    let most = left.and_then(|left| share(results, left));
+    most.map_or_else(Kept::new, |most| vec![None, Some(most)])
+}
+
+/// The most bytes that each of these may have so that all of them have no more than `room`. What short
+/// ones do not need goes to the long ones.
+fn share(results: &[ToolResult], room: usize) -> Option<usize> {
+    let mut sizes: Vec<usize> = results.iter().map(|r| r.content.len()).collect();
+    sizes.sort_unstable();
+    let mut room = room.checked_sub(CUT_MARK * sizes.len())?;
+    let mut left = sizes.len();
+    for size in sizes {
+        let most = room / left;
+        if size > most {
+            return (most >= MIN_DROP_BYTES).then_some(most);
+        }
+        room -= size;
+        left -= 1;
+    }
+    None
+}
+
+/// Everything after a summary that was written ahead. The newest part of it, up to `room` bytes, is whole;
+/// what older tools said is cut.
+pub fn all_of(messages: &[Message], room: usize) -> Kept {
+    let newest = newest(messages, room);
+    let older = messages.len() - newest.len();
+    let mut kept = vec![Some(OLDER_RESULT); older];
+    kept.extend(newest);
+    kept
+}
+
+/// The messages of `kept`, as they stay.
+fn stay(messages: &[Message], kept: &[Option<usize>]) -> Vec<Message> {
+    let start = messages.len().saturating_sub(kept.len());
+    let mut messages = messages[start..].to_vec();
+    for (message, most) in messages.iter_mut().zip(kept) {
+        if let (Message::Tool { results }, Some(most)) = (message, most) {
+            for result in results {
+                result.content = prompt::cut(&result.content, *most);
+            }
+        }
+    }
+    messages
+}
+
+pub fn kept_bytes(messages: &[Message], kept: &[Option<usize>]) -> usize {
+    bytes(&stay(messages, kept))
+}
+
+/// Put `packet` in the place of everything but what is kept.
+pub fn replace(messages: &mut Vec<Message>, packet: &str, kept: &[Option<usize>]) {
+    let stays = stay(messages, kept);
+    *messages = vec![Message::User {
+        text: packet.into(),
+    }];
+    for message in stays {
+        match message {
+            Message::User { text } => push_user(messages, &text),
+            other => messages.push(other),
+        }
+    }
+}
 
 /// Most of a message that is not an answer, unless there is room to spare.
 const SHARE: usize = 4_000;
@@ -111,7 +205,7 @@ fn shorten(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    super::prompt::cut(text, max.saturating_sub(CUT_MARK))
+    prompt::cut(text, max.saturating_sub(CUT_MARK))
 }
 
 fn render(message: &Message) -> String {
@@ -154,13 +248,18 @@ mod tests {
     }
 
     #[test]
-    fn evicts_only_old_large_output() {
-        let mut messages = vec![tool("x".repeat(5000)), tool("small".into())];
-        messages.extend((0..KEEP_RECENT).map(|_| tool("y".repeat(5000))));
-        let before = estimate(&messages);
-        assert_eq!(evict(&mut messages), ["c"]);
-        assert!(estimate(&messages) < before);
-        assert!(evict(&mut messages).is_empty());
+    fn only_old_large_output_goes_and_never_the_newest_part() {
+        let mut messages: Vec<Message> = (0..6).flat_map(|_| step(5_000, 100)).collect();
+        // Every step has the same two ids here.
+        assert_eq!(old_outputs(&messages, 0), ["1", "1"]);
+        assert_eq!(old_outputs(&messages, 26_000), ["1"]);
+        assert!(old_outputs(&messages, 50_000).is_empty());
+
+        let before = bytes(&messages);
+        let saved = drop_outputs(&mut messages[..4], &["1".into()]);
+        assert!(saved > 9_000);
+        assert_eq!(bytes(&messages), before - saved);
+        assert!(old_outputs(&messages, 0).is_empty());
     }
 
     fn user(text: impl Into<String>) -> Message {
@@ -173,6 +272,93 @@ mod tests {
             calls: Vec::new(),
             native: None,
         }
+    }
+
+    /// One step: two calls and what they gave.
+    fn step(first: usize, second: usize) -> [Message; 2] {
+        let call = |id: &str| crate::protocol::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str, size| ToolResult {
+            call_id: id.into(),
+            outcome: Outcome::Success,
+            content: "x".repeat(size),
+            diff: None,
+            data: serde_json::Value::Null,
+        };
+        [
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![call("1"), call("2")],
+                native: None,
+            },
+            Message::Tool {
+                results: vec![result("1", first), result("2", second)],
+            },
+        ]
+    }
+
+    #[test]
+    fn the_newest_part_is_made_of_whole_steps() {
+        let mut messages = vec![user("fix it")];
+        messages.extend([step(1_000, 0), step(1_000, 0)].concat());
+        messages.push(assistant("done"));
+        for (room, stays) in [(100, 1), (1_100, 3), (2_000, 3), (2_100, 6), (9_000, 6)] {
+            let kept = newest(&messages, room);
+            assert_eq!(kept, vec![None; stays], "{room}");
+        }
+        assert!(newest(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn a_last_step_that_is_too_large_is_cut_where_it_is_longest() {
+        let messages = [&[user("fix it")], &step(700, 90_000)[..]].concat();
+        let kept = newest(&messages, 5_000);
+        assert_eq!(kept.len(), 2);
+        assert!(kept_bytes(&messages, &kept) <= 5_000);
+        let stays = stay(&messages, &kept);
+        let Some(Message::Tool { results }) = stays.last() else {
+            panic!("a call needs its result")
+        };
+        assert_eq!(results[0].content.len(), 700);
+        assert!(
+            results[1].content.len() > 4_000,
+            "{}",
+            results[1].content.len()
+        );
+        assert!(results[1].content.contains("[cut: "));
+    }
+
+    #[test]
+    fn nothing_stays_of_what_cannot_be_cut() {
+        assert!(newest(&[assistant("a"), user("x".repeat(9_000))], 5_000).is_empty());
+        let mut large = step(10, 10);
+        if let Message::Assistant { text, .. } = &mut large[0] {
+            *text = "x".repeat(9_000);
+        }
+        assert!(newest(&large, 5_000).is_empty());
+    }
+
+    #[test]
+    fn after_a_summary_written_ahead_only_older_results_are_cut() {
+        let messages = [step(9_000, 100), step(9_000, 100), step(3_000, 100)].concat();
+        let kept = all_of(&messages, 4_000);
+        let older = Some(OLDER_RESULT);
+        assert_eq!(kept, [older, older, older, older, None, None]);
+        assert!(kept_bytes(&messages, &kept) < 6_500);
+    }
+
+    #[test]
+    fn what_stays_follows_the_packet_and_two_messages_of_the_user_become_one() {
+        let mut messages = [&[user("one"), assistant("a"), user("two")], &step(5, 5)[..]].concat();
+        let calls = messages[3..].to_vec();
+        replace(&mut messages, "PACKET", &[None; 3]);
+        assert_eq!(messages[0], user("PACKET\n\ntwo"));
+        assert_eq!(messages[1..], calls);
+        replace(&mut messages, "NEXT", &[]);
+        assert_eq!(messages, [user("NEXT")]);
     }
 
     #[test]
