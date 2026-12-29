@@ -478,14 +478,16 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
             let decision = e.payload["decision"].as_str().unwrap_or_default();
             decision.to_lowercase().starts_with("den")
         });
-        println!(
-            "{}",
-            json!({
-                "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
-                "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
-                "refused": refused.count(),
-            })
-        );
+        let cost = engine.session.whole_cost_usd();
+        let mut result = json!({
+            "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
+            "changed": outcome.changed, "checks": outcome.checks, "cost_usd": cost,
+            "refused": refused.count(),
+        });
+        if cost.is_none() {
+            result["cost_usd_at_least"] = engine.session.total_cost_usd().into();
+        }
+        println!("{result}");
     } else {
         // Why an agent failed is on screen already.
         if !spoke && outcome.stop != Stop::AgentFailed {

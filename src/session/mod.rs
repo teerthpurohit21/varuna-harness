@@ -465,6 +465,11 @@ impl Session {
         unpriced(&self.events)
     }
 
+    /// The total for a program that reads it. `None` when a part of it is not known: unknown is not free.
+    pub fn whole_cost_usd(&self) -> Option<String> {
+        (self.unpriced() == 0).then(|| self.total_cost_usd())
+    }
+
     /// Store large content by SHA-256; returns the digest. Durable before it is referenced.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
         self.store.keep(&self.store.redact_bytes(bytes), "")

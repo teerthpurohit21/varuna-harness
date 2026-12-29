@@ -214,7 +214,7 @@ impl Engine {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
             let packet = escalation_packet(&task, &attempts);
-            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.total_cost_usd()}))?;
+            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.whole_cost_usd()}))?;
             self.reset_context(&packet)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
             tier = Tier { spec, backend };
