@@ -195,24 +195,22 @@ fn a_command_that_ends_answers_no_open_question() {
     let model = Model::with(writes(true));
     let mut terminal = model.chat(&place);
     terminal.press(WAITS);
-    let shown = terminal.press_until("", QUESTION);
-    assert!(shown.contains("1 in the background"), "{shown}");
+    terminal.press_until("", QUESTION);
     let asked = model.requests().len();
     place.write("go", "");
-    wait_until("it is still counted", || {
-        !screen(&terminal).contains("1 in the background")
-    });
-    // As long as somebody would take to read it.
-    std::thread::sleep(Duration::from_secs(1));
+    // Time for the command to end, which the question hides, and for somebody to read it.
+    std::thread::sleep(Duration::from_secs(2));
     let shown = screen(&terminal);
     assert!(shown.contains(QUESTION), "{shown}");
     assert_eq!(model.requests().len(), asked);
     let file = place.project().join("new.txt");
     assert!(!file.exists());
 
-    terminal.press("y");
-    terminal.press_until("", "That is all.");
+    // A letter selects, and Enter says it.
+    terminal.press("y\r");
+    let shown = terminal.press_until("", "That is all.");
     assert!(file.exists());
+    assert!(!shown.contains("1 in the background"), "{shown}");
 }
 
 #[test]
@@ -242,7 +240,8 @@ fn what_the_user_is_typing_answers_no_question_of_a_turn_that_begins_by_itself()
     assert!(!shown.contains("[Allow once]"), "{shown}");
     assert!(!file.exists());
 
-    terminal.press("n");
+    // The second Enter leaves the reason empty.
+    terminal.press("n\r\r");
     let shown = terminal.press_until("", "That is all.");
     assert!(shown.contains("my next messy"), "{shown}");
     assert!(!file.exists());
