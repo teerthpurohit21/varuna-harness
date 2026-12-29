@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did};
-use super::commands::{self, ending, first_words, short, undoes};
+use super::commands::{self, ending, first_words, short};
 use super::consent::{self, Why};
 use super::line::Line;
 use super::menu::{Item, Menu};
@@ -554,13 +554,13 @@ impl Session {
             chat.hint("/approve carries out this plan");
         }
         let turn = self.engine.session.events().get(begun..);
-        let undo = undoes(written(turn.unwrap_or_default()));
+        let written = written(turn.unwrap_or_default());
         let unchecked = chat.view.unchecked();
         let line = ending(
             chat.paint,
             &self.cx.workspace,
             &outcome,
-            Some(undo),
+            Some(written),
             unchecked,
         );
         if let Some(line) = line {
@@ -1084,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_line_says_what_one_undo_takes_back() {
+    fn only_what_the_user_wrote_counts_as_a_message() {
         let mut event = numbered();
         let mut events = vec![
             event(
@@ -1096,15 +1096,12 @@ mod tests {
                 json!({"text": "a check failed", "source": "verify"}),
             ),
         ];
-        assert_eq!(undoes(written(&events)), "/undo puts them back");
+        assert_eq!(written(&events), 1);
         events.push(event(
             "user_message",
             json!({"text": "blue", "source": "user"}),
         ));
-        assert_eq!(
-            undoes(written(&events)),
-            "/undo goes back one message at a time"
-        );
+        assert_eq!(written(&events), 2);
     }
 
     #[test]
