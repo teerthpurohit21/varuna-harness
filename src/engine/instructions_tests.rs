@@ -243,6 +243,53 @@ async fn a_link_to_a_file_of_the_project_is_followed() {
     assert_eq!(order(&case.open().await), ["Use tabs."]);
 }
 
+/// A project that was only cloned can hold a link to what the user keeps in it.
+#[tokio::test]
+async fn a_link_is_followed_only_to_other_instructions() {
+    if !can_link() {
+        return;
+    }
+    for private in [
+        ".git/config",
+        // Who the user is, for a branch with this name.
+        ".git/logs/refs/heads/main.md",
+        ".GIT/notes.md",
+        ".varuna/notes.md",
+        "secrets.yaml",
+        "notes.txt",
+        "passwords",
+    ] {
+        let case = Case::new(&[(&format!("code/app/{private}"), "private")]);
+        symlink(private, case.at("code/app/CLAUDE.md")).unwrap();
+        std::fs::create_dir(case.at("code/app/lib")).unwrap();
+        symlink(format!("../{private}"), case.at("code/app/lib/AGENTS.md")).unwrap();
+        let open = case.open().await;
+        assert_eq!(order(&open), [""; 0], "{private}");
+        assert!(
+            case.below(&open, "code/app/lib", &[]).is_empty(),
+            "{private}"
+        );
+        let warnings = case.warnings.borrow();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let why = "were left out: it is a link to a file that is not known for instructions";
+        assert!(
+            warnings.iter().all(|text| text.contains(why)),
+            "{warnings:?}"
+        );
+    }
+    for other in [
+        "AGENTS.md",
+        ".github/copilot-instructions.md",
+        ".cursor/rules/style.mdc",
+        ".cursorrules",
+    ] {
+        let case = Case::new(&[(&format!("code/app/{other}"), "Use tabs.")]);
+        symlink(other, case.at("code/app/CLAUDE.md")).unwrap();
+        assert_eq!(order(&case.open().await), ["Use tabs."], "{other}");
+        assert!(case.warnings.borrow().is_empty(), "{other}");
+    }
+}
+
 #[tokio::test]
 async fn the_nearest_one_is_never_cut_for_the_others() {
     let long = "a rule\n".repeat(MAX_BYTES / 7);

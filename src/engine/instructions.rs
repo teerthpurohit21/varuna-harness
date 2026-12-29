@@ -7,6 +7,7 @@
 //! can lead to the user's own files, so the rules for the `read` tool hold for each of them.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -26,11 +27,14 @@ use crate::permissions::{Decision, Policy};
 use crate::protocol::{Message, Outcome, ToolCall};
 use crate::session::Event;
 use crate::tools::Subject;
-use crate::workspace::{Workspace, is_repository, real_path};
+use crate::workspace::{STATE_DIR, Workspace, is_repository, real_path};
 use crate::{Result, graph};
 
 /// AGENTS.md usually points at CLAUDE.md or repeats it, so the first one present in a folder wins.
 const NAMES: [&str; 3] = ["VARUNA.md", "CLAUDE.md", "AGENTS.md"];
+/// How other programs name theirs. The rest have one of the endings.
+const OTHER_NAMES: [&str; 4] = [".cursorrules", ".windsurfrules", ".clinerules", ".rules"];
+const ENDINGS: [&str; 3] = ["md", "mdc", "markdown"];
 const MAX_BYTES: usize = 40_000;
 /// So many files may one pattern bring.
 const MAX_MATCHES: usize = 50;
@@ -271,7 +275,8 @@ impl Instructions {
             .find_map(|name| self.checked(dir, Path::new(name), policy, warn))
     }
 
-    /// A file that came with a folder. A link in it must stay in the project, or above it in that folder.
+    /// A file that came with a folder. A link in it must stay in the project, or above it in that folder, and
+    /// lead to other instructions: what else is in there can be private, and nobody was asked.
     fn checked(
         &self,
         dir: &Path,
@@ -297,6 +302,9 @@ impl Instructions {
                     Decision::Deny(why) => why,
                     Decision::Ask(_) if inside && target != path => {
                         "it is a link to a file that you want to be asked about".into()
+                    }
+                    _ if target != path && !has_instructions(&target, bounds) => {
+                        "it is a link to a file that is not known for instructions".into()
                     }
                     _ => return self.read(&path, &target),
                 }
@@ -365,6 +373,20 @@ impl Instructions {
         });
         allowed.collect()
     }
+}
+
+/// By its name, for the target of a link. `bounds` is the folder that it is in, and can itself be a copy below
+/// our own folder.
+fn has_instructions(target: &Path, bounds: &Path) -> bool {
+    let path = target.strip_prefix(bounds).unwrap_or(target);
+    let is_one_of = |names: &[&str], name: Option<&OsStr>| {
+        name.is_some_and(|name| names.iter().any(|known| name.eq_ignore_ascii_case(known)))
+    };
+    let is_internal = path
+        .iter()
+        .any(|part| is_one_of(&[".git", STATE_DIR], Some(part)));
+    !is_internal
+        && (is_one_of(&ENDINGS, path.extension()) || is_one_of(&OTHER_NAMES, path.file_name()))
 }
 
 fn is_address(entry: &str) -> bool {
