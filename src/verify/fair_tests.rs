@@ -158,7 +158,7 @@ async fn another_reason_or_more_failures_are_not_the_old_ones() {
             "f gives 1",
             "g is gone",
         ),
-        ("echo $(cat a.txt) problems found; exit 1", "1", "4"),
+        ("echo $(cat a.txt) problems with the lamp; exit 1", "1", "4"),
         (minitest, "sum", "sum tax total"),
     ] {
         let mut project = Project::new(test);

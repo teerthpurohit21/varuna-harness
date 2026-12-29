@@ -486,7 +486,7 @@ async fn run_task(prompt: Vec<String>, files: &[PathBuf], cx: Context) -> Result
         let cost = engine.session.whole_cost_usd();
         let mut result = json!({
             "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
-            "changed": outcome.changed, "checks": outcome.checks, "cost_usd": cost,
+            "changed": outcome.changed, "uncovered": outcome.uncovered, "checks": outcome.checks, "cost_usd": cost,
             "refused": refused.count(),
         });
         if cost.is_none() {
@@ -533,14 +533,17 @@ pub(super) fn ending(
     let in_chat = undo.is_some();
     let mut parts = Vec::new();
     let changed = &outcome.changed;
-    if !changed.is_empty() {
-        let names = changed.iter().take(4);
+    let names = |files: &[PathBuf]| {
+        let names = files.iter().take(4);
         let names = names.map(|p| workspace.relative(p).display().to_string());
         let mut names = names.collect::<Vec<_>>().join(", ");
-        if changed.len() > 4 {
-            names += &format!(" and {} more", changed.len() - 4);
+        if files.len() > 4 {
+            names += &format!(" and {} more", files.len() - 4);
         }
-        parts.push(plain(&names));
+        plain(&names)
+    };
+    if !changed.is_empty() {
+        parts.push(names(changed));
         parts.push(match outcome.checks {
             _ if outcome.stop == Stop::VerifyFailed => String::new(),
             Status::Passed => paint.green("checks passed"),
@@ -585,7 +588,13 @@ pub(super) fn ending(
             _ => paint.yellow(&line),
         });
     }
-    if let Some(undo) = undo.filter(|_| !changed.is_empty()) {
+    let uncovered = &outcome.uncovered;
+    if !uncovered.is_empty() {
+        let line = format!("not covered by undo: {}", names(uncovered));
+        parts.push(paint.yellow(&line));
+    }
+    let is_covered = |file: &PathBuf| !uncovered.iter().any(|left| file.starts_with(left));
+    if let Some(undo) = undo.filter(|_| changed.iter().any(is_covered)) {
         parts.push(paint.dim(undo));
     }
     parts.retain(|part| !part.is_empty());
@@ -1324,6 +1333,38 @@ mod tests {
             unrecorded: Vec::new(),
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn what_undo_does_not_cover_is_named_and_never_said_to_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let all = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| workspace.root().join(name))
+                .collect()
+        };
+        let line = |changed: &[&str], uncovered: &[&str]| {
+            let outcome = TurnOutcome {
+                stop: Stop::Done,
+                text: String::new(),
+                changed: all(changed),
+                checks: Status::Passed,
+                unclear: false,
+                uncovered: all(uncovered),
+            };
+            ending(Paint::none(), &workspace, &outcome, Some(undoes(1)), false)
+        };
+        let undo = "/undo puts them back";
+        assert_eq!(line(&[], &[]), None);
+        let covered = format!("\n  a  checks passed  {undo}");
+        assert_eq!(line(&["a"], &[]).unwrap(), covered);
+        let both = format!("\n  a, big  checks passed  not covered by undo: big, .env  {undo}");
+        assert_eq!(line(&["a", "big"], &["big", ".env"]).unwrap(), both);
+        let none = "\n  big  checks passed  not covered by undo: big";
+        assert_eq!(line(&["big"], &["big"]).unwrap(), none);
+        assert_eq!(line(&[], &["x"]).unwrap(), "\n  not covered by undo: x");
     }
 
     #[test]

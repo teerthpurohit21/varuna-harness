@@ -56,6 +56,7 @@ impl Engine {
         } else {
             Role::Edit
         };
+        self.tell_instructions()?;
         self.push_user(input, "user")?;
         let reader = self.reader(false);
         // Reading a key can wait for the user to unlock the keyring.
@@ -713,6 +714,7 @@ impl Engine {
             attachments: own,
         }];
         self.measured = None;
+        self.renew_instructions();
         // The packet is new to every agent, whatever it knew of the messages before.
         self.agents_seen.clear();
         if let Ok(mut state) = self.state.lock() {

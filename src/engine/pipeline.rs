@@ -106,6 +106,9 @@ impl Engine {
                 self.live.send(LiveEvent::ToolEnd {
                     result: answer.result.clone(),
                 });
+                if let Some(call) = batch.iter().find(|c| c.id == answer.result.call_id) {
+                    self.add_instructions(call, &mut answer, &answers)?;
+                }
                 answers.push(answer);
             }
             self.hooks
@@ -244,6 +247,11 @@ impl Engine {
         });
         if changes && !tool.read_only() {
             self.ensure_checkpoint(goal).await?;
+            for subject in &subjects {
+                if let Subject::Write(file) = subject {
+                    self.hold(file).await;
+                }
+            }
         }
         Ok(Ok(Ready {
             ctx: self.tool_ctx(call, cancel),

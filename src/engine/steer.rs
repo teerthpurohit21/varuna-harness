@@ -49,6 +49,7 @@ impl Engine {
         if self.purse.is_empty() || self.old.is_open() || cancel.is_cancelled() {
             return Ok(());
         }
+        self.tell_instructions()?;
         while let Some(text) = reader.next() {
             let new = self.files.named_in(&text).into_iter();
             let mut all: Vec<Attachment> = new.map(|held| held.file).collect();

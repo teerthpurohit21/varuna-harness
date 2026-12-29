@@ -31,7 +31,9 @@ mod allowed;
 pub mod context;
 mod delegate;
 mod graph_tool;
+mod held;
 mod history;
+mod instructions;
 mod lead;
 mod media;
 mod mention;
@@ -53,6 +55,8 @@ pub mod undo;
 mod worker;
 
 pub(crate) use delegate::installed;
+use held::Uncovered;
+use instructions::Instructions;
 pub use lead::Starts;
 use router::Router;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
@@ -95,6 +99,8 @@ pub struct TurnOutcome {
     pub checks: Status,
     /// A check fails, and nobody knows whether it did before this change.
     pub unclear: bool,
+    /// What else is not as it was, although no snapshot has it, so that undo cannot bring it back.
+    pub uncovered: Vec<PathBuf>,
 }
 
 pub struct Options {
@@ -130,6 +136,7 @@ pub struct Engine {
     live: LiveSink,
     state: Arc<Mutex<SharedState>>,
     prompt: prompt::Prompt,
+    instructions: Instructions,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
     /// By model, the most pictures and PDFs it took in one request after it had refused more.
@@ -166,6 +173,7 @@ pub struct Engine {
     wrote: BTreeSet<PathBuf>,
     /// Other files that changed during this turn.
     others: BTreeSet<PathBuf>,
+    unsaved: held::Unsaved,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -275,8 +283,12 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
+        let places = instructions::Places::from_env();
         let warn = |warning| live.notice(warning);
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
+        let listed = &config.instructions;
+        let instructions = Instructions::open(&workspace, places, listed, &policy, warn).await;
+        let told = instructions.block();
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, told);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
@@ -289,6 +301,7 @@ impl Engine {
         Ok(Self {
             overhead: (prompt.len_chars() + schemas) / 4,
             prompt,
+            instructions,
             policy,
             ladder: Ladder::new(workspace.clone(), config.verify.clone()),
             before: Before::new(workspace.clone(), live.clone()),
@@ -302,6 +315,7 @@ impl Engine {
             undo_from: None,
             wrote: BTreeSet::new(),
             others: BTreeSet::new(),
+            unsaved: held::Unsaved::default(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
@@ -389,6 +403,7 @@ impl Engine {
         self.wrote.clear();
         self.reports.edited.clear();
         self.others.clear();
+        self.unsaved.begin_turn();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -461,6 +476,7 @@ impl Engine {
                     changed: self.changed_this_turn().await,
                     checks: Status::Inconclusive,
                     unclear: false,
+                    uncovered: Vec::new(),
                 })
             }
             Err(error) if self.old.is_open() && !self.went_on().await => {
@@ -475,7 +491,12 @@ impl Engine {
             }
             other => other,
         };
-        let outcome = self.note_changes().await.and(outcome);
+        let mut outcome = self.note_changes().await.and(outcome);
+        if let Ok(done) = &mut outcome {
+            let root = self.workspace.root();
+            let uncovered = self.unsaved.changed.iter().map(|path| root.join(path));
+            done.uncovered = uncovered.collect();
+        }
         self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
@@ -491,6 +512,7 @@ impl Engine {
                 let ended = json!({
                     "stop": done.stop, "checks": done.checks, "planned": planned,
                     "changed": changed.collect::<Vec<_>>(), "unclear": done.unclear,
+                    "uncovered": self.unsaved.changed,
                 });
                 self.session.append("turn_ended", ended)?;
             }
@@ -558,19 +580,23 @@ impl Engine {
     /// What undo needs, recorded when the work for a message is over, however it ended. Gives the
     /// snapshot of the files as they are now, if there was something to compare it with.
     async fn note_changes(&mut self) -> Result<Option<String>> {
+        if self.undo_from.is_some() {
+            self.hold_reported().await?;
+        }
         let Some(before) = self.undo_from.take() else {
             return Ok(None);
         };
+        let beside = self.before.beside();
         // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
         let mut after = after.ok().map(|point| point.id);
-        self.reports.catch_up(&mut self.session)?;
         let edited = std::mem::take(&mut self.reports.edited);
         self.credit(edited);
         let noted = match &after {
             Some(now) => Some(self.before.ended(now).await),
             None => None,
         };
+        let uncovered = self.uncovered_since(&beside, after.is_some()).await;
         let wrote = std::mem::take(&mut self.wrote);
         if let Some(now) = &after
             && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
@@ -586,13 +612,23 @@ impl Engine {
             before,
             after: after.clone(),
         };
-        self.record_change(&change, noted.as_ref())?;
+        self.record_change(&change, noted.as_ref(), Some(&uncovered))?;
         Ok(after)
     }
 
     /// `noted` is what later turns need to know about the files after it.
-    fn record_change(&mut self, change: &Change, noted: Option<&Noted>) -> Result<()> {
-        let change = json!({"before": change.before, "after": change.after, "noted": noted});
+    fn record_change(
+        &mut self,
+        change: &Change,
+        noted: Option<&Noted>,
+        uncovered: Option<&Uncovered>,
+    ) -> Result<()> {
+        let files = uncovered.map(|uncovered| &uncovered.files);
+        let change = json!({
+            "before": change.before, "after": change.after, "noted": noted,
+            "uncovered": files.into_iter().flatten().collect::<Vec<_>>(),
+            "unseen": uncovered.is_some_and(|uncovered| uncovered.is_part),
+        });
         self.session.append("turn_changed", change).map(drop)
     }
 
@@ -604,7 +640,12 @@ impl Engine {
 
     /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
     fn warn_of_others(&mut self) {
-        let others = std::mem::take(&mut self.others);
+        let mut others = std::mem::take(&mut self.others);
+        let uncovered = &self.unsaved.changed;
+        others.retain(|file| {
+            let path = self.workspace.relative(file);
+            !path.ancestors().any(|path| uncovered.contains(path))
+        });
         // What a helper works on is a copy.
         if others.is_empty() || self.helper {
             return;
@@ -677,7 +718,12 @@ impl Engine {
             return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => self.begin_changes(point.id).await?,
+            Ok(point) => {
+                if self.checkpoint.is_some() {
+                    self.before.look_beside(&point.id).await;
+                }
+                self.begin_changes(point.id).await?;
+            }
             Err(error) => {
                 if self.checkpoint.is_none() {
                     self.start_comparing(None).await;
@@ -716,17 +762,25 @@ impl Engine {
         self.before.start(snapshot, history).await
     }
 
-    /// Every file changed since this turn's checkpoint, including by shell commands and agents.
+    /// Every file changed since this turn's checkpoint, including by shell commands and agents. Of those
+    /// that no snapshot shows only what a tool or an agent named.
     async fn changed_this_turn(&mut self) -> Vec<PathBuf> {
+        if let Err(error) = self.hold_reported().await {
+            self.live
+                .notice(format!("Could not save what the agent did: {error}"));
+        }
         let Some(before) = &self.checkpoint else {
             return Vec::new();
         };
         let Ok(after) = checkpoint::create(&self.workspace, "after turn", "unknown").await else {
             return Vec::new();
         };
-        let changed = checkpoint::changed(&self.workspace, before, &after.id)
+        let mut changed = checkpoint::changed(&self.workspace, before, &after.id)
             .await
             .unwrap_or_default();
+        let mut unseen = self.unsaved.known(self.workspace.root());
+        unseen.retain(|file| !changed.contains(file));
+        changed.extend(unseen);
         self.tested = Some(after.id);
         changed
     }
@@ -770,6 +824,7 @@ impl Engine {
             changed,
             checks,
             unclear,
+            uncovered: Vec::new(),
         })
     }
 
@@ -1215,6 +1270,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
+mod beside_tests;
 #[cfg(test)]
 mod blame_tests;
 #[cfg(test)]

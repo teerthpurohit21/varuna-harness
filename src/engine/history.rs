@@ -15,11 +15,14 @@ pub(super) fn of(events: &[Event]) -> History {
         let id = |key: &str| event.payload[key].as_str();
         match event.kind.as_str() {
             "checkpoint" | "turn_changed" if !is_there => {}
-            "checkpoint" => {
-                if let Some(id) = id("id") {
-                    history.began(id, noted(&event.payload));
+            "checkpoint" => match id("id").zip(id("instead_of")) {
+                Some((id, old)) => history.became(old, id, &noted(&event.payload)),
+                None => {
+                    if let Some(id) = id("id") {
+                        history.began(id, noted(&event.payload));
+                    }
                 }
-            }
+            },
             "turn_changed" => match id("after") {
                 Some(id) => history.ended(id, noted(&event.payload)),
                 None => history.lost(),

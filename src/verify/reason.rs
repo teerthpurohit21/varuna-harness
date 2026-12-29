@@ -73,6 +73,13 @@ pattern!(
     r"(?i)error|fail|panic|fatal|exception|problem|wrong|invalid|expected|missing|mismatch|denied|violation|warning|not found|not ok|cannot|can't|could not|abort|assert|\bbad\b|broken|conflict|duplicate|forbidden|illegal|refused|unknown|unused|undefined|trouble|must|should|todo|fixme|[✖✗×]|\w:#"
 );
 
+// What is left without these is what is wrong. A command that only passes on that another one failed
+// says no more than that.
+pattern!(
+    NO_CAUSE,
+    r"(?i)^(?:\d+ )?(?:make(?:\[\d+\])?: \*\*\*|npm (?:err!|error|warn)|error: script |\W*elifecycle).*|\b(?:something|anything|everything|it|this|that|tests?|checks?|build) (?:is|are|was|were|went) \w+|\b(?:something|anything|some|any|it|this|that|there|the|an?|is|was|are|were|has|have|had|been|be|did|does|do|not|no|ok|went|goes|go|gone|wrong|error\w*|fail\w*|fatal|problem\w*|issue\w*|trouble|check\w*|tests?|run|runs|command|script|process|program|build|exit\w*|ended|status|code|with|of|in|on|and|or|for|to|by|see|above|below|found|please|fix|sorry|oops)\b"
+);
+
 impl Line {
     /// `None` for one that says nothing about a failure.
     pub fn of(line: &str) -> Option<Self> {
@@ -102,6 +109,12 @@ impl Line {
     /// Whether it says that something is wrong.
     pub fn complains(&self) -> bool {
         COMPLAINT.is_match(&NONE_OF_IT.replace_all(&self.text, ""))
+    }
+
+    /// Whether it says what that is, and not only that there is something.
+    pub fn gives_cause(&self) -> bool {
+        let words = NO_CAUSE.replace_all(&self.text, "");
+        words.contains(char::is_alphabetic)
     }
 }
 

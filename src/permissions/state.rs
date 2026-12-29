@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::checkpoint::{ATTRIBUTES, GITLINK, git, one, run, run_in, shadow};
+use super::held;
 use crate::vcs;
 use crate::workspace::{Workspace, real_path, slashed};
 use crate::{Error, Result};
@@ -206,6 +207,9 @@ impl State {
         let mut paths: Vec<String> = names(&self.ask(workspace, &args).await?).collect();
         if let Self::Checkpoint(id) = self {
             paths.extend(one(workspace, id).await?.skipped);
+            // Git does not name them, because they are in later ones.
+            let held = held::elsewhere(workspace, id).await?;
+            paths.extend(held.iter().map(|path| slashed(path)));
         }
         let tree = self
             .ask(workspace, &["ls-tree", "-r", "-z", self.id()])
