@@ -173,8 +173,9 @@ fn what_works_elsewhere_by_now_is_left_alone_and_named() {
     terminal.press("\u{4}");
     let (status, seen) = terminal.end();
     assert!(status.success(), "{seen}");
-    let named = "Still running, because you may be using it: sleep 602";
-    assert!(seen.contains(named), "{seen}");
+    // Its arguments could hold a password.
+    let named = format!("Still running, because you may be using it: sleep (process {other})\r\n");
+    assert!(seen.contains(&named), "{seen}");
     assert!(!is_gone(other));
     // SAFETY: a plain call. The test has started it.
     unsafe { libc::kill(other, libc::SIGKILL) };

@@ -39,7 +39,7 @@ const TICK: Duration = Duration::from_millis(250);
 /// Names, separated by commas, that children may see although they look like secrets.
 pub(crate) const PASS_ENV: &str = "VARUNA_PASS_ENV";
 
-/// What became of the programs that were still there when Varuna ended, each with its arguments.
+/// What became of the programs that were still there when Varuna ended, by their names and numbers.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Left {
     pub ended: Vec<String>,

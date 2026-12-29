@@ -10,7 +10,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::leftover::{self, Known};
-use super::own_session;
+use super::{begun, own_session};
 use crate::process::Left;
 
 /// What the second one is started with, and nothing else.
@@ -55,7 +55,8 @@ pub(super) fn mark() -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Word {
     Mark(String),
-    Started(i32),
+    /// The number, and when it started.
+    Started(i32, String),
     Ended(i32),
     Folder(PathBuf),
 }
@@ -64,7 +65,7 @@ impl Word {
     fn line(&self) -> String {
         match self {
             Self::Mark(mark) => format!("mark {mark}\n"),
-            Self::Started(pid) => format!("started {pid}\n"),
+            Self::Started(pid, when) => format!("started {pid} {when}\n"),
             Self::Ended(pid) => format!("ended {pid}\n"),
             // One that is no text, or has a line break in it, is not found again. Nothing in it is ended then.
             Self::Folder(folder) => format!("folder {}\n", folder.display()),
@@ -75,7 +76,10 @@ impl Word {
         let (name, rest) = line.split_once(' ')?;
         match name {
             "mark" => Some(Self::Mark(rest.into())),
-            "started" => rest.parse().ok().map(Self::Started),
+            "started" => {
+                let (pid, when) = rest.split_once(' ')?;
+                Some(Self::Started(pid.parse().ok()?, when.into()))
+            }
             "ended" => rest.parse().ok().map(Self::Ended),
             "folder" => Some(Self::Folder(rest.into())),
             _ => None,
@@ -85,7 +89,7 @@ impl Word {
     fn learned_by(self, known: &mut Known) {
         match self {
             Self::Mark(mark) => known.mark = mark,
-            Self::Started(pid) => drop(known.children.insert(pid)),
+            Self::Started(pid, when) => drop(known.children.insert(pid, when)),
             Self::Ended(pid) => drop(known.children.remove(&pid)),
             Self::Folder(folder) => drop(known.folders.insert(folder)),
         }
@@ -96,7 +100,8 @@ impl Known {
     fn lines(&self) -> String {
         let mark = [Word::Mark(self.mark.clone())].into_iter();
         let folders = self.folders.iter().cloned().map(Word::Folder);
-        let children = self.children.iter().copied().map(Word::Started);
+        let children = self.children.iter();
+        let children = children.map(|(pid, when)| Word::Started(*pid, when.clone()));
         let words = mark.chain(folders).chain(children);
         words.map(|word| word.line()).collect()
     }
@@ -124,7 +129,7 @@ fn note(word: Word) {
 }
 
 pub(super) fn started(child: i32) {
-    note(Word::Started(child));
+    note(Word::Started(child, begun(child)));
 }
 
 pub(super) fn ended(child: i32) {
@@ -252,20 +257,23 @@ mod tests {
         let words = [
             Word::Mark("abc".into()),
             Word::Folder("/work/my project".into()),
-            Word::Started(20),
-            Word::Started(30),
+            Word::Started(20, "4711".into()),
+            Word::Started(30, "Tue Dec 29 01:02:03 2026".into()),
+            // It ended before anybody could look.
+            Word::Started(40, String::new()),
             Word::Ended(20),
         ];
         for word in words {
             word.learned_by(&mut known);
         }
-        assert_eq!(known.children.iter().collect::<Vec<_>>(), [&30]);
+        assert_eq!(known.children.keys().collect::<Vec<_>>(), [&30, &40]);
         let mut next = Known::default();
         for line in known.lines().lines() {
             Word::of(line).unwrap().learned_by(&mut next);
         }
         assert_eq!(next, known);
-        assert_eq!(Word::of("started x"), None);
+        assert_eq!(Word::of("started x 1"), None);
+        assert_eq!(Word::of("started 1"), None, "nobody knows which one");
         assert_eq!(Word::of("other 1"), None);
     }
 }

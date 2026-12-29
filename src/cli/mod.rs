@@ -438,8 +438,8 @@ pub async fn main() -> ExitCode {
         ("Ended with Varuna", left.ended),
         ("Still running, because you may be using it", left.running),
     ] {
-        for program in programs {
-            eprintln!("{what}: {}", ui::plain(&program));
+        if !programs.is_empty() {
+            eprintln!("{what}: {}", ui::plain(&programs.join(", ")));
         }
     }
     code

@@ -7,7 +7,7 @@
 // shortcut: a program that writes over its own environment, as postgres does, cannot be found once it has
 // left the session of its command; make Varuna the parent of orphans if one is ever missed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,9 @@ const LOOK_AGAIN: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Known {
     pub mark: String,
-    /// Its children that it still waits for. Each leads a session, whose number is free again after that.
-    pub children: BTreeSet<i32>,
+    /// Its children that it still waits for, and when each started. Each leads a session, whose number can be
+    /// that of somebody else after that.
+    pub children: BTreeMap<i32, String>,
     /// The projects it works in.
     pub folders: BTreeSet<PathBuf>,
 }
@@ -103,12 +104,31 @@ pub(super) fn with_command(child: i32, pids: &BTreeSet<i32>, all: &[Process]) ->
     decide(&ours, &BTreeSet::from([child, own]))
 }
 
-/// Everything of one Varuna that still runs.
-fn all_of(known: &Known) -> Vec<Ours> {
+/// The sessions of the commands that still run. Varuna may have been killed before it could say that one had
+/// ended, and then the user can have a session with its number.
+fn commands(known: &Known, all: &[Process], is_marked: impl Fn(i32) -> bool) -> BTreeSet<i32> {
+    let is_ours = |session: i32, started: &str| {
+        let leader = all.iter().find(|one| one.pid == session);
+        let mut members = all.iter().filter(|one| one.session == session);
+        match leader {
+            Some(leader) => leader.started == started,
+            // A number is not given away while somebody is left in the session.
+            None => members.any(|one| is_marked(one.pid)),
+        }
+    };
+    let children = known.children.iter();
+    let ours = children.filter(|(session, started)| is_ours(**session, started));
+    ours.map(|(session, _)| *session).collect()
+}
+
+/// Everything of one Varuna that still runs, and which sessions of it are commands.
+fn all_of(known: &Known) -> (Vec<Ours>, BTreeSet<i32>) {
     let all = processes();
+    let is_marked = |pid| facts::is_marked(pid, &known.mark);
+    let commands = commands(known, &all, is_marked);
     let mut pids: BTreeSet<i32> = BTreeSet::new();
     for one in &all {
-        if known.children.contains(&one.session) || facts::is_marked(one.pid, &known.mark) {
+        if commands.contains(&one.session) || is_marked(one.pid) {
             pids.insert(one.pid);
             pids.extend(below(one.pid, &all));
         }
@@ -120,21 +140,23 @@ fn all_of(known: &Known) -> Vec<Ours> {
         own = all.iter().find(|one| one.pid == pid).map(|one| one.parent);
     }
     let around = facts::Around::look();
-    all.iter()
+    let ours = all
+        .iter()
         .filter(|one| pids.contains(&one.pid) && facts::is_of_this_user(one.pid))
         // One of a Varuna that a command has started. It ends by itself, after what that one leaves.
         .filter(|one| !is_guard(one))
         .map(|one| facts::about(one, &around, &known.folders))
-        .collect()
+        .collect();
+    (ours, commands)
 }
 
 /// Ends what one Varuna has left running, except what the user may be using. Takes a moment.
 pub(super) fn end(known: &Known) -> Left {
     let mut left = Left::default();
     for round in 0..ROUNDS {
-        let ours = all_of(known);
-        let Decision { end, leave } = decide(&ours, &known.children);
-        let is_command = |one: &&Ours| known.children.contains(&one.process.session);
+        let (ours, commands) = all_of(known);
+        let Decision { end, leave } = decide(&ours, &commands);
+        let is_command = |one: &&Ours| commands.contains(&one.process.session);
         let leaving = ours.iter().filter(|one| leave.contains(&one.process.pid));
         left.running = names(leaving);
         if end.is_empty() {
@@ -158,11 +180,18 @@ pub(super) fn end(known: &Known) -> Left {
     left
 }
 
-/// Those that no other one of these has started, each with its arguments.
+/// Those that no other one of these has started. Without their arguments, which can hold a password.
 fn names<'a>(among: impl Iterator<Item = &'a Ours> + Clone) -> Vec<String> {
     let is_first = |one: &&Ours| !among.clone().any(|it| it.process.pid == one.process.parent);
     let first = among.clone().filter(is_first);
-    first.map(|one| facts::command_line(&one.process)).collect()
+    let named = first.map(|one| {
+        format!(
+            "{} (process {})",
+            facts::name(&one.process),
+            one.process.pid
+        )
+    });
+    named.collect()
 }
 
 /// These processes, and never another one that has got the number of one since.
@@ -266,9 +295,6 @@ mod facts {
 
     use super::{MARK, Ours, Process, display};
 
-    /// Longer ones are cut, in characters.
-    const MAX_LINE: usize = 80;
-
     /// What is the same for all.
     pub(super) struct Around {
         /// The sockets that are connected to a display.
@@ -313,6 +339,10 @@ mod facts {
         }
     }
 
+    pub(super) fn name(one: &Process) -> &str {
+        &one.name
+    }
+
     /// The numbers of its sockets.
     fn sockets(process: &Path) -> impl Iterator<Item = u32> {
         let files = fs::read_dir(process.join("fd")).into_iter().flatten();
@@ -321,16 +351,6 @@ mod facts {
             let number = lead.to_str()?.strip_prefix("socket:[")?;
             number.strip_suffix(']')?.parse().ok()
         })
-    }
-
-    pub(super) fn command_line(one: &Process) -> String {
-        let line = fs::read(format!("/proc/{}/cmdline", one.pid)).unwrap_or_default();
-        let line = String::from_utf8_lossy(&line).replace('\0', " ");
-        match line.trim().char_indices().nth(MAX_LINE) {
-            Some((end, _)) => format!("{}…", &line.trim()[..end]),
-            None if line.trim().is_empty() => one.name.clone(),
-            None => line.trim().to_owned(),
-        }
     }
 }
 
@@ -367,8 +387,10 @@ mod facts {
         }
     }
 
-    pub(super) fn command_line(one: &Process) -> String {
-        one.name.clone()
+    /// Without what it was started with.
+    pub(super) fn name(one: &Process) -> &str {
+        let program = one.name.split(' ').next().unwrap_or_default();
+        program.rsplit('/').next().unwrap_or_default()
     }
 }
 
@@ -419,6 +441,47 @@ mod tests {
         );
         assert!(end.is_disjoint(&leave));
         leave.into_iter().collect()
+    }
+
+    #[test]
+    fn a_session_of_the_user_with_the_number_of_a_command_is_not_ours() {
+        let process = |pid, started: &str| Process {
+            pid,
+            session: 10,
+            started: started.into(),
+            ..Process::default()
+        };
+        let known = Known {
+            children: BTreeMap::from([(10, "then".into())]),
+            ..Known::default()
+        };
+        let is_ours = |all: &[Process], marked: &[i32]| {
+            !commands(&known, all, |pid| marked.contains(&pid)).is_empty()
+        };
+        assert!(is_ours(&[process(10, "then"), process(11, "later")], &[]));
+        assert!(!is_ours(&[process(10, "now"), process(11, "later")], &[]));
+        // The one that led it has ended.
+        assert!(is_ours(
+            &[process(11, "later"), process(12, "later")],
+            &[12]
+        ));
+        assert!(!is_ours(&[process(11, "later")], &[]));
+    }
+
+    #[test]
+    fn only_the_command_itself_is_ended_and_not_the_next_program_with_its_number() {
+        let mut command = std::process::Command::new("sleep");
+        crate::process::os::own_session(command.arg("30"));
+        let mut child = command.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let known = |started: String| Known {
+            children: BTreeMap::from([(pid, started)]),
+            ..Known::default()
+        };
+        assert_eq!(end(&known("another time".into())), Left::default());
+        assert!(child.try_wait().unwrap().is_none());
+        end(&known(super::super::begun(pid)));
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

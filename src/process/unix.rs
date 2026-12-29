@@ -19,6 +19,8 @@ use leftover::Handles;
 pub use guard::was_guard;
 pub(crate) use guard::{clear, guard, work_in};
 
+/// What `parse_ps` reads.
+const COLUMNS: &str = "pid,ppid,lstart,command";
 /// For a child to stop its own helpers.
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -302,11 +304,23 @@ fn printed_by(program: &str, args: &[&str]) -> String {
 fn processes() -> Vec<Process> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         // macOS has no /proc.
-        return parse_ps(&printed_by("ps", &["-axo", "pid,ppid,lstart,command"]));
+        return parse_ps(&printed_by("ps", &["-axo", COLUMNS]));
     };
     let numbers = entries.flatten();
     let numbers = numbers.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
     numbers.filter_map(look_at).collect()
+}
+
+/// When a child of ours started. Empty when it has ended already.
+fn begun(pid: i32) -> String {
+    let about = match cfg!(target_os = "linux") {
+        true => look_at(pid),
+        false => {
+            let about = printed_by("ps", &["-o", COLUMNS, "-p", &pid.to_string()]);
+            parse_ps(&about).into_iter().next()
+        }
+    };
+    about.map(|one| one.started).unwrap_or_default()
 }
 
 /// `None` when it has ended, also when nobody has waited for it yet.
