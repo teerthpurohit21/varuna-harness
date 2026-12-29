@@ -25,6 +25,7 @@ use crate::process::{self, End, Finished, Limits, Placeholders, clip};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
 };
+use crate::vcs::git::OWN;
 use crate::{Error, Result};
 pub use approve::Approve;
 pub(crate) use codex::clear_leftovers;
@@ -353,6 +354,11 @@ pub async fn signed_in(id: &str) -> bool {
 /// `.varuna/traces/` under the git common dir, so a trace never shows up as a change.
 async fn trace_dir(workdir: &Path) -> PathBuf {
     let base = match crate::vcs::git::Checkout::of(workdir).await {
+        // That one goes when its run ends.
+        Ok(Some(found)) if found.common.ancestors().any(|at| at.ends_with(OWN)) => {
+            let project = deny::copied_from(workdir);
+            project.unwrap_or(workdir).to_path_buf()
+        }
         Ok(Some(found)) => found.common,
         // A trace never goes to another project.
         Ok(None) | Err(_) => workdir.to_path_buf(),

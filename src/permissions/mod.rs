@@ -13,6 +13,7 @@ use crate::tools::Subject;
 use crate::workspace::{STATE_DIR, Workspace, elsewhere};
 
 pub use consent::{Consent, Request};
+pub(crate) use lent::Lent;
 pub use replaced::Replaced;
 pub use saved::{Holds, Saved};
 pub(crate) use secrets::{is_secret, secret_patterns};
@@ -28,6 +29,7 @@ mod consent;
 mod git_config;
 mod git_files;
 pub mod held;
+mod lent;
 mod named;
 mod reads;
 mod replaced;

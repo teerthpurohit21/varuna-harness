@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::answer::Voices;
 use super::journal::{Journal, Record, State};
 use super::leftover::unrecorded;
+use super::source::Source;
 use super::{AgentRun, Audience, Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::backends::split;
 use crate::config::{Config, PermissionConfig, VerifyConfig};
@@ -314,17 +315,10 @@ impl Board {
 }
 
 struct Swarm {
-    /// Root of the workspace, where git bookkeeping commands run.
-    repo: PathBuf,
-    /// Top of the user's own checkout, which no task may change.
-    checkout: PathBuf,
-    /// Holds every worktree of this swarm.
-    root: PathBuf,
+    source: Arc<Source>,
     /// The integration branch; the tasks' branches start with its name.
     branch: String,
     integration: PathBuf,
-    /// Path of the workspace inside the repository.
-    prefix: String,
     purpose: Purpose,
     check_timeout: Duration,
     rules: PermissionConfig,
@@ -342,13 +336,13 @@ impl Swarm {
     async fn open(
         journal: Journal,
         reviewers: Option<Vec<Arc<dyn AgentBackend>>>,
-        workspace: &Workspace,
+        source: Arc<Source>,
         config: &Config,
         purpose: Purpose,
         live: LiveSink,
         cancel: CancellationToken,
     ) -> Result<Self> {
-        let repo = workspace.root();
+        let repo = &source.repo;
         let state = journal.state();
         let branch = state.integration_branch;
         if !has_branch(repo, &branch).await && !git::changed_files(repo).await?.is_empty() {
@@ -356,9 +350,8 @@ impl Swarm {
                 "You have uncommitted changes. Agents start from HEAD and will not see them.",
             );
         }
-        let root = workspace.state_dir().join(git::COPIES).join(&state.id);
-        state::folder(&root)?;
-        let integration = root.join("_integration");
+        state::folder(&source.root)?;
+        let integration = source.root.join("_integration");
         if integration.exists() {
             // From an interrupted run. Everything confirmed is on the branch.
             std::fs::remove_dir_all(&integration)?;
@@ -371,19 +364,14 @@ impl Swarm {
         }
         let limit = config.verify.timeout_secs.unwrap_or(VERIFY_TIMEOUT_SECS);
         Ok(Self {
-            repo: repo.to_path_buf(),
-            checkout: git::run(repo, &["rev-parse", "--show-toplevel"])
-                .await?
-                .into(),
             integration,
-            prefix: git::run(repo, &["rev-parse", "--show-prefix"]).await?,
             purpose,
             check_timeout: Duration::from_secs(limit),
             rules: config.permissions.clone(),
             reviewers,
             parallel: config.swarm_parallel.max(1),
             journal,
-            root,
+            source,
             branch,
             live,
             cancel,
@@ -413,7 +401,7 @@ impl Swarm {
             board.queue.push_back(Work {
                 index,
                 branch,
-                workdir: worktree.join(&self.prefix),
+                workdir: worktree.join(&self.source.prefix),
                 worktree,
                 agent,
                 tries: 0,
@@ -540,7 +528,7 @@ impl Swarm {
             return;
         };
         let own = format!("{}..{branch}", self.branch);
-        let commits = git::run(&self.repo, &["rev-list", "--count", &own]).await;
+        let commits = git::run(&self.source.repo, &["rev-list", "--count", &own]).await;
         let changed = git::changed_files(worktree).await;
         let made = unrecorded(worktree, &format!("{}...HEAD", self.branch)).await;
         if commits.is_ok_and(|n| n == "0")
@@ -572,13 +560,13 @@ impl Swarm {
 
     async fn clean_up(&self) {
         // Everything on the integration branch is committed; freeing it lets the user check it out.
-        if let Err(error) = git::worktree_remove(&self.repo, &self.integration, true).await {
+        if let Err(error) = git::worktree_remove(&self.source.repo, &self.integration, true).await {
             self.live.notice(format!(
                 "Could not remove the integration worktree: {error}"
             ));
         }
         // Fails while kept task worktrees are inside, which is intended.
-        let _ = std::fs::remove_dir(&self.root);
+        let _ = std::fs::remove_dir(&self.source.root);
     }
 
     /// Only resuming needs the file, so a full disk does not stop agents that are at work.
@@ -1026,28 +1014,15 @@ impl Swarm {
 
     /// Every changed file in the user's own checkout with a stamp, so that a second edit to a
     /// file that was already dirty counts too, and the commit it is on.
-    async fn checkout_state(&self) -> Result<BTreeMap<String, String>> {
-        let mut state = BTreeMap::new();
-        for path in git::changed_files(&self.checkout).await? {
-            let stamp = match self.checkout.join(&path).symlink_metadata() {
-                Ok(meta) => format!("{:?} {}", meta.modified(), meta.len()),
-                Err(_) => "gone".into(),
-            };
-            state.insert(path.display().to_string(), stamp);
-        }
-        let head = git::run(&self.checkout, &["rev-parse", "HEAD"]).await?;
-        state.insert("HEAD".into(), head);
-        Ok(state)
-    }
-
     /// An attempt, watching for changes outside its worktree. They may be the user's own, so
     /// they are only reported.
     async fn watched_attempt(&self, work: &mut Work, integration_head: &str) -> Result<Attempt> {
-        let before = self.checkout_state().await;
+        let before = self.source.state().await;
         let outcome = self.attempt(work, integration_head).await;
-        let (Ok(before), Ok(after)) = (before, self.checkout_state().await) else {
-            self.live
-                .notice("Could not check whether your own checkout changed; look at `git status`.");
+        let (Ok(before), Ok(after)) = (before, self.source.state().await) else {
+            self.live.notice(
+                "Could not check whether an agent changed your own files, outside its copy.",
+            );
             return outcome;
         };
         let outside = &mut work.record.report.outside;
@@ -1085,9 +1060,10 @@ impl Swarm {
         }
         // Without its own `.git` git does not remove it. No agent ever worked in here.
         std::fs::remove_dir_all(&self.integration)?;
-        let _ = git::worktree_remove(&self.repo, &self.integration, true).await;
-        git_in(&self.repo, &["branch", "-f", "--", &self.branch, commit]).await?;
-        open_worktree(&self.repo, &self.integration, &self.branch, commit).await
+        let repo = &self.source.repo;
+        let _ = git::worktree_remove(repo, &self.integration, true).await;
+        git_in(repo, &["branch", "-f", "--", &self.branch, commit]).await?;
+        open_worktree(repo, &self.integration, &self.branch, commit).await
     }
 
     async fn try_merge(&self, work: &mut Work, before: &str) -> Result<Attempt> {
@@ -1095,14 +1071,14 @@ impl Swarm {
         let files = git::merge(&self.integration, &work.branch, &message).await?;
         if !files.is_empty() {
             let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
-            let why = format!(
-                "merge conflict in {}; merge {} by hand",
-                files.join(", "),
-                work.branch
-            );
+            let by_hand = match self.source.has_branches() {
+                true => format!("merge {} by hand", work.branch),
+                false => "take what you want of it by hand".to_owned(),
+            };
+            let why = format!("merge conflict in {}; {by_hand}", files.join(", "));
             return Ok(failed(TaskState::Conflict, why, false));
         }
-        let dir = self.integration.join(&self.prefix);
+        let dir = self.integration.join(&self.source.prefix);
         state::folder(&dir)?;
         let evidence = self.check(work, &dir, before).await.evidence;
         tidy(&self.integration, &self.branch).await?;
@@ -1142,7 +1118,9 @@ impl Swarm {
         report.worktree = Some(work.worktree.clone());
         // Written first, so an interruption cannot leave a worktree nobody knows about.
         self.save(work);
-        if let Err(error) = open_worktree(&self.repo, &work.worktree, &work.branch, &head).await {
+        if let Err(error) =
+            open_worktree(&self.source.repo, &work.worktree, &work.branch, &head).await
+        {
             if fresh {
                 (work.record.report.branch, work.record.report.worktree) = (None, None);
             }
@@ -1163,15 +1141,19 @@ impl Swarm {
     /// Remove the worktree and branch of a task that leaves nothing to keep.
     async fn discard(&self, report: &mut TaskReport) -> Result<()> {
         let (branch, worktree) = self.place(&report.id);
-        let removed = git::worktree_remove(&self.repo, &worktree, true).await;
-        git_in(&self.repo, &["branch", "-D", "--", &branch]).await?;
+        let repo = &self.source.repo;
+        let removed = git::worktree_remove(repo, &worktree, true).await;
+        git_in(repo, &["branch", "-D", "--", &branch]).await?;
         (report.branch, report.worktree) = (None, None);
         removed
     }
 
     /// A task's branch and worktree.
     fn place(&self, task: &str) -> (String, PathBuf) {
-        (format!("{}-{task}", self.branch), self.root.join(task))
+        (
+            format!("{}-{task}", self.branch),
+            self.source.root.join(task),
+        )
     }
 
     /// Settle a task. Work that did not merge stays on its branch; the rest is cleaned up.
@@ -1192,7 +1174,7 @@ impl Swarm {
                 ". Only in {}, because git does not record it: {}",
                 slashed(
                     work.worktree
-                        .strip_prefix(&self.repo)
+                        .strip_prefix(&self.source.repo)
                         .unwrap_or(&work.worktree)
                 ),
                 report.unrecorded.join(", ")
@@ -1260,20 +1242,14 @@ pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Each of several agents gets a copy of the files, which git makes.
-pub(crate) async fn check_repo(repo: &Path) -> Result<()> {
-    if git::is_repo(repo).await {
-        return Ok(());
-    }
-    Err(Error::Other(format!(
-        "several agents at once need a git repository. Run `git init` in {}, or name one agent",
-        repo.display()
-    )))
-}
-
-/// A swarm works on the last commit.
+/// A swarm works on the last commit, and leaves its result on a branch.
 async fn check_commit(repo: &Path) -> Result<()> {
-    check_repo(repo).await?;
+    if !git::is_repo(repo).await {
+        return Err(Error::Other(format!(
+            "a swarm needs a git repository, because its result is a branch. Run `git init` in {} and commit your files first",
+            repo.display()
+        )));
+    }
     if git::run(repo, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
         .await
         .is_err()
@@ -1389,8 +1365,9 @@ pub(super) async fn run(
     let crew = crew(&tasks, agents, config)?;
     ignore_state_dir(workspace.root()).await?;
     let journal = Journal::create(workspace, tasks, false)?;
+    let source = Source::repository(workspace, &journal.state().id).await?;
     let purpose = Purpose::Branch(project);
-    drive(journal, crew, workspace, config, purpose, live, cancel).await
+    drive(journal, crew, source.into(), config, purpose, live, cancel).await
 }
 
 pub(super) async fn resume(
@@ -1414,15 +1391,16 @@ pub(super) async fn resume(
             state.integration_branch
         )));
     }
+    let source = Source::repository(workspace, &state.id).await?;
     let purpose = Purpose::Branch(project);
-    drive(journal, crew, workspace, config, purpose, live, cancel).await
+    drive(journal, crew, source.into(), config, purpose, live, cancel).await
 }
 
 /// Run every task that is left. Starts from the integration branch when it is already there, else from HEAD.
 pub(super) async fn drive(
     journal: Journal,
     crew: Crew,
-    workspace: &Workspace,
+    source: Arc<Source>,
     config: &Config,
     purpose: Purpose,
     live: LiveSink,
@@ -1430,7 +1408,7 @@ pub(super) async fn drive(
 ) -> Result<SwarmReport> {
     let state = journal.state();
     let reviewers = crew.reviewers;
-    let swarm = Swarm::open(journal, reviewers, workspace, config, purpose, live, cancel).await?;
+    let swarm = Swarm::open(journal, reviewers, source, config, purpose, live, cancel).await?;
     let swarm = Arc::new(swarm);
     let mut board = swarm.board(state.tasks, crew.authors).await;
     loop {

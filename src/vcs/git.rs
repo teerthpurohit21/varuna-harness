@@ -120,13 +120,15 @@ fn hardened<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 /// Where a swarm keeps the copies its agents work in: `<workspace>/.varuna/worktrees/<swarm>/<task>`.
 pub(crate) const COPIES: &str = "worktrees";
+/// Beside them: the repository that they come from, where the user has none.
+pub(crate) const OWN: &str = "_own";
 
 /// The agent's copy that `dir` is in, if it is in one.
 pub(crate) fn copy_of(dir: &Path) -> Option<&Path> {
     let copies = Path::new(STATE_DIR).join(COPIES);
     dir.ancestors().find(|at| {
         let above = at.ancestors().nth(2);
-        above.is_some_and(|above| above.ends_with(&copies))
+        above.is_some_and(|above| above.ends_with(&copies)) && !at.ends_with(OWN)
     })
 }
 
@@ -637,14 +639,24 @@ pub async fn snapshot(dir: &Path) -> Result<(String, Vec<LeftOut>)> {
 /// does not fit what is there now. Returns the files, relative to the top of the checkout.
 pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
-    let files = differing(&top, &[operand(from)?, operand(to)?]).await?;
+    let temp = tempfile::tempdir()?;
+    let patch = temp.path().join("patch");
+    let files = self::patch(&top, from, to, &patch).await?;
+    if !files.is_empty() {
+        let apply = ["apply", "--whitespace=nowarn", path_operand(&patch)?];
+        run(&top, &apply).await?;
+    }
+    Ok(files)
+}
+
+/// Writes what changed between two commits to `file`, because the text of a change need not be UTF-8.
+/// Returns the files that changed. Without any it writes nothing.
+pub(crate) async fn patch(dir: &Path, from: &str, to: &str, file: &Path) -> Result<Vec<PathBuf>> {
+    let files = differing(dir, &[operand(from)?, operand(to)?]).await?;
     if files.is_empty() {
         return Ok(files);
     }
-    let temp = tempfile::tempdir()?;
-    // Through a file: the text of a change need not be UTF-8.
-    let patch = temp.path().join("patch");
-    let output = format!("--output={}", path_operand(&patch)?);
+    let output = format!("--output={}", path_operand(file)?);
     let diff = [
         "diff",
         "--binary",
@@ -658,9 +670,7 @@ pub async fn land(dir: &Path, from: &str, to: &str) -> Result<Vec<PathBuf>> {
         from,
         to,
     ];
-    run(&top, &diff).await?;
-    let apply = ["apply", "--whitespace=nowarn", path_operand(&patch)?];
-    run(&top, &apply).await?;
+    run(dir, &diff).await?;
     Ok(files)
 }
 

@@ -1951,7 +1951,7 @@ async fn rules_and_plan_mode_hold_for_a_model_that_is_named_alone() {
 }
 
 #[tokio::test]
-async fn an_agent_named_alone_works_in_the_folder_unless_it_cannot_ask_and_git_can_copy() {
+async fn an_agent_named_alone_works_in_the_folder_unless_it_cannot_ask() {
     let (git, plain) = (repo().await, tempfile::tempdir().unwrap());
     let agent = |asks| Asking {
         id: "claude",
@@ -1965,37 +1965,42 @@ async fn an_agent_named_alone_works_in_the_folder_unless_it_cannot_ask_and_git_c
             leads.push(engine.leads(&agent(asks)).await);
         }
     }
-    assert_eq!(leads, [true, true, false, true, true, true]);
+    assert_eq!(leads, [true, true, false, true, true, false]);
 }
 
 #[tokio::test]
-async fn several_agents_without_git_are_refused_before_any_question() {
+async fn several_agents_work_in_a_folder_without_git() {
     let (dir, server) = (tempfile::tempdir().unwrap(), workers().await);
+    std::fs::write(dir.path().join("mine.txt"), "mine").unwrap();
     let tasks = json!([{"agent": "local/one", "task": "go"}]);
-    let script = vec![call("agent", json!({"tasks": tasks.clone()})), say("ok")];
-    let mut engine = chat(dir.path(), config(&server), script).await;
-    engine.set_mode(Mode::Ask);
-    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-    engine.consent.approver = Arc::new(Answer(Approval::Once, asked.clone()));
+    let script = vec![call("agent", json!({"tasks": tasks})), say("ok")];
+    let rules = crate::config::PermissionConfig {
+        allow: vec!["agent".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        permissions: rules,
+        ..config(&server)
+    };
+    let mut engine = chat(dir.path(), config, script).await;
     let never = CancellationToken::new();
-    // Started by the model of the chat, and by an agent that leads it.
+    // Started by the model of the chat, and named by the user.
     engine.turn("let others do it", &never).await.unwrap();
-    let results = engine.session.events().iter();
-    let mut results = results.filter(|e| e.kind == "tool_result_recorded");
-    let result = results.next().unwrap().payload.to_string();
-    assert!(result.contains("need a git repository"), "{result}");
-    let lead = engine.serve_lead(DelegateAccess::Ask, true).unwrap();
-    let answer = ask_lead(&lead, tasks).await.to_string();
-    assert!(answer.contains("need a git repository"), "{answer}");
-    lead.close().await;
-
-    engine.trusted = false;
+    assert_eq!(read(dir.path(), "one.txt"), "one");
+    std::fs::remove_file(dir.path().join("one.txt")).unwrap();
     let message = "@local/one write the code @local/two write the tests";
-    assert_eq!(engine.starts(message).await, Starts::Nobody);
-    let error = engine.turn(message, &never).await.unwrap_err().to_string();
-    assert!(error.contains("several agents at once need"), "{error}");
-    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
-    assert!(server.received_requests().await.unwrap().is_empty());
+    let done = engine.turn(message, &never).await.unwrap();
+    assert_eq!(done.stop, Stop::Done, "{}", done.text);
+    assert_eq!(
+        read(dir.path(), "one.txt") + &read(dir.path(), "two.txt"),
+        "onetwo"
+    );
+    assert_ledger_closed(&engine);
+
+    engine.undo(None).await.unwrap();
+    assert!(!dir.path().join("one.txt").exists() && !dir.path().join("two.txt").exists());
+    assert_eq!(read(dir.path(), "mine.txt"), "mine");
+    assert!(!dir.path().join(".git").exists());
 }
 
 #[tokio::test]

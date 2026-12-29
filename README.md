@@ -260,15 +260,17 @@ and the question says so, or a line where no question comes.
 
 Name just one, and it does that message in your own files, with the mode you see
 on the screen, like the agent of a chat; the next message goes to whoever had
-the chat before. One that cannot ask works in a copy instead, where git can make
-one.
+the chat before. One that cannot ask works in a copy instead.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
 started this way cannot start more.
 
-Several at once need a git repository. Pressing Esc twice stops them all. What
-had finished by then stays on a branch, not in your files.
+All of this also works in a folder that is no git repository. What does not get
+into your files is then kept in a folder, which Varuna names, not on a branch.
+
+Pressing Esc twice stops them all. What had finished by then stays on a branch,
+not in your files.
 
 `varuna swarm` is for one big goal: it splits the goal, shows you the plan, and
 leaves the result on a branch. It starts from your last commit. It names files
@@ -277,7 +279,8 @@ them under `.varuna/worktrees/`. Remove such a copy with `git worktree remove
 --force <path>`.
 
 Agents started from the chat get a copy without credentials and without changed
-files over 2 MB. Varuna names what it left out.
+files over 2 MB; in a folder without git, without any file over 2 MB. Varuna names
+what it left out.
 
 ## Skills
 

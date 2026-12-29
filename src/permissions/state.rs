@@ -109,21 +109,8 @@ impl State {
         place: &Place,
         folder: &Path,
     ) -> Result<()> {
-        let objects = self.objects(workspace).await?;
-        let dir = folder.join(".git");
-        let own = async |args: &[&str]| {
-            let done = run_in(&dir, folder, args, None).await?;
-            match done.code {
-                Some(0) => Ok(()),
-                _ => Err(Error::tool(format!("git {} failed", args.join(" ")))),
-            }
-        };
-        own(&["init", "-q", "--template="]).await?;
-        std::fs::create_dir_all(dir.join("info"))?;
-        std::fs::create_dir_all(dir.join("objects/info"))?;
-        std::fs::write(dir.join("info/attributes"), ATTRIBUTES)?;
-        let objects = format!("{}\n", objects.display());
-        std::fs::write(dir.join("objects/info/alternates"), objects)?;
+        borrowing(folder, &self.objects(workspace).await?).await?;
+        let own = async |args: &[&str]| in_own(folder, args).await;
         if self.is_of_repository() || place.inside == Path::new("") {
             own(&["read-tree", "--reset", "-u", self.id()]).await?;
             return own(&["update-ref", "HEAD", self.id()]).await;
@@ -232,6 +219,28 @@ impl State {
         }
         Ok(paths)
     }
+}
+
+async fn in_own(folder: &Path, args: &[&str]) -> Result<()> {
+    let done = run_in(&folder.join(".git"), folder, args, None).await?;
+    match done.code {
+        Some(0) => Ok(()),
+        _ => Err(Error::tool(format!("git {} failed", args.join(" ")))),
+    }
+}
+
+/// Makes `folder` a repository that has all that is in `objects`, without copying it.
+pub(super) async fn borrowing(folder: &Path, objects: &Path) -> Result<()> {
+    in_own(folder, &["init", "-q", "--template="]).await?;
+    let dir = folder.join(".git");
+    std::fs::create_dir_all(dir.join("info"))?;
+    std::fs::create_dir_all(dir.join("objects/info"))?;
+    std::fs::write(dir.join("info/attributes"), ATTRIBUTES)?;
+    let objects = format!("{}\n", objects.display());
+    Ok(std::fs::write(
+        dir.join("objects/info/alternates"),
+        objects,
+    )?)
 }
 
 /// Takes the answers of `git cat-file --batch` apart, one for each of `files`.

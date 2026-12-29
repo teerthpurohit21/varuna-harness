@@ -50,6 +50,7 @@ pub(super) fn shadow(workspace: &Workspace) -> PathBuf {
 pub(super) struct Output {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stderr: String,
 }
 
 pub(super) async fn run(
@@ -190,6 +191,7 @@ pub(super) async fn run_with(
     Ok(Output {
         code: done.status.code(),
         stdout: done.stdout,
+        stderr: done.stderr,
     })
 }
 
@@ -238,6 +240,11 @@ pub(super) async fn lock(workspace: &Workspace) -> Result<FileLock> {
     Ok(lock)
 }
 
+/// Never snapshot credentials or Varuna's own state.
+pub(super) fn excluded() -> String {
+    format!(".varuna/\n{SECRETS}")
+}
+
 async fn init(workspace: &Workspace) -> Result<()> {
     let dir = shadow(workspace);
     state::folder(&dir)?;
@@ -247,8 +254,7 @@ async fn init(workspace: &Workspace) -> Result<()> {
     if !dir.join("HEAD").exists() {
         git(workspace, &["init", "-q", "--template="]).await?;
     }
-    // Never snapshot credentials or Varuna's own state.
-    let exclude = format!(".varuna/\n{SECRETS}");
+    let exclude = excluded();
     for (name, content) in [("exclude", exclude.as_str()), ("attributes", ATTRIBUTES)] {
         let file = dir.join("info").join(name);
         if std::fs::read_to_string(&file).ok().as_deref() != Some(content) {

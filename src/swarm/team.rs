@@ -9,8 +9,9 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::answer::Voices;
-use super::exec::{Purpose, assign, check_repo, crew, drive, ignore_state_dir};
+use super::exec::{Purpose, assign, crew, drive};
 use super::journal::{Journal, State, forget};
+use super::source::{Source, can_copy};
 use super::{Plan, SwarmReport, Task, TaskReport, TaskState, validate};
 use crate::Result;
 use crate::config::Config;
@@ -98,13 +99,26 @@ pub async fn team(
     let ids = plan.tasks.iter().map(|task| task.id.clone());
     let names = ids.zip(names).collect();
     validate(&plan)?;
-    let repo = workspace.root();
-    check_repo(repo).await?;
+    can_copy(workspace).await?;
     let records = assign(plan, &agents, config)?;
     let crew = crew(&records, agents, config)?;
-    ignore_state_dir(repo).await?;
 
-    let (base, left_out) = git::snapshot(repo).await?;
+    let journal = Journal::create(workspace, records, true)?;
+    let State {
+        id,
+        integration_branch: branch,
+        ..
+    } = journal.state();
+    let ready: Result<_> = async {
+        let ready = Source::as_it_is(workspace, &id).await?;
+        let (source, base, _) = &ready;
+        let make = ["branch", "--no-track", "--", &branch, base];
+        git::run(&source.repo, &make).await?;
+        Ok(ready)
+    }
+    .await;
+    // Nothing has started yet, so nobody will look for it.
+    let (source, base, left_out) = ready.inspect_err(|_| forget(workspace, &id))?;
     if !left_out.is_empty() {
         let files: Vec<String> = left_out
             .iter()
@@ -115,23 +129,17 @@ pub async fn team(
             clip(&files.join(", "), 2 << 10)
         ));
     }
-    let journal = Journal::create(workspace, records, true)?;
-    let State {
-        id,
-        integration_branch: branch,
-        ..
-    } = journal.state();
-    let inside = git::run(repo, &["rev-parse", "--show-prefix"]).await?;
-    let depth = Path::new(&inside).components().count();
-    let voices = Arc::new(Voices::new(workspace, &id, depth, names));
-    git::run(repo, &["branch", "--no-track", "--", &branch, &base]).await?;
+    let source = Arc::new(source);
+    let depth = Path::new(&source.prefix).components().count();
+    let has_branches = source.has_branches();
+    let voices = Arc::new(Voices::new(workspace, &id, depth, names, has_branches));
     let purpose = Purpose::Chat {
         voices: Arc::clone(&voices),
         audience,
     };
     let stop = cancel.clone();
     let told = live.clone();
-    let swarm = drive(journal, crew, workspace, config, purpose, live, stop).await?;
+    let swarm = drive(journal, crew, source.clone(), config, purpose, live, stop).await?;
 
     let answered = |task: &TaskReport| (voices.name(&task.id).to_owned(), voices.answer(task));
     let mut report = TeamReport {
@@ -148,7 +156,8 @@ pub async fn team(
     if report.swarm.tasks.iter().any(merged) {
         if cancel.is_cancelled() {
             report.kept = Some(format!(
-                "Stopped, so nothing was put into your files. What was finished is on branch {branch}."
+                "Stopped, so nothing was put into your files. What was finished is {}.",
+                source.shown(&branch).await
             ));
             return Ok(report);
         }
@@ -159,10 +168,9 @@ pub async fn team(
             report.beside = Beside::now(workspace, &now.id).await;
         }
         let before = save("before the team's work").await;
-        match git::land(repo, &base, &branch).await {
+        match source.land(&base, &branch).await {
             Ok(files) => {
-                let top = repo.ancestors().nth(depth).unwrap_or(repo);
-                let files = files.iter().map(|file| top.join(file));
+                let files = files.iter().map(|file| source.checkout.join(file));
                 report.landed = files
                     .map(|file| workspace.relative(&file).into_owned())
                     .collect();
@@ -176,7 +184,8 @@ pub async fn team(
             }
             Err(error) => {
                 report.kept = Some(format!(
-                    "The work does not fit your files as they are now, so nothing was put into them. It is on branch {branch}. ({error})"
+                    "The work does not fit your files as they are now, so nothing was put into them. It is {}. ({error})",
+                    source.shown(&branch).await
                 ));
             }
         }
@@ -184,7 +193,7 @@ pub async fn team(
     if report.kept.is_none() {
         // Everything on it is in the user's files now. Failed parts have branches of their own.
         // The work is done all the same when that fails.
-        let removed = git::run(repo, &["branch", "-D", "--", &branch]).await;
+        let removed = source.forget(&branch).await;
         if let Err(error) = removed {
             told.notice(format!(
                 "The branch {branch} is not needed any more, and could not be removed: {error}"

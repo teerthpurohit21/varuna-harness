@@ -18,6 +18,8 @@ pub(super) struct Voices {
     top: usize,
     /// What each member is called, by its task.
     names: BTreeMap<String, String>,
+    /// Whether the user can look at the branches of this run.
+    has_branches: bool,
 }
 
 impl Voices {
@@ -27,6 +29,7 @@ impl Voices {
         swarm: &str,
         depth: usize,
         names: BTreeMap<String, String>,
+        has_branches: bool,
     ) -> Self {
         let top = workspace.root().ancestors().nth(depth);
         let top = top.map_or_else(String::new, slashed);
@@ -34,6 +37,7 @@ impl Voices {
             copies: slashed(&workspace.state_dir().join(COPIES).join(swarm)),
             top: top.trim_end_matches('/').len(),
             names,
+            has_branches,
         }
     }
 
@@ -62,7 +66,11 @@ impl Voices {
             None => format!("{said}\n\n{}", reason(report)),
         };
         if let Some(branch) = &report.branch {
-            out.push_str(&format!("\nWhat it did is kept on branch {branch}."));
+            let place = match report.worktree.as_ref().filter(|_| !self.has_branches) {
+                Some(copy) => format!("in {}", copy.display()),
+                None => format!("on branch {branch}"),
+            };
+            out.push_str(&format!("\nWhat it did is kept {place}."));
         }
         out
     }
