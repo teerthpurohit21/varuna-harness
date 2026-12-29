@@ -1,5 +1,4 @@
-//! Codex's questions in our words, and our answers in its words. The rules and the user decide, in
-//! `permissions::consent`; this only translates. A question that cannot be shown whole is a no.
+//! Codex's questions in our words, and our answers in its words.
 
 use std::path::{Path, PathBuf};
 
@@ -9,6 +8,7 @@ use super::news::{Change, Kind, card};
 use super::{apart, files};
 use crate::Result;
 use crate::backends::agent::parse::text;
+use crate::backends::agent::question::{self, Field, Form};
 use crate::permissions::{Consent, NO_RULE, Request, script_of};
 use crate::protocol::ToolCall;
 use crate::tools::Subject;
@@ -44,21 +44,6 @@ pub(super) struct Act {
     yes: Value,
 }
 
-/// One question with the answers that it takes. With none, any text.
-pub(super) struct Field {
-    name: String,
-    pub text: String,
-    pub options: Vec<String>,
-    kind: String,
-}
-
-/// How the answers go back.
-#[derive(Clone, Copy)]
-pub(super) enum Form {
-    Codex,
-    Mcp,
-}
-
 /// What nobody is asked about, because a yes could not be kept to what it says.
 pub(super) struct Barred {
     pub what: String,
@@ -85,7 +70,6 @@ pub(super) enum Reply {
         why: String,
     },
 }
-
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILES: &str = "item/fileChange/requestApproval";
 const PERMISSIONS: &str = "item/permissions/requestApproval";
@@ -172,10 +156,11 @@ impl Question {
                 let mut answers = Map::new();
                 for field in fields {
                     let said = consent.question(&field.text, &field.options).await;
-                    let Some(value) = said.and_then(|said| field.value(&said, form)) else {
+                    let Some((name, value)) = said.and_then(|said| field.answer(&said, form))
+                    else {
                         return unanswered();
                     };
-                    answers.insert(field.name, value);
+                    answers.insert(name, value);
                 }
                 let answer = match form {
                     Form::Codex => json!({"answers": answers}),
@@ -193,6 +178,29 @@ impl Question {
 }
 
 impl Act {
+    pub(super) fn new(
+        id: &str,
+        name: &str,
+        arguments: Value,
+        subjects: Vec<Subject>,
+        yes: Value,
+    ) -> Self {
+        let call = ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        Self {
+            call,
+            subjects,
+            more: String::new(),
+            says: String::new(),
+            wants: String::new(),
+            places: Vec::new(),
+            yes,
+        }
+    }
+
     /// What is unknown here is in the question, and no rule and no earlier yes says anything about it.
     fn add_unknown(&mut self, fields: &str) {
         if !fields.is_empty() {
@@ -248,57 +256,13 @@ impl Act {
     }
 }
 
-impl Field {
-    /// The answer as the one who asked takes it. `None` when it does not fit.
-    fn value(&self, said: &str, form: Form) -> Option<Value> {
-        let said = said.trim();
-        if let Form::Codex = form {
-            return Some(json!({"answers": [said]}));
-        }
-        match self.kind.as_str() {
-            "boolean" => match said {
-                "yes" => Some(json!(true)),
-                "no" => Some(json!(false)),
-                _ => None,
-            },
-            "integer" => said.parse::<i64>().ok().map(Value::from),
-            "number" => said.parse::<f64>().ok().map(Value::from),
-            _ if self.options.is_empty() => Some(json!(said)),
-            _ => self
-                .options
-                .iter()
-                .any(|one| one == said)
-                .then(|| json!(said)),
-        }
-    }
-}
-
-fn act(id: &str, name: &str, arguments: Value, subjects: Vec<Subject>, yes: Value) -> Act {
-    let call = ToolCall {
-        id: id.into(),
-        name: name.into(),
-        arguments,
-    };
-    Act {
-        call,
-        subjects,
-        more: String::new(),
-        says: String::new(),
-        wants: String::new(),
-        places: Vec::new(),
-        yes,
-    }
-}
-
-/// Fields that a question does not show otherwise. A newer codex may add one that matters.
+/// What a question does not show otherwise.
 fn unshown(params: &Value, known: &[&str]) -> String {
-    let fields = params.as_object().into_iter().flatten();
-    let says_nothing =
-        |key: &str, value: &Value| value.is_null() || key == "environmentId" && value == "local";
-    fields
-        .filter(|(key, value)| !says_nothing(key, value) && !known.contains(&key.as_str()))
-        .map(|(key, value)| format!(", with {key}: {value}"))
-        .collect()
+    let mut known = known.to_vec();
+    if params["environmentId"] == "local" {
+        known.push("environmentId");
+    }
+    question::unshown(params, &known)
 }
 
 fn command(params: &Value, workspace: &Workspace) -> Question {
@@ -312,7 +276,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         );
         let subjects = vec![Subject::Network(url.clone())];
         let arguments = json!({"url": url, "command": line});
-        act(id, "fetch", arguments, subjects, accept)
+        Act::new(id, "fetch", arguments, subjects, accept)
     } else if line.is_empty() {
         return Question::Unclear(Some(
             "wanted to run a command without saying which, so it was refused".into(),
@@ -323,7 +287,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
         let name = "codex_input";
         let subjects = [name, NO_RULE].map(|what| Subject::External(what.into()));
         let subjects = subjects.to_vec();
-        act(id, name, json!({"input": line}), subjects, accept)
+        Act::new(id, name, json!({"input": line}), subjects, accept)
     } else {
         let script = script_of(line).unwrap_or_else(|| line.to_owned());
         let mut arguments = json!({ "command": script });
@@ -337,7 +301,7 @@ fn command(params: &Value, workspace: &Workspace) -> Question {
             arguments["cwd"] = json!(workspace.relative(&folder));
         }
         subjects.push(Subject::Exec(script));
-        act(id, "bash", arguments, subjects, accept)
+        Act::new(id, "bash", arguments, subjects, accept)
     };
     let more = beyond(&params["additionalPermissions"], workspace);
     act.subjects.extend(more.subjects);
@@ -613,7 +577,7 @@ fn permissions(params: &Value, workspace: &Workspace) -> Question {
     }
     let yes = json!({"permissions": asked, "scope": "turn"});
     let id = text(params, "itemId");
-    let mut act = act(id, MORE_RIGHTS, asked.clone(), subjects, yes);
+    let mut act = Act::new(id, MORE_RIGHTS, asked.clone(), subjects, yes);
     let known = [
         "threadId",
         "turnId",
@@ -700,7 +664,7 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
     ];
     let id = card(text(params, "itemId"), 0);
     let yes = json!({"decision": "accept"});
-    let mut act = act(&id, name, arguments, subjects, yes);
+    let mut act = Act::new(&id, name, arguments, subjects, yes);
     act.more = more;
     act.add_unknown(&unshown(params, &known));
     act.says = text(params, "reason").into();
@@ -766,7 +730,7 @@ fn mcp(params: &Value) -> Question {
         let name = format!("mcp__{server}__{tool}");
         let yes = json!({"action": "accept", "content": {}, "_meta": null});
         let subjects = vec![Subject::External(name.clone())];
-        let mut act = act(&name, &name, about["tool_params"].clone(), subjects, yes);
+        let mut act = Act::new(&name, &name, about["tool_params"].clone(), subjects, yes);
         let known = [
             "codex_approval_kind",
             "persist",
@@ -790,49 +754,13 @@ fn mcp(params: &Value) -> Question {
         act.add_unknown(&unshown(params, &known));
         return Question::May(Box::new(act));
     }
-    let asked = text(params, "message");
-    let mut fields = Vec::new();
-    for (name, about) in params["requestedSchema"]["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        let kind = text(about, "type");
-        let options = match kind {
-            "boolean" => vec!["yes".into(), "no".into()],
-            "string" | "integer" | "number" => one_of(about),
-            _ => return unknown_form(server),
-        };
-        let title = [text(about, "title"), text(about, "description")];
-        let title = title
-            .into_iter()
-            .find(|words| !words.is_empty())
-            .unwrap_or(name);
-        fields.push(Field {
-            name: name.clone(),
-            text: format!("{server}: {asked} {title}"),
-            options,
-            kind: kind.into(),
-        });
+    let head = format!("{server}: {} ", text(params, "message"));
+    match question::fields(&params["requestedSchema"], &head) {
+        Some(fields) => Question::Know(fields, Form::Mcp),
+        None => Question::Unclear(Some(format!(
+            "{server} asked for something that Varuna cannot show, so it was refused"
+        ))),
     }
-    match fields.is_empty() {
-        true => unknown_form(server),
-        false => Question::Know(fields, Form::Mcp),
-    }
-}
-
-fn unknown_form(server: &str) -> Question {
-    Question::Unclear(Some(format!(
-        "{server} asked for something that Varuna cannot show, so it was refused"
-    )))
-}
-
-fn one_of(about: &Value) -> Vec<String> {
-    let listed = about["enum"].as_array().into_iter().flatten();
-    let titled = about["oneOf"].as_array().into_iter().flatten();
-    let all = listed.chain(titled.map(|one| &one["const"]));
-    all.filter_map(|one| one.as_str().map(String::from))
-        .collect()
 }
 
 fn user_input(params: &Value) -> Question {
@@ -853,7 +781,9 @@ fn user_input(params: &Value) -> Question {
             name: text(asked, "id").into(),
             text: text(asked, "question").to_owned() + &explained.collect::<String>(),
             options: options.iter().map(|(label, _)| (*label).into()).collect(),
+            values: Vec::new(),
             kind: String::new(),
+            other: None,
         });
     }
     match fields.is_empty() {

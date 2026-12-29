@@ -29,6 +29,7 @@ mod web_search;
 #[cfg(all(test, unix))]
 mod format_tests;
 
+pub(crate) use edit::diff;
 pub use format::Format;
 
 /// Longest text a tool returns to the model. Longer output is cut in the middle with a note.

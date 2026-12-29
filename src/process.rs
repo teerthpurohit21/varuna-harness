@@ -10,6 +10,7 @@ mod os;
 // Only for codex on Linux.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod placeholders;
+mod scrap;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -28,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 pub use os::was_guard;
 pub(crate) use os::{Group, at_work_in, clear, find, guard, program, shell, signal, work_in};
 pub(crate) use placeholders::{Placeholders, clear_unowned};
+pub(crate) use scrap::{Scrap, clear_left};
 
 /// Longest stdout line kept; longer ones are dropped whole.
 const MAX_LINE: usize = 8 << 20;
@@ -403,6 +405,7 @@ async fn next(
 pub(crate) fn kill_all() {
     os::kill_all();
     placeholders::clear_all();
+    scrap::clear_all();
 }
 
 /// `stream`, with stdout as whole lines.

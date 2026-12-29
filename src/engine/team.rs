@@ -20,7 +20,7 @@ use super::worker::ModelWorker;
 use super::{Engine, Stop, TurnOutcome, describe, history, prompt, synthetic};
 use crate::backends::{
     self,
-    agent::{self, Approve},
+    agent::{Approve, with_access},
     split,
 };
 use crate::config::{Config, Mode};
@@ -148,20 +148,6 @@ impl AgentBackend for Attended {
         }
         result
     }
-}
-
-/// For the questions of an agent that was given this access.
-pub(super) fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
-    consent.policy = match access {
-        DelegateAccess::ReadOnly => consent.policy.in_mode(Mode::Plan),
-        // It asks each time, so it goes by the mode of that moment.
-        DelegateAccess::Ask => consent.policy,
-        DelegateAccess::WorkspaceWrite => {
-            consent.policy.rules.allow.extend(agent::builds());
-            consent.policy.in_mode(Mode::AcceptEdits)
-        }
-    };
-    consent
 }
 
 /// What the ledger needs from a finished team, as the tool's data.

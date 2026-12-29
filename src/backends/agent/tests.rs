@@ -247,7 +247,18 @@ async fn all_that_an_agent_was_refused_is_one_plain_line() {
             }
         }
         let line = format!("{id} went on without this, because it was not allowed: {refused}");
-        assert_eq!(told, [line]);
+        if id == "agy" {
+            assert_eq!(told.last(), Some(&line), "{told:?}");
+            assert!(
+                told.len() <= 2
+                    && told[..told.len() - 1]
+                        .iter()
+                        .all(|one| one.contains("cannot ask before it acts")),
+                "{told:?}"
+            );
+        } else {
+            assert_eq!(told, [line]);
+        }
     }
     let many: Vec<String> = (0..8).map(|n| format!("tool{n}")).collect();
     let line = refusals(&many).unwrap();

@@ -36,11 +36,22 @@ pub(super) enum Message {
     },
 }
 
+/// Whether each message says that it is JSON-RPC 2.0. The Agent Client Protocol wants that, and codex leaves
+/// it out.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Version {
+    Said,
+    Unsaid,
+}
+
 /// Why a request of ours has no result.
 #[derive(Debug, PartialEq)]
 pub(super) enum Fault {
-    /// In the program's own words.
-    Refused(String),
+    Refused {
+        code: i64,
+        /// In the program's own words.
+        why: String,
+    },
     Silent(Duration),
     /// The program has ended, or closed its side.
     Gone,
@@ -53,19 +64,21 @@ pub(super) struct Peer {
     /// What came while an answer was waited for, oldest first.
     kept: VecDeque<Message>,
     asked: u64,
+    version: Version,
 }
 
 /// Starts the program, lets `talk` talk to it, and then says goodbye. `keep` sees each line as it came. The
 /// end is `Cancelled` when the program did not go by itself.
 pub async fn converse<T>(
     command: Command,
+    version: Version,
     limits: Limits<'_>,
     mut keep: impl FnMut(&[u8]) + Send,
     talk: impl AsyncFnOnce(&mut Peer) -> T,
 ) -> std::io::Result<(Finished, T)> {
     let (say, said) = unbounded_channel();
     let (tell, heard) = unbounded_channel();
-    let mut peer = Peer::new(say, heard);
+    let mut peer = Peer::new(say, heard, version);
     let force = CancellationToken::new();
     // It owns `tell`, so that the talk hears it when the program has ended.
     let program = process::lines(command, said, limits, &force, move |line| {
@@ -87,39 +100,52 @@ pub async fn converse<T>(
 }
 
 impl Peer {
-    fn new(say: UnboundedSender<Vec<u8>>, heard: UnboundedReceiver<Value>) -> Self {
+    fn new(
+        say: UnboundedSender<Vec<u8>>,
+        heard: UnboundedReceiver<Value>,
+        version: Version,
+    ) -> Self {
         Self {
             say,
             heard,
             kept: VecDeque::new(),
             asked: 0,
+            version,
         }
     }
 
-    fn send(&self, message: &Value) {
+    fn send(&self, mut message: Value) {
+        if self.version == Version::Said {
+            message["jsonrpc"] = json!("2.0");
+        }
         // Where nobody reads any more, the end of the news says so.
         let _ = self.say.send(format!("{message}\n").into_bytes());
     }
 
-    pub fn tell(&self, method: &str) {
-        self.send(&json!({ "method": method }));
+    /// Says something that has no answer.
+    pub fn tell(&self, method: &str, params: Value) {
+        let mut message = json!({ "method": method });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.send(message);
     }
 
     /// Asks without waiting. The answer comes with the other messages, under the number returned here.
     pub fn request(&mut self, method: &str, params: Value) -> u64 {
         self.asked += 1;
-        self.send(&json!({"id": self.asked, "method": method, "params": params}));
+        self.send(json!({"id": self.asked, "method": method, "params": params}));
         self.asked
     }
 
     pub fn answer(&self, id: &Value, result: Value) {
-        self.send(&json!({"id": id, "result": result}));
+        self.send(json!({"id": id, "result": result}));
     }
 
     /// For a question that we do not know. To every agent this is a no.
     pub fn refuse(&self, id: &Value) {
         let error = json!({"code": NO_SUCH_METHOD, "message": "not supported"});
-        self.send(&json!({"id": id, "error": error}));
+        self.send(json!({"id": id, "error": error}));
     }
 
     /// Asks and waits. What else comes meanwhile is kept for `next`.
@@ -136,7 +162,10 @@ impl Peer {
             let heard = heard.map_err(|_| Fault::Silent(limit))?;
             match read(heard.ok_or(Fault::Gone)?) {
                 Some(Message::Answer { to, result }) if to == number => {
-                    return result.map_err(|error| Fault::Refused(why(&error)));
+                    return result.map_err(|error| Fault::Refused {
+                        code: error["code"].as_i64().unwrap_or_default(),
+                        why: why(&error),
+                    });
                 }
                 other => self.kept.extend(other),
             }
@@ -206,7 +235,7 @@ mod tests {
     fn pair() -> (Peer, UnboundedSender<Value>, UnboundedReceiver<Vec<u8>>) {
         let (say, said) = unbounded_channel();
         let (tell, heard) = unbounded_channel();
-        (Peer::new(say, heard), tell, said)
+        (Peer::new(say, heard, Version::Unsaid), tell, said)
     }
 
     #[tokio::test]
@@ -251,12 +280,37 @@ mod tests {
         let error = json!({"code": -32600, "message": "unknown variant"});
         tell.send(json!({"id": 1, "error": error})).unwrap();
         let refused = peer.ask("a", Value::Null, LIMIT).await;
-        assert_eq!(refused, Err(Fault::Refused("unknown variant".into())));
+        let (code, why) = (-32600, "unknown variant".into());
+        assert_eq!(refused, Err(Fault::Refused { code, why }));
         let short = Duration::from_millis(20);
         let silent = peer.ask("b", Value::Null, short).await;
         assert_eq!(silent, Err(Fault::Silent(short)));
         drop(tell);
         assert_eq!(peer.ask("c", Value::Null, LIMIT).await, Err(Fault::Gone));
+    }
+
+    #[tokio::test]
+    async fn each_message_says_its_version_where_the_program_wants_that() {
+        let (mut peer, _tell, mut said) = pair();
+        let id = json!("a");
+        let mut say_all = |version| {
+            peer.version = version;
+            peer.tell("bare", Value::Null);
+            peer.tell("news", json!({"a": 1}));
+            peer.request("start", json!({}));
+            peer.answer(&id, json!("yes"));
+            peer.refuse(&id);
+            std::iter::from_fn(|| said.try_recv().ok())
+                .map(|line| serde_json::from_slice(&line).unwrap())
+                .collect::<Vec<Value>>()
+        };
+        let unsaid = say_all(Version::Unsaid);
+        assert_eq!(unsaid[0], json!({"method": "bare"}));
+        assert_eq!(unsaid[1], json!({"method": "news", "params": {"a": 1}}));
+        assert!(unsaid.iter().all(|message| message["jsonrpc"].is_null()));
+        let said = say_all(Version::Said);
+        assert_eq!(said.len(), 5);
+        assert!(said.iter().all(|message| message["jsonrpc"] == "2.0"));
     }
 
     #[tokio::test]

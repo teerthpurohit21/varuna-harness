@@ -14,7 +14,8 @@ use crate::protocol::ToolSpec;
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
-fn diff(shown: &Path, old: &str, new: &str) -> String {
+/// Both texts line by line, as a patch for this file.
+pub(crate) fn diff(shown: &Path, old: &str, new: &str) -> String {
     let name = shown.display();
     TextDiff::from_lines(old, new)
         .unified_diff()

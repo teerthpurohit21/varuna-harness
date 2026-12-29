@@ -34,7 +34,7 @@ pub(in super::super) fn set_apart(
 }
 
 /// What codex left in a project because Varuna was killed in the middle of its work.
-pub(crate) fn clear_leftovers() {
+pub(in super::super) fn clear_leftovers() {
     if cfg!(target_os = "linux") {
         clear_unowned(&notes());
     }

@@ -10,8 +10,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 use super::spoken::Spoken;
-use super::team::{LeadServer, Note, with_access};
+use super::team::{LeadServer, Note};
 use super::{Engine, Stop, TurnOutcome, media, prompt, synthetic};
+use crate::backends::agent::with_access;
 use crate::backends::split;
 use crate::extend::builtin;
 #[cfg(not(test))]

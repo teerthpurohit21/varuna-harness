@@ -1690,7 +1690,7 @@ async fn plan_only_holds_an_agent_that_asks_and_names_one_that_was_told_before()
     let dir = tempfile::tempdir().unwrap();
     let engine = chat(dir.path(), test_config(), vec![]).await;
     let consent = engine.consent();
-    let asks = team::with_access(engine.consent(), DelegateAccess::Ask);
+    let asks = crate::backends::agent::with_access(engine.consent(), DelegateAccess::Ask);
     engine.set_mode(Mode::Plan);
     let write = [Subject::Write(engine.workspace.root().join("a.txt"))];
     let held = asks.policy.decide("edit", &write, &engine.workspace);

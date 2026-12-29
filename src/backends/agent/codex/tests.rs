@@ -1,81 +1,21 @@
 mod real;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tokio::sync::Notify;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
+use crate::backends::agent::stage::{LIMIT, Stage, Talk, User, all, consent, ends, notices, user};
 use crate::backends::agent::tests::{assert_codex_is_held, fake, offered, task};
 use crate::backends::agent::{CLIS, CliAgent};
-use crate::config::{Mode, PermissionConfig};
-use crate::pending::{Pending, Reader, When};
-use crate::permissions::{Approval, Approver, Lasts, Policy, Saved, Wish};
+use crate::pending::When;
+use crate::permissions::{Approval, Approver, Lasts, Saved, Wish};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, DelegationResult, LiveEvent, Outcome,
 };
 use crate::workspace::{Workspace, real_path, slashed};
-
-const LIMIT: Duration = Duration::from_secs(20);
-
-/// Gives these answers one after the other, and thinks for ever when there is no more.
-#[derive(Default)]
-struct User {
-    answers: Mutex<VecDeque<Approval>>,
-    words: Option<&'static str>,
-    asked: Mutex<Vec<Wish>>,
-    was_asked: Notify,
-}
-
-#[async_trait]
-impl Approver for User {
-    async fn approve(&self, wish: Wish) -> Approval {
-        self.asked.lock().unwrap().push(wish);
-        self.was_asked.notify_one();
-        let answer = self.answers.lock().unwrap().pop_front();
-        match answer {
-            Some(answer) => answer,
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn question(&self, _: Option<&str>, _: &str, _: &[String]) -> Option<String> {
-        self.words.map(String::from)
-    }
-
-    fn lasts(&self) -> bool {
-        true
-    }
-}
-
-fn user(answers: &[Approval]) -> Arc<User> {
-    Arc::new(User {
-        answers: Mutex::new(answers.iter().cloned().collect()),
-        ..User::default()
-    })
-}
-
-fn consent(dir: &Path, access: DelegateAccess, user: &Arc<User>) -> Consent {
-    let mode = match access {
-        DelegateAccess::ReadOnly => Mode::Plan,
-        DelegateAccess::Ask => Mode::Ask,
-        DelegateAccess::WorkspaceWrite => Mode::AcceptEdits,
-    };
-    Consent {
-        policy: Policy::new(mode, PermissionConfig::default(), false),
-        workspace: Workspace::at(dir).unwrap(),
-        who: None,
-        approver: Arc::clone(user) as Arc<dyn Approver>,
-        saved: None,
-        turn: Arc::default(),
-        records: unbounded_channel().0,
-        live: LiveSink::null(),
-    }
-}
-
 /// What the stand-in for codex does before every task. `hear` waits for a line from us and writes it down.
 const OPENS: &str = r#"
 [ "$1" = sandbox ] && exit 0
@@ -110,100 +50,15 @@ tell '{"id":4,"result":{"data":[{"name":"exec_permission_approvals","enabled":fa
 hear; tell '{"id":5,"result":{"turn":{"id":"turn-1"}}}'
 "#;
 
-struct Stage {
-    dir: tempfile::TempDir,
-    agent: CliAgent,
-    user: Arc<User>,
-    cancel: CancellationToken,
-}
-
 impl Stage {
     fn new(script: &str, answers: &[Approval]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let agent = CliAgent {
-            cli: CLIS.iter().find(|cli| cli.id == "codex").unwrap(),
-            ..fake(dir.path(), script)
-        };
-        Self {
-            dir,
-            agent,
-            user: user(answers),
-            cancel: CancellationToken::new(),
-        }
+        Self::of("codex", script, answers)
     }
 
     /// One that has begun with the task when `script` goes on.
     fn working(script: &str, answers: &[Approval]) -> Self {
         Self::new(&format!("{OPENS}{STARTS}{script}"), answers)
     }
-
-    fn task(&self, access: DelegateAccess) -> Delegation {
-        Delegation {
-            consent: Some(consent(self.dir.path(), access, &self.user)),
-            ..task(self.dir.path(), access)
-        }
-    }
-
-    async fn run(&self) -> (DelegationResult, Vec<LiveEvent>) {
-        let (result, events) = self.try_run(self.task(DelegateAccess::Ask)).await;
-        (result.unwrap(), events)
-    }
-
-    async fn try_run(&self, task: Delegation) -> (crate::Result<DelegationResult>, Vec<LiveEvent>) {
-        let (live, mut events) = unbounded_channel();
-        let run = self
-            .agent
-            .run(task, LiveSink::new(live), self.cancel.clone());
-        let result = tokio::time::timeout(LIMIT, run).await.expect("it hangs");
-        (
-            result,
-            std::iter::from_fn(|| events.try_recv().ok()).collect(),
-        )
-    }
-
-    /// All that codex heard from us, the first greeting of the version check included.
-    fn heard(&self) -> Vec<Value> {
-        let heard = self.agent.program.with_extension("heard");
-        let heard = std::fs::read_to_string(heard).unwrap_or_default();
-        let lines = heard.lines();
-        lines.map(|l| serde_json::from_str(l).unwrap()).collect()
-    }
-
-    /// Our answer to its question with this number.
-    fn answer(&self, id: u64) -> Option<Value> {
-        let heard = self.heard();
-        let mut answers = heard
-            .iter()
-            .filter(|m| m["id"] == id && m["method"].is_null());
-        let answer = answers.next().cloned();
-        assert!(answers.next().is_none(), "answered twice");
-        answer
-    }
-
-    fn requests(&self, method: &str) -> Vec<Value> {
-        let heard = self.heard().into_iter();
-        heard.filter(|m| m["method"] == method).collect()
-    }
-
-    fn asked(&self) -> Vec<Wish> {
-        self.user.asked.lock().unwrap().clone()
-    }
-}
-
-fn notices(events: &[LiveEvent]) -> Vec<&str> {
-    let notices = events.iter().filter_map(|event| match event {
-        LiveEvent::Notice { text } => Some(text.as_str()),
-        _ => None,
-    });
-    notices.collect()
-}
-
-fn ends(events: &[LiveEvent]) -> Vec<(&str, Outcome)> {
-    let ends = events.iter().filter_map(|event| match event {
-        LiveEvent::ToolEnd { result } => Some((result.call_id.as_str(), result.outcome)),
-        _ => None,
-    });
-    ends.collect()
 }
 
 #[tokio::test]
@@ -340,35 +195,6 @@ async fn a_reason_that_came_too_late_is_said_to_the_user() {
     assert!(notices.contains("ended before it could read"), "{notices}");
 }
 
-/// What the user writes while codex works, and what of it codex has read.
-struct Talk {
-    pending: Pending,
-    read: UnboundedReceiver<String>,
-    task: Delegation,
-    _reader: Reader,
-}
-
-impl Talk {
-    fn with(stage: &Stage, messages: &[&str]) -> Self {
-        let pending = Pending::default();
-        for message in messages {
-            pending.add(message, When::NextStep);
-        }
-        let (sender, read) = unbounded_channel();
-        let reader = pending.read_by(|_| true);
-        let task = Delegation {
-            messages: Some(reader.inbox(sender)),
-            ..stage.task(DelegateAccess::Ask)
-        };
-        Self {
-            pending,
-            read,
-            task,
-            _reader: reader,
-        }
-    }
-}
-
 /// `gets N` is the model getting message N, by the name that we gave it.
 const READS: &str = r#"
 named() { printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/'; }
@@ -475,9 +301,7 @@ hear; tell "{\"id\":$(number),\"result\":{\"turnId\":\"turn-1\"}}"
         let mut talk = Talk::with(&stage, &["one"]);
         let stop = async {
             if status == DelegateStatus::Cancelled {
-                while !stage.agent.program.with_extension("stop").exists() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                stage.signalled("stop").await;
                 stage.cancel.cancel();
             }
         };
@@ -577,9 +401,7 @@ hear; ends interrupted
 "#;
     let stage = Stage::working(&format!("{READS}{script}"), &[]);
     let stop = async {
-        while !stage.agent.program.with_extension("stop").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        stage.signalled("stop").await;
         stage.cancel.cancel();
     };
     let ((result, _), ()) = tokio::join!(stage.run(), stop);
@@ -1011,10 +833,6 @@ fn replay(recording: &str) -> (Parsed, Vec<LiveEvent>) {
     assert_eq!(parsed.finished, ended);
     drop(live);
     (parsed, all(&mut events))
-}
-
-fn all<T>(events: &mut UnboundedReceiver<T>) -> Vec<T> {
-    std::iter::from_fn(|| events.try_recv().ok()).collect()
 }
 
 #[test]
