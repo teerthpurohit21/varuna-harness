@@ -13,6 +13,8 @@ use crate::agents::yama;
 use crate::config::{Config, Mode};
 use crate::extend::hooks::Hooks;
 use crate::extend::skills::SkillSet;
+use crate::pending::Pending;
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approver, Consent, Policy, Saved, checkpoint};
 use crate::protocol::*;
 use crate::redaction::redact_text;
@@ -20,7 +22,7 @@ use crate::session::{Event, Session, SessionStore};
 use crate::swarm::Job;
 use crate::tools::{Registry, SharedState, Todo};
 use crate::vcs::forge::untrusted;
-use crate::verify::{Before, Evidence, Ladder, Rung, Status, verdict};
+use crate::verify::{Before, Evidence, Ladder, Noted, Rung, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result, extend, mcp, tools};
 
@@ -30,18 +32,24 @@ pub mod context;
 mod delegate;
 mod facts;
 mod graph_tool;
+mod history;
 mod mention;
 mod model;
 mod old;
 mod past;
 mod patience;
+mod pictures;
 mod pipeline;
 pub mod prompt;
 mod purse;
+mod reports;
 pub mod review;
 pub mod router;
 mod shorten;
+pub mod shown;
 mod size;
+mod spoken;
+mod steer;
 mod summary;
 mod team;
 pub mod undo;
@@ -60,11 +68,13 @@ const REPO_MAP_TOKENS: usize = 1_200;
 const MAX_LESSONS: usize = 5;
 /// How much of the chat an agent is told about, in bytes. The newest part is kept.
 const MAX_CHAT: usize = 16_000;
+/// How many files a warning names.
+const MAX_OTHERS: usize = 5;
 /// Startup never waits longer than this for the index; it keeps building in the background.
 const INDEX_WAIT: Duration = Duration::from_millis(1_500);
 const PLAN_APPROVED: &str = "plan_approved";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     Done,
@@ -88,6 +98,8 @@ pub struct TurnOutcome {
     pub text: String,
     pub changed: Vec<PathBuf>,
     pub checks: Status,
+    /// A check fails, and nobody knows whether it did before this change.
+    pub unclear: bool,
 }
 
 pub struct Options {
@@ -115,6 +127,8 @@ pub struct Engine {
     consent: Consent,
     /// What was asked and answered, until the session has it.
     decided: UnboundedReceiver<Value>,
+    /// The same for what agents do.
+    reports: reports::Reports,
     hooks: Hooks,
     ladder: Ladder,
     before: Before,
@@ -123,6 +137,8 @@ pub struct Engine {
     prompt: prompt::Prompt,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
+    /// By model, the most pictures it took in one request after it had refused more.
+    picture_limits: HashMap<String, usize>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
     /// The built-in skills each of those sessions has been given.
@@ -139,6 +155,12 @@ pub struct Engine {
     typed: Option<String>,
     /// Snapshot taken before the first change of this turn.
     checkpoint: Option<String>,
+    /// Snapshot from before the first change for the user's last message, which undo goes back to.
+    undo_from: Option<String>,
+    /// The files that whoever works is known to have changed since then.
+    wrote: BTreeSet<PathBuf>,
+    /// Other files that changed during this turn.
+    others: BTreeSet<PathBuf>,
     /// The files as they were when the last checks started.
     tested: Option<String>,
     /// Something may have changed files this turn without a snapshot to compare against.
@@ -147,6 +169,10 @@ pub struct Engine {
     ran_commands: bool,
     /// What the user asked for this turn.
     goal: String,
+    /// What the user writes meanwhile. The chat puts it in.
+    pub(crate) pending: Pending,
+    /// What was read of it and has no answer yet.
+    unanswered: Vec<String>,
     old: old::Old,
     /// Failed test runs with no pass since, across turns.
     failed_tests: Vec<Evidence>,
@@ -229,6 +255,8 @@ impl Engine {
         let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
         let (records, decided) = unbounded_channel();
+        let reports = reports::Reports::default();
+        let live = reports.listen_for_notices(&live);
         let consent = Consent {
             policy: policy.clone(),
             workspace: workspace.clone(),
@@ -237,7 +265,7 @@ impl Engine {
             saved,
             turn: Arc::default(),
             records,
-            live: live.clone(),
+            live: reports.listen(&live),
         };
         let purse = purse::Purse::default();
         if trusted {
@@ -247,7 +275,8 @@ impl Engine {
 
         let hooks = Hooks::load(&workspace, &config, trusted);
         let pending_context = hooks.session_start(session.id()).await;
-        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map);
+        let warn = |warning| live.notice(warning);
+        let mut prompt = prompt::Prompt::build(&workspace, &skills, &repo_map, &policy, warn);
         // They can come with the project, and the model takes them for its instructions.
         if trusted {
             prompt.add_lessons(&yama::lessons(&lesson_store(&workspace), MAX_LESSONS));
@@ -269,10 +298,15 @@ impl Engine {
             })),
             agents_allowed: Arc::default(),
             checkpoint: None,
+            undo_from: None,
+            wrote: BTreeSet::new(),
+            others: BTreeSet::new(),
             tested: None,
             unsnapshotted: false,
             ran_commands: false,
             goal: String::new(),
+            pending: Pending::default(),
+            unanswered: Vec::new(),
             old: old::Old::NotAsked,
             failed_tests: Vec::new(),
             measured: past.measured,
@@ -289,10 +323,12 @@ impl Engine {
             registry,
             consent,
             decided,
+            reports,
             hooks,
             live,
             messages: past.messages,
             call_ids,
+            picture_limits: HashMap::new(),
             agent_sessions: past.agent_sessions,
             agent_skills: past.agent_skills,
             agents_seen: past.agents_seen,
@@ -333,19 +369,8 @@ impl Engine {
         named || matches!(self.router.main(), Target::Agent(_))
     }
 
-    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
-        // `@openai/client.py:12` is a file when the project has it.
-        let file = |name: &str| {
-            let line = |c: char| c.is_ascii_digit() || c == '-';
-            let path = name
-                .rsplit_once(':')
-                .filter(|(_, end)| end.chars().all(line));
-            let path = path.map_or(name, |(path, _)| path);
-            name.contains('/') && self.workspace.root().join(path).exists()
-        };
-        let known = |name: &str| team::knows(name, &self.config) && !file(name);
-        mention::jobs(input, &known)
+        mention::named(input, self.workspace.root(), &self.config)
     }
 
     /// Run text that a model or a file wrote, such as a plan. A name in it is not the user's order.
@@ -363,6 +388,10 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
         self.checkpoint = None;
+        self.undo_from = None;
+        self.wrote.clear();
+        self.reports.edited.clear();
+        self.others.clear();
         self.tested = None;
         self.unsnapshotted = false;
         self.ran_commands = false;
@@ -399,6 +428,7 @@ impl Engine {
             (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
             (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
         };
+        let outcome = self.give_back(outcome);
         // It belongs to a message that did not get as far as the session.
         self.typed = None;
         let outcome = match outcome {
@@ -409,6 +439,7 @@ impl Engine {
                     text: String::new(),
                     changed: self.changed_this_turn().await,
                     checks: Status::Inconclusive,
+                    unclear: false,
                 })
             }
             Err(error) if self.old.is_open() && !self.went_on().await => {
@@ -428,16 +459,23 @@ impl Engine {
             outcome = self.stop_unfinished().and(outcome);
         }
         let outcome = self.settle().and(outcome);
+        self.warn_of_others();
         let outcome = self.record_owed().and(outcome);
         let outcome = self.record_decided().and(outcome);
+        let outcome = self.reports.close(&mut self.session).and(outcome);
         match &outcome {
             Ok(done) => {
                 let planning = self.policy.mode == Mode::Plan || self.policy.plan_pending;
                 let planned = planning && done.stop == Stop::Done && !done.text.trim().is_empty();
-                self.session.append(
-                    "turn_ended",
-                    json!({"stop": done.stop, "checks": done.checks, "planned": planned}),
-                )?;
+                let changed = done
+                    .changed
+                    .iter()
+                    .map(|path| self.workspace.relative(path));
+                let ended = json!({
+                    "stop": done.stop, "checks": done.checks, "planned": planned,
+                    "changed": changed.collect::<Vec<_>>(),
+                });
+                self.session.append("turn_ended", ended)?;
             }
             Err(error) => {
                 // Before anything that needs a session which can still be written.
@@ -497,23 +535,74 @@ impl Engine {
         self.typed = Some(line.into());
     }
 
-    /// What undo needs, recorded however the turn ended.
-    async fn note_changes(&mut self) -> Result<()> {
-        let Some(before) = self.checkpoint.clone() else {
-            return Ok(());
+    /// What undo needs, recorded when the work for a message is over, however it ended. Gives the
+    /// snapshot of the files as they are now, if there was something to compare it with.
+    async fn note_changes(&mut self) -> Result<Option<String>> {
+        let Some(before) = self.undo_from.take() else {
+            return Ok(None);
         };
-        // Without it nothing shows what this turn changed, and undo has to say so.
+        // Without it nothing shows what was changed, and undo has to say so.
         let after = checkpoint::create(&self.workspace, "after turn", "unknown").await;
-        let after = after.ok().map(|point| point.id);
-        let changed = match &after {
-            Some(after) => checkpoint::changed(&self.workspace, &before, after).await,
-            None => Ok(Vec::new()),
+        let mut after = after.ok().map(|point| point.id);
+        self.reports.catch_up(&mut self.session)?;
+        let edited = std::mem::take(&mut self.reports.edited);
+        self.credit(edited);
+        let noted = match &after {
+            Some(now) => Some(self.before.ended(now).await),
+            None => None,
         };
-        if after.is_none() || !changed.is_ok_and(|files| files.is_empty()) {
-            self.session
-                .append("turn_changed", json!({"before": before, "after": after}))?;
+        let wrote = std::mem::take(&mut self.wrote);
+        if let Some(now) = &after
+            && let Ok(files) = checkpoint::changed(&self.workspace, &before, now).await
+        {
+            if files.is_empty() {
+                // Said with the same snapshot twice, because work that says nothing counts as cut off.
+                after = Some(before.clone());
+            }
+            let others = files.into_iter().filter(|file| !wrote.contains(file));
+            self.others.extend(others);
         }
-        Ok(())
+        let change = Change {
+            before,
+            after: after.clone(),
+        };
+        self.record_change(&change, noted.as_ref())?;
+        Ok(after)
+    }
+
+    /// `noted` is what later turns need to know about the files after it.
+    fn record_change(&mut self, change: &Change, noted: Option<&Noted>) -> Result<()> {
+        let change = json!({"before": change.before, "after": change.after, "noted": noted});
+        self.session.append("turn_changed", change).map(drop)
+    }
+
+    /// Whoever works says that it changed these.
+    fn credit(&mut self, files: Vec<String>) {
+        let files = files.into_iter().map(|file| self.workspace.place(file));
+        self.wrote.extend(files);
+    }
+
+    /// Undo goes by how the files were, so it also takes back what somebody else changed meanwhile.
+    fn warn_of_others(&mut self) {
+        let others = std::mem::take(&mut self.others);
+        // What a helper works on is a copy.
+        if others.is_empty() || self.helper {
+            return;
+        }
+        let who = if self.ran_commands {
+            "by a command or by you"
+        } else {
+            "but not by this session"
+        };
+        let names = others.iter().take(MAX_OTHERS);
+        let names = names.map(|file| self.workspace.relative(file).display().to_string());
+        let mut list = names.collect::<Vec<_>>().join(", ");
+        if others.len() > MAX_OTHERS {
+            list += &format!(" and {} more", others.len() - MAX_OTHERS);
+        }
+        self.live.notice(format!(
+            "Also changed during this turn, {who}: {list}. Undo would put them back too."
+        ));
     }
 
     fn push_user(&mut self, message: &str, source: &str) -> Result<()> {
@@ -529,10 +618,11 @@ impl Engine {
     }
 
     /// An answer that did not come from a model step. Kept so whoever is next knows what happened.
-    fn push_answer(&mut self, text: &str) -> Result<()> {
+    /// `shown` is what of it the reports do not have, to show the chat again.
+    fn push_answer(&mut self, text: &str, shown: &str) -> Result<()> {
         self.session.append(
             "assistant_message",
-            json!({"text": text, "calls": [], "native": null}),
+            json!({"text": text, "shown": shown, "calls": [], "native": null}),
         )?;
         self.messages.push(Message::Assistant {
             text: text.into(),
@@ -557,28 +647,47 @@ impl Engine {
     }
 
     async fn ensure_checkpoint(&mut self, label: &str) -> Result<()> {
-        if self.checkpoint.is_some() {
+        if self.undo_from.is_some() {
             return Ok(());
         }
         match checkpoint::create(&self.workspace, label, "unknown").await {
-            Ok(point) => {
-                self.session.append("checkpoint", json!({"id": point.id}))?;
-                // After a change that no snapshot was taken for, this is not how the files were.
-                let is_start = !self.unsnapshotted;
-                self.before.start(is_start.then_some(&*point.id)).await;
-                self.checkpoint = Some(point.id);
-            }
+            Ok(point) => self.begin_changes(point.id).await?,
             Err(error) => {
-                self.before.start(None).await;
+                if self.checkpoint.is_none() {
+                    self.start_comparing(None).await;
+                }
+                let why = json!({"error": error.to_string()});
+                self.session.append(undo::NO_CHECKPOINT, why)?;
                 if !std::mem::replace(&mut self.unsnapshotted, true) {
-                    let why = json!({"error": error.to_string()});
-                    self.session.append(undo::NO_CHECKPOINT, why)?;
                     self.live
                         .notice(format!("No undo point for this change: {error}"));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Undo of the last message goes back to this snapshot. The first one of a turn is also what its
+    /// checks compare with, whatever the user says in the middle.
+    async fn begin_changes(&mut self, snapshot: String) -> Result<()> {
+        let mut event = json!({"id": snapshot});
+        if self.checkpoint.is_none() {
+            // After a change that no snapshot was taken for, this is not how the files were.
+            let is_start = !self.unsnapshotted;
+            let noted = self.start_comparing(is_start.then_some(&*snapshot)).await;
+            event["noted"] = serde_json::to_value(noted)?;
+            self.checkpoint = Some(snapshot.clone());
+        }
+        self.session.append("checkpoint", event)?;
+        self.undo_from = Some(snapshot);
+        Ok(())
+    }
+
+    /// The checks of this turn say what is new since this snapshot. Returns what later turns need to know
+    /// about it.
+    async fn start_comparing(&mut self, snapshot: Option<&str>) -> Noted {
+        let history = history::of(self.session.events());
+        self.before.start(snapshot, history).await
     }
 
     /// Every file changed since this turn's checkpoint, including by shell commands and agents.
@@ -626,26 +735,30 @@ impl Engine {
         if checks == Status::Passed {
             self.learn(&changed);
         }
+        // A check that is missing or was stopped is no failure, and leaves the same status.
+        let has_ended = stop == Stop::Done && checks == Status::Inconclusive;
+        let unclear = has_ended && self.last_checks().iter().any(Evidence::is_unclear);
         Ok(TurnOutcome {
             stop,
             text,
             changed,
             checks,
+            unclear,
+        })
+    }
+
+    fn last_checks(&self) -> Vec<Evidence> {
+        let mut events = self.session.events().iter().rev();
+        let last = events.find(|event| event.kind == "verification");
+        last.map_or_else(Vec::new, |event| {
+            serde_json::from_value(event.payload["evidence"].clone()).unwrap_or_default()
         })
     }
 
     /// Tests that failed at least twice and now pass become a lesson for later sessions.
     fn learn(&mut self, changed: &[PathBuf]) {
-        let passed: Vec<Evidence> = self
-            .session
-            .events()
-            .iter()
-            .rev()
-            .find(|e| e.kind == "verification")
-            .map_or_else(Vec::new, |e| {
-                serde_json::from_value(e.payload["evidence"].clone()).unwrap_or_default()
-            });
-        for pass in passed
+        for pass in self
+            .last_checks()
             .into_iter()
             .filter(|e| e.rung == Rung::Test && e.status == Status::Passed)
         {
@@ -897,9 +1010,9 @@ fn rebuild(events: &[&Event]) -> Vec<Message> {
 
 /// What a request of ours had, if this is the bill for it.
 fn asked_with(event: &Event) -> Option<Usage> {
-    let is_step = event.kind == "cost_recorded"
-        // A wrapped agent has a conversation of its own.
-        && event.payload["backend"].as_str().is_some_and(|name| name.contains('/'));
+    // A wrapped agent has a conversation of its own.
+    let backend = event.payload["backend"].as_str();
+    let is_step = backend.is_some_and(|name| name.contains('/'));
     is_step.then(|| serde_json::from_value(event.payload["usage"].clone()).ok())?
 }
 
@@ -913,15 +1026,18 @@ fn replay(events: &[&Event]) -> (Vec<Message>, Option<Measured>) {
         if event.kind == "cost_recorded" && payload["purpose"] == SUMMARY {
             continue;
         }
-        // Every answer of a model comes right after its bill.
-        let answered = std::mem::replace(&mut asked, asked_with(event));
         match event.kind.as_str() {
-            "user_message" => push_user(&mut messages, &text(payload, "text").unwrap_or_default()),
+            "cost_recorded" => asked = asked_with(event),
+            "user_message" => {
+                // Whatever was asked before it has no answer.
+                asked = None;
+                push_user(&mut messages, &text(payload, "text").unwrap_or_default());
+            }
             "message_dropped" => {
                 take_back(&mut messages, &text(payload, "text").unwrap_or_default());
             }
             "assistant_message" => {
-                if let Some(usage) = answered {
+                if let Some(usage) = asked.take() {
                     measured = Measured::next(measured, messages.len(), usage);
                 }
                 let calls = payload
@@ -1009,10 +1125,10 @@ fn agents_seen(events: &[&Event]) -> HashMap<String, usize> {
         if event.kind == "delegation"
             && let Some(agent) = text(&event.payload, "agent")
         {
-            let answer = events[at..]
-                .iter()
-                .position(|e| e.kind == "assistant_message");
-            ends.insert(agent, answer.map_or(at, |n| at + n + 1));
+            // Without an answer, the next one is somebody else's.
+            let its = events[at..].iter().take_while(|e| e.kind != "user_message");
+            let answer = its.enumerate().find(|(_, e)| e.kind == "assistant_message");
+            ends.insert(agent, answer.map_or(at, |(n, _)| at + n + 1));
         }
     }
     ends.into_iter()
@@ -1074,6 +1190,7 @@ fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResu
         content: content.into(),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -1093,11 +1210,18 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+mod blame_tests;
+#[cfg(test)]
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+mod picture_tests;
+#[cfg(test)]
+mod reports_tests;
 #[cfg(test)]
 mod shorten_tests;
+#[cfg(test)]
+mod steer_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

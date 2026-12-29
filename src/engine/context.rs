@@ -2,6 +2,7 @@
 //! for word beside a summary, and how they read as text.
 
 use super::{prompt, push_user};
+use crate::picture;
 use crate::protocol::{Message, ToolResult};
 
 /// Keep this many of the newest messages untouched.
@@ -28,8 +29,19 @@ fn size(message: &Message) -> usize {
                     .sum::<usize>()
                 + native.as_ref().map_or(0, |n| n.value.to_string().len())
         }
-        Message::Tool { results } => results.iter().map(|r| r.content.len()).sum(),
+        Message::Tool { results } => results.iter().map(seen).sum(),
     }
+}
+
+fn seen(result: &ToolResult) -> usize {
+    result.content.len() + in_pictures(result)
+}
+
+/// What its pictures take, as if they were text.
+fn in_pictures(result: &ToolResult) -> usize {
+    let pictures = result.attachments.iter();
+    let pictures = pictures.map(|one| 4 * picture::tokens(one.width, one.height));
+    pictures.sum()
 }
 
 /// The calls whose output can go: it is old, and not among the newest `room` bytes.
@@ -41,7 +53,7 @@ pub fn old_outputs(messages: &[Message], room: usize) -> Vec<String> {
         _ => &[],
     });
     results
-        .filter(|r| r.content.len() > MIN_DROP_BYTES)
+        .filter(|r| r.content.len() > MIN_DROP_BYTES || !r.attachments.is_empty())
         .map(|r| r.call_id.clone())
         .collect()
 }
@@ -55,6 +67,7 @@ pub fn drop_outputs(messages: &mut [Message], calls: &[String]) -> usize {
         };
         for result in results.iter_mut().filter(|r| calls.contains(&r.call_id)) {
             result.content = DROPPED.into();
+            result.attachments.clear();
         }
     }
     before.saturating_sub(bytes(messages))
@@ -69,7 +82,7 @@ pub type Kept = Vec<Option<usize>>;
 const OLDER_RESULT: usize = 1_250;
 
 /// The newest messages that fit into `room` bytes, in whole steps: a call is never without its result.
-/// When the last step alone is too large, its longest results are cut.
+/// When the last step alone is too large, its longest texts are cut.
 pub fn newest(messages: &[Message], room: usize) -> Kept {
     let mut start = messages.len();
     let mut used = 0;
@@ -89,7 +102,8 @@ pub fn newest(messages: &[Message], room: usize) -> Kept {
     let [.., call, Message::Tool { results }] = messages else {
         return Kept::new();
     };
-    let left = room.checked_sub(size(call));
+    let whole = size(call) + results.iter().map(in_pictures).sum::<usize>();
+    let left = room.checked_sub(whole);
     let most = left.and_then(|left| share(results, left));
     most.map_or_else(Kept::new, |most| vec![None, Some(most)])
 }
@@ -243,6 +257,7 @@ mod tests {
                 content,
                 diff: None,
                 data: serde_json::Value::Null,
+                attachments: Vec::new(),
             }],
         }
     }
@@ -259,6 +274,30 @@ mod tests {
         let saved = drop_outputs(&mut messages[..4], &["1".into()]);
         assert!(saved > 9_000);
         assert_eq!(bytes(&messages), before - saved);
+        assert!(old_outputs(&messages, 0).is_empty());
+    }
+
+    #[test]
+    fn an_old_picture_is_counted_and_dropped_however_short_its_text() {
+        let mut messages = vec![tool("[Picture a.png]".into())];
+        let Message::Tool { results } = &mut messages[0] else {
+            unreachable!()
+        };
+        results[0].attachments.push(crate::protocol::Attachment {
+            file: "f.png".into(),
+            name: "a.png".into(),
+            mime: "image/png".into(),
+            bytes: 9,
+            width: 2_000,
+            height: 1_400,
+        });
+        let large = 4 * 72 * 50;
+        assert!(bytes(&messages) >= large);
+        messages.extend((0..KEEP_RECENT).map(|_| tool("small".into())));
+        let old = old_outputs(&messages, 0);
+        assert_eq!(old, ["c"]);
+        assert!(drop_outputs(&mut messages, &old) > large - DROPPED.len());
+        assert!(bytes(&messages) < 400);
         assert!(old_outputs(&messages, 0).is_empty());
     }
 
@@ -287,6 +326,7 @@ mod tests {
             content: "x".repeat(size),
             diff: None,
             data: serde_json::Value::Null,
+            attachments: Vec::new(),
         };
         [
             Message::Assistant {

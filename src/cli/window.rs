@@ -19,14 +19,14 @@ const MAX_MENU: usize = 12;
 /// Every built-in command fits.
 pub(super) const MAX_COMMANDS: usize = 14;
 const MAX_BOX: usize = 8;
+/// So many rows it needs before one of them can say how much more there is.
+const MIN_MARKED: usize = 3;
 /// The sign before the first row in the box, and the blank after it.
 const SIGN: usize = 2;
 /// Rows of the conversation that stay in view, whatever else wants room.
 const MIN_PAGE: usize = 3;
 /// A window with fewer rows leaves all of them to a question.
 const SMALL: usize = 24;
-/// Messages that wait, before the rest is only counted.
-const MAX_QUEUE: usize = 3;
 const KEYS: &str = "shift-tab mode   / commands   @ agents";
 const TEAM_KEYS: &str = "↓ open an agent   shift-tab mode   / commands";
 
@@ -304,32 +304,11 @@ impl Chat {
         rows > 0
     }
 
-    fn waiting_rows(&self, wide: usize) -> Vec<String> {
-        let when = if self.held { "held" } else { "next" };
-        let shown = self.queue.iter().take(MAX_QUEUE).map(|message| {
-            let line = message.lines().next().unwrap_or_default();
-            format!("{MARGIN}{when}: {line}")
-        });
-        let more = self.queue.len().saturating_sub(MAX_QUEUE);
-        let more = (more > 0).then(|| format!("{MARGIN}and {more} more"));
-        let rows = shown.chain(more);
-        rows.map(|row| self.paint.dim(&text::cut(&row, wide)))
-            .collect()
-    }
-
     /// The place at the bottom: the box, a question or a list.
     fn seat(&mut self, wide: usize, high: usize) -> Part {
         let paint = self.paint;
         match &mut self.seat {
-            Seat::Typing => {
-                let empty = match (self.input.text().is_empty(), self.busy) {
-                    (false, _) => "",
-                    (true, true) => "write the next message, it is sent when this is done",
-                    (true, false) if self.held => "enter sends what is held, up takes it back",
-                    (true, false) => "what shall we make?",
-                };
-                self.type_box(empty, wide, high)
-            }
+            Seat::Typing => self.type_box(&self.invitation(), wide, high),
             Seat::Asked(asked) => {
                 // Enough of the conversation stays to know what it is about.
                 let most = if high < SMALL { high } else { high * 2 / 3 };
@@ -361,9 +340,21 @@ impl Chat {
         let room = wide.saturating_sub(SIDES + SIGN).max(1);
         let most = high.saturating_sub(SIGN + 1).clamp(1, MAX_BOX);
         let (rows, (row, column)) = Input::rows(&self.input, room);
-        let from = (row + 1).saturating_sub(most);
+        let part = in_view(rows.len(), row, most);
+        let from = part.start;
         let tint = |text: &str| self.mode.tint(self.paint, text);
-        let mut shown: Vec<String> = rows.into_iter().skip(from).take(most).collect();
+        let mut shown = rows.get(part.clone()).unwrap_or_default().to_vec();
+        if most >= MIN_MARKED {
+            let more =
+                |count: usize, side: &str| self.paint.dim(&format!("… {count} more lines {side}"));
+            let below = rows.len() - part.end;
+            if let Some(first) = shown.first_mut().filter(|_| from > 0) {
+                *first = more(from + 1, "above");
+            }
+            if let Some(last) = shown.last_mut().filter(|_| below > 0) {
+                *last = more(below + 1, "below");
+            }
+        }
         if self.input.text().is_empty() {
             shown = vec![self.paint.dim(&text::cut(empty, room))];
         }
@@ -413,10 +404,19 @@ impl Chat {
         let team = self.busy && self.view.team.size() > 0;
         Edge {
             left: vec![left],
-            right: paint.keys(if team { TEAM_KEYS } else { KEYS }),
+            right: self
+                .ways_to_send()
+                .unwrap_or_else(|| paint.keys(if team { TEAM_KEYS } else { KEYS })),
             gauge: None,
         }
     }
+}
+
+/// Which rows of a long message are shown: the one with the cursor, and a row on each side that can say how
+/// many more there are.
+fn in_view(rows: usize, cursor: usize, most: usize) -> Range<usize> {
+    let end = (cursor + 2).min(rows).max(most.min(rows));
+    end.saturating_sub(most)..end
 }
 
 /// The name of an agent and the line below it, above its page.
@@ -426,7 +426,11 @@ fn list(title: &str, menu: &Menu, paint: Paint, wide: usize, high: usize) -> Vec
     let (title, hints) = title.split_once("   ").unwrap_or((title, ""));
     let beside = match menu.filter() {
         "" => paint.keys(hints),
-        typed => format!("{} {typed}", paint.dim("search:")),
+        typed => format!(
+            "{} {typed}   {}",
+            paint.dim("search:"),
+            paint.keys("esc clears it")
+        ),
     };
     let title = format!("{MARGIN}{}   {beside}", paint.bold(title));
     let rows = menu.rows(paint, MAX_MENU.min(high.saturating_sub(MIN_PAGE)).max(1));

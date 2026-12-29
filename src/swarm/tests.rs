@@ -106,6 +106,7 @@ impl AgentBackend for Fake {
             }),
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -1152,9 +1153,18 @@ fn job(agent: &str, task: &str) -> Job {
 }
 
 async fn run_team(dir: &Path, agents: Vec<Arc<Fake>>, jobs: Vec<Job>) -> TeamReport {
+    heard_team(dir, agents, jobs, LiveSink::null()).await
+}
+
+async fn heard_team(
+    dir: &Path,
+    agents: Vec<Arc<Fake>>,
+    jobs: Vec<Job>,
+    live: LiveSink,
+) -> TeamReport {
     let workspace = Workspace::at(dir).unwrap();
     let agents = agents.into_iter().map(|a| a as Arc<dyn AgentBackend>);
-    let (live, cancel) = (LiveSink::null(), CancellationToken::new());
+    let cancel = CancellationToken::new();
     team(
         jobs,
         Audience::Lead,
@@ -1233,6 +1243,31 @@ async fn a_team_sees_uncommitted_work_but_no_credentials() {
 }
 
 #[tokio::test]
+async fn a_second_try_and_a_failure_are_told_without_internal_names() {
+    let dir = repo().await;
+    let agent = Arc::new(Fake {
+        reply: "out of paper",
+        ..Fake::new(|_, _| DelegateStatus::Failed)
+    });
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let jobs = vec![job("claude:opus", "a.txt=A")];
+    let report = heard_team(dir.path(), vec![agent], jobs, LiveSink::new(sender)).await;
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let LiveEvent::Notice { text } = event {
+            notices.push(text);
+        }
+    }
+    assert_eq!(
+        notices,
+        ["claude:opus tries once more. claude failed: out of paper"]
+    );
+    assert_eq!(report.swarm.tasks[0].note, "claude failed: out of paper");
+    assert_eq!(TaskState::told_of("AgentFailed"), "failed");
+    assert_eq!(TaskState::told_of("started on claude"), "started on claude");
+}
+
+#[tokio::test]
 async fn work_that_no_longer_fits_is_kept_on_a_branch() {
     let dir = repo().await;
     let root = dir.path().to_path_buf();
@@ -1307,6 +1342,7 @@ impl AgentBackend for Speaker {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }
@@ -1639,4 +1675,90 @@ async fn a_reader_only_answers_and_one_failure_does_not_cost_the_others() {
     );
     // The one that failed had changed nothing, so nothing of it is kept.
     assert_eq!((branches(root).await, worktrees(root).await), (0, 1));
+}
+
+#[tokio::test]
+async fn a_swarm_writes_nothing_at_the_end_of_a_link() {
+    let Some(theirs) = crate::state::tests::Theirs::new() else {
+        return;
+    };
+    for link in [".varuna", ".varuna/swarms", ".varuna/worktrees"] {
+        let dir = repo().await;
+        theirs.link("sub", &dir.path().join(link));
+        let tasks = vec![task("a", "a.txt=A")];
+        let workspace = Workspace::at(dir.path()).unwrap();
+        let config = Config::default();
+        let done = exec::run(
+            Plan { tasks },
+            &workspace,
+            &config,
+            vec![Arc::new(Fake::new(writes))],
+            no_checks(),
+            LiveSink::null(),
+            CancellationToken::new(),
+        );
+        assert!(done.await.is_err(), "{link}");
+        theirs.assert_untouched(link);
+    }
+}
+
+#[tokio::test]
+async fn a_saved_swarm_that_came_with_the_project_writes_nothing_at_the_end_of_a_link() {
+    let Some(mut theirs) = crate::state::tests::Theirs::new() else {
+        return;
+    };
+    // A working copy that git takes for one of its own, wherever the link to it is.
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+        &["worktree", "add", "-q", "tree"],
+    ] {
+        git::run(theirs.path(), args).await.unwrap();
+    }
+    std::fs::create_dir(theirs.path().join("empty")).unwrap();
+    theirs.settle();
+
+    for inside in ["tree", "empty"] {
+        let dir = repo().await;
+        let dir = dir.path();
+        let (hang, reached) = tokio::sync::mpsc::unbounded_channel();
+        let agent = Arc::new(Fake {
+            hang: Some(hang),
+            ..Fake::new(writes)
+        });
+        crash(dir, agent, vec![task("a", "a.txt=A")], no_checks(), reached).await;
+        let id = saved(dir).await.0.state().id;
+        let copy = dir.join(".varuna/worktrees").join(&id).join("a");
+        std::fs::remove_dir_all(&copy).unwrap();
+        theirs.link(inside, &copy);
+        let report = carry_on(dir, vec![Arc::new(Fake::new(writes))]).await;
+        assert!(report.tasks[0].note.contains("is a link"), "{report:?}");
+        theirs.assert_untouched(inside);
+
+        let lock = dir.join(".varuna/swarms").join(format!("{id}.lock"));
+        let _ = std::fs::remove_file(&lock);
+        theirs.link("made", &lock);
+        let workspace = Workspace::at(dir).unwrap();
+        assert!(Journal::open(&workspace, &id).is_err());
+        theirs.assert_untouched("the lock");
+    }
+}
+
+#[tokio::test]
+async fn gits_list_of_ignored_files_is_not_changed_through_a_link() {
+    let Some(theirs) = crate::state::tests::Theirs::new() else {
+        return;
+    };
+    let dir = repo().await;
+    let list = dir.path().join(".git/info/exclude");
+    let _ = std::fs::remove_file(&list);
+    theirs.link("notes.txt", &list);
+    let error = exec::ignore_state_dir(dir.path()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("add `.varuna/` to it"),
+        "{error}"
+    );
+    theirs.assert_untouched("info/exclude");
 }

@@ -23,13 +23,15 @@ use crate::cli::{
     ui::{helpers, plain},
 };
 use crate::config::{self, McpServerConfig};
+use crate::engine::shown::{Shown, shown};
 use crate::engine::{Engine, Options, Stop};
 use crate::error::sentences;
 use crate::extend::clip;
 use crate::mcp::read_message;
-use crate::permissions::{Approval, Approver, Saved, Wish, trust};
+use crate::permissions::{Approval, Approver, Replaced, Saved, Wish, trust};
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult};
-use crate::session::{Event, SessionStore};
+use crate::session::SessionStore;
+use crate::swarm::TaskState;
 use crate::vcs::forge::untrusted;
 use crate::verify::{Evidence, Status};
 use crate::workspace::Workspace;
@@ -427,8 +429,8 @@ impl Agent {
         let id = engine.session.id().to_owned();
         if resume.is_some() {
             let mut view = View::new(engine.workspace.root());
-            for event in engine.session.now().events {
-                if let Some(update) = view.replay(event) {
+            for moment in shown(&engine.session.now().events) {
+                if let Some(update) = view.replay(moment.what) {
                     self.update(&id, update);
                 }
             }
@@ -528,17 +530,15 @@ impl Agent {
 
     fn ask(&self, session: &str, view: &View, question: Question) {
         let Question { wish, answer } = question;
-        let Wish {
-            call, reason, rule, ..
-        } = wish;
         // The turn was cancelled before the question got here.
         if answer.is_closed() {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut card = view.card(&call);
+        let mut card = view.card(&wish.call);
         card["status"] = json!("pending");
-        card["content"] = view.preview(&call, &reason);
+        card["content"] = view.preview(&wish);
+        let Wish { call, rule, .. } = wish;
         let always = format!("Allow for this session: {}", plain(&rule));
         let always = json!({"optionId": ALLOW_SESSION, "name": always, "kind": "allow_always"});
         let mut options = vec![
@@ -769,7 +769,10 @@ impl View {
             LiveEvent::Verify { evidence } => thought(&check(&evidence)?),
             LiveEvent::Recovery { action } => thought(&action),
             LiveEvent::Notice { text } => thought(&text),
-            LiveEvent::Task { id, state } => thought(&format!("Task {id}: {state}")),
+            LiveEvent::Message { text, .. } => chunk("user_message_chunk", &text),
+            LiveEvent::Task { id, state } => {
+                thought(&format!("{id}: {}", TaskState::told_of(&state)))
+            }
             LiveEvent::Agent { agent, event } => match *event {
                 LiveEvent::ToolStart { call } => thought(&format!("[{agent}] {}", title(&call))),
                 LiveEvent::Notice { text }
@@ -787,26 +790,12 @@ impl View {
         })
     }
 
-    /// The same updates from the durable record, for `session/load`.
-    fn replay(&mut self, event: &Event) -> Option<Value> {
-        let payload = &event.payload;
-        let text = payload["text"].as_str().unwrap_or_default();
-        match event.kind.as_str() {
-            // Other sources are notes from Varuna to the model.
-            "user_message" if payload["source"] == "user" => {
-                let typed = payload["typed"].as_str().unwrap_or(text);
-                Some(chunk("user_message_chunk", typed))
-            }
-            "assistant_message" if !text.is_empty() => Some(chunk("agent_message_chunk", text)),
-            "tool_call_emitted" => {
-                let call = serde_json::from_value(payload.clone()).ok()?;
-                self.show(LiveEvent::ToolStart { call })
-            }
-            "tool_result_recorded" => {
-                let result = serde_json::from_value(payload.clone()).ok()?;
-                self.show(LiveEvent::ToolEnd { result })
-            }
-            _ => None,
+    /// The same updates for a chat that is opened again, for `session/load`.
+    fn replay(&mut self, what: Shown) -> Option<Value> {
+        match what {
+            Shown::Asked(text) => Some(chunk("user_message_chunk", &text)),
+            Shown::Live(event) => self.show(event),
+            Shown::Answered { .. } | Shown::Ended(_) => None,
         }
     }
 
@@ -855,9 +844,18 @@ impl View {
     }
 
     /// What the user is really approving: the reason, then the change or the whole command.
-    fn preview(&self, call: &ToolCall, reason: &str) -> Value {
+    fn preview(&self, wish: &Wish) -> Value {
+        let call = &wish.call;
         let get = |key: &str| call.arguments[key].as_str();
-        let mut content = vec![text_content(&plain(reason))];
+        let mut content = vec![text_content(&plain(&wish.reason))];
+        let now = match &wish.replaces {
+            Some(Replaced::Text(now)) => Some(now),
+            Some(Replaced::Unseen(what)) => {
+                content.push(text_content(&format!("This replaces {what}.")));
+                None
+            }
+            None => None,
+        };
         let path = get("path").map(|path| self.root.join(path));
         match (call.name.as_str(), path) {
             ("edit", Some(path)) => content.push(json!({
@@ -866,7 +864,7 @@ impl View {
             ("write", Some(path)) => content.push(json!({
                 "type": "diff",
                 "path": path,
-                "oldText": std::fs::read_to_string(&path).ok(),
+                "oldText": now,
                 "newText": get("content").unwrap_or_default(),
             })),
             ("bash", _) => content.push(text_content(&plain(get("command").unwrap_or_default()))),
@@ -1239,6 +1237,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_about_writing_over_a_file_says_what_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "old\n".repeat(300_000)).unwrap();
+        let read = |name: &str| call("read", json!({"path": name, "limit": 1}));
+        let replies = vec![
+            read("a.txt"),
+            write("a.txt"),
+            read("b.txt"),
+            write("b.txt"),
+            say("No."),
+        ];
+        let mut editor = Editor::start(replies).await;
+        let session = editor.session(dir.path()).await;
+        editor.prompt(2, &session, "write").await;
+
+        let (_, question) = editor.until_question().await;
+        let content = &question["params"]["toolCall"]["content"];
+        assert_eq!(content[1]["oldText"], "old\n");
+        editor.answer(&question, picked(REJECT)).await;
+        let (_, question) = editor.until_question().await;
+        let content = question["params"]["toolCall"]["content"].to_string();
+        assert!(content.contains("1200000 bytes, too many"), "{content}");
+        editor.answer(&question, picked(REJECT)).await;
+        editor.until(2).await;
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_question_is_answered_and_the_same_call_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::workspace::real_path(dir.path()).unwrap();
@@ -1415,6 +1442,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_editor_sees_the_steps_of_an_agent_again_and_none_as_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path()).unwrap();
+        std::fs::create_dir_all(workspace.state_dir()).unwrap();
+        let store = SessionStore::new(workspace.state_dir(), Vec::new());
+        let mut open = store.create().unwrap();
+        let start = |id: &str| {
+            let call = json!({"id": id, "name": "Bash", "arguments": {"command": "make"}});
+            json!({"type": "tool_start", "call": call})
+        };
+        let result = json!({"call_id": "1", "outcome": "success", "content": "made", "diff": null, "data": null});
+        for (kind, payload) in [
+            ("user_message", json!({"text": "make it", "source": "user"})),
+            ("agent_report", start("1")),
+            (
+                "agent_report",
+                json!({"type": "tool_end", "result": result}),
+            ),
+            ("agent_report", start("2")),
+            ("user_message", json!({"text": "again", "source": "user"})),
+            ("agent_report", start("3")),
+        ] {
+            open.append(kind, payload).unwrap();
+        }
+        let session = open.id().to_owned();
+        drop(open);
+
+        let mut editor = Editor::start(vec![]).await;
+        let seen = editor.load(4, dir.path(), &session).await;
+        let steps: Vec<Value> = seen
+            .iter()
+            .map(|message| &message["params"]["update"])
+            .filter(|update| !update.is_null())
+            .map(|update| match &update["toolCallId"] {
+                Value::Null => update["content"]["text"].clone(),
+                step => json!([step, update["status"]]),
+            })
+            .collect();
+        let all = json!([
+            "make it",
+            ["1", "pending"],
+            ["1", "completed"],
+            ["2", "pending"],
+            ["2", "failed"],
+            "again",
+            ["3", "pending"],
+            ["3", "failed"],
+        ]);
+        assert_eq!(json!(steps), all);
+        editor.leave().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn an_editor_is_not_shown_what_the_user_took_back() {
         let dir = tempfile::tempdir().unwrap();
         let mut editor = Editor::start(vec![say("One."), say("Two.")]).await;
@@ -1572,6 +1652,7 @@ mod tests {
                 "--- a/{file}\n+++ b/{file}\n@@ -7,1 +7,1 @@\n-hi\n+hello"
             )),
             data: Value::Null,
+            attachments: Vec::new(),
         };
         let card = view.show(LiveEvent::ToolEnd { result }).unwrap();
         assert_eq!(card["content"][0]["path"], place);

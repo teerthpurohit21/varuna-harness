@@ -79,6 +79,7 @@ fn result(outcome: Outcome, content: &str, diff: Option<&str>) -> ToolResult {
         content: content.into(),
         diff: diff.map(Into::into),
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -188,6 +189,57 @@ fn a_failed_test_run_shows_its_end() {
     let out = turn.end();
     let end = "│ line 30\n╰ cargo test  20 more lines, ctrl-o shows them\n";
     assert!(out.ends_with(end), "{out}");
+}
+
+#[test]
+fn a_failed_test_is_named_although_only_the_end_of_the_output_is_shown() {
+    let trace: Vec<String> = (1..=30).map(|n| format!("      at line {n}")).collect();
+    let trace = trace.join("\n");
+    let node = format!(
+        "✖ sums (1.8ms)\n▶ group\n  ✖ inner (0.2ms)\n✖ group (2ms)\nℹ tests 2\n\n✖ failing tests:\n\ntest at a.test.js:4:1\n✖ sums (1.8ms)\n  Error: no\n{trace}\n"
+    );
+    let many: String = (1..=5).map(|n| format!("test t{n} ... FAILED\n")).collect();
+    // Named twice, the second time with its file.
+    let pytest = "____ test_sum ____\nE   assert 1 == 2\ntest_a.py:3: AssertionError\n=== short test summary info ===\nFAILED test_a.py::test_sum - assert 1 == 2\n".to_owned();
+    for (status, output, head) in [
+        (Status::Failed, &node, "✗ tests failed: sums, inner"),
+        (
+            Status::Failed,
+            &pytest,
+            "✗ tests failed: test_a.py::test_sum",
+        ),
+        (
+            Status::Failed,
+            &"error: nothing named".to_owned(),
+            "✗ tests failed",
+        ),
+        (
+            Status::Failed,
+            &many,
+            "✗ tests failed: t1, t2, t3 and 2 more",
+        ),
+        (
+            Status::Inconclusive,
+            &format!("It fails, and nobody knows why.\n{node}"),
+            "! tests fail, unclear whether before this change too: sums, inner",
+        ),
+        (
+            Status::FailedBefore,
+            &format!("2 problems, all there before this change.\n{node}"),
+            "! tests failed before this change too: sums, inner",
+        ),
+    ] {
+        let mut turn = Turn::new();
+        turn.width = 90;
+        let mut event = verified(Rung::Test, status);
+        if let LiveEvent::Verify { evidence } = &mut event {
+            evidence.exit_code = Some(1);
+            evidence.output = output.clone();
+        }
+        turn.send(&event);
+        let out = turn.end();
+        assert!(out.starts_with(&format!("╭ {head}\n")), "{out}");
+    }
 }
 
 #[test]
@@ -725,6 +777,8 @@ fn a_list_that_was_refused_changes_nothing() {
     );
     let live = turn.view.live(turn.now, SIZE).join("\n");
     assert!(live.contains("0 of 1 done"), "{live}");
+    // Why is between the model and its tool.
+    assert_eq!(turn.end(), "  the list of tasks stays as it was\n");
 }
 
 #[test]
@@ -847,4 +901,27 @@ fn a_file_has_no_live_row_so_the_reason_says_that_it_goes_on() {
     turn.send(&from("codex", wait("codex: no network", 12, 1)));
     let expected = "  groq: no network; trying again\n  codex  codex: no network; trying again\n";
     assert_eq!(turn.end(), expected);
+}
+
+#[test]
+fn what_the_user_says_in_the_middle_stands_where_it_was_read() {
+    let mut turn = Turn::new();
+    turn.say("I look at the cart.\n");
+    turn.step("read", json!({"path": "a"}), Outcome::Success, "");
+    turn.send(&LiveEvent::Message {
+        text: "no, the shop".into(),
+        events: 0,
+    });
+    turn.say("Then the shop.\n");
+    let expected = [
+        "● I look at the cart.",
+        "",
+        "  read 1 file",
+        "",
+        "❯ no, the shop",
+        "",
+        "● Then the shop.",
+        "",
+    ];
+    assert_eq!(turn.end().split('\n').collect::<Vec<_>>(), expected);
 }

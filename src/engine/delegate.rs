@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
-use super::team::{LeadServer, Note};
+use super::spoken::Spoken;
+use super::team::{LeadServer, Note, with_access};
 use super::{Engine, Stop, TurnOutcome, prompt, synthetic};
 use crate::backends::split;
 use crate::extend::builtin;
@@ -20,7 +22,8 @@ use crate::workspace::Workspace;
 use crate::{BackendErrorKind, Error, Result, backends};
 
 pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-/// What claude says when it is to go on with a conversation it does not have.
+/// What claude says when it is to go on with a conversation it does not have. Codex's driver says it by
+/// `DelegationResult::lost`.
 const LOST: &str = "No conversation found";
 
 /// Without it an agent takes its missing write access for a fault and looks for a way around it.
@@ -68,24 +71,28 @@ impl Engine {
         // For when the vendor has lost its side of the conversation.
         let whole: Vec<String> = self.chat_since(None).into_iter().collect();
         self.push_user(input, "user")?;
+        let asks = agent.asks().await;
+        let reader = agent.takes_messages().then(|| self.reader());
         self.route(Role::Edit, name, "default")?;
         let gate = self.gate();
-        let access = gate.lead_access(name, agent.asks(), cancel).await;
+        let access = gate.lead_access(name, asks != Asks::No, cancel).await;
         self.record_decided()?;
         let mut access = access?;
 
         let mut objective = input.to_string();
         let mut failures = 0;
         loop {
+            self.reports.close(&mut self.session)?;
+            self.reports.lead = Spoken::default();
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
-                .serve_lead(access, agent.asks())
+                .serve_lead(access, asks == Asks::Tool)
                 .inspect_err(|e| {
                     self.live
                         .notice(format!("{id} cannot ask you or start other agents: {e}"))
                 })
                 .ok();
-            if access == DelegateAccess::Ask && lead.is_none() {
+            if access == DelegateAccess::Ask && asks == Asks::Tool && lead.is_none() {
                 access = DelegateAccess::ReadOnly;
             }
             if access != DelegateAccess::ReadOnly {
@@ -98,7 +105,11 @@ impl Engine {
                 arguments: json!({"agent": name, "objective": objective, "access": access}),
             };
             self.session.emit_call(&call)?;
-            let (sender, mut session_ids) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, mut session_ids) = unbounded_channel();
+            let (read, mut messages) = unbounded_channel();
+            // Its answer about old failures decides whose they are, so nothing else may come in between.
+            let reader = reader.as_ref().filter(|_| !self.old.is_open());
+            let inbox = reader.map(|reader| reader.inbox(read));
             let task = Delegation {
                 objective: objective.clone(),
                 inputs: std::mem::take(&mut inputs),
@@ -111,23 +122,34 @@ impl Engine {
                 resume: self.agent_sessions.get(id).cloned(),
                 started: Some(sender),
                 tools: lead.as_ref().map(|lead| lead.offered.clone()),
+                consent: (asks == Asks::Itself).then(|| with_access(self.consent(), access)),
+                messages: inbox,
             };
             let started = std::time::Instant::now();
-            let mut run = agent.run(task, self.live.clone(), cancel.clone());
+            let live = self.reports.listen(&self.live);
+            let mut run = agent.run(task, live.clone(), cancel.clone());
             let result = loop {
                 tokio::select! {
-                    result = &mut run => break result,
+                    // The agent goes on only when all it has said so far is recorded: what it changes after
+                    // a message of the user belongs to that message.
+                    biased;
                     // Saved right away, so a crash does not lose the vendor's conversation.
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
+                    Some(message) = messages.recv() => self.interrupted(&message).await?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    Some(report) = self.reports.next() => self.reports.write(&report, &mut self.session)?,
+                    result = &mut run => break result,
                 }
             };
             drop(run);
+            while let Ok(message) = messages.try_recv() {
+                self.interrupted(&message).await?;
+            }
             if let Some(lead) = lead {
                 for note in lead.close().await {
                     self.note(note)?;
@@ -149,6 +171,7 @@ impl Engine {
                     return Err(error);
                 }
             };
+            self.unanswered.clear();
             self.session.record_result(&synthetic(
                 &call.id,
                 outcome(result.status),
@@ -156,7 +179,7 @@ impl Engine {
             ))?;
             // Another account, or cleaned up by the vendor. Everything is told again, once.
             if result.status == DelegateStatus::Failed
-                && result.summary.contains(LOST)
+                && (result.lost || result.summary.contains(LOST))
                 && self.agent_sessions.remove(id).is_some()
             {
                 inputs.clone_from(&whole);
@@ -172,7 +195,13 @@ impl Engine {
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
             }
-            self.push_answer(&result.summary)?;
+            if let Some(answer) = self.reports.lead.rest(&result.summary) {
+                // Of work that did not end well, the reason follows below.
+                let is_answer = result.status == DelegateStatus::Completed;
+                let said = if is_answer { &result.summary } else { "" };
+                let shown = self.reports.lead.end(said);
+                self.push_answer(&answer, &shown)?;
+            }
             self.agents_seen.insert(id.into(), self.messages.len());
             if let Some(undone) = undone {
                 // The agent believes that its change is there. So does everyone who reads its answer.
@@ -190,7 +219,7 @@ impl Engine {
                 | DelegateStatus::TimedOut
                 | DelegateStatus::OverBudget
                 | DelegateStatus::Unreachable => {
-                    self.live.send(LiveEvent::Error { message: why });
+                    live.send(LiveEvent::Error { message: why });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
                         .await;
@@ -210,6 +239,7 @@ impl Engine {
                     text,
                     changed,
                     checks: Status::Skipped,
+                    unclear: false,
                 });
             }
             let evidence = self.check_all(&changed, cancel).await?;

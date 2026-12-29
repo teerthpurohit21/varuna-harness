@@ -10,6 +10,7 @@ use crate::cli::chat::tests::{
 };
 use crate::cli::logo::Colours;
 use crate::cli::screen::Screen;
+use crate::pending::When;
 use crate::protocol::LiveEvent;
 
 /// A turn that goes on, in which these things have happened.
@@ -63,6 +64,39 @@ async fn the_box_stays_at_the_bottom_whatever_is_above_it() {
         assert!(bottom[2].starts_with('╰'), "{bottom:#?}");
     }
     assert!(seen(&mut chat).contains("some line 500"));
+}
+
+#[tokio::test]
+async fn a_long_message_says_how_much_of_it_is_out_of_sight() {
+    let (mut chat, keys) = chat();
+    keys.send(Event::Paste(numbered("my", 1..=12).trim_end().into()))
+        .unwrap();
+    catch_up(&mut chat).await;
+    let shown = seen(&mut chat);
+    assert!(shown.contains("… 5 more lines above"), "{shown}");
+    assert!(
+        shown.contains("my line 6\n") || shown.contains("my line 6 "),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("my line 5") && !shown.contains("below"),
+        "{shown}"
+    );
+
+    // The one with the cursor is never the one that is replaced.
+    for up in 1..12 {
+        let shown = key(&mut chat, &keys, Up).await;
+        let line = format!("my line {} ", 12 - up);
+        assert!(shown.contains(&line), "{line}: {shown}");
+        let rows = rows(&mut chat).len();
+        assert_eq!(rows, 30);
+    }
+    let shown = seen(&mut chat);
+    assert!(shown.contains("… 5 more lines below"), "{shown}");
+    assert!(
+        !shown.contains("above") && !shown.contains("my line 8"),
+        "{shown}"
+    );
 }
 
 #[tokio::test]
@@ -205,7 +239,7 @@ async fn nothing_is_ever_wider_or_higher_than_the_window() {
     );
     working(&mut chat, vec![route("claude:opus"), text(&code)]).await;
     fits(&mut chat);
-    chat.queue.extend((0..5).map(|n| format!("message {n}")));
+    (0..5).for_each(|n| chat.pending.add(&format!("message {n}"), When::NextStep));
     fits(&mut chat);
     press(&keys, PageUp);
     catch_up(&mut chat).await;
@@ -325,6 +359,8 @@ async fn what_a_stopped_agent_wrote_stays_above_the_reason() {
     );
     let twice = shown.matches("Another half.").count();
     assert_eq!(twice, 1, "its answer has it already: {shown}");
+    let reasons = shown.matches("It was stopped before").count();
+    assert_eq!(reasons, 1, "{shown}");
 }
 
 /// One that only reports whole messages is not made to look as if it wrote.

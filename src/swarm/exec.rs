@@ -25,7 +25,7 @@ use crate::vcs::forge::untrusted;
 use crate::vcs::git;
 use crate::verify::{self, Before, Evidence, Ladder, Rung, Status};
 use crate::workspace::{STATE_DIR, Workspace, slashed};
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 const AGENT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -40,6 +40,8 @@ const ANSWERS: &str = "The agents before you are done, and what they changed is 
 const ANSWER_MARGIN: usize = 100;
 const VERIFY_TIMEOUT_SECS: u64 = 600;
 const MAX_ATTEMPTS: u32 = 2;
+/// How much of the reason for a second try is shown.
+const MAX_REASON: usize = 300;
 
 /// What the checks said, and which failures among that nobody can blame on the work.
 #[derive(Default)]
@@ -260,6 +262,7 @@ pub(super) fn verdict(review: &str) -> Option<std::result::Result<(), String>> {
 
 /// Check `branch` out at `path`, creating whatever an interruption left missing.
 async fn open_worktree(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    state::check(path)?;
     if std::fs::read_dir(path).is_ok_and(|mut files| files.next().is_some()) {
         return git::own_git_dir(path).map(drop);
     }
@@ -354,7 +357,7 @@ impl Swarm {
             );
         }
         let root = workspace.state_dir().join(git::COPIES).join(&state.id);
-        std::fs::create_dir_all(&root)?;
+        state::folder(&root)?;
         let integration = root.join("_integration");
         if integration.exists() {
             // From an interrupted run. Everything confirmed is on the branch.
@@ -494,9 +497,11 @@ impl Swarm {
                 }
                 work.record.report.note = why;
                 if retry && work.tries < MAX_ATTEMPTS && !self.cancel.is_cancelled() {
+                    let why = work.record.report.note.lines().next().unwrap_or_default();
                     self.live.notice(format!(
-                        "Task {} failed ({state:?}), retrying once",
-                        work.record.task.id
+                        "{} tries once more. {}",
+                        self.name(&work),
+                        clip(why.trim_end_matches(':'), MAX_REASON),
                     ));
                     work.record.report.state = TaskState::Pending;
                     self.save(&work);
@@ -696,6 +701,8 @@ impl Swarm {
             resume: work.record.session(),
             started: None,
             tools: None,
+            consent: None,
+            messages: None,
         };
         let agent = Arc::clone(&work.agent);
         work.record.report.result = None;
@@ -727,7 +734,7 @@ impl Swarm {
             | DelegateStatus::TimedOut
             | DelegateStatus::OverBudget
             | DelegateStatus::Unreachable => {
-                let why = format!("agent {status:?}: {summary}");
+                let why = format!("{} {}: {summary}", work.agent.id(), status.told());
                 let final_ones = [DelegateStatus::OverBudget, DelegateStatus::Unreachable];
                 let retry = !final_ones.contains(&status);
                 Some(failed(TaskState::AgentFailed, why, retry))
@@ -764,7 +771,7 @@ impl Swarm {
     }
 
     async fn attempt(&self, work: &mut Work, integration_head: &str) -> Result<Attempt> {
-        std::fs::create_dir_all(&work.workdir)?;
+        state::folder(&work.workdir)?;
         // An agent that had finished before an interruption is not paid for twice.
         if !work.record.agent_done()
             && let Some(failure) = self.implement(work, None).await?
@@ -971,6 +978,8 @@ impl Swarm {
             resume: None,
             started: None,
             tools: None,
+            consent: None,
+            messages: None,
         };
         let result = self
             .delegate(work, reviewer.as_ref(), |r| &mut r.reviews, task)
@@ -997,8 +1006,8 @@ impl Swarm {
                 }
             }
             Ok(result) => unclear(format!(
-                "not reviewed: {id} {:?}: {}",
-                result.status,
+                "not reviewed: {id} {}: {}",
+                result.status.told(),
                 clip(&result.summary, 2 << 10)
             )),
             Err(error) => unclear(format!("not reviewed: {error}")),
@@ -1094,7 +1103,7 @@ impl Swarm {
             return Ok(failed(TaskState::Conflict, why, false));
         }
         let dir = self.integration.join(&self.prefix);
-        std::fs::create_dir_all(&dir)?;
+        state::folder(&dir)?;
         let evidence = self.check(work, &dir, before).await.evidence;
         tidy(&self.integration, &self.branch).await?;
         let why = evidence
@@ -1232,6 +1241,12 @@ pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
     };
     if text.lines().any(|l| l.trim() == line) {
         return Ok(());
+    }
+    if exclude.is_symlink() {
+        return Err(Error::Config(format!(
+            "{} is a link, so Varuna does not change what it leads to. Please add `{line}` to it, or put a file in its place",
+            exclude.display()
+        )));
     }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');

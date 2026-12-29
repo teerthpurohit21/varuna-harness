@@ -12,6 +12,7 @@ use super::install;
 use super::line::Line;
 use super::menu::{Item, Menu};
 use super::panel::{Choice, Panel, Reply};
+use super::start;
 use super::ui::plain;
 use crate::auth::{self, Secret, providers};
 use crate::backends::agent::account::{self, Account, Home, State};
@@ -25,6 +26,8 @@ const OLLAMA: &str = "ollama";
 /// The id under which a sign-in with ChatGPT is saved.
 const CHATGPT: &str = "openai/chatgpt";
 const NOW: &str = "Works right now";
+/// A sign-in, a key, or a model to download.
+const OPEN: &str = "Works after one step";
 const LATER: &str = "Not installed yet";
 const POPULAR: &str = "Popular";
 const OTHERS: &str = "Others";
@@ -209,14 +212,14 @@ fn rows(here: &Here) -> Vec<Row> {
     };
     let names = [OLLAMA, "local"];
     rows.push((here.ollama, Row::new(Way::Ollama, "Ollama", note, &names)));
+    rows.extend(key_rows(here));
     rows.sort_by_key(|(standing, _)| *standing);
-    let missing = rows.partition_point(|(standing, _)| *standing != Standing::Missing);
-    rows.splice(missing..missing, key_rows(here));
     rows.into_iter()
         .map(|(standing, mut row)| {
             let heading = match standing {
+                Standing::Ready => NOW,
+                Standing::Open => OPEN,
                 Standing::Missing => LATER,
-                _ => NOW,
             };
             row.item = row.item.under(heading);
             row
@@ -238,8 +241,13 @@ fn key_rows(here: &Here) -> Vec<(Standing, Row)> {
     let saved = if here.saved.is_empty() { "" } else { "saved: " };
     let note = format!("{saved}{shown}{}", more.unwrap_or_default());
     let every = Row::new(Way::Keys, "API key", note, &["api", "key", "keys"]);
+    let standing = |is_saved: bool| match is_saved {
+        true => Standing::Ready,
+        false => Standing::Open,
+    };
     let single = all.iter().map(|known| {
-        let note = match here.saved.iter().any(|saved| saved == known.id) {
+        let is_saved = here.saved.iter().any(|saved| saved == known.id);
+        let note = match is_saved {
             true => "API key, saved",
             false => "API key",
         };
@@ -247,10 +255,10 @@ fn key_rows(here: &Here) -> Vec<(Standing, Row)> {
         let mut row = Row::new(Way::Key(known.id), known.name, note, &names);
         row.item = row.item.found_by(known.terms()).only_found();
         row.models.clone_from(&known.models);
-        row
+        (standing(is_saved), row)
     });
-    let rows = std::iter::once(every).chain(single);
-    rows.map(|row| (Standing::Open, row)).collect()
+    let every = (standing(!here.saved.is_empty()), every);
+    std::iter::once(every).chain(single).collect()
 }
 
 struct Known {
@@ -303,6 +311,19 @@ async fn by_popularity(config: &Config) -> Vec<Known> {
 /// Every way in. Returns who can be used now, or `None` when the user went back. `esc` says where that
 /// leads, such as "esc goes back".
 pub(super) async fn login(
+    chat: &mut Chat,
+    config: &Config,
+    way: Option<&str>,
+    esc: &str,
+) -> Result<Option<Ready>> {
+    let ready = find_way(chat, config, way, esc).await?;
+    if ready.is_some() {
+        start::show_agents(chat).await?;
+    }
+    Ok(ready)
+}
+
+async fn find_way(
     chat: &mut Chat,
     config: &Config,
     way: Option<&str>,

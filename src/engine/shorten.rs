@@ -94,11 +94,13 @@ impl Engine {
     pub async fn compact(&mut self, wish: &str, cancel: &CancellationToken) -> Result<Compacted> {
         self.settle()?;
         self.purse.refill(self.config.max_turn_usd);
-        if let Target::Agent(name) = self.router.main().clone() {
-            let agent = super::installed(split(&name).0)?;
-            return self.compact_agent(agent, &name, wish, cancel).await;
-        }
-        let done = self.compact_ours(wish.trim(), cancel).await;
+        let done = match self.router.main().clone() {
+            Target::Agent(name) => match super::installed(split(&name).0) {
+                Ok(agent) => self.compact_agent(agent, &name, wish, cancel).await,
+                Err(error) => Err(error),
+            },
+            Target::Model(_) => self.compact_ours(wish.trim(), cancel).await,
+        };
         if done.as_ref().is_err_and(is_sign_in) {
             self.router.forget();
         }
@@ -106,6 +108,8 @@ impl Engine {
             // The one beside the work, which this waited for, is not wanted either.
             self.stop_unfinished()?;
         }
+        // It is no turn, whose end would write down what was told.
+        self.reports.close(&mut self.session)?;
         done
     }
 
@@ -174,9 +178,12 @@ impl Engine {
             resume: Some(session.clone()),
             started: None,
             tools: None,
+            consent: None,
+            messages: None,
         };
         let started = std::time::Instant::now();
-        let result = agent.run(task, self.live.clone(), cancel.clone()).await?;
+        let live = self.reports.listen(&self.live);
+        let result = agent.run(task, live, cancel.clone()).await?;
         self.bill_agent(name, result.usage.unwrap_or_default(), started.elapsed())?;
         if let Some(now) = result.session_ref.as_ref().filter(|now| **now != session) {
             self.session.append(
@@ -328,7 +335,8 @@ impl Engine {
     fn whole(&self, tier: &Tier, role: Role, prompt: &str) -> Option<(Request, usize)> {
         let tokens = self.context_size() + Density::DENSE.tokens(prompt.len());
         let max_tokens = Writing::answer(&tier.backend.capabilities(), tokens)?;
-        let mut request = self.request(&tier.backend, role);
+        let pictures = self.picture_limits.get(&tier.spec).copied();
+        let mut request = self.request(tier, role, pictures);
         push_user(&mut request.messages, prompt);
         request.max_tokens = max_tokens;
         Some((request, tokens))
@@ -377,16 +385,14 @@ impl Engine {
             tokens = size(self, &packet, &kept);
         }
         self.reset_context(&packet, &kept, Some(tokens))?;
-        let window = tier.backend.capabilities().context_window;
-        self.live.send(LiveEvent::Context {
-            used: tokens as u64,
-            window: window.into(),
-        });
+        self.tell_size(tier, tokens)?;
         if tokens >= room.limit {
             // Summarising again would cost the same and change nothing.
             return Err(Error::Config(format!(
-                "{} is too small for this project: instructions and tools alone take about {} of its {window} tokens. Pick a model with a larger context",
-                tier.spec, self.overhead
+                "{} is too small for this project: instructions and tools alone take about {} of its {} tokens. Pick a model with a larger context",
+                tier.spec,
+                self.overhead,
+                tier.backend.capabilities().context_window
             )));
         }
         Ok(())

@@ -77,7 +77,14 @@ impl ModelWorker {
         };
         let mut summary = done.text;
         if status == DelegateStatus::Failed {
-            summary = format!("{} stopped early ({:?}). {summary}", self.spec, done.stop);
+            let why = match done.stop {
+                Stop::StepLimit => "reached the step limit",
+                Stop::Refused => "declined to answer",
+                Stop::CutOff => "was cut off, its reply was too long",
+                Stop::NoProgress => "was going round in circles",
+                _ => "stopped early",
+            };
+            summary = format!("{} {why}. {summary}", self.spec);
         } else if status == DelegateStatus::OverBudget {
             summary = format!(
                 "{} was stopped: this turn has cost more than max_turn_usd allows. {summary}",
@@ -95,6 +102,7 @@ impl ModelWorker {
             usage: Some(used(&engine.session.events()[earlier..])),
             exit_code: None,
             trace_path: Some(engine.session.path().to_owned()),
+            lost: false,
         })
     }
 }

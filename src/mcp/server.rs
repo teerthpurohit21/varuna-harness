@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{RwLock, mpsc};
@@ -14,7 +16,7 @@ use crate::Result;
 use crate::config;
 use crate::permissions::{Decision, Policy};
 use crate::protocol::LiveSink;
-use crate::tools::{Registry, Subject, ToolCtx};
+use crate::tools::{Registry, Subject, ToolCtx, ToolOutput};
 use crate::workspace::Workspace;
 
 use super::{HANDSHAKE_PROTOCOL, META_VERSION, PROTOCOL, local, read_message};
@@ -33,7 +35,7 @@ pub async fn serve_stdio(registry: Registry, workspace: Workspace, policy: Polic
             Decision::Deny(why) => Some(format!("Permission denied: {why}")),
             // There is nobody to ask here, so this is a refusal too.
             Decision::Ask(why) => {
-                let way_out = match policy.useful_rule(tool, subjects, &root) {
+                let way_out = match policy.useful_setting(tool, subjects, &root) {
                     Some(rule) => format!(
                         ". The user can allow it with permissions.allow = [\"{rule}\"] in {}; a rule in the project's own settings does not count here",
                         config::user_config_dir().join("config.toml").display()
@@ -282,15 +284,22 @@ async fn call(
     };
     // A panicking tool must still answer the request.
     let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
-    let (text, is_error) = match outcome {
-        Ok(Ok(output)) => (output.content, output.is_error),
-        Ok(Err(e)) => (e.to_string(), true),
-        Err(_) => (
-            "The tool crashed. Try different arguments.".to_string(),
-            true,
-        ),
+    let output = match outcome {
+        Ok(Ok(output)) => output,
+        failed => ToolOutput {
+            content: match failed {
+                Ok(Err(e)) => e.to_string(),
+                _ => "The tool crashed. Try different arguments.".into(),
+            },
+            is_error: true,
+            ..ToolOutput::default()
+        },
     };
-    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+    let mut content = vec![json!({"type": "text", "text": output.content})];
+    content.extend(output.pictures.iter().map(|picture| {
+        json!({"type": "image", "data": STANDARD.encode(&picture.bytes), "mimeType": picture.mime})
+    }));
+    json!({"content": content, "isError": output.is_error})
 }
 
 fn server_info() -> Value {

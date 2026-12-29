@@ -12,7 +12,8 @@ use super::line::Line;
 use super::reply::MARGIN;
 use super::text;
 use super::ui::{Paint, plain};
-use crate::protocol::{Outcome, ToolCall, ToolResult};
+use crate::engine::shown::{Shown, shown};
+use crate::protocol::{LiveEvent, Outcome, ToolCall, ToolResult};
 use crate::session::Event;
 
 /// Rows of an open list, unless the user asked to see it.
@@ -75,22 +76,17 @@ pub struct Todos {
 
 impl Todos {
     /// The list as an earlier chat left it.
-    pub fn of<'a>(events: impl IntoIterator<Item = &'a Event>) -> Self {
+    pub fn of(events: &[&Event]) -> Self {
         let mut list = Self::default();
         let mut calls: HashMap<String, ToolCall> = HashMap::new();
-        for event in events {
-            let payload = || event.payload.clone();
-            // An event that this version cannot read says nothing about the list.
-            match event.kind.as_str() {
-                "tool_call_emitted" => {
-                    let call = serde_json::from_value::<ToolCall>(payload());
-                    calls.extend(call.ok().map(|call| (call.id.clone(), call)));
+        for moment in shown(events) {
+            match moment.what {
+                Shown::Live(LiveEvent::ToolStart { call }) => {
+                    calls.insert(call.id.clone(), call);
                 }
-                "tool_result_recorded" => {
-                    let result = serde_json::from_value::<ToolResult>(payload()).ok();
-                    let result = result.filter(|result| result.outcome == Outcome::Success);
-                    let call = result.as_ref().and_then(|r| calls.remove(&r.call_id));
-                    if let (Some(call), Some(result)) = (call, result) {
+                Shown::Live(LiveEvent::ToolEnd { result }) => {
+                    let call = calls.remove(&result.call_id);
+                    if let Some(call) = call.filter(|_| result.outcome == Outcome::Success) {
                         list.hear(&call, &result);
                     }
                 }
@@ -112,7 +108,9 @@ impl Todos {
         let mut items = self.items.clone();
         match call.name.to_lowercase().as_str() {
             "todo" | "todowrite" => {
-                let Some(all) = args["todos"].as_array() else {
+                // Varuna's own tool says what it made of what the model wrote.
+                let ours = result.data["todos"].as_array();
+                let Some(all) = ours.or(args["todos"].as_array()) else {
                     return false;
                 };
                 items = all.iter().map(Item::read).collect();

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -12,6 +13,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::Result;
+pub use crate::pending::Inbox;
+use crate::permissions::Consent;
 use crate::process::Family;
 use crate::verify::Evidence;
 
@@ -20,6 +23,37 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+}
+
+impl ToolCall {
+    /// The name without the server that offers it.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit("__").next().unwrap_or(&self.name)
+    }
+
+    /// Whether it changes a file, whoever's tool it is.
+    pub fn is_edit(&self) -> bool {
+        let edits = [
+            "edit",
+            "write",
+            "write_file",
+            "multiedit",
+            "notebookedit",
+            "apply_patch",
+            "file_change",
+            "write_to_file",
+            "replace_file_content",
+        ];
+        edits.contains(&self.short_name().to_lowercase().as_str())
+    }
+
+    /// The file it changes.
+    pub fn edited(&self) -> Option<&str> {
+        let mut names = ["path", "file_path", "notebook_path"].into_iter();
+        names
+            .find_map(|name| self.arguments[name].as_str())
+            .filter(|_| self.is_edit())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +78,36 @@ pub struct ToolResult {
     /// Structured facts (exit code, signal, match counts).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
+    /// What the model sees besides the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A picture in the conversation. Its content is in the session store, never in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Its name in the store: the SHA-256 of the content and an ending.
+    pub file: String,
+    /// What the user and the model know it by, such as a path.
+    pub name: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ToolResult {
+    /// Of a call that nobody has seen the end of.
+    pub fn unfinished(call_id: String) -> Self {
+        Self {
+            call_id,
+            outcome: Outcome::Interrupted,
+            content: String::new(),
+            diff: None,
+            data: Value::Null,
+            attachments: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +148,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// The content of the attachments in `messages`, by `file`.
+    pub pictures: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,12 +226,17 @@ pub trait ModelBackend: Send + Sync {
     /// Who trained the model, e.g. "anthropic" for Claude via OpenRouter. Cross-review needs this to differ.
     fn family(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
+    /// How much of pictures one request may carry, in bytes of base64. None at all for a model that
+    /// cannot see. The usual limit is opencode's, from `packages/core/src/session/model-request.ts`.
+    fn pictures(&self) -> usize {
+        25 * 1024 * 1024
+    }
     /// Answers come out of a plan the user already pays for, not at a price per token. Changes when
     /// another credential takes over.
     fn on_plan(&self) -> bool {
         false
     }
-    /// What the user has to know about how the last answer was paid for. Given once.
+    /// What the user has to know about the credential in use, such as that a key pays now. Given once.
     fn notice(&self) -> Option<String> {
         None
     }
@@ -210,6 +281,12 @@ pub struct Delegation {
     /// Varuna's own tools, for an agent that can take them.
     #[serde(skip)]
     pub tools: Option<OfferedTools>,
+    /// Who decides about what the agent asks, for one whose questions come to us with its other news.
+    #[serde(skip)]
+    pub consent: Option<Consent>,
+    /// What the user says while it works. Only for an agent that `takes_messages`.
+    #[serde(skip)]
+    pub messages: Option<Inbox>,
 }
 
 /// An MCP server named `varuna` that an agent starts and then calls.
@@ -254,6 +331,20 @@ pub enum DelegateStatus {
     Unreachable,
 }
 
+impl DelegateStatus {
+    /// What the agent did, after its name.
+    pub fn told(self) -> &'static str {
+        match self {
+            Self::Completed => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "was stopped",
+            Self::TimedOut => "ran out of time",
+            Self::OverBudget => "reached its spending limit",
+            Self::Unreachable => "could not be reached",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegationResult {
     pub agent: String,
@@ -265,6 +356,9 @@ pub struct DelegationResult {
     pub exit_code: Option<i32>,
     /// Raw trace on disk. Stays out of the coordinator's context unless asked for.
     pub trace_path: Option<PathBuf>,
+    /// The vendor no longer has the conversation that was to go on.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl DelegationResult {
@@ -272,6 +366,17 @@ impl DelegationResult {
     pub fn reason(&self) -> &str {
         self.summary.split("\n\n").next().unwrap_or_default()
     }
+}
+
+/// How an agent gets an answer before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// Not at all. What it may do is settled before it starts.
+    No,
+    /// It calls a tool that we offer.
+    Tool,
+    /// It asks in its own way, and we answer by `Delegation::consent`.
+    Itself,
 }
 
 /// A task-level vendor agent that owns its own loop. Never used for a single step.
@@ -287,7 +392,12 @@ pub trait AgentBackend: Send + Sync {
         usize::MAX
     }
     /// Whether it can stop before a change and wait for the answer.
-    fn asks(&self) -> bool {
+    async fn asks(&self) -> Asks {
+        Asks::No
+    }
+    /// Whether it can be told something in the middle of its work. It reads `Delegation::messages` then.
+    /// Where that depends on the version of a program, it is known once `asks` has been called.
+    fn takes_messages(&self) -> bool {
         false
     }
     /// Whether the user can tell it to shorten its conversation. Its `run` then gets `/compact`, with what
@@ -304,8 +414,9 @@ pub trait AgentBackend: Send + Sync {
     ) -> Result<DelegationResult>;
 }
 
-/// Ephemeral progress for a renderer. Never a source of truth for resume.
-#[derive(Debug, Clone, Serialize)]
+/// Ephemeral progress for a renderer. Never a source of truth for resume. Some of it is kept, but only to
+/// show it again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
     Text {
@@ -369,6 +480,12 @@ pub enum LiveEvent {
     Notice {
         text: String,
     },
+    /// The user said this in the middle of the work, and whoever works has read it now.
+    Message {
+        text: String,
+        /// How many events the session had before it.
+        events: u64,
+    },
     Error {
         message: String,
     },
@@ -380,13 +497,40 @@ pub enum LiveEvent {
     TurnEnd,
 }
 
+impl LiveEvent {
+    /// The agent of a team that this is about. `None` for whoever leads the turn.
+    pub fn member(&self) -> Option<&str> {
+        match self {
+            Self::Agent { agent, .. }
+            | Self::Answer { agent, .. }
+            | Self::Task { id: agent, .. } => Some(agent),
+            _ => None,
+        }
+    }
+}
+
 /// Cheap cloneable sender. Sending never fails and never blocks.
 #[derive(Debug, Clone, Default)]
-pub struct LiveSink(Option<UnboundedSender<LiveEvent>>, Option<String>);
+pub struct LiveSink {
+    events: Option<UnboundedSender<LiveEvent>>,
+    agent: Option<String>,
+    keeper: Option<Keeper>,
+}
+
+/// Gets the events too, and writes them down.
+#[derive(Debug, Clone)]
+struct Keeper {
+    to: UnboundedSender<LiveEvent>,
+    /// Else only the notices, because whoever sends writes down the rest.
+    all: bool,
+}
 
 impl LiveSink {
     pub fn new(sender: UnboundedSender<LiveEvent>) -> Self {
-        Self(Some(sender), None)
+        Self {
+            events: Some(sender),
+            ..Self::default()
+        }
     }
 
     /// Drops everything. For tests and quiet runs.
@@ -396,25 +540,55 @@ impl LiveSink {
 
     /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
     pub fn for_agent(&self, agent: impl Into<String>) -> Self {
-        Self(self.0.clone(), Some(agent.into()))
+        Self {
+            events: self.events.clone(),
+            agent: Some(agent.into()),
+            keeper: self.keeper.clone(),
+        }
+    }
+
+    /// The same sink, for somebody whose work is also written down. What has a keeper stays with it.
+    pub fn kept_by(&self, to: &UnboundedSender<LiveEvent>) -> Self {
+        self.with_keeper(to, true)
+    }
+
+    /// The same for somebody who writes down everything but notices.
+    pub fn notices_kept_by(&self, to: &UnboundedSender<LiveEvent>) -> Self {
+        self.with_keeper(to, false)
+    }
+
+    fn with_keeper(&self, to: &UnboundedSender<LiveEvent>, all: bool) -> Self {
+        let to = to.clone();
+        let old = self.keeper.clone().filter(|keeper| keeper.all);
+        Self {
+            keeper: Some(old.unwrap_or(Keeper { to, all })),
+            ..self.clone()
+        }
     }
 
     /// Whose events these are. `None` for the one that leads.
     pub fn agent(&self) -> Option<&str> {
-        self.1.as_deref()
+        self.agent.as_deref()
     }
 
     pub fn send(&self, event: LiveEvent) {
-        let Some(sender) = &self.0 else { return };
-        let event = match &self.1 {
+        let keeper = self.keeper.as_ref();
+        let keeper = keeper.filter(|k| k.all || matches!(event, LiveEvent::Notice { .. }));
+        let event = match &self.agent {
             Some(agent) => LiveEvent::Agent {
                 agent: agent.clone(),
                 event: Box::new(event),
             },
             None => event,
         };
-        // A closed receiver means the UI is gone; the durable record is unaffected.
-        let _ = sender.send(event);
+        if let Some(keeper) = keeper {
+            // It is gone only when the session is, and nobody could write it down then.
+            let _ = keeper.to.send(event.clone());
+        }
+        if let Some(sender) = &self.events {
+            // A closed receiver means the UI is gone; the durable record is unaffected.
+            let _ = sender.send(event);
+        }
     }
 
     pub fn notice(&self, text: impl Into<String>) {

@@ -8,7 +8,7 @@ use super::line::Line;
 use super::menu::{Item, Menu};
 use super::page::Cut;
 use super::panel::{Choice, Panel, Reply};
-use super::repl::recall;
+use super::recall::{context, recall};
 use super::todo::Todos;
 use super::ui::plain;
 use crate::engine::Engine;
@@ -20,7 +20,7 @@ pub async fn undo(chat: &mut Chat, engine: &mut Engine, checkpoint: &str) -> Res
     // The turn that this stopped can have failed before its message was in the conversation.
     let is_in = |before| engine.earlier().last().is_some_and(|m| m.at > before);
     if chat.turn.take().is_some_and(|before| !is_in(before))
-        && let Some(message) = chat.queue.pop_front()
+        && let Some(message) = chat.pending.take_first()
     {
         chat.unsay();
         chat.say(
@@ -51,7 +51,7 @@ pub async fn redo(chat: &mut Chat, engine: &mut Engine) -> Result<()> {
     refresh(chat, engine);
     tell(chat, &undone);
     if !engine.session.now().open.is_empty() {
-        chat.say(&chat.paint.dim("  /redo brings back what went before that"));
+        chat.say(&chat.paint.dim("  /redo again brings back the next message"));
     }
     Ok(())
 }
@@ -117,8 +117,8 @@ fn went_back(chat: &mut Chat, engine: &Engine, undone: Undone) {
 /// Into the box with it, above what the user has typed since.
 fn hand_back(chat: &mut Chat, message: &str) {
     // One that failed waits already to be sent again.
-    chat.queue.retain(|waiting| waiting != message);
-    chat.held &= !chat.queue.is_empty();
+    chat.pending.forget(message);
+    chat.held &= !chat.pending.is_empty();
     let draft = chat.input.text();
     let gap = if draft.is_empty() { "" } else { "\n" };
     let text = format!("{message}{gap}{draft}");
@@ -136,9 +136,9 @@ fn anew(chat: &mut Chat, engine: &Engine) {
 fn refresh(chat: &mut Chat, engine: &Engine) {
     chat.go_to_end();
     chat.view.next_reply();
-    chat.view.todos = Todos::of(engine.session.now().events);
-    // Known again with the next answer.
-    chat.view.context = None;
+    let events = engine.session.now().events;
+    chat.view.todos = Todos::of(&events);
+    chat.view.context = context(&events);
 }
 
 fn tell(chat: &mut Chat, undone: &Undone) {

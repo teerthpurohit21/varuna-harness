@@ -1,14 +1,31 @@
 //! `@claude:opus fix the bug @codex write the tests`: one message, several agents.
 
 use std::ops::Range;
+use std::path::Path;
 
+use crate::config::Config;
 use crate::swarm::Job;
 use crate::{Error, Result};
+
+/// What each agent that the message names has to do.
+pub(super) fn named(message: &str, root: &Path, config: &Config) -> Result<Vec<Job>> {
+    // `@openai/client.py:12` is a file when the project has it.
+    let file = |name: &str| {
+        let line = |c: char| c.is_ascii_digit() || c == '-';
+        let path = name
+            .rsplit_once(':')
+            .filter(|(_, end)| end.chars().all(line));
+        let path = path.map_or(name, |(path, _)| path);
+        name.contains('/') && root.join(path).exists()
+    };
+    let known = |name: &str| super::team::knows(name, config) && !file(name);
+    jobs(message, &known)
+}
 
 /// The parts of a message that name an agent, or nothing when it names none.
 /// Agents named in a row share the text after them; one named at the very end gets the text before.
 /// A `then` right before a name lets that agent and all after it wait for those before.
-pub(super) fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
+fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
     let found = mentions(message, known);
     let Some(first) = found.first() else {
         return Ok(Vec::new());

@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::patience::Patience;
+use super::pictures;
 use super::size::{Density, Measured};
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
@@ -55,6 +56,7 @@ impl Engine {
             Role::Edit
         };
         self.push_user(input, "user")?;
+        let reader = self.reader();
         // Reading a key can wait for the user to unlock the keyring.
         let ready = cancel.run_until_cancelled(self.router.for_role(role));
         let (spec, backend) = ready.await.ok_or(Error::Cancelled)??;
@@ -62,6 +64,8 @@ impl Engine {
         self.route(role, &spec, &trigger)?;
         let mut tier = Tier { spec, backend };
 
+        // With what the user adds to it on the way.
+        let mut task = input.to_owned();
         let mut wrote = BTreeSet::new();
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut escalated = false;
@@ -69,6 +73,7 @@ impl Engine {
         let mut repeats = Repeats::default();
 
         for step in 1..=self.config.max_steps {
+            self.hear(&reader, &mut task, cancel).await?;
             let Some((reply, stop)) = self.call_model(&mut tier, role, cancel).await? else {
                 // A helper reports it as the reason why it stopped.
                 if !self.helper {
@@ -81,6 +86,7 @@ impl Engine {
                     .finish(Stop::Budget, String::new(), Status::Inconclusive)
                     .await;
             };
+            self.unanswered.clear();
             let Reply {
                 text,
                 mut calls,
@@ -114,12 +120,12 @@ impl Engine {
             });
 
             if !calls.is_empty() {
-                let answers = self.run_calls(&calls, input, cancel).await?;
+                let answers = self.run_calls(&calls, &task, cancel).await?;
                 let step_wrote = dedupe(answers.iter().flat_map(|a| a.wrote.clone()));
                 let mut results: Vec<ToolResult> = answers.into_iter().map(|a| a.result).collect();
                 if !step_wrote.is_empty() && self.old.is_open() {
                     let (diff, evidence) = self.take_old().await;
-                    attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+                    attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
                 }
                 if !step_wrote.is_empty() && !cancel.is_cancelled() {
                     let evidence = self.check_edit(&step_wrote, cancel).await;
@@ -166,22 +172,13 @@ impl Engine {
                     return self.finish(done, text, Status::Skipped).await;
                 }
                 let (diff, evidence) = self.take_old().await;
-                attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+                attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
             }
             // The model says it is done. Its word is not evidence.
             let mut changed = self.changed_this_turn().await;
             changed = dedupe(changed.into_iter().chain(wrote.iter().cloned()));
             if (changed.is_empty() && !self.unsnapshotted) || self.policy.mode == Mode::Plan {
                 return self.finish(done, text, Status::Skipped).await;
-            }
-            let names: Vec<String> = changed
-                .iter()
-                .filter(|p| !wrote.contains(*p))
-                .take(5)
-                .map(|p| self.workspace.relative(p).display().to_string())
-                .collect();
-            if !names.is_empty() && !self.ran_commands {
-                self.live.notice(format!("Also changed during this turn, but not by this session: {}. Undo would put them back too.", names.join(", ")));
             }
             let evidence = self.check_all(&changed, cancel).await?;
             let checks = verdict(&evidence);
@@ -198,7 +195,7 @@ impl Engine {
                 return self.finish(done, text, checks).await;
             }
             let diff = self.turn_diff().await;
-            attempts.push(self.reject(input, &tier.spec, diff, &evidence)?);
+            attempts.push(self.reject(&task, &tier.spec, diff, &evidence)?);
             if attempts.len() < self.config.escalate_after.max(1) as usize
                 || (escalated && attempts.len() < 2 * self.config.escalate_after.max(1) as usize)
             {
@@ -214,7 +211,7 @@ impl Engine {
             let Some((spec, backend)) = stronger else {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
-            let packet = escalation_packet(input, &attempts);
+            let packet = escalation_packet(&task, &attempts);
             self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.total_cost_usd()}))?;
             self.reset_context(&packet, &Vec::new(), None)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
@@ -269,30 +266,36 @@ impl Engine {
         let mut compactions = 0;
         let mut tried = Vec::new();
         let mut shorter = None;
+        let mut fewer = None;
         loop {
             self.settle()?;
             if self.purse.is_empty() {
                 return Ok(None);
             }
             self.free_context(tier, role, false, cancel).await?;
-            let mut request = self.request(&tier.backend, role);
+            let known = self.picture_limits.get(&tier.spec).copied();
+            let mut request = self.request(tier, role, fewer.or(known));
+            let sent = pictures::count(&request.messages);
             request.max_tokens = shorter
                 .unwrap_or(request.max_tokens)
                 .min(request.max_tokens);
             let answer = request.max_tokens;
             let mut reply = Reply::default();
             let live = self.live.clone();
-            let sent = Instant::now();
-            let error = match self.ask(tier, request, &live, cancel, &mut reply).await {
+            let begun = Instant::now();
+            let asked = self.ask(tier, request, &live, cancel, &mut reply).await;
+            // Whatever the user was told before the answer stands above it.
+            self.record_decided()?;
+            let error = match asked {
                 Ok(stop) => {
+                    if let Some(limit) = fewer {
+                        self.picture_limits.insert(tier.spec.clone(), limit);
+                    }
                     self.unique_ids(&mut reply.calls);
                     self.measured = Measured::next(self.measured, self.messages.len(), reply.usage);
-                    self.live.send(LiveEvent::Context {
-                        used: self.context_size() as u64,
-                        window: tier.backend.capabilities().context_window.into(),
-                    });
+                    self.tell_size(tier, self.context_size())?;
                     let is_last = reply.calls.is_empty();
-                    self.look_ahead(tier, role, reply.usage, sent, is_last, cancel)
+                    self.look_ahead(tier, role, reply.usage, begun, is_last, cancel)
                         .await;
                     return Ok(Some((reply, stop)));
                 }
@@ -322,6 +325,15 @@ impl Engine {
             };
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
+                // It may take fewer in one request, or none, and says so in words of its own.
+                BackendErrorKind::InvalidRequest if sent > 0 => {
+                    fewer = Some(sent / 2);
+                    let how = match sent {
+                        1 => "without the picture".into(),
+                        _ => format!("with {} instead of {sent} pictures", sent / 2),
+                    };
+                    self.recovery(&format!("{error}; asking again {how}"))?;
+                }
                 BackendErrorKind::InvalidRequest | BackendErrorKind::NoAccess => return Err(error),
                 // The answer that was asked for counts too, and our own count of the prompt can be too low.
                 BackendErrorKind::ContextOverflow | BackendErrorKind::TooDear
@@ -347,6 +359,7 @@ impl Engine {
                         .await?;
                     if tier.spec != asked {
                         shorter = None;
+                        fewer = None;
                     }
                 }
             }
@@ -419,7 +432,8 @@ impl Engine {
         slept.ok_or(Error::Cancelled)
     }
 
-    pub(super) fn request(&self, backend: &Arc<dyn ModelBackend>, role: Role) -> Request {
+    /// With at most `pictures` of them, when it is known that the model takes no more.
+    pub(super) fn request(&self, tier: &Tier, role: Role, pictures: Option<usize>) -> Request {
         let note = match (role, self.policy.plan_pending) {
             (Role::Plan, _) if self.helper => {
                 "You can only read here. Do the task and give your answer; do not try to change anything."
@@ -438,9 +452,14 @@ impl Engine {
             self.registry.clone()
         };
         let (measured, estimated) = self.prompt_size();
+        let backend = &tier.backend;
+        let mut messages = self.messages.clone();
+        let (room, most) = (backend.pictures(), pictures.unwrap_or(usize::MAX));
+        let load = |one: &Attachment| self.session.picture(one);
         Request {
             system: self.prompt.with_note(note),
-            messages: self.messages.clone(),
+            pictures: pictures::gather(&mut messages, room, most, load),
+            messages,
             tools: registry.specs(),
             max_tokens: room_for_reply(&backend.capabilities(), measured, estimated),
         }
@@ -483,6 +502,11 @@ impl Engine {
         cancel: &CancellationToken,
         reply: &mut Reply,
     ) -> Result<StopReason> {
+        // Before a key is sent somewhere, not after.
+        tier.backend
+            .notice()
+            .into_iter()
+            .for_each(|text| self.live.notice(text));
         let started = Instant::now();
         let backend = &tier.backend;
         let stream = backend.stream(request);
@@ -496,6 +520,16 @@ impl Engine {
             self.charge(&cost)?;
         }
         stop
+    }
+
+    /// The size of the conversation, for whoever shows it, now or when it is opened again.
+    pub(super) fn tell_size(&mut self, tier: &Tier, used: usize) -> Result<()> {
+        let used = used as u64;
+        let window = tier.backend.capabilities().context_window.into();
+        let size = json!({"used": used, "window": window});
+        self.session.append("context", size)?;
+        self.live.send(LiveEvent::Context { used, window });
+        Ok(())
     }
 
     pub(super) fn charge(&mut self, cost: &CostRecord) -> Result<()> {
@@ -600,6 +634,9 @@ impl Repeats {
             .map(|c| format!("{}{}", c.name, c.arguments))
             .collect();
         key.extend(results.iter().map(|r| r.content.as_str()));
+        // The words can be the same for a picture that is not.
+        let pictures = results.iter().flat_map(|r| &r.attachments);
+        key.extend(pictures.map(|picture| picture.file.as_str()));
         if key != self.last {
             self.last = key;
             self.count = 0;
@@ -654,6 +691,25 @@ mod tests {
             ],
             [1, 2, 3, 1, 1]
         );
+    }
+
+    #[test]
+    fn another_picture_under_the_same_words_is_no_repeat() {
+        let shown = |file: &str| {
+            let mut result = synthetic("1", Outcome::Success, "[Picture shot.png, 9x9]");
+            result.attachments.push(Attachment {
+                file: file.into(),
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                bytes: 1,
+                width: 9,
+                height: 9,
+            });
+            [result]
+        };
+        let mut repeats = Repeats::default();
+        let counts = ["a.png", "a.png", "b.png"].map(|file| repeats.record(&[], &shown(file)));
+        assert_eq!(counts, [1, 2, 1]);
     }
 
     #[test]

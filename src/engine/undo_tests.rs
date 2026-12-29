@@ -3,10 +3,11 @@
 use std::sync::Mutex as StdMutex;
 
 use super::tests::{
-    Bench, Script, assert_ledger_closed, bench, call, fails, say, start, test_config,
+    Bench, Script, assert_ledger_closed, bench, call, fails, say, start, test_config, warned,
 };
 use super::*;
 use crate::BackendErrorKind;
+use crate::permissions::{Approval, Wish};
 use crate::protocol::{AgentBackend, Delegation, DelegationResult};
 
 fn write(path: &str, content: &str) -> Script {
@@ -380,6 +381,109 @@ async fn a_plan_waits_for_its_yes_again() {
     assert_eq!(b.engine.open_plan(), None);
 }
 
+/// A user who goes on writing in a file of their own before each yes.
+struct Busy(PathBuf);
+
+#[async_trait::async_trait]
+impl Approver for Busy {
+    async fn approve(&self, _: Wish) -> Approval {
+        let text = std::fs::read_to_string(&self.0).unwrap_or_default();
+        std::fs::write(&self.0, text + "mine").unwrap();
+        Approval::Once
+    }
+}
+
+#[tokio::test]
+async fn undo_takes_no_change_back_that_was_not_told_when_somebody_else_may_have_made_it() {
+    let command = call("bash", json!({"command": "sh -c 'echo made > made.txt'"}));
+    let cases = [
+        (write("b.txt", "b"), &["mine.txt"][..]),
+        (command, &["made.txt", "mine.txt"]),
+    ];
+    for (step, told) in cases {
+        // What the user wrote before the first change is not taken back at all.
+        let script = vec![write("c.txt", "c"), step, say("done")];
+        let mut b = bench(test_config(), script, vec![]).await;
+        b.engine.set_mode(Mode::Ask);
+        b.engine.consent.approver = Arc::new(Busy(b.dir.path().join("mine.txt")));
+        let (sender, mut events) = unbounded_channel();
+        b.engine.live = LiveSink::new(sender);
+        turns(&mut b, &["do it"]).await;
+        assert_eq!(warned(&mut events), told);
+        b.engine.undo(None).await.unwrap();
+        assert_eq!(read(&b, "mine.txt"), "mine");
+    }
+}
+
+/// Changes `b.txt`, and says so with an event that ends like this.
+struct Editor(Option<Outcome>);
+
+#[async_trait::async_trait]
+impl AgentBackend for Editor {
+    fn id(&self) -> &str {
+        "claude"
+    }
+    fn family(&self) -> &str {
+        "test"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    async fn run(
+        &self,
+        task: Delegation,
+        live: LiveSink,
+        _: CancellationToken,
+    ) -> Result<DelegationResult> {
+        let file = task.workdir.join("b.txt");
+        std::fs::write(&file, "b").unwrap();
+        if let Some(outcome) = self.0 {
+            live.send(LiveEvent::ToolStart {
+                call: ToolCall {
+                    id: "1".into(),
+                    name: "Edit".into(),
+                    arguments: json!({"file_path": file}),
+                },
+            });
+            let result = synthetic("1", outcome, "");
+            live.send(LiveEvent::ToolEnd { result });
+        }
+        Ok(DelegationResult {
+            agent: "claude".into(),
+            status: DelegateStatus::Completed,
+            summary: "done".into(),
+            session_ref: None,
+            usage: None,
+            exit_code: Some(0),
+            lost: false,
+            trace_path: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_an_agent_does_not_say_it_changed_may_be_the_users() {
+    // After a no, the user may have made the change themselves.
+    let cases = [
+        (Some(Outcome::Success), &[][..]),
+        (Some(Outcome::Denied), &["b.txt"]),
+        (None, &["b.txt"]),
+    ];
+    for (outcome, told) in cases {
+        let mut config = test_config();
+        config.permissions.allow = vec!["agent".into()];
+        let mut b = bench(config, vec![], vec![]).await;
+        let (sender, mut events) = unbounded_channel();
+        b.engine.live = LiveSink::new(sender);
+        let (agent, never) = (Arc::new(Editor(outcome)), CancellationToken::new());
+        let turn = b.engine.work_of(agent, "claude", "do it", &never);
+        turn.await.unwrap();
+        b.engine.note_changes().await.unwrap();
+        b.engine.warn_of_others();
+        assert_eq!(warned(&mut events), told, "{outcome:?}");
+    }
+}
+
 /// Answers and keeps what it was given.
 #[derive(Default)]
 struct Agent(StdMutex<Vec<Delegation>>);
@@ -409,6 +513,7 @@ impl AgentBackend for Agent {
             status: DelegateStatus::Completed,
             summary: format!("answer {}", tasks.len()),
             session_ref: Some(format!("s{}", tasks.len())),
+            lost: false,
             usage: None,
             exit_code: Some(0),
             trace_path: None,
@@ -490,4 +595,23 @@ async fn a_change_whose_end_could_not_be_saved_stays_and_is_named() {
     let undone = b.engine.undo(None).await.unwrap().told("undo");
     assert_eq!(read(&b, "b.txt"), "write");
     assert!(undone.contains("They stay: b.txt"), "{undone}");
+}
+
+#[tokio::test]
+async fn a_change_that_the_model_took_back_itself_is_none() {
+    let mut config = test_config();
+    config.permissions.allow.push("bash".into());
+    config.verify.test = Some("test ! -e b.txt".into());
+    let script = vec![
+        write("b.txt", "b"),
+        say("done"),
+        call("bash", json!({"command": "rm b.txt"})),
+        say("done"),
+    ];
+    let mut b = bench(config, script, vec![]).await;
+    turns(&mut b, &["try it"]).await;
+    let [message] = &b.engine.earlier()[..] else {
+        panic!("{:?}", b.engine.earlier())
+    };
+    assert!(!message.changed);
 }

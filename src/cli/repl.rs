@@ -8,13 +8,13 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{Chat, Did};
-use super::commands::{self, ending, first_words, short};
+use super::commands::{self, ending, first_words, short, undoes};
 use super::consent::{self, Why};
 use super::line::Line;
 use super::menu::{Item, Menu};
 use super::panel::{Choice, Panel, Reply};
+use super::recall::recall;
 use super::start::{open, opening_words};
-use super::todo::Todos;
 use super::ui::{Format, Paint, plain};
 use super::window::Opening;
 use super::{Context, back, choose, login};
@@ -22,7 +22,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Compacted, Engine, SUMMARY, Stop, installed, undo};
+use crate::engine::{Compacted, Engine, SUMMARY, Stop, installed};
 use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
@@ -71,6 +71,15 @@ const HELP: &[(&str, &str)] = &[
 /// Longer than this and the box does without the branch.
 const GIT_LIMIT: Duration = Duration::from_millis(300);
 const KEYS: &[(&str, &str)] = &[
+    (
+        "enter",
+        "sends. A model that works reads it at its next step. Alone: the first that waits goes there",
+    ),
+    (
+        "ctrl-x enter",
+        "while something runs: sends it when that is done",
+    ),
+    ("up", "takes back the last message that waits"),
     ("shift-tab", "asks first, edits freely, or plan only"),
     ("esc", "stop"),
     ("ctrl-o", "thinking and whole outputs"),
@@ -196,6 +205,10 @@ pub(super) async fn run(mut cx: Context) -> Result<ExitCode> {
     };
     if cx.global.resume.is_some() {
         recall(&mut chat, &engine);
+        if cx.global.model.is_some() {
+            // Another model may have more room, or less.
+            chat.view.context = None;
+        }
     }
     chat.names = names(&engine, &cx);
     let mut session = Session {
@@ -289,6 +302,12 @@ async fn place(root: &Path) -> Vec<String> {
     place
 }
 
+/// How many messages of the user are in these events.
+fn written(events: &[Event]) -> usize {
+    let written = |e: &&Event| e.kind == "user_message" && e.payload["source"] == "user";
+    events.iter().filter(written).count()
+}
+
 /// Every agent and model that worked in this chat, also for another one.
 fn workers(events: &[Event]) -> Vec<String> {
     // Work that was taken back in the chat only can still be in the files.
@@ -310,48 +329,6 @@ fn workers(events: &[Event]) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-/// Show an earlier conversation, all that was said in it and the tasks that remained.
-pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
-    let now = engine.session.now();
-    chat.view.todos = Todos::of(now.events.iter().copied());
-    for said in conversation(&now.events) {
-        match said {
-            Said::User(text, at) => {
-                chat.echo(&text);
-                chat.mark(at.saturating_sub(1));
-            }
-            Said::Agent(text) => chat.answer(&text),
-        }
-    }
-    if !now.open.is_empty() {
-        chat.say("");
-        let text = "  what followed was taken back, and /redo brings it again";
-        chat.say(&chat.paint.dim(text));
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Said {
-    /// With its number in the session.
-    User(String, u64),
-    Agent(String),
-}
-
-/// What the user and the agents said, without the notes that Varuna wrote to a model.
-fn conversation(events: &[&Event]) -> Vec<Said> {
-    let said = events.iter().filter_map(|event| {
-        let text = undo::typed(event).filter(|text| !text.is_empty())?;
-        match event.kind.as_str() {
-            "user_message" if event.payload["source"] == "user" => {
-                Some(Said::User(text, event.sequence))
-            }
-            "assistant_message" => Some(Said::Agent(text)),
-            _ => None,
-        }
-    });
-    said.collect()
 }
 
 impl Session {
@@ -377,12 +354,12 @@ impl Session {
         match name {
             "help" => {
                 /// Below the key, where the explanations go on.
-                const COLUMN: &str = "             ";
+                const COLUMN: &str = "               ";
                 let paint = chat.paint;
                 for list in [HELP, KEYS] {
                     chat.say("");
                     for (key, what) in list {
-                        let key = paint.accent(&format!("{key:<10}"));
+                        let key = paint.accent(&format!("{key:<12}"));
                         let line = Line::words(paint.dim(what));
                         chat.show(vec![line.behind(&format!("  {key} "), COLUMN)]);
                     }
@@ -542,9 +519,11 @@ impl Session {
             return Ok(false);
         }
         let cancel = CancellationToken::new();
+        self.engine.pending = chat.pending.clone();
         // Before the turn, which a second ctrl-c or a crash can end at any time.
         chat.parting = Some(self.way_back(chat.paint));
-        chat.begin_turn(self.engine.session.events().len());
+        let begun = self.engine.session.events().len();
+        chat.begin_turn(begun);
         self.engine.typed(line);
         let outcome = match order {
             Order::Typed(text) => chat.during(&cancel, self.engine.turn(text, &cancel)).await,
@@ -592,7 +571,9 @@ impl Session {
             self.last_plan = Some(outcome.text.clone());
             chat.hint("/approve carries out this plan");
         }
-        if let Some(line) = ending(chat.paint, &self.cx, &outcome, true) {
+        let turn = self.engine.session.events().get(begun..);
+        let undo = undoes(written(turn.unwrap_or_default()));
+        if let Some(line) = ending(chat.paint, &self.cx.workspace, &outcome, Some(undo)) {
             chat.say(&line);
         }
         let changed = &outcome.changed;
@@ -1104,6 +1085,30 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_says_what_one_undo_takes_back() {
+        let mut event = numbered();
+        let mut events = vec![
+            event(
+                "user_message",
+                json!({"text": "paint it", "source": "user"}),
+            ),
+            event(
+                "user_message",
+                json!({"text": "a check failed", "source": "verify"}),
+            ),
+        ];
+        assert_eq!(undoes(written(&events)), "/undo puts them back");
+        events.push(event(
+            "user_message",
+            json!({"text": "blue", "source": "user"}),
+        ));
+        assert_eq!(
+            undoes(written(&events)),
+            "/undo goes back one message at a time"
+        );
+    }
+
+    #[test]
     fn who_wrote_what_was_taken_back_may_review_unless_it_is_still_in_the_files() {
         for (with_files, left, worked) in [
             (true, json!([]), &["claude"][..]),
@@ -1119,37 +1124,6 @@ mod tests {
             ];
             assert_eq!(workers(&events), worked);
         }
-    }
-
-    #[test]
-    fn a_resumed_chat_shows_all_that_was_said() {
-        let mut event = numbered();
-        let events = [
-            event("user_message", json!({"text": "first", "source": "user"})),
-            event("assistant_message", json!({"text": "one"})),
-            event(
-                "user_message",
-                json!({"text": "a long text of a skill", "typed": "/second", "source": "user"}),
-            ),
-            event("assistant_message", json!({"text": "two"})),
-            event(
-                "user_message",
-                json!({"text": "checks failed", "source": "verify"}),
-            ),
-            event("assistant_message", json!({"text": ""})),
-        ];
-        let (user, agent) = (
-            |t: &str, at| Said::User(t.into(), at),
-            |t: &str| Said::Agent(t.into()),
-        );
-        let all = [
-            user("first", 1),
-            agent("one"),
-            user("/second", 3),
-            agent("two"),
-        ];
-        let events: Vec<&Event> = events.iter().collect();
-        assert_eq!(conversation(&events), all);
     }
 
     #[test]

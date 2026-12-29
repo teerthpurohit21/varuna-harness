@@ -123,20 +123,21 @@ fn section(title: &str, lines: String) -> String {
     }
 }
 
-/// The user's own messages, as many of the newest as fit. Not the one that is worked on, and none that
-/// stays in the conversation.
+/// The user's own messages, as many of the newest as fit. Not the one that is worked on, with all that was
+/// added to it meanwhile, and none that stays in the conversation.
 fn said(events: &[&Event], stays: &[Message], at_work: bool, room: usize) -> String {
     let stays = |said: &str| {
         stays
             .iter()
             .any(|m| matches!(m, Message::User { text } if text.contains(said)))
     };
-    let messages = events
+    let mut messages = events
         .iter()
         .rev()
         .filter(|e| e.kind == "user_message" && e.payload["source"] == "user");
+    let is_added = |e: &&Event| e.payload["mid_turn"] == true;
+    while at_work && messages.next().is_some_and(is_added) {}
     let lines = messages
-        .skip(usize::from(at_work))
         .filter_map(|e| typed(e))
         .filter(|said| !said.trim().is_empty() && !stays(said))
         .map(|said| format!("\n- {}", clip(&said, ONE_MESSAGE).replace('\n', "\n  ")));

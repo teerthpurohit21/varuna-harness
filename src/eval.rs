@@ -1251,6 +1251,7 @@ pub(crate) mod tests {
                 text: String::new(),
                 changed: Vec::new(),
                 checks: Status::Skipped,
+                unclear: false,
             })
         };
         let outcome = |ended, switched| unusable(&ended, None, switched).map(|(o, _)| o);

@@ -56,6 +56,8 @@ pub(super) async fn plan(
         resume: None,
         started: None,
         tools: None,
+        consent: None,
+        messages: None,
     };
     let mut retried = false;
     loop {
@@ -68,8 +70,9 @@ pub(super) async fn plan(
             status => {
                 let why = result.summary;
                 return Err(Error::Other(format!(
-                    "{} could not plan ({status:?}): {why}",
-                    backend.id()
+                    "{} could not plan, it {}: {why}",
+                    backend.id(),
+                    status.told()
                 )));
             }
         }

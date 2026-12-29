@@ -1,10 +1,12 @@
 //! The window of a chat.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
+use wiremock::ResponseTemplate;
 
-use crate::harness::{CODEX, LIMIT, Model, Place, call, echoes};
+use crate::harness::{CODEX, LIMIT, Model, Place, Terminal, call, echoes, says};
 
 #[test]
 fn a_chat_has_a_window_of_its_own_and_gives_the_terminal_back() {
@@ -71,6 +73,40 @@ fn a_sign_in_gets_the_normal_terminal_and_the_window_comes_back() {
 }
 
 #[test]
+fn messages_that_failed_are_sent_again_in_the_order_they_were_written() {
+    let place = Place::new().trusted();
+    let tries = AtomicUsize::new(0);
+    let model =
+        Model::with(
+            move |_: &wiremock::Request| match tries.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => ResponseTemplate::new(400).set_body_string("no"),
+                _ => says(&json!({"content": "Good morning."})),
+            },
+        );
+    let mut terminal = model.chat(&place);
+    terminal.press("the first\r");
+    terminal.press_until("", "held: the first");
+    terminal.press("the second\r");
+    terminal.press_until("", "held: the second");
+    terminal.press("\r");
+    terminal.press_until("", "what shall we make?");
+    let asked: Vec<Value> = model
+        .requests()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/completions"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .map(|body: Value| body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
+        .collect();
+    let asked: Vec<&str> = asked.iter().filter_map(Value::as_str).collect();
+    assert_eq!(
+        asked,
+        ["the first", "the second", "the first", "the second"]
+    );
+    terminal.press("\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
 fn enter_allows_a_command_that_was_seen() {
     let place = Place::new().trusted();
     let model = Model::saying(vec![
@@ -112,4 +148,104 @@ fn a_window_that_changes_its_size_is_filled_again() {
     }
     terminal.press("\u{4}");
     assert!(terminal.end().0.success());
+}
+
+/// Reads a file, changes it, and says so. In the words of the vendor's program.
+const CLAUDE: &str = r#"#!/bin/sh
+case "$*" in
+--version*) echo "2.0.0 (Claude Code)"; exit ;;
+auth*) echo '{"loggedIn": true}'; exit ;;
+esac
+read -r _
+while read -r line; do echo "$line"; done <<'END'
+{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"I look "}}}
+{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"at the tests."}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make test"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"two tests failed"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"sea.txt"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"tool_use_result":{"filePath":"sea.txt","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-grey","+green"]}]}}
+{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"The sea is green."}}}
+{"type":"result","subtype":"success","is_error":false,"result":"The sea is green.","session_id":"s1","usage":{"input_tokens":1}}
+END
+"#;
+
+/// The conversation in a window that is high enough for all of it, once the work is done. Without the
+/// times, which are never the same.
+fn conversation(terminal: &Terminal, last: &str) -> String {
+    let begun = Instant::now();
+    let shown = loop {
+        let shown = terminal.window(0, 100, 60).screen().contents();
+        if shown.contains(last) && shown.contains("what shall we make?") {
+            break shown;
+        }
+        assert!(begun.elapsed() < LIMIT, "{last:?} was not shown: {shown}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let is_time = |word: &str| {
+        word.strip_suffix('s')
+            .is_some_and(|n| n.parse::<f64>().is_ok())
+    };
+    let rows = shown.lines().map(|row| {
+        let words: Vec<&str> = row.split(' ').filter(|word| !is_time(word)).collect();
+        words.join(" ").trim_end().to_owned()
+    });
+    let rows: Vec<String> = rows.collect();
+    let from = rows.iter().position(|row| row.contains('❯')).unwrap();
+    let to = rows.iter().rposition(|row| row.starts_with('╭')).unwrap();
+    rows[from..to].join("\n").trim_end().to_owned()
+}
+
+#[test]
+fn a_chat_that_is_opened_again_shows_all_that_was_done_in_it() {
+    let place = Place::new();
+    place.has_git();
+    let place = place.trusted();
+    place.program("bin/claude", CLAUDE);
+    place.config("[permissions]\nallow = [\"agent\", \"bash(false)\"]\n");
+    place.write("sky.txt", "red\n");
+    let model = Model::saying(vec![
+        call("read", json!({"path": "sky.txt"})),
+        call("bash", json!({"command": "false"})),
+        call("write", json!({"path": "sky.txt", "content": "blue\n"})),
+        json!({"content": "The sky is blue."}),
+    ]);
+    let open = |args: &[&str]| {
+        let mut command = place.varuna(args);
+        command.env("OLLAMA_HOST", model.address());
+        let terminal = Terminal::start(command, "", None);
+        terminal.resize(100, 60);
+        terminal
+    };
+    // Returns what it shows in the end, and the way back to it.
+    let leave = |mut terminal: Terminal, last: &str| {
+        let shown = conversation(&terminal, last);
+        terminal.press("\u{4}");
+        let (_, seen) = terminal.end();
+        let id = seen.rsplit("--resume ").next().unwrap();
+        let mut id = id.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        (shown, id.next().unwrap().to_owned())
+    };
+    let mut terminal = open(&["--model", "ollama/x", "--mode", "accept-edits"]);
+    terminal.wait_for("what shall we make?");
+    terminal.press("paint\r");
+    let (first, id) = leave(terminal, "The sky is blue.");
+    let mut terminal = open(&["--model", "claude", "--resume", &id]);
+    assert_eq!(conversation(&terminal, "The sky is blue."), first);
+    terminal.press("and the sea\r");
+    let (before, id) = leave(terminal, "The sea is green.");
+    for part in [
+        "❯ paint",
+        "$ false",
+        "│ -red",
+        "│ +blue",
+        "● The sky is blue.",
+        "● I look at the tests.",
+        "two tests failed",
+        "│ -grey",
+        "│ +green",
+    ] {
+        assert!(before.contains(part), "{part}\n{before}");
+    }
+    let (after, _) = leave(open(&["--resume", &id]), "The sea is green.");
+    assert_eq!(after, before);
 }

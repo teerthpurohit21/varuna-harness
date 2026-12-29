@@ -14,6 +14,7 @@ fn step(name: &str, arguments: Value, data: Value) -> (ToolCall, ToolResult) {
         content: String::new(),
         diff: None,
         data,
+        attachments: Vec::new(),
     };
     (call, result)
 }
@@ -215,10 +216,15 @@ fn an_earlier_chat_comes_back_with_the_tasks_that_remained() {
     for (status, outcome) in [("in_progress", "success"), ("done", "error")] {
         let todos = json!({"todos": [{"text": "Fix it", "status": status}]});
         let call = json!({"id": status, "name": "todo", "arguments": todos});
+        events.push(event(
+            "assistant_message",
+            json!({"text": "", "calls": [call]}),
+        ));
         events.push(event("tool_call_emitted", call));
         let result = json!({"call_id": status, "outcome": outcome, "content": ""});
         events.push(event("tool_result_recorded", result));
     }
+    let events: Vec<&Event> = events.iter().collect();
     let list = Todos::of(&events);
     assert!(rows(&list, 80, 1)[0].contains("0 of 1 done  [•] Fix it"));
     assert_eq!(list.most(true, 30), 1);

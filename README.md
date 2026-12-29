@@ -47,9 +47,9 @@ varuna undo                # take the last message back, with what it did to the
 | trust a folder without the chat | `varuna trust` |
 | look without touching | `--mode plan` |
 | stop being asked about each edit | `--mode accept-edits` (commands still ask, and so do files that start programs, such as hooks) |
-| continue yesterday's session | `varuna --resume` |
+| continue yesterday's session | `varuna --continue`, or `varuna --resume <id>` for another one |
 | continue a swarm that stopped | `varuna swarm --resume` |
-| use it from a script | `--output-format json`: one event per line, exit code 0 only when done. `refused` counts the steps that were not allowed |
+| use it from a script | `--output-format json`: one event per line, the last one always a `result`, exit code 0 only when done and no check fails, except what failed before. `refused` counts the steps that were not allowed |
 | see what a delegated agent did | `varuna trace` |
 | use it from an editor | `varuna acp` (Agent Client Protocol) |
 | let another agent use its tools | `varuna mcp serve` (`--write` to let it edit; only your own config can allow something there) |
@@ -84,7 +84,8 @@ of them is used and nothing is kept.
 |---|---|
 | `/` | lists the commands; keep typing to find a skill |
 | `@` | names an agent, a model or a file |
-| Enter | sends; while something runs, the message waits its turn |
+| Enter | sends. While a model or Codex works, it reads the message at its next step; an agent that takes none gets it when it is done. In an empty box: sends the first message that waits at the next step |
+| Ctrl-X, then Enter | while something runs: the message is sent when that is done |
 | Up | in an empty box: takes back a waiting message, or an earlier one |
 | Esc | stops (twice when several agents work) |
 | Shift-Tab | asks first, edits freely, or plan only |
@@ -110,11 +111,25 @@ rings everywhere when something is asked, and after more than 20 seconds of work
 `/undo` takes your last message back: the conversation and the files are as they
 were before it, and your words are in the box again, to change and send. It also
 works while something still runs, and after a restart. `/redo` cancels it, step by
-step, until you send something new. `/back` lists all your messages, to go back to
-an earlier one, with its files or only in the conversation. What you or another
-program changed in the meantime is never overwritten: such a file stays as it is,
-and Varuna names it. What the work cost stays counted. Outside the chat,
-`varuna undo` and `varuna redo` do the same for the last one here.
+step, until you send something new. What you wrote in the middle of the work goes
+back alone, with what followed it, and the next `/undo` takes the message before
+it. `/back` lists all your messages, to go back to an earlier one, with its files
+or only in the conversation. What you or another program changed afterwards is
+never overwritten: such a file stays as it is, and Varuna names it. During the
+work it is different: nobody can tell a file that you changed or made from one
+that a command did, so `/undo` puts that back too, and removes the new ones.
+Varuna names them when the work ends, before you undo anything, and `/redo`
+brings them back. If you and the agent change the same file during the work,
+undo takes both changes back, and Varuna cannot warn you of that. What the work
+cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
+same for the last one here.
+
+A model can look at pictures in the project: say "look at shot.png". It gets PNG,
+JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
+as a screenshot of a page. Varuna sends a copy that it wrote anew, at most 2000
+pixels a side and without the place where a photo was taken. The copies stay in
+`.varuna/blobs`; `varuna doctor` says how much room they take. A model that takes
+no pictures is told so, and can tell you.
 
 `/compact` shortens what the model has to read: a summary takes the place of the
 older part, and the newest part, about 15,000 tokens, stays word for word. You can
@@ -139,8 +154,13 @@ What you will see that other harnesses do not show:
 
 - **Checks after every edit**, by name and result. A check that could not run
   says so, and is never counted as passed. "Failed before this change too" means
-  that the check was already failing, so nobody is blamed for it. Say "repair
-  them" and an agent works on them; from then on they count as its own.
+  that the check was failing before this chat changed anything, or that your own
+  edit brought it, so nobody is blamed for it. What the chat broke stays its own
+  until it was repaired once, also after Esc, an error or `--resume`. Say "repair
+  them" and an agent works on the old ones; from then on they count as its own.
+  A failure is the same one when it is on the same line of code, wherever that
+  line is now. When nobody can tell whose it is, that is what you read, and
+  `varuna run` ends with an error code.
 - **`↑ stronger model`**, only after the checks kept failing, with the reason.
 - **Questions in place**, one for each real change, also when Claude leads or
   works beside others. Choose with the arrows and press Enter, or click: allow it
@@ -170,10 +190,11 @@ their whole answers: `@claude explain the build, then @agy draw it as a page`.
 A name is `claude`, `codex` or `agy`, one of them with a model
 (`claude:haiku`), or `provider/model` for a model you have a key for. Each
 works in its own copy of your files as they are now, uncommitted work
-included. What they change is then put into your files and checked once, and
-`/undo` takes it all back. If two changes collide, the second agent redoes its
-part. If your files changed meanwhile and the result no longer fits, it stays
-on a branch and Varuna says which.
+included. What they change is then put into your files and checked once.
+`/undo` takes all of that back, and leaves what you changed yourself meanwhile.
+If two changes collide, only the first gets into your files. The other one stays
+on a branch, and Varuna says which branch and which files. The same happens to
+everything if your files changed meanwhile and the result no longer fits.
 
 One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
@@ -241,12 +262,29 @@ With `require_plan = true` nothing is changed until you approve a plan with
 `/plan` in the chat. `varuna run --resume` goes on in that session. `varuna mcp
 serve --write` writes nothing while it is on.
 
-Claude is given your deny rules. Codex and Antigravity cannot be, so Varuna names
-the rules they may not follow. If an agent changes a file that a rule protects,
-Varuna puts it back and keeps the agent's version for you.
+Claude is given your deny rules. Codex is given those about files; it does not ask
+before every command, and a rule about commands only counts when it does ask.
+Antigravity cannot be given any. Varuna names the rules an agent may not follow. If
+an agent changes a file that a rule protects, Varuna puts it back and keeps the
+agent's version for you.
+
+On Linux you may see empty folders named `.git`, `.agents`, `.aws` and `.codex` in
+your project while Codex runs a command. Its sandbox makes them so that no command
+can. They go when the command ends, and Varuna removes them if Codex was stopped
+in the middle. If Varuna itself was killed, they go the next time you start it.
 
 In a folder you have not trusted, `varuna verify` only checks syntax, because the
 other checks are the project's own programs.
+
+Git starts programs that a repository names in its own `.git/config` or hooks,
+even for `git status`. A clone never brings any, but an unpacked or copied folder
+can. Varuna names the setting and asks before such a command, once in every chat.
+If the setting is yours, as with `git-crypt`, move it to your own `~/.gitconfig`,
+and the question is gone.
+
+What Varuna keeps in `.varuna/` is written for you alone, and never through a
+link: one that came with a project could lead to your own files. If you moved the
+folder and left a link, put the folder itself back.
 
 ## What it does not protect you from
 

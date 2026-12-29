@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::{Outcome, ToolCall, ToolResult, Usage};
+use crate::picture::Picture;
+use crate::protocol::{Attachment, Outcome, ToolCall, ToolResult, Usage};
 use crate::redaction::{redact_text, redact_value};
 use crate::workspace::FileLock;
-use crate::{Error, Result};
+use crate::{Error, Result, state};
 
 pub mod back;
 pub mod projection;
@@ -61,6 +62,7 @@ pub struct CostRecord {
 }
 
 const SCHEMA_VERSION: u32 = 1;
+const BLOBS: &str = "blobs";
 const STARTED: &str = "session_started";
 const RECOVERED: &str = "session_recovered";
 const CALL: &str = "tool_call_emitted";
@@ -95,16 +97,23 @@ impl SessionStore {
         }
     }
 
+    /// Bytes that stored content takes, pictures above all.
+    pub fn stored(&self) -> u64 {
+        let files = fs::read_dir(self.root.join(BLOBS)).into_iter().flatten();
+        let sizes = files.filter_map(|file| Some(file.ok()?.metadata().ok()?.len()));
+        sizes.sum()
+    }
+
     pub fn create(&self) -> Result<Session> {
         let id = uuid::Uuid::new_v4().to_string();
         let sessions = self.root.join("sessions");
-        create_private_dir(&sessions)?;
+        state::folder(&sessions)?;
         let lock = self.lock(&id)?;
         let path = self.event_path(&id);
         let file = private().append(true).create_new(true).open(&path)?;
         let mut session = self.session(id, path, file, lock, Vec::new());
         session.append(STARTED, json!({}))?;
-        sync_dir(&sessions)?;
+        state::sync_dir(&sessions)?;
         Ok(session)
     }
 
@@ -132,10 +141,9 @@ impl SessionStore {
             session.file.write_all(b"\n")?;
         }
         if !tail.is_empty() {
-            let recovery = self.root.join("recovery");
-            create_private_dir(&recovery)?;
             let name = format!("{id}-{}.tail", uuid::Uuid::new_v4().simple());
-            write_durable(&recovery.join(&name), &self.redact_bytes(tail))?;
+            let recovery = self.root.join("recovery").join(&name);
+            state::write(&recovery, &self.redact_bytes(tail))?;
             shorten(&session.path, history.len() as u64)?;
             session.append(RECOVERED, json!({ "rejected_tail": name }))?;
         }
@@ -172,11 +180,15 @@ impl SessionStore {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok(meta) = path.metadata() else { continue };
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
             let stamp = projection::Stamp::of(&meta);
+            // A link that came with the project can lead anywhere, also to something without an end.
+            let is_ours = state::check(&path).is_ok() && meta.is_file();
             if let Some(summary) = cache.as_ref().and_then(|c| c.get(id, stamp)) {
                 out.push(summary);
-            } else if let Some(summary) = summarize(&path, id) {
+            } else if let Some(summary) = is_ours.then(|| summarize(&path, id)).flatten() {
                 if let Some(cache) = &cache {
                     cache.put(&summary, stamp);
                 }
@@ -235,6 +247,7 @@ impl SessionStore {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         let path = self.event_path(id);
         if portable && path.is_file() {
+            state::check(&path)?;
             Ok(path)
         } else {
             Err(Error::Other(format!(
@@ -245,17 +258,40 @@ impl SessionStore {
     }
 
     fn lock(&self, id: &str) -> Result<FileLock> {
+        let path = self.root.join("sessions").join(format!("{id}.lock"));
+        state::check(&path)?;
         // Windows does not lock a file that is open for appending only.
         let file = private()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.root.join("sessions").join(format!("{id}.lock")))?;
+            .open(path)?;
         match file.try_lock() {
             Ok(()) => Ok(FileLock(file)),
             Err(TryLockError::WouldBlock) => Err(Error::SessionBusy(id.to_owned())),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
+    }
+
+    /// Under the name of its content, which is returned.
+    fn keep(&self, content: &[u8], ending: &str) -> Result<String> {
+        let name = digest(content) + ending;
+        if self.kept(&name, content.len()).is_none() {
+            state::write(&self.root.join(BLOBS).join(&name), content)?;
+        }
+        Ok(name)
+    }
+
+    /// What is stored under a name, if it is what the name says.
+    fn kept(&self, name: &str, bytes: usize) -> Option<Vec<u8>> {
+        let path = self.root.join(BLOBS).join(name);
+        // The folder may have come with a repository, with anything in it.
+        let found = fs::symlink_metadata(&path).ok()?;
+        if !found.is_file() || found.len() != bytes as u64 {
+            return None;
+        }
+        let content = fs::read(path).ok()?;
+        (name.split('.').next()? == digest(&content)).then_some(content)
     }
 
     fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
@@ -405,6 +441,7 @@ impl Session {
                     .into(),
                 diff: None,
                 data: Value::Null,
+                attachments: Vec::new(),
             })?;
         }
         Ok(())
@@ -439,18 +476,29 @@ impl Session {
 
     /// Store large content by SHA-256; returns the digest. Durable before it is referenced.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
-        let content = self.store.redact_bytes(bytes);
-        let digest: String = Sha256::digest(&content)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let blobs = self.store.root.join("blobs");
-        create_private_dir(&blobs)?;
-        let path = blobs.join(&digest);
-        if !path.exists() {
-            write_durable(&path, &content)?;
-        }
-        Ok(digest)
+        self.store.keep(&self.store.redact_bytes(bytes), "")
+    }
+
+    /// Store a picture as it is, because hiding a secret in it would break it. The ending lets other
+    /// programs open it.
+    pub fn put_picture(&self, picture: &Picture) -> Result<Attachment> {
+        let ending = match picture.mime {
+            "image/png" => ".png",
+            _ => ".jpg",
+        };
+        Ok(Attachment {
+            file: self.store.keep(&picture.bytes, ending)?,
+            name: picture.name.clone(),
+            mime: picture.mime.into(),
+            bytes: picture.bytes.len(),
+            width: picture.width,
+            height: picture.height,
+        })
+    }
+
+    /// The content of a stored picture. `None` when it is gone, or is not what was stored.
+    pub fn picture(&self, attachment: &Attachment) -> Option<Vec<u8>> {
+        self.store.kept(&attachment.file, attachment.bytes)
     }
 
     fn payloads<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -459,6 +507,11 @@ impl Session {
             .filter(move |e| e.kind == kind)
             .map(|e| &e.payload)
     }
+}
+
+fn digest(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn corrupt(id: &str, what: &str) -> Error {
@@ -563,37 +616,11 @@ fn private() -> OpenOptions {
     OpenOptions::new()
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    Ok(builder.create(dir)?)
-}
-
-/// Atomic and durable. The temporary file is created 0600.
-fn write_durable(path: &Path, content: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(content)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    sync_dir(dir)
-}
-
 /// Through a handle of its own: on Windows, one that appends cannot do it.
 fn shorten(path: &Path, bytes: u64) -> std::io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(bytes)?;
     file.sync_all()
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    // Windows cannot open a directory this way.
-    if cfg!(unix) {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

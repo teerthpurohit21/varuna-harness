@@ -386,7 +386,7 @@ async fn an_agents_own_bill_is_not_the_size_of_this_chat() {
     };
     b.engine.push_user("hello", "user").unwrap();
     b.engine.bill_agent("claude", used, Duration::ZERO).unwrap();
-    b.engine.push_answer("hi").unwrap();
+    b.engine.push_answer("hi", "").unwrap();
     b.restart().await;
     assert_eq!(b.engine.measured, None);
 }
@@ -408,7 +408,7 @@ async fn the_bill_of_a_summary_does_not_hide_that_of_the_answer_beside_it() {
     };
     b.engine.charge(&bill(9_000, None)).unwrap();
     b.engine.charge(&bill(100_000, Some(SUMMARY))).unwrap();
-    b.engine.push_answer("hi").unwrap();
+    b.engine.push_answer("hi", "").unwrap();
     b.restart().await;
     assert_eq!(b.engine.measured, Some(Measured::anew(1, 9_000)));
 }
@@ -946,6 +946,7 @@ impl AgentBackend for Vendor {
             usage: None,
             exit_code: Some(0),
             trace_path: None,
+            lost: false,
         })
     }
 }

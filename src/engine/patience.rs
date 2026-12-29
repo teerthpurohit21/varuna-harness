@@ -74,7 +74,7 @@ impl Patience {
             RateLimit | Transport => (self.tries, TRIES, LONGEST),
             Malformed => (self.tries, GARBLED, LONGEST),
             Timeout => (self.timeouts, TIMEOUTS, LONGEST),
-            Auth | ContextOverflow | InvalidRequest | NoAccess | TooDear | Unavailable => {
+            Auth | ContextOverflow | InvalidRequest | NoAccess | Spent | TooDear | Unavailable => {
                 return None;
             }
         };

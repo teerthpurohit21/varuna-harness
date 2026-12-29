@@ -231,8 +231,10 @@ impl Engine {
         self.ahead.run.is_some()
     }
 
+    /// And what the user was told about it, which can be between two turns.
     fn charge_all(&mut self, costs: &[CostRecord]) -> Result<()> {
-        costs.iter().try_for_each(|cost| self.charge(cost))
+        let charged = costs.iter().try_for_each(|cost| self.charge(cost));
+        charged.and(self.reports.catch_up(&mut self.session))
     }
 
     /// The conversation begins anew, so what is known of it does not count any more.

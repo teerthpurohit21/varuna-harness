@@ -1,6 +1,7 @@
 //! Several agents inside one chat: named by the user with `@`, or started by the agent that leads it.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::delegate::{skill_texts, still_trusted};
 use super::purse::Purse;
 use super::worker::ModelWorker;
-use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
+use super::{Engine, Stop, TurnOutcome, describe, history, prompt, synthetic};
 use crate::backends::{
     self,
     agent::{self, Approve},
@@ -24,12 +25,13 @@ use crate::backends::{
 };
 use crate::config::{Config, Mode};
 use crate::mcp::{local, server};
+use crate::permissions::take_back::Change;
 use crate::permissions::{Approval, Consent, Decision, Policy, Wish};
 use crate::process::Family;
 use crate::protocol::*;
 use crate::swarm::{self, Audience, Job, TeamReport};
 use crate::tools::{Registry, Subject, Tool, ToolCtx, ToolOutput};
-use crate::verify::{Evidence, Status, verdict};
+use crate::verify::{Beside, Evidence, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -81,9 +83,6 @@ async fn run(
 
 /// The same agent, with somebody to ask while it works in a team, if it can.
 pub(super) fn attended(agent: Arc<dyn AgentBackend>, consent: &Consent) -> Arc<dyn AgentBackend> {
-    if !agent.asks() {
-        return agent;
-    }
     let consent = consent.clone();
     Arc::new(Attended { agent, consent })
 }
@@ -111,8 +110,8 @@ impl AgentBackend for Attended {
         self.agent.prompt_limit()
     }
 
-    fn asks(&self) -> bool {
-        true
+    async fn asks(&self) -> Asks {
+        self.agent.asks().await
     }
 
     async fn run(
@@ -122,6 +121,14 @@ impl AgentBackend for Attended {
         cancel: CancellationToken,
     ) -> Result<DelegationResult> {
         let consent = self.consent.for_helper(&task.workdir, &live)?;
+        match self.agent.asks().await {
+            Asks::No => return self.agent.run(task, live, cancel).await,
+            Asks::Itself => {
+                task.consent = Some(with_access(consent, task.access));
+                return self.agent.run(task, live, cancel).await;
+            }
+            Asks::Tool => {}
+        }
         let server = Server::open(consent, task.access, true, None).inspect_err(|e| {
             live.notice(format!("{} cannot ask you: {e}", self.id()));
         });
@@ -134,6 +141,15 @@ impl AgentBackend for Attended {
         }
         result
     }
+}
+
+/// For the questions of an agent that was given this access.
+pub(super) fn with_access(mut consent: Consent, access: DelegateAccess) -> Consent {
+    consent.policy.mode = mode_for(access, consent.policy.mode);
+    if access == DelegateAccess::WorkspaceWrite {
+        consent.policy.rules.allow.extend(agent::builds());
+    }
+    consent
 }
 
 /// How the rules look at an agent that was given this access.
@@ -233,7 +249,16 @@ impl Gate {
         let wanted = each(names, work);
         Ok(match self.ask(&wanted, By::Name, cancel).await? {
             Some(No { who, .. }) => {
-                live.notice(format!("{who} will only read this time."));
+                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode) {
+                    (true, _) => " this time.",
+                    (false, Mode::Ask) => {
+                        ", because nobody can be asked here. `--mode accept-edits` lets them change files."
+                    }
+                    (false, _) => {
+                        ", because one of your rules says to ask first and nobody can be asked here."
+                    }
+                };
+                live.notice(format!("{who} will only read{and_why}"));
                 DelegateAccess::ReadOnly
             }
             None => DelegateAccess::WorkspaceWrite,
@@ -345,7 +370,22 @@ impl Gate {
         }
         let ids: Vec<&str> = unsure.iter().map(|(id, _)| id.as_str()).collect();
         let rules: Vec<String> = ids.iter().map(|id| format!("{NAME}({id})")).collect();
-        let rule = rules.join(" ");
+        let rule = match self.consent.approver.attended() {
+            true => rules.join(" "),
+            // It stands in a list for the settings, and only when it would help there.
+            false => {
+                let helps = |rule: &String| {
+                    let subject = [Subject::External(rule.clone())];
+                    let rules = self.rules_for(Work::InCopies, by);
+                    let workspace = &self.consent.workspace;
+                    rules.useful_setting(NAME, &subject, workspace).is_some()
+                };
+                match rules.iter().all(helps) {
+                    true => rules.join("\", \""),
+                    false => String::new(),
+                }
+            }
+        };
         let call = match by {
             By::Call(call) => call.clone(),
             By::Name => ToolCall {
@@ -354,7 +394,15 @@ impl Gate {
                 arguments: json!({"agents": ids}),
             },
         };
-        let reason = says(&unsure, self.consent.policy.mode);
+        let mut ways = Vec::new();
+        for (id, work) in &unsure {
+            let asks = tokio::select! {
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+                asks = backends::asks(id) => asks,
+            };
+            ways.push((id.as_str(), *work, asks));
+        }
+        let reason = says(&ways, self.consent.policy.mode);
         let for_later = |rule: &String| {
             let subject = Subject::External(rule.clone());
             self.consent.is_for_later(rule, &call, &[subject])
@@ -365,6 +413,7 @@ impl Gate {
             reason: reason.clone(),
             rule: rule.clone(),
             lasts: self.consent.lasts(rules.iter().all(for_later)),
+            replaces: None,
         };
         let approval = tokio::select! {
             () = cancel.cancelled() => return Err(Error::Cancelled),
@@ -419,10 +468,10 @@ fn each(names: &[String], work: Work) -> Vec<(String, Work)> {
 }
 
 /// What a yes lets them do. What they do without another question has to be in it.
-fn says(starting: &[(String, Work)], mode: Mode) -> String {
-    let who = |is: &dyn Fn(&str, Work) -> bool| -> Vec<&str> {
-        let those = starting.iter().filter(|(id, work)| is(id, *work));
-        those.map(|(id, _)| id.as_str()).collect()
+pub(super) fn says(starting: &[(&str, Work, Asks)], mode: Mode) -> String {
+    let who = |is: &dyn Fn(Work, Asks) -> bool| -> Vec<&str> {
+        let those = starting.iter().filter(|(_, work, asks)| is(*work, *asks));
+        those.map(|(id, ..)| *id).collect()
     };
     let all = who(&|_, _| true);
     let mut text = vec![match all.len() {
@@ -440,38 +489,46 @@ fn says(starting: &[(String, Work)], mode: Mode) -> String {
         }
     };
     say(
-        who(&|_, work| work == Work::InCopies),
+        who(&|work, _| work == Work::InCopies),
         "changes files in its own copy of the project, and the result comes into your files",
         "change files, each in its own copy of the project, and the result comes into your files",
     );
     say(
-        who(&|id, work| work == Work::InCopies && backends::can_ask(id)),
+        who(&|work, asks| work == Work::InCopies && asks == Asks::Tool),
         "still asks before every command that is not an ordinary build or test",
         "still ask before every command that is not an ordinary build or test",
     );
     say(
-        who(&|id, work| work == Work::InCopies && !backends::can_ask(id)),
+        who(&|work, asks| work == Work::InCopies && asks == Asks::Itself),
+        "runs commands in a sandbox where they change only its copy, and asks before one that needs more",
+        "run commands in a sandbox where they change only their copies, and ask before one that needs more",
+    );
+    say(
+        who(&|work, asks| work == Work::InCopies && asks == Asks::No),
         "cannot ask, so it runs commands without asking",
         "cannot ask, so they run commands without asking",
     );
     say(
-        who(&|_, work| work == Work::Here { asks: false }),
+        who(&|work, _| work == Work::Here { asks: false }),
         "cannot ask, so it changes your files and runs commands here without asking",
         "cannot ask, so they change your files and run commands here without asking",
     );
-    let here = match mode {
-        Mode::AcceptEdits => {
+    // Only the one that leads a turn works here and asks, so there is never more than one.
+    let here = |asks| match (mode, asks) {
+        (Mode::AcceptEdits, Asks::Itself) => {
+            "changes your files without asking, runs commands in a sandbox where they change only this project, and asks before one that needs more"
+        }
+        (Mode::AcceptEdits, _) => {
             "changes your files without asking, and still asks before every command that is not an ordinary build or test"
         }
         _ => "asks before each change",
     };
+    for way in [Asks::Tool, Asks::Itself] {
+        let those = who(&|work, asks| work == Work::Here { asks: true } && asks == way);
+        say(those, here(way), here(way));
+    }
     say(
-        who(&|_, work| work == Work::Here { asks: true }),
-        here,
-        here,
-    );
-    say(
-        who(&|_, work| work == Work::Reading),
+        who(&|work, _| work == Work::Reading),
         "only reads",
         "only read",
     );
@@ -607,7 +664,7 @@ impl TeamTool {
             content: report.text(),
             data: data(&report),
             is_error: !report.complete(),
-            diff: None,
+            ..ToolOutput::default()
         })
     }
 }
@@ -695,15 +752,12 @@ struct Server {
 impl Server {
     /// `approves` for an agent that asks before it goes on.
     fn open(
-        mut consent: Consent,
+        consent: Consent,
         access: DelegateAccess,
         approves: bool,
         team: Option<TeamTool>,
     ) -> Result<Self> {
-        consent.policy.mode = mode_for(access, consent.policy.mode);
-        if access == DelegateAccess::WorkspaceWrite {
-            consent.policy.rules.allow.extend(agent::builds());
-        }
+        let consent = with_access(consent, access);
         let stop = CancellationToken::new();
         let ctx = server::context(
             consent.workspace.clone(),
@@ -850,10 +904,14 @@ impl Engine {
         self.record_decided()?;
         self.session.emit_call(&note.call)?;
         self.session.record_result(&note.result)?;
-        self.bill_runs(&note.result.data)
+        self.record_team(&note.result.data)
     }
 
-    pub(super) fn bill_runs(&mut self, data: &Value) -> Result<()> {
+    /// What a team changed and what it used.
+    pub(super) fn record_team(&mut self, data: &Value) -> Result<()> {
+        let changed = data["changed"].as_array().into_iter().flatten();
+        let changed = changed.filter_map(|file| Some(self.workspace.root().join(file.as_str()?)));
+        self.wrote.extend(changed.collect::<Vec<_>>());
         // What models used is known request by request, also when their run failed.
         self.record_owed()?;
         for run in data["runs"].as_array().into_iter().flatten() {
@@ -923,6 +981,7 @@ impl Engine {
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    Some(done) = self.reports.next() => self.reports.write(&done, &mut self.session)?,
                 }
             }
         };
@@ -930,19 +989,22 @@ impl Engine {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
+                self.landed(None, Beside::default(), &[]).await?;
                 let result = synthetic(&call.id, Outcome::Error, error.to_string());
                 self.session.record_result(&result)?;
                 return Err(error);
             }
         };
+        let (change, beside) = (report.change.clone(), report.beside.clone());
+        let changed = self.landed(change, beside, &report.landed).await?;
         let (text, data, complete) = (report.text(), data(&report), report.complete());
         self.session.record_result(&ToolResult {
             data: data.clone(),
             ..synthetic(&call.id, outcome(!complete), text.clone())
         })?;
-        self.bill_runs(&data)?;
+        self.record_team(&data)?;
         // The chat goes on from here, whoever answers next.
-        self.push_answer(&text)?;
+        self.push_answer(&text, report.kept.as_deref().unwrap_or_default())?;
         if let Some(text) = report.kept {
             self.live.send(LiveEvent::Text { text });
         }
@@ -950,8 +1012,9 @@ impl Engine {
             return Ok(TurnOutcome {
                 stop: Stop::Cancelled,
                 text,
-                changed: self.changed_this_turn().await,
+                changed,
                 checks: Status::Inconclusive,
+                unclear: false,
             });
         }
         let mut stop = if complete {
@@ -959,15 +1022,17 @@ impl Engine {
         } else {
             Stop::AgentFailed
         };
-        let changed = self.changed_this_turn().await;
-        if changed.is_empty() && !self.unsnapshotted {
+        if changed.is_empty() {
             return Ok(TurnOutcome {
                 stop,
                 text,
                 changed,
                 checks: Status::Skipped,
+                unclear: false,
             });
         }
+        // To see whether a file moves during the checks.
+        self.changed_this_turn().await;
         let evidence = self.check_all(&changed, cancel).await?;
         let checks = verdict(&evidence);
         let failed =
@@ -979,6 +1044,61 @@ impl Engine {
         if checks == Status::Failed {
             stop = Stop::VerifyFailed;
         }
-        self.finish(stop, text, checks).await
+        let done = self.finish(stop, text, checks).await?;
+        if let Some(after) = report.change.and_then(|change| change.after) {
+            self.note_checks(after).await?;
+        }
+        Ok(TurnOutcome { changed, ..done })
+    }
+
+    /// What the checks said about the team's work, which is in the session already. They change nothing
+    /// themselves, and what somebody did to the files meanwhile is not the team's.
+    async fn note_checks(&mut self, after: String) -> Result<()> {
+        let noted = self.before.ended(&after).await;
+        self.session.append("checkpoint", json!({"id": after}))?;
+        let nothing = Change {
+            before: after.clone(),
+            after: Some(after),
+        };
+        self.record_change(&nothing, Some(&noted))
+    }
+
+    /// Only what came from the team belongs to the message. What the user did to the files while it
+    /// worked is theirs, so undo leaves it. Returns the files of the project that the team changed.
+    async fn landed(
+        &mut self,
+        change: Option<Change>,
+        beside: Beside,
+        files: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let after = match change.as_ref().and_then(|change| change.after.as_ref()) {
+            Some(after) => Some(self.before.ended(after).await),
+            None => None,
+        };
+        // From here on without a break: files that the team has changed must not look like somebody
+        // else's in a session that ends in the middle of this.
+        let start = self.undo_from.take();
+        if let Some(start) = start {
+            let nothing = change.is_some() || files.is_empty();
+            let noted = nothing.then(|| self.before.untouched());
+            let change = Change {
+                before: start.clone(),
+                after: nothing.then_some(start),
+            };
+            self.record_change(&change, noted.as_ref())?;
+        }
+        if let Some(change) = change {
+            let history = history::of(self.session.events());
+            let begun = json!({"id": change.before, "noted": beside.noted()});
+            self.session.append("checkpoint", begun)?;
+            self.record_change(&change, after.as_ref())?;
+            let before = Some(&*change.before);
+            self.before.start_with(before, beside, history).await;
+            self.checkpoint = Some(change.before);
+        }
+        let inside = files.iter().filter(|file| file.is_relative());
+        Ok(inside
+            .map(|file| self.workspace.root().join(file))
+            .collect())
     }
 }

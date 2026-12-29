@@ -5,7 +5,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use super::*;
 use crate::protocol::{LiveEvent, OfferedTools, Outcome, Usage};
 
-fn task(dir: &Path, access: DelegateAccess) -> Delegation {
+pub(super) fn task(dir: &Path, access: DelegateAccess) -> Delegation {
     Delegation {
         objective: "do it".into(),
         inputs: vec!["fact".into()],
@@ -18,6 +18,8 @@ fn task(dir: &Path, access: DelegateAccess) -> Delegation {
         resume: None,
         started: None,
         tools: None,
+        consent: None,
+        messages: None,
     }
 }
 
@@ -318,7 +320,7 @@ fn agy_is_told_that_commands_are_refused() {
     assert!(!told("claude", DelegateAccess::WorkspaceWrite));
 }
 
-fn offered(running: usize, approves: bool) -> OfferedTools {
+pub(super) fn offered(running: usize, approves: bool) -> OfferedTools {
     OfferedTools {
         command: "/bin/varuna".into(),
         args: vec!["mcp".into(), "connect".into(), "/tmp/a b.sock".into()],
@@ -361,24 +363,98 @@ fn varunas_tools_are_offered_to_agents_that_can_take_them() {
         assert!(!asking.contains("acceptEdits") && !asking.contains("Bash("));
     }
     // The others cannot ask, so there it means no more than reading.
-    assert!(line("codex", DelegateAccess::Ask, None).contains("read-only"));
+    assert!(line("codex", DelegateAccess::Ask, None).contains(r#""extends"=":read-only""#));
     assert!(line("agy", DelegateAccess::Ask, None).contains("plan"));
     let claude = line("claude", WorkspaceWrite, Some(offered(0, false)));
     assert!(
         claude.contains("Bash(") && claude.contains(",mcp__varuna__agent"),
         "{claude}"
     );
-    let codex = line("codex", ReadOnly, Some(offered(0, false)));
-    for expected in [
-        r#"mcp_servers.varuna.command="/bin/varuna""#,
-        r#"mcp_servers.varuna.args=["mcp","connect","/tmp/a b.sock"]"#,
-        "mcp_servers.varuna.tool_timeout_sec=20",
-    ] {
-        assert!(codex.contains(expected), "{codex}");
-    }
+    let settings = codex_settings(&Delegation {
+        tools: Some(offered(0, false)),
+        ..task(Path::new("/w"), ReadOnly)
+    });
+    // Its own question before each call would come on top of ours.
+    let server = json!({
+        "command": "/bin/varuna",
+        "args": ["mcp", "connect", "/tmp/a b.sock"],
+        "tool_timeout_sec": 20,
+        "default_tools_approval_mode": "approve",
+    });
+    assert_eq!(settings["mcp_servers"], json!({"varuna": server}));
     for id in ["claude", "codex", "agy"] {
-        assert!(!line(id, WorkspaceWrite, None).contains("varuna"));
+        let line = line(id, WorkspaceWrite, None);
+        assert!(!line.contains("mcp"), "{line}");
     }
+}
+
+/// The settings that `codex exec` is started with, as codex puts them together from its flags.
+fn codex_settings(task: &Delegation) -> Value {
+    let args = codex::exec_args(task);
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    let set = args.windows(2).filter(|pair| pair[0] == "-c");
+    let set = set.map(|pair| pair[1].to_string()).collect::<Vec<_>>();
+    let settings: toml::Table = toml::from_str(&set.join("\n")).unwrap();
+    serde_json::to_value(settings).unwrap()
+}
+
+/// Goes through all that codex is told about its limits, and fails on everything that is not known here to
+/// be harmless. `asks` when somebody hears its questions.
+pub(super) fn assert_codex_is_held(settings: &Value, access: DelegateAccess, asks: bool) {
+    let keys = |value: &Value| -> Vec<String> {
+        let fields = value.as_object().unwrap_or_else(|| panic!("{value}"));
+        fields.keys().cloned().collect()
+    };
+    for key in keys(settings) {
+        match key.as_str() {
+            "default_permissions" | "permissions" | "projects" | "mcp_servers" => {}
+            "approval_policy" => {
+                let policy = if asks { "on-request" } else { "never" };
+                assert_eq!(settings[&key], policy);
+            }
+            "approvals_reviewer" => assert_eq!(settings[&key], "user"),
+            "web_search" => assert_eq!(settings[&key], "disabled"),
+            "model_reasoning_effort" | "suppress_unstable_features_warning" => {}
+            // The first one gives a command more without a question, when the user's own codex rules allow it.
+            "features" => {
+                let more =
+                    json!({"exec_permission_approvals": false, "request_permissions_tool": asks});
+                assert_eq!(settings[&key], more);
+            }
+            _ => panic!("a setting that nobody has looked at: {key}"),
+        }
+    }
+    let name = settings["default_permissions"].as_str().unwrap();
+    // One that a project's own settings could know, they could also add to.
+    assert!(name.len() > "varuna_".len() + 30, "{name}");
+    assert_eq!(keys(&settings["permissions"]), [name]);
+    let profile = &settings["permissions"][name];
+    // No `network` and nothing else that would open more.
+    assert_eq!(keys(profile), ["extends", "filesystem"]);
+    let base = match access {
+        DelegateAccess::WorkspaceWrite => ":workspace",
+        DelegateAccess::ReadOnly | DelegateAccess::Ask => ":read-only",
+    };
+    assert_eq!(profile["extends"], base);
+    let files = profile["filesystem"].as_object().unwrap();
+    let here = files[":workspace_roots"].as_object().unwrap();
+    for (path, may) in files.iter().chain(here) {
+        let known = match path.as_str() {
+            ":workspace_roots" => true,
+            "glob_scan_max_depth" => may.is_u64(),
+            // Its sandbox makes a `.git` wherever it may write.
+            ":slash_tmp" => may == "read",
+            // They only ever take away.
+            _ => may == "deny" || may == "read",
+        };
+        assert!(known, "{path}: {may}");
+    }
+    // Without one of these, the user's own codex rules can take a command out of the sandbox.
+    assert_eq!(here["**/.env"], "deny");
+    if cfg!(target_os = "linux") {
+        assert_eq!(files[":slash_tmp"], "read");
+    }
+    assert!(settings["features"].is_object(), "{settings}");
 }
 
 #[test]
@@ -387,24 +463,30 @@ fn flags_never_bypass_permissions() {
     for cli in &CLIS {
         for access in [DelegateAccess::ReadOnly, DelegateAccess::WorkspaceWrite] {
             for resume in [None, Some("s1".to_owned())] {
-                let args = (cli.args)(&Delegation {
+                let task = Delegation {
                     resume,
                     ..task(dir, access)
-                });
+                };
+                let args = (cli.args)(&task);
                 let line = args
                     .iter()
                     .map(|a| a.to_string_lossy())
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join(if cli.id == "codex" { "\0" } else { " " });
                 assert!(
                     !line.contains("dangerous") && !line.contains("bypass"),
                     "{line}"
                 );
+                if cli.id == "codex" {
+                    // The older switch, which would win over a profile.
+                    assert!(!line.contains("sandbox"), "{line}");
+                    assert_codex_is_held(&codex_settings(&task), access, false);
+                }
                 let expected = match (cli.id, access) {
                     ("claude", DelegateAccess::ReadOnly) => "--tools Read,Glob,Grep",
                     ("claude", DelegateAccess::WorkspaceWrite) => "--permission-mode acceptEdits",
-                    ("codex", DelegateAccess::ReadOnly) => "--sandbox read-only",
-                    ("codex", DelegateAccess::WorkspaceWrite) => "--sandbox workspace-write",
+                    // What is in the profile has been looked at above.
+                    ("codex", _) => "--strict-config\0-c\0default_permissions=",
                     (_, DelegateAccess::ReadOnly) => "--mode plan",
                     (_, DelegateAccess::WorkspaceWrite) => "--mode accept-edits",
                     (_, DelegateAccess::Ask) => unreachable!("not in this list"),
@@ -418,7 +500,7 @@ fn flags_never_bypass_permissions() {
         resume: Some("s1".into()),
         ..task(dir, DelegateAccess::ReadOnly)
     };
-    assert!(codex_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
+    assert!(codex::exec_args(&resumed).ends_with(&["resume".into(), "s1".into(), "-".into()]));
 }
 
 #[test]
@@ -439,8 +521,8 @@ fn an_agent_gets_its_own_sign_in_and_no_other_secret() {
 /// A limit that a script reaches only after its first lines: a busy Windows takes a second to start bash.
 const START: Duration = Duration::from_secs(3);
 
-/// A shell script standing in for the claude binary.
-fn fake(dir: &Path, script: &str) -> CliAgent {
+/// A shell script standing in for the claude binary, or for another one that the caller puts in `cli`.
+pub(super) fn fake(dir: &Path, script: &str) -> CliAgent {
     let program = dir.join("fake-claude");
     // Written by a child so no writable descriptor can leak into a concurrently spawned process.
     #[cfg(unix)]
@@ -465,6 +547,7 @@ fn fake(dir: &Path, script: &str) -> CliAgent {
         cli: &CLIS[0],
         program,
         idle: IDLE_LIMIT,
+        by_key: false,
     }
 }
 
@@ -693,6 +776,35 @@ fn an_effort_becomes_each_programs_own_flag() {
 }
 
 #[test]
+fn a_long_output_keeps_both_ends_and_says_how_much_is_missing_and_where_it_is() {
+    let output = format!("FIRST\n{}LAST", "x\n".repeat(40_000));
+    let change = json!({
+        "filePath": "a.txt", "type": "create", "structuredPatch": [], "content": output,
+    });
+    let done = json!({
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": output}]},
+        "tool_use_result": change,
+    });
+    let (_, events) = replay("claude", &done.to_string());
+    let [LiveEvent::ToolEnd { result }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    let diff = result.diff.as_deref().unwrap();
+    for text in [result.content.as_str(), diff] {
+        assert!(
+            text.len() <= crate::tools::MAX_OUTPUT_BYTES,
+            "{}",
+            text.len()
+        );
+        assert!(text.contains("FIRST") && text.contains("LAST"));
+        assert!(text.contains(" bytes omitted ..."));
+    }
+    let end = result.content.lines().last().unwrap();
+    assert_eq!(end, "[cut; `varuna trace` has all of it]");
+}
+
+#[test]
 fn an_edit_by_claude_comes_with_its_diff() {
     let diff = |report: serde_json::Value| {
         let content = json!([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]);
@@ -809,6 +921,107 @@ fn a_deny_on_every_mcp_server_spares_the_tool_that_asks_the_user() {
     }
 }
 
+#[test]
+fn a_rule_for_a_copy_counts_for_the_users_own_folder_too() {
+    let project = Path::new("/w (1)/[app]");
+    let copy = project.join(".varuna/worktrees/run/task");
+    let deny = vec!["read(priv/**)".to_owned(), "read(~/notes/**)".into()];
+    let claude = claude_args(&Delegation {
+        deny: deny.clone(),
+        ..task(&copy, DelegateAccess::WorkspaceWrite)
+    });
+    let claude: Vec<_> = claude.iter().map(|a| a.to_string_lossy()).collect();
+    let claude = claude.join("\n");
+    for rule in [
+        r"Read(//w \(1\)/\[app\]/priv/**)",
+        r"Read(//w \(1\)/\[app\]/.varuna/worktrees/run/task/priv/**)",
+        "Read(~/notes/**)",
+    ] {
+        assert!(claude.contains(rule), "{rule}\n{claude}");
+    }
+
+    let codex = deny::codex_files(&deny, &copy, false);
+    assert_eq!(codex[":workspace_roots"]["priv/**"], "deny");
+    assert_eq!(codex["~/notes/**"], "deny");
+    let project = r"/w (1)/\[app\]";
+    for file in ["priv/**", "**/.env", "**/id_rsa"] {
+        let path = format!("{project}/{file}");
+        assert_eq!(codex[path.as_str()], "deny", "{path}\n{codex:#}");
+    }
+    // Outside a team there is only one folder.
+    let codex = deny::codex_files(&deny, Path::new("/w"), false);
+    let folders = codex.as_object().unwrap().keys();
+    assert!(
+        folders.clone().all(|path| !path.starts_with("/")),
+        "{codex:#}"
+    );
+}
+
+#[test]
+fn codex_gets_the_users_deny_rules_as_files_it_may_not_open_or_change() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in [
+        "migrations/1.sql",
+        ".mcp.json",
+        ".varuna/config.toml",
+        "a[1].txt",
+    ] {
+        let file = dir.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let here = |rules: &[&str], asks: bool| {
+        let deny: Vec<String> = rules.iter().map(|rule| rule.to_string()).collect();
+        deny::codex_files(&deny, dir.path(), asks)[":workspace_roots"].clone()
+    };
+    let rules = [
+        "read(k/*.{pub,pem})",
+        "read(app/[id])",
+        "edit(migrations/**)",
+        "write(./not there.sql)",
+        "edit(*.lock)",
+        "edit(a[1].txt)",
+        "bash(make*)",
+    ];
+    let files = here(&rules, true);
+    for (path, may) in [
+        ("k/*.pub", json!("deny")),
+        ("k/*.pem", json!("deny")),
+        ("app/[id]", json!("deny")),
+        (r"app/\[id\]", json!("deny")),
+        ("migrations/**", json!("read")),
+        // It would show up as an empty file, and codex takes no other pattern than the one above.
+        ("not there.sql", Value::Null),
+        ("*.lock", Value::Null),
+        ("a[1].txt", Value::Null),
+        // These say which programs start, so codex has to ask before it changes them.
+        (".mcp.json", json!("read")),
+        (".codex/config.toml", Value::Null),
+        (".varuna", json!("read")),
+    ] {
+        assert_eq!(files[path], may, "{path}\n{files:#}");
+    }
+    let home = Path::new("/home/u");
+    let own = home.join(".local/share/varuna");
+    let inside = deny::Place::Here(".local/share/varuna".into());
+    assert_eq!(deny::below(home, &own), Some(inside));
+    assert_eq!(deny::below(&home.join("project"), &own), None);
+    // The stricter of two rules stays.
+    let both = here(&["edit(migrations/**)", "read(migrations/**)"], false);
+    assert_eq!(both["migrations/**"], "deny");
+    assert!(both[".mcp.json"].is_null());
+
+    // What has been put into words is not named as something that codex cannot be told.
+    let named = |rules: &[&str]| {
+        let rules: Vec<String> = rules.iter().map(|rule| rule.to_string()).collect();
+        let untold = deny::untold("codex", &rules, dir.path());
+        untold.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(named(&rules), ["bash(make*)"]);
+    assert!(named(&["web_search", "edit"]).is_empty());
+    assert_eq!(named(&["read(../x)", "read"]), ["read(../x)", "read"]);
+}
+
 #[tokio::test]
 async fn deny_rules_that_an_agent_cannot_be_told_are_named_when_it_starts() {
     let claude = r#"{"type":"result","result":"done"}"#;
@@ -838,7 +1051,9 @@ async fn deny_rules_that_an_agent_cannot_be_told_are_named_when_it_starts() {
         notices.collect::<Vec<_>>()
     };
     let told = run("codex", codex, None).await;
-    assert_eq!(told.len(), 1, "{told:?}");
+    // This one prints whatever it is asked, as a version does that knows no conversation.
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("cannot ask before it acts"), "{told:?}");
     assert!(
         told[0].contains("bash(make*)") && told[0].contains("fetch("),
         "{told:?}"
@@ -969,4 +1184,17 @@ fn a_new_task_of_claude_comes_with_its_number() {
         panic!("{events:?}")
     };
     assert_eq!(result.data["task"]["id"], "7");
+}
+
+#[tokio::test]
+async fn a_trace_is_not_written_through_a_link() {
+    let Some(theirs) = crate::state::tests::Theirs::new() else {
+        return;
+    };
+    for link in [".varuna", ".varuna/traces"] {
+        let dir = tempfile::tempdir().unwrap();
+        theirs.link("sub", &dir.path().join(link));
+        assert!(open_trace(dir.path(), "claude").await.is_none(), "{link}");
+        theirs.assert_untouched(link);
+    }
 }
