@@ -566,10 +566,16 @@ pub async fn diff(dir: &Path) -> Result<String> {
 
 /// A commit of the files as they are now, on no branch. The user's index is not touched.
 /// Changed credentials and very large files stay as they were at the last commit; they are returned.
+/// Before the first commit it has no parent, and those files are missing from it.
 pub async fn snapshot(dir: &Path) -> Result<(String, Vec<LeftOut>)> {
-    let head = run(dir, &["rev-parse", "HEAD"]).await?;
+    let head = match has_commit(dir).await {
+        true => Some(run(dir, &["rev-parse", "HEAD"]).await?),
+        false => None,
+    };
     let changed = changed_files(dir).await?;
-    if changed.is_empty() {
+    if changed.is_empty()
+        && let Some(head) = head
+    {
         return Ok((head, Vec::new()));
     }
     let top = PathBuf::from(run(dir, &["rev-parse", "--show-toplevel"]).await?);
@@ -578,20 +584,21 @@ pub async fn snapshot(dir: &Path) -> Result<(String, Vec<LeftOut>)> {
     // A copy of the real index, so that unchanged files are not read again.
     let real = dir.join(run(dir, &["rev-parse", "--git-path", "index"]).await?);
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    if std::fs::copy(real, &index).is_err() {
+    if std::fs::copy(real, &index).is_err() && head.is_some() {
         checked(dir, &["read-tree", "HEAD"], &env, None).await?;
     }
     let left_out = left_out(&top, changed).await;
     add_all(dir, &env, &left_out).await?;
     let tree = checked(dir, &["write-tree"], &env, None).await?;
-    let commit = [
+    let mut commit = vec![
         "commit-tree",
         tree.trim(),
-        "-p",
-        &head,
         "-m",
         "your files as they were when the agents started",
     ];
+    if let Some(head) = &head {
+        commit.extend(["-p", head]);
+    }
     let commit = run(dir, &unattended(dir, &commit).await).await?;
     Ok((commit, left_out))
 }
@@ -1051,6 +1058,22 @@ pub(crate) mod tests {
         let new = format!("{commit}:new.txt");
         assert_eq!(run(dir, &["show", &new]).await.unwrap(), "hello");
         assert!(diff(dir).await.unwrap().contains("+hello"));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_does_not_need_a_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        run(dir, &["init", "-q"]).await.unwrap();
+        let files = async |commit: &str| run(dir, &["ls-tree", "--name-only", commit]).await;
+        let (empty, _) = snapshot(dir).await.unwrap();
+        assert_eq!(files(&empty).await.unwrap(), "");
+        write(dir, "a.txt", "a\n");
+        write(dir, "server.pem", "SECRET\n");
+        let (commit, left_out) = snapshot(dir).await.unwrap();
+        assert_eq!(files(&commit).await.unwrap(), "a.txt");
+        assert_eq!(left_out[0].0, Path::new("server.pem"));
+        assert!(!has_commit(dir).await);
     }
 
     #[tokio::test]

@@ -302,6 +302,8 @@ impl Gate {
 
     /// For the agents in a call of a model that has our own tools.
     pub async fn call(&self, call: &ToolCall, cancel: &CancellationToken) -> Result<()> {
+        // Before the question, which would be for nothing.
+        swarm::check_repo(self.consent.workspace.root()).await?;
         let tasks = call.arguments["tasks"].as_array();
         let wanted = tasks.into_iter().flatten().map(|task| {
             let work = match task["read_only"].as_bool() {
@@ -678,6 +680,7 @@ impl TeamTool {
             names.push(job.agent.clone());
         }
         let gate = &lead.gate;
+        swarm::check_repo(gate.consent.workspace.root()).await?;
         gate.may_start(&readers, Work::Reading, &ctx.cancel).await?;
         if !writers.is_empty() {
             access = gate.access(&writers, Work::InCopies, &ctx.cancel).await?;
@@ -989,6 +992,7 @@ impl Engine {
         mut jobs: Vec<Job>,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
+        swarm::check_repo(self.workspace.root()).await?;
         if !self.trusted {
             return Err(Error::Trust(
                 "agents load this project's own hooks and MCP servers. Run `varuna trust` here first if you trust it".into(),

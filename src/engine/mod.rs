@@ -31,6 +31,7 @@ pub mod context;
 mod delegate;
 mod graph_tool;
 mod history;
+mod lead;
 mod mention;
 mod model;
 mod old;
@@ -51,7 +52,8 @@ pub mod undo;
 mod worker;
 
 pub(crate) use delegate::installed;
-use router::{Router, Target};
+pub use lead::Starts;
+use router::Router;
 pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
@@ -137,7 +139,7 @@ pub struct Engine {
     agent_skills: HashMap<String, BTreeSet<String>>,
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
-    /// Agents the user allowed for the rest of this session, and whether to write too.
+    /// Agents the user always lets start in this chat.
     agents_allowed: Arc<Mutex<HashSet<String>>>,
     /// The lines about agents that work without a question, each shown once.
     agents_told: Arc<Mutex<HashSet<String>>>,
@@ -351,12 +353,7 @@ impl Engine {
         self.turn_with(input, jobs, cancel).await
     }
 
-    /// Whether `turn` would start an agent with this message.
-    pub fn starts_an_agent(&self, input: &str) -> bool {
-        let named = self.jobs(input).is_ok_and(|jobs| !jobs.is_empty());
-        named || matches!(self.router.main(), Target::Agent(_))
-    }
-
+    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
         mention::named(input, self.workspace.root(), &self.config)
     }
@@ -405,15 +402,21 @@ impl Engine {
             self.given_context.clone_from(&context);
         }
         self.typed.get_or_insert_with(|| input.to_string());
-        let input = match &context {
-            Some(context) => input.to_owned() + &context_block(context),
-            None => input.to_string(),
+        let with_context = |text: &str| match &context {
+            Some(context) => text.to_owned() + &context_block(context),
+            None => text.to_string(),
         };
-        let outcome = match (jobs, self.router.main().clone()) {
-            (Err(error), _) => Err(error),
-            (Ok(jobs), _) if !jobs.is_empty() => self.team_turn(&input, jobs, cancel).await,
-            (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
-            (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
+        let input = with_context(input);
+        let outcome = match jobs {
+            Err(error) => Err(error),
+            Ok(mut jobs) => match &mut jobs[..] {
+                [] => self.usual_turn(&input, cancel).await,
+                [job] => {
+                    job.task = with_context(&job.task);
+                    self.named_turn(&input, job, cancel).await
+                }
+                _ => self.team_turn(&input, jobs, cancel).await,
+            },
         };
         let outcome = self.give_back(outcome);
         // It belongs to a message that did not get as far as the session.

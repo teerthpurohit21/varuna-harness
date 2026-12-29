@@ -22,7 +22,7 @@ use crate::backends::agent::account;
 use crate::config::{self, Config, Mode};
 use crate::engine::prompt::with_skill;
 use crate::engine::router::Target;
-use crate::engine::{Engine, Stop, installed};
+use crate::engine::{Engine, Starts, Stop, installed};
 use crate::session::Event;
 use crate::session::back::{Now, WENT_BACK};
 use crate::vcs::{forge::untrusted, git};
@@ -488,14 +488,18 @@ impl Session {
     /// One turn. When it cannot even begin, `line` is held, so it must be what the user would type to
     /// get the same again. `false` then.
     async fn talk(&mut self, chat: &mut Chat, line: &str, order: Order<'_>) -> Result<bool> {
-        let agent = match (&order, self.engine.router.main()) {
-            (_, Target::Agent(name)) => Some(name.clone()),
-            // Several can be named, and the message says which.
-            (Order::Typed(text), _) if self.engine.starts_an_agent(text) => Some("An agent".into()),
-            _ => None,
+        let starts = match &order {
+            Order::Typed(text) => self.engine.starts(text).await,
+            Order::Written(_) => self.engine.leader(),
+        };
+        let agent = match &starts {
+            Starts::Nobody => None,
+            Starts::One(name) => Some(name.as_str()),
+            // The message says which.
+            Starts::Several => Some("An agent"),
         };
         if let Some(name) = agent.filter(|_| !self.cx.trusted) {
-            self.need = Some(Need::task(&name, line));
+            self.need = Some(Need::task(name, line));
             return Ok(false);
         }
         let cancel = CancellationToken::new();
@@ -518,12 +522,10 @@ impl Session {
                 chat.give_back(line);
                 chat.cut_short();
                 // The engine has already shown it as an event.
-                if let (true, Target::Agent(name)) =
-                    (login::is_refused(&error), self.engine.router.main())
-                {
-                    let id = backends::split(name).0.to_owned();
+                if let (true, Starts::One(name)) = (login::is_refused(&error), &starts) {
+                    let id = backends::split(name).0;
                     chat.tell("You have to sign in again.");
-                    if login::again(chat, &id).await?.is_some() {
+                    if login::again(chat, id).await?.is_some() {
                         chat.release();
                         return Ok(false);
                     }

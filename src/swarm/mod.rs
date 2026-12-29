@@ -22,6 +22,7 @@ use crate::verify::Evidence;
 use crate::workspace::Workspace;
 use crate::{Error, Result, backends};
 
+pub(crate) use exec::check_repo;
 pub use team::{Audience, Job, TeamReport, names, team};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

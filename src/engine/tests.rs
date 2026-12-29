@@ -6,6 +6,7 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use futures::StreamExt;
 
+use super::delegate::Order;
 use super::*;
 use crate::BackendErrorKind;
 use crate::permissions::{DenyAll, Holds, Wish};
@@ -109,6 +110,16 @@ pub(super) async fn bench(config: Config, main: Vec<Script>, strong: Vec<Script>
 }
 
 /// The files that the user was warned about, because undo takes them back too.
+/// An agent that leads its turn, because it leads the chat.
+pub(super) fn order<'a>(agent: &'a str, message: &'a str) -> Order<'a> {
+    Order {
+        agent,
+        message,
+        task: message,
+        trigger: "default",
+    }
+}
+
 pub(super) fn warned(events: &mut UnboundedReceiver<LiveEvent>) -> Vec<String> {
     let mut warned = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -1593,7 +1604,7 @@ async fn a_turn_cut_off_by_a_crash_can_be_undone_later_and_so_can_those_before_i
 #[tokio::test]
 async fn a_message_that_fails_at_once_does_not_hide_the_turn_that_was_cut_off() {
     let mut b = crashed(write("b.txt", "by the agent"), vec![]).await;
-    let nowhere = Target::Model("nowhere/x".into());
+    let nowhere = router::Target::Model("nowhere/x".into());
     b.engine.router.set_main(nowhere);
     let never = CancellationToken::new();
     b.engine.turn("hello", &never).await.unwrap_err();

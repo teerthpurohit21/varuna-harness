@@ -209,6 +209,22 @@ fn a_message_for_an_agent_waits_for_trust_and_goes_on_after_a_yes() {
 }
 
 #[test]
+fn several_agents_without_git_are_refused_before_the_question_about_trust() {
+    let place = Place::new();
+    place.program("bin/codex", "#!/bin/sh\n");
+    let model = Model::saying(vec![json!({"content": "Good morning."})]);
+    let mut terminal = model.chat(&place);
+    terminal.press("@codex look @codex look again\r");
+    let shown = terminal.press_until("", "need a git repository");
+    assert!(!shown.contains(QUESTION), "{shown}");
+    // To be sent again.
+    assert!(shown.contains("held: @codex look"), "{shown}");
+    terminal.press("\u{4}");
+    terminal.end();
+    assert!(!place.is_trusted());
+}
+
+#[test]
 fn a_change_in_a_project_with_checks_asks_once_whether_they_may_run() {
     let place = Place::new();
     place.write("package.json", r#"{"scripts": {"test": "x"}}"#);
