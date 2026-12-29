@@ -165,7 +165,7 @@ async fn those_of_a_folder_below_come_when_something_in_it_is_read() {
     let forgotten = case.below(&open, file, &[library]);
     assert_eq!(
         forgotten,
-        [deep.clone()],
+        std::slice::from_ref(deep),
         "its message is gone, so it comes again"
     );
     let itself = case.below(&open, "code/app/lib/deep/CLAUDE.md", &[library]);
