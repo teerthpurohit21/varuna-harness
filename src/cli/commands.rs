@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::login::is_refused;
-use super::ui::{Format, Paint, Ui, can_ask, confirm, one_line, plain, visible};
+use super::ui::{Format, Paint, Settled, Ui, can_ask, confirm, one_line, plain, visible};
 use super::{
     AuthCommand, Command, Context, McpCommand, cancel_on_ctrl_c, deny_all, repl, stop_signal,
 };
@@ -463,7 +463,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     let outcome = engine.turn(&prompt, &cancel).await;
-    let spoke = ui.settle().await;
+    let Settled { spoke, unchecked } = ui.settle().await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         // Already shown as an event.
@@ -499,7 +499,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
         let nothing = || format!("\n  {}", paint.dim("no files changed"));
         eprintln!(
             "{}",
-            ending(paint, &cx.workspace, &outcome, None).unwrap_or_else(nothing)
+            ending(paint, &cx.workspace, &outcome, None, unchecked).unwrap_or_else(nothing)
         );
     }
     Ok(if outcome.stop == Stop::Cancelled {
@@ -518,12 +518,14 @@ pub(super) fn undoes(messages: usize) -> &'static str {
     }
 }
 
-/// One line on what a turn did, or nothing when it only talked.
+/// One line on what a turn did, or nothing when it only talked. `unchecked` when the line above it says
+/// already that nothing checked it.
 pub(super) fn ending(
     paint: Paint,
     workspace: &Workspace,
     outcome: &TurnOutcome,
     undo: Option<&str>,
+    unchecked: bool,
 ) -> Option<String> {
     let in_chat = undo.is_some();
     let mut parts = Vec::new();
@@ -540,6 +542,7 @@ pub(super) fn ending(
             _ if outcome.stop == Stop::VerifyFailed => String::new(),
             Status::Passed => paint.green("checks passed"),
             Status::Failed => paint.red("checks failed"),
+            Status::Skipped if unchecked => String::new(),
             Status::Skipped => paint.yellow("nothing checked it"),
             Status::FailedBefore => {
                 let hint = ". Say \"repair them\" if you want that";
@@ -798,7 +801,7 @@ async fn run_review(cx: &Context, by: Option<String>, base: Option<&str>) -> Res
     let (cancel, guard) = cancel_on_ctrl_c(Some(&ui));
     let result = review_now(cx, &reviewer, base, ui.live.clone(), cancel).await;
     guard.abort();
-    let spoke = ui.settle().await;
+    let spoke = ui.settle().await.spoke;
     let result = result?;
     if cx.global.output_format == Format::Json {
         println!("{}", serde_json::to_string(&result)?);

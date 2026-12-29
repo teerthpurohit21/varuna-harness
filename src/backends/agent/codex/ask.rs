@@ -452,6 +452,12 @@ fn files(params: &Value, changes: &[Change], workspace: &Workspace) -> Result<Qu
     Ok(Question::May(Box::new(act)))
 }
 
+/// Where a place of a diff begins in the old file, when this line is the head of one.
+fn hunk_start(line: &str) -> Option<usize> {
+    let range = line.strip_prefix("@@ -")?;
+    range.split([',', ' ']).next()?.parse().ok()
+}
+
 /// The changed places of a file before and after.
 fn sides(change: &Change) -> (String, String) {
     let text = &change.diff;
@@ -461,7 +467,16 @@ fn sides(change: &Change) -> (String, String) {
         Kind::Update { .. } | Kind::Unknown => {}
     }
     let (mut old, mut new) = (String::new(), String::new());
+    let several = text.lines().filter_map(hunk_start).count() > 1;
     for line in text.split_inclusive('\n') {
+        if let Some(number) = hunk_start(line) {
+            if several {
+                let place = format!("line {number}:\n");
+                old += &place;
+                new += &place;
+            }
+            continue;
+        }
         match line.split_at_checked(1) {
             Some(("-", line)) => old += line,
             Some(("+", line)) => new += line,
@@ -469,7 +484,7 @@ fn sides(change: &Change) -> (String, String) {
                 old += line;
                 new += line;
             }
-            // Where the next place begins, or that a file has no line end.
+            // That a file has no line end, or what a newer codex writes.
             _ => {
                 old += line;
                 new += line;

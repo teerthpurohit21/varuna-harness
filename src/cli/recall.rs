@@ -44,7 +44,8 @@ pub(super) fn recall(chat: &mut Chat, engine: &Engine) {
             Shown::Ended(outcome) => {
                 end(chat, time);
                 let undo = Some(undoes(messages));
-                let line = |outcome| ending(chat.paint, &engine.workspace, &outcome, undo);
+                let (paint, unchecked) = (chat.paint, chat.view.unchecked());
+                let line = |outcome| ending(paint, &engine.workspace, &outcome, undo, unchecked);
                 if let Some(line) = outcome.and_then(line) {
                     chat.say(&line);
                 }
