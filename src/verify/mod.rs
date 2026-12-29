@@ -32,7 +32,7 @@ pub use before::Before;
 pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};
-pub use untracked::Beside;
+pub use untracked::{Beside, Was};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most syntax errors that are shown.

@@ -2,13 +2,14 @@
 //!
 //! shortcut: nested repositories are recorded as links, so their files are not restored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::held::{Held, can_be_held};
 use super::secrets::SECRETS;
 use crate::process::{self, End};
 use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
@@ -16,10 +17,11 @@ use crate::workspace::{FileLock, Workspace};
 use crate::{Error, Result, state};
 
 /// Larger files are saved only when the user's own git tracks them: downloads and builds filled disks.
-const MAX_UNTRACKED: u64 = 2 << 20;
+pub(super) const MAX_UNTRACKED: u64 = 2 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GIT_OUTPUT: usize = 20_000_000;
 const SKIPPED: &str = "Varuna-Skipped: ";
+const HELD: &str = "Varuna-Held: ";
 const HEALTH: &str = "Varuna-Health: ";
 pub(super) const GITLINK: &str = "160000";
 /// Store bytes exactly: no line-ending conversion or filters.
@@ -37,6 +39,8 @@ pub struct Checkpoint {
     /// a commit. A restore leaves it as it is.
     #[serde(default)]
     pub skipped: Vec<String>,
+    #[serde(skip)]
+    pub(super) held: Held,
 }
 
 pub(super) fn shadow(workspace: &Workspace) -> PathBuf {
@@ -74,7 +78,7 @@ const SETTINGS: [&str; 10] = [
 ];
 
 /// An error for a repository that is not as `git init` made it for us.
-fn check_settings(dir: &Path) -> Result<()> {
+pub(super) fn check_settings(dir: &Path) -> Result<()> {
     let config = dir.join("config");
     state::check(&config)?;
     let text = match std::fs::read_to_string(&config) {
@@ -108,6 +112,16 @@ pub(super) async fn run_in(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> Result<Output> {
+    run_with(&dir.join("index"), dir, files, args, input).await
+}
+
+pub(super) async fn run_with(
+    index: &Path,
+    dir: &Path,
+    files: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Output> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -117,7 +131,7 @@ pub(super) async fn run_in(
     command
         .env("GIT_DIR", dir)
         .env("GIT_WORK_TREE", files)
-        .env("GIT_INDEX_FILE", dir.join("index"))
+        .env("GIT_INDEX_FILE", index)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -202,7 +216,7 @@ async fn line(workspace: &Workspace, args: &[&str]) -> Result<String> {
 }
 
 /// Git allows one writer per index. Held around everything that writes, across processes.
-async fn lock(workspace: &Workspace) -> Result<FileLock> {
+pub(super) async fn lock(workspace: &Workspace) -> Result<FileLock> {
     let (state_dir, shadow) = (workspace.state_dir(), shadow(workspace));
     let waiting = tokio::task::spawn_blocking(move || {
         state::folder(&state_dir)?;
@@ -309,7 +323,7 @@ async fn untrack(workspace: &Workspace, paths: &[String]) -> Result<()> {
 }
 
 /// The tree of the workspace as it is now, and what could not be saved in it.
-async fn snapshot(workspace: &Workspace) -> Result<(String, Vec<String>)> {
+async fn snapshot(workspace: &Workspace, held: &BTreeSet<String>) -> Result<(String, Vec<String>)> {
     let mut skipped = too_large(workspace).await?;
     let mut specs = vec![".".to_string()];
     if !skipped.is_empty() {
@@ -329,6 +343,44 @@ async fn snapshot(workspace: &Workspace) -> Result<(String, Vec<String>)> {
         // It cannot read some of it, or that is a repository without a commit. The rest is added.
         skipped = pending(workspace).await?;
         untrack(workspace, &skipped).await?;
+    }
+    let root = workspace.root();
+    let is_there = |path: &&String| {
+        root.join(path)
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_dir())
+    };
+    let there = held.iter().filter(|path| !skipped.contains(path));
+    let (can, mut cannot): (Vec<String>, Vec<String>) = there
+        .filter(is_there)
+        .cloned()
+        .partition(|path| can_be_held(root, Path::new(path)));
+    if !can.is_empty() {
+        let args = [
+            "--literal-pathspecs",
+            "add",
+            "-f",
+            "--ignore-errors",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let add = async |files: &[String]| {
+            let added = run(workspace, &args, Some(&nul_list(files))).await?;
+            Ok::<_, Error>(added.code == Some(0))
+        };
+        if !add(&can).await? {
+            // Git does not say which one it was.
+            for file in can {
+                if !add(std::slice::from_ref(&file)).await? {
+                    cannot.push(file);
+                }
+            }
+        }
+    }
+    if !cannot.is_empty() {
+        // What the index has of them is from before.
+        untrack(workspace, &cannot).await?;
+        skipped.extend(cannot);
     }
     Ok((line(workspace, &["write-tree"]).await?, skipped))
 }
@@ -357,6 +409,8 @@ async fn log(workspace: &Workspace, range: &[&str]) -> Result<Vec<Checkpoint>> {
                 .trim_end()
                 .rsplit_once(HEALTH)
                 .unwrap_or((f[2], "unknown"));
+            // Older ones say nothing of it.
+            let (text, held) = text.trim_end().rsplit_once(HELD).unwrap_or((text, "{}"));
             let (label, skipped) = text.trim_end().rsplit_once(SKIPPED).unwrap_or((text, "[]"));
             Checkpoint {
                 id: f[0].to_string(),
@@ -368,6 +422,7 @@ async fn log(workspace: &Workspace, range: &[&str]) -> Result<Vec<Checkpoint>> {
                     .unwrap_or_default(),
                 health: health.to_string(),
                 skipped: serde_json::from_str(skipped).unwrap_or_default(),
+                held: serde_json::from_str(held.trim_end()).unwrap_or_default(),
             }
         })
         .collect())
@@ -391,35 +446,74 @@ pub async fn create(workspace: &Workspace, label: &str, health: &str) -> Result<
     }
     let _guard = lock(workspace).await?;
     init(workspace).await?;
-    let (tree, skipped) = snapshot(workspace).await?;
-    let parent = has_head(workspace).await?;
-    if parent
+    let latest = match has_head(workspace).await? {
+        true => Some(one(workspace, "HEAD").await?),
+        false => None,
+    };
+    let held = latest.as_ref().map(|point| point.held.clone().all());
+    let held = held.unwrap_or_default();
+    let (tree, skipped) = snapshot(workspace, &held).await?;
+    if let Some(latest) = latest
+        && latest.held.here == held
         && line(workspace, &["rev-parse", "HEAD^{tree}"]).await? == tree
-        && let Ok(latest) = one(workspace, "HEAD").await
         && latest.skipped == skipped
         && (health == latest.health || health == "unknown")
     {
         return Ok(latest);
     }
-    let mut message = label.replace('\0', " ");
+    let mut label = label.replace('\0', " ");
     if !skipped.is_empty() {
         let more = if skipped.len() > 3 { ", ..." } else { "" };
         let names = skipped[..skipped.len().min(3)].join(", ");
-        message.push_str(&format!(" (not saved: {names}{more})"));
+        label.push_str(&format!(" (not saved: {names}{more})"));
     }
-    let list = serde_json::to_string(&skipped)?;
-    message.push_str(&format!("\n\n{SKIPPED}{list}\n{HEALTH}{health}"));
+    let point = Checkpoint {
+        id: String::new(),
+        label,
+        created_at: chrono::Utc::now(),
+        health: health.into(),
+        skipped,
+        held: Held::of(held),
+    };
+    let point = commit(workspace, &tree, &point).await?;
+    // Packs loose objects once there are thousands; until then it only counts them.
+    let _ = git(workspace, &["gc", "--auto", "--quiet"]).await;
+    Ok(point)
+}
+
+/// Makes this tree the newest checkpoint, with what `about` says of it.
+pub(super) async fn commit(
+    workspace: &Workspace,
+    tree: &str,
+    about: &Checkpoint,
+) -> Result<Checkpoint> {
+    let Checkpoint { label, health, .. } = about;
+    let skipped = serde_json::to_string(&about.skipped)?;
+    let held = serde_json::to_string(&about.held)?;
+    let message = format!("{label}\n\n{SKIPPED}{skipped}\n{HELD}{held}\n{HEALTH}{health}");
     // Through stdin: a long list does not fit in an argument.
-    let mut args = vec!["commit-tree", &tree, "-F", "-"];
-    if parent {
+    let mut args = vec!["commit-tree", tree, "-F", "-"];
+    if has_head(workspace).await? {
         args.extend(["-p", "HEAD"]);
     }
     let id = feed(workspace, &args, Some(message.as_bytes())).await?;
     let id = String::from_utf8_lossy(&id).trim().to_string();
     git(workspace, &["update-ref", "HEAD", &id]).await?;
-    // Packs loose objects once there are thousands; until then it only counts them.
-    let _ = git(workspace, &["gc", "--auto", "--quiet"]).await;
     one(workspace, &id).await
+}
+
+/// Those of them that git ignores here, and those that hold secrets.
+pub(super) async fn ignored(workspace: &Workspace, paths: &[&String]) -> Result<HashSet<String>> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let input = nul_list(paths.iter().copied());
+    let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+    let out = run(workspace, &args, Some(&input)).await?.stdout;
+    let paths = out.split(|b| *b == 0).filter(|p| !p.is_empty());
+    Ok(paths
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect())
 }
 
 /// Newest first.
@@ -431,11 +525,15 @@ pub async fn list(workspace: &Workspace) -> Result<Vec<Checkpoint>> {
     if !has_head(workspace).await? {
         return Ok(Vec::new());
     }
-    log(workspace, &["HEAD"]).await
+    let mut points = log(workspace, &["HEAD"]).await?;
+    let fuller = points.iter().filter_map(|p| p.held.instead_of.clone());
+    let fuller: HashSet<String> = fuller.collect();
+    points.retain(|point| !fuller.contains(&point.id));
+    Ok(points)
 }
 
 /// Ids reach git as arguments, so only hex gets through.
-async fn verify_id(workspace: &Workspace, id: &str) -> Result<()> {
+pub(super) async fn verify_id(workspace: &Workspace, id: &str) -> Result<()> {
     let hex = (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
     let known = hex
         && shadow(workspace).join("HEAD").exists()
@@ -553,7 +651,8 @@ async fn put_back(
     verify_id(workspace, id).await?;
     let current = create(workspace, "before undo", "unknown").await?;
     let _guard = lock(workspace).await?;
-    let mut unsaved = one(workspace, id).await?.skipped;
+    let target = one(workspace, id).await?;
+    let mut unsaved = target.skipped;
     unsaved.extend(current.skipped);
     // Also what lies below: git would delete the file to make room for a directory.
     let untouched = |path: &str| unsaved.iter().any(|l| Path::new(path).starts_with(l));
@@ -571,22 +670,9 @@ async fn put_back(
         .filter(|c| c.deleted)
         .map(|c| &c.path)
         .collect();
-    let mut kept = HashSet::new();
-    if !created.is_empty() {
-        let input = nul_list(created.iter().copied());
-        let out = run(
-            workspace,
-            &["check-ignore", "--no-index", "-z", "--stdin"],
-            Some(&input),
-        )
-        .await?
-        .stdout;
-        kept.extend(
-            out.split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-                .map(|p| String::from_utf8_lossy(p).into_owned()),
-        );
-    }
+    let mut kept = ignored(workspace, &created).await?;
+    // Of these it is known that they were not there.
+    kept.retain(|path| !target.held.here.contains(path));
     let mut changed: Vec<PathBuf> = ignores.iter().map(PathBuf::from).collect();
     for path in created.iter().filter(|p| !kept.contains(p.as_str())) {
         let full = workspace.root().join(path);
@@ -622,7 +708,7 @@ async fn put_back(
     if !kept.is_empty() {
         untrack(workspace, &kept.iter().cloned().collect::<Vec<_>>()).await?;
     }
-    let (now, skipped) = snapshot(workspace).await?;
+    let (now, skipped) = snapshot(workspace, &current.held.here).await?;
     let mut wrong = self::changes(workspace, id, &now).await?;
     wrong.retain(|c| {
         meant(&c.path)

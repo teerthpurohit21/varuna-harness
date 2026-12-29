@@ -16,9 +16,10 @@ use super::history::{By, CHAT, Check, History, Noted, OTHERS, Point, Said, Trail
 use super::moved::Moved;
 use super::run::{Job, Ran, trim};
 use super::trial::Trial;
-use super::untracked::{Beside, Untracked};
-use super::{Evidence, Rung, Status, shelf};
+use super::untracked::{Beside, Untracked, Was};
+use super::{Evidence, Rung, Status, history, shelf};
 use crate::Result;
+use crate::permissions::held::Earlier;
 use crate::permissions::{Place, State, checkpoint};
 use crate::protocol::{LiveEvent, LiveSink};
 use crate::workspace::{Workspace, slashed};
@@ -41,6 +42,8 @@ pub struct Before {
     taken: HashMap<Check, Findings>,
     /// Folders with earlier files that Python imports from, although a test runs in the copy.
     imports: Vec<PathBuf>,
+    /// What no snapshot holds, when somebody looked last.
+    beside: Beside,
 }
 
 /// How the files were at the start of the change, and in this chat before that.
@@ -61,6 +64,28 @@ enum Past {
     Chat(History),
     /// The same, without the states in which nothing had changed.
     States(Arc<Vec<Point>>),
+}
+
+impl Past {
+    fn has(&self, id: &str) -> bool {
+        match self {
+            Self::Commit(_) => false,
+            Self::Chat(history) => history.ids().any(|one| one == id),
+            Self::States(points) => points.iter().any(|point| point.id == id),
+        }
+    }
+
+    fn replace(&mut self, old: &str, new: &str, noted: &Noted) {
+        match self {
+            Self::Commit(_) => {}
+            Self::Chat(history) => history.became(old, new, noted),
+            Self::States(points) => {
+                let mut all = points.to_vec();
+                history::became(&mut all, old, new, noted);
+                *points = Arc::new(all);
+            }
+        }
+    }
 }
 
 struct Left {
@@ -151,6 +176,7 @@ impl Before {
             left: Vec::new(),
             taken: HashMap::new(),
             imports: Vec::new(),
+            beside: Beside::default(),
         }
     }
 
@@ -199,6 +225,7 @@ impl Before {
             }
             _ => By::Unknown("no snapshot could be taken before the change"),
         };
+        self.beside = beside.clone();
         let ids: HashSet<&str> = history.ids().collect();
         self.known.retain(|(id, _), _| ids.contains(&**id));
         self.start = Some(Start {
@@ -217,7 +244,8 @@ impl Before {
     /// The files are as in this checkpoint, and the change is over for now. Returns what the next
     /// turns have to know about that.
     pub async fn ended(&mut self, checkpoint: &str) -> Noted {
-        let noted = Beside::now(&self.workspace, checkpoint).await.noted();
+        self.beside = Beside::now(&self.workspace, checkpoint).await;
+        let noted = self.beside.noted();
         let mut said = Vec::new();
         if let (Some(checked), Some(all)) = (self.checked.take(), self.said.take()) {
             let moved = checkpoint::changed(&self.workspace, &checked, checkpoint).await;
@@ -227,6 +255,91 @@ impl Before {
             }
         }
         noted.with(self.passed.iter().cloned().collect(), said)
+    }
+
+    /// What no snapshot holds, as it was when somebody looked last.
+    pub fn beside(&self) -> Beside {
+        self.beside.clone()
+    }
+
+    /// What changed since then of all that no snapshot holds, relative to the project. `None` when
+    /// nobody knows.
+    pub async fn changed_beside(&self, then: &Beside) -> Option<Vec<PathBuf>> {
+        let (now, then) = (self.beside.clone(), then.clone());
+        let place = Place::of(&self.workspace).await;
+        // Nobody knows either when that breaks off.
+        let looked = tokio::task::spawn_blocking(move || now.changed_since(&then, &place)).await;
+        looked.unwrap_or_default()
+    }
+
+    /// The files are as in this checkpoint, and work on them goes on.
+    pub async fn look_beside(&mut self, checkpoint: &str) {
+        self.beside = Beside::now(&self.workspace, checkpoint).await;
+    }
+
+    /// How this file, relative to the project, was when the turn began, or with `for_message` when the
+    /// work for the last message did.
+    pub async fn was(&self, file: &Path, for_message: bool) -> Was {
+        let start = self
+            .start
+            .as_ref()
+            .and_then(|start| start.untracked.as_ref());
+        let then = match for_message {
+            true => self.beside.0.as_ref(),
+            false => start,
+        };
+        let Some((start, then)) = start.zip(then) else {
+            return Was::Unknown;
+        };
+        let place = Place::of(&self.workspace).await;
+        then.was(&place.top, &place.inside.join(file), start)
+    }
+
+    /// Those files that no snapshot has and that are as they were when the turn began: the one with
+    /// this name, relative to the project, or as many as fit.
+    pub async fn copies(&self, only: Option<&Path>) -> Vec<Earlier> {
+        let Some(then) = self
+            .start
+            .as_ref()
+            .and_then(|start| start.untracked.clone())
+        else {
+            return Vec::new();
+        };
+        let place = Place::of(&self.workspace).await;
+        let only = only.map(Path::to_owned);
+        let copying = tokio::task::spawn_blocking(move || then.copies(&place, only));
+        // Without a copy undo says that it has none.
+        copying.await.unwrap_or_default()
+    }
+
+    /// The snapshot `old` is `new` from here on, which holds these files as well, relative to the
+    /// project. `for_message` when it is the one from before the last message. Returns what the next
+    /// turns have to know about it.
+    pub async fn held(
+        &mut self,
+        old: &str,
+        new: &str,
+        files: &[PathBuf],
+        for_message: bool,
+    ) -> Noted {
+        let place = Place::of(&self.workspace).await;
+        let files: Vec<PathBuf> = files.iter().map(|file| place.inside.join(file)).collect();
+        let without = |then: &Arc<Untracked>| Arc::new(then.without(&files));
+        let mut noted = Noted::default();
+        if for_message {
+            self.beside = Beside(self.beside.0.as_ref().map(without));
+            noted = self.beside.noted();
+        }
+        if let Some(start) = &mut self.start
+            && start.past.has(old)
+        {
+            start.untracked = start.untracked.as_ref().map(without);
+            noted = Beside(start.untracked.clone()).noted();
+            start.past.replace(old, new, &noted);
+        }
+        // They were made without these files.
+        self.known.retain(|(id, _), _| id != old);
+        noted
     }
 
     /// The next checks are the ones on finished work.

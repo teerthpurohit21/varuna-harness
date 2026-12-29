@@ -2,7 +2,6 @@
 //! asked, run or decided anew.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -174,13 +173,14 @@ fn named(name: &str, payload: &Value) -> Option<LiveEvent> {
 }
 
 fn outcome(payload: &Value) -> Option<TurnOutcome> {
-    // Older sessions do not say what was changed.
-    let changed = serde_json::from_value::<Vec<PathBuf>>(payload["changed"].clone());
+    // Older sessions do not say it.
+    let paths = |key: &str| serde_json::from_value(payload[key].clone()).unwrap_or_default();
     Some(TurnOutcome {
         stop: serde_json::from_value(payload["stop"].clone()).ok()?,
         text: String::new(),
-        changed: changed.unwrap_or_default(),
+        changed: paths("changed"),
         checks: serde_json::from_value(payload["checks"].clone()).ok()?,
         unclear: payload["unclear"] == true,
+        uncovered: paths("uncovered"),
     })
 }

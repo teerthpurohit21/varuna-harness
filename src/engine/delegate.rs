@@ -93,6 +93,7 @@ impl Engine {
             }
             if access != DelegateAccess::ReadOnly {
                 self.ensure_checkpoint(input).await?;
+                self.keep_copies().await;
                 self.ran_commands = true;
             }
             let call = ToolCall {
@@ -236,6 +237,7 @@ impl Engine {
                     changed,
                     checks: Status::Skipped,
                     unclear: false,
+                    uncovered: Vec::new(),
                 });
             }
             let evidence = self.check_all(&changed, cancel).await?;

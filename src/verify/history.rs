@@ -104,6 +104,19 @@ pub(super) struct Point {
     pub noted: Noted,
 }
 
+pub(super) fn became(points: &mut [Point], old: &str, new: &str, noted: &Noted) {
+    let mut last = None;
+    for point in points.iter_mut().rev().filter(|point| point.id == old) {
+        // The turn before can have ended with the same files.
+        let unsaved = last.get_or_insert_with(|| point.noted.unsaved.clone());
+        if point.noted.unsaved != *unsaved {
+            break;
+        }
+        point.id = new.into();
+        point.noted.unsaved.clone_from(&noted.unsaved);
+    }
+}
+
 impl Point {
     /// Whether this check passed on the way here.
     pub fn passed(&self, check: &Check) -> bool {
@@ -164,6 +177,11 @@ impl History {
             (self.is_working, self.lost) = (false, None);
         }
         at.is_some()
+    }
+
+    /// The state `old`, which was the last one, has another snapshot, which holds more of it.
+    pub fn became(&mut self, old: &str, new: &str, noted: &Noted) {
+        became(&mut self.points, old, new, noted);
     }
 
     fn push(&mut self, id: &str, by: By, noted: Noted) {

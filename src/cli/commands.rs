@@ -481,7 +481,7 @@ async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
             "{}",
             json!({
                 "type": "result", "session_id": engine.session.id(), "stop": outcome.stop, "text": outcome.text,
-                "changed": outcome.changed, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
+                "changed": outcome.changed, "uncovered": outcome.uncovered, "checks": outcome.checks, "cost_usd": engine.session.total_cost_usd(),
                 "refused": refused.count(),
             })
         );
@@ -523,14 +523,17 @@ pub(super) fn ending(
     let in_chat = undo.is_some();
     let mut parts = Vec::new();
     let changed = &outcome.changed;
-    if !changed.is_empty() {
-        let names = changed.iter().take(4);
+    let names = |files: &[PathBuf]| {
+        let names = files.iter().take(4);
         let names = names.map(|p| workspace.relative(p).display().to_string());
         let mut names = names.collect::<Vec<_>>().join(", ");
-        if changed.len() > 4 {
-            names += &format!(" and {} more", changed.len() - 4);
+        if files.len() > 4 {
+            names += &format!(" and {} more", files.len() - 4);
         }
-        parts.push(plain(&names));
+        plain(&names)
+    };
+    if !changed.is_empty() {
+        parts.push(names(changed));
         parts.push(match outcome.checks {
             _ if outcome.stop == Stop::VerifyFailed => String::new(),
             Status::Passed => paint.green("checks passed"),
@@ -574,7 +577,13 @@ pub(super) fn ending(
             _ => paint.yellow(&line),
         });
     }
-    if let Some(undo) = undo.filter(|_| !changed.is_empty()) {
+    let uncovered = &outcome.uncovered;
+    if !uncovered.is_empty() {
+        let line = format!("not covered by undo: {}", names(uncovered));
+        parts.push(paint.yellow(&line));
+    }
+    let is_covered = |file: &PathBuf| !uncovered.iter().any(|left| file.starts_with(left));
+    if let Some(undo) = undo.filter(|_| changed.iter().any(is_covered)) {
         parts.push(paint.dim(undo));
     }
     parts.retain(|part| !part.is_empty());
