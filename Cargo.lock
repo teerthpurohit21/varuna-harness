@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "varuna"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "apple-native-keyring-store",
