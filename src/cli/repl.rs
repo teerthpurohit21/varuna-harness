@@ -729,7 +729,8 @@ impl Session {
             cancel.clone(),
         );
         let plan = chat.during(&cancel, work).await?;
-        let text = commands::plan_text(&plan);
+        let text = async { Ok(commands::plan_text(&plan).await) };
+        let text = chat.wait(text).await?;
         let choices = vec![
             Choice::new("Start them", "y yes"),
             Choice::new("No", "n no"),
@@ -744,7 +745,15 @@ impl Session {
             return Ok(());
         }
         let cancel = CancellationToken::new();
-        let work = swarm::run(plan, &cx.workspace, &cx.config, live, cancel.clone());
+        let agents = self.engine.agents();
+        let work = swarm::run(
+            plan,
+            &cx.workspace,
+            &cx.config,
+            agents,
+            live,
+            cancel.clone(),
+        );
         let report = chat.during(&cancel, work).await?;
         chat.say(&commands::swarm_text(&report));
         Ok(())

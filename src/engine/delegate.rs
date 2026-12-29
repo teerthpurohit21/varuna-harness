@@ -332,7 +332,7 @@ pub(super) fn still_trusted(workspace: &Workspace) -> Result<()> {
     let outdated = trust::is_outdated;
     if outdated(workspace) {
         return Err(Error::Trust(
-            "its hooks, MCP servers or settings changed since you trusted it, so no agent is started now. Look at the change, then run `varuna trust` here".into(),
+            "its hooks, MCP servers, settings or a script they start changed since you trusted it, so no agent is started now. Look at the change, then run `varuna trust` here".into(),
         ));
     }
     Ok(())

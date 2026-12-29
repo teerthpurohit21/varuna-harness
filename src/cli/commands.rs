@@ -1,5 +1,6 @@
 //! One function per command.
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,11 +18,11 @@ use super::{
 use crate::agents::shani;
 use crate::auth::Secret;
 use crate::engine::router::Target;
-use crate::engine::{Gate, Stop, TurnOutcome, review, undo};
+use crate::engine::{self, Gate, Stop, TurnOutcome, UNASKED_IN_COPY, review, undo};
 use crate::extend::skills::SkillSet;
 use crate::graph::Graph;
 use crate::permissions::{Approver, Holds, Policy, check_agent, checkpoint, trust};
-use crate::protocol::{AgentBackend, LiveSink};
+use crate::protocol::{AgentBackend, Asks, LiveSink};
 use crate::swarm::{self, SwarmReport, TaskReport, TaskState};
 use crate::vcs::forge::{self, Forge};
 use crate::vcs::git;
@@ -146,8 +147,8 @@ async fn resume_swarm(cx: &Context, id: &str, dry_run: bool, yes: bool) -> Resul
     if dry_run || (!yes && !confirm("Continue this swarm?").await?) {
         return Ok(ExitCode::SUCCESS);
     }
-    let report = watch_swarm(cx, |live, cancel| {
-        swarm::resume(saved, &cx.workspace, &cx.config, live, cancel)
+    let report = watch_swarm(cx, |agents, live, cancel| {
+        swarm::resume(saved, &cx.workspace, &cx.config, agents, live, cancel)
     });
     show_swarm(cx, &report.await?)
 }
@@ -176,11 +177,12 @@ async fn start_swarm(
         print!("{text}");
         return Ok(ExitCode::SUCCESS);
     }
-    eprint!("{}", plan_text(&plan));
+    eprint!("{}", plan_text(&plan).await);
     if !yes && !confirm("Start these agents?").await? {
         return Ok(ExitCode::SUCCESS);
     }
-    let start = |live, cancel| swarm::run(plan, &cx.workspace, &cx.config, live, cancel);
+    let start =
+        |agents, live, cancel| swarm::run(plan, &cx.workspace, &cx.config, agents, live, cancel);
     show_swarm(cx, &watch_swarm(cx, start).await?)
 }
 
@@ -446,14 +448,17 @@ pub(super) fn failed(error: &Error, session: Option<&str>) -> Value {
     json!({"type": "result", "session_id": session, "stop": "error", "error": error.to_string()})
 }
 
+fn approver(cx: &Context, ui: &Ui) -> Arc<dyn Approver> {
+    match cx.global.output_format {
+        Format::Text if can_ask() => ui.approver(),
+        _ => deny_all(),
+    }
+}
+
 async fn run_task(prompt: Vec<String>, cx: Context) -> Result<ExitCode> {
     let prompt = task(&prompt)?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
-    let approver: Arc<dyn Approver> = match cx.global.output_format {
-        Format::Text if can_ask() => ui.approver(),
-        _ => deny_all(),
-    };
-    let mut engine = cx.engine(ui.live.clone(), approver).await?;
+    let mut engine = cx.engine(ui.live.clone(), approver(&cx, &ui)).await?;
     let earlier = engine.session.events().len();
     let (cancel, _guard) = cancel_on_ctrl_c(Some(&ui));
     let outcome = engine.turn(&prompt, &cancel).await;
@@ -602,16 +607,39 @@ pub(super) fn swarm_planner(deny: &[String]) -> Result<String> {
 
 async fn watch_swarm<F: Future<Output = Result<SwarmReport>>>(
     cx: &Context,
-    start: impl FnOnce(LiveSink, CancellationToken) -> F,
+    start: impl FnOnce(Vec<Arc<dyn AgentBackend>>, LiveSink, CancellationToken) -> F,
 ) -> Result<SwarmReport> {
     require_trust(cx)?;
     cx.prepare_state()?;
     let ui = Ui::start(cx.global.output_format, cx.workspace.root());
     let (cancel, guard) = cancel_on_ctrl_c(Some(&ui));
-    let report = start(ui.live.clone(), cancel).await;
+    let (consent, mut answers) = cx.consent(ui.live.clone(), approver(cx, &ui));
+    let report = start(engine::agents(&consent), ui.live.clone(), cancel).await;
     guard.abort();
+    if !consent.approver.attended() {
+        let answers = std::iter::from_fn(|| answers.try_recv().ok());
+        for line in refusals(answers) {
+            ui.live.notice(line);
+        }
+    }
     ui.settle().await;
     report
+}
+
+/// One line for each agent that was refused something, with the reason for the first.
+fn refusals(answers: impl Iterator<Item = Value>) -> Vec<String> {
+    let mut refused: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    for answer in answers.filter(|answer| text(&answer["decision"]).starts_with("den")) {
+        let first = || (0, text(&answer["reason"]));
+        let entry = refused.entry(text(&answer["agent"]));
+        entry.or_insert_with(first).0 += 1;
+    }
+    let lines = refused.into_iter().map(|(who, (count, why))| match count {
+        1 => format!("{who} was refused something: {why}"),
+        _ => format!("{who} was refused {count} things. The first: {why}"),
+    });
+    lines.collect()
 }
 
 fn show_swarm(cx: &Context, report: &SwarmReport) -> Result<ExitCode> {
@@ -628,7 +656,8 @@ fn swarm_code(report: &SwarmReport) -> ExitCode {
     code(report.tasks.iter().all(|t| t.state == TaskState::Merged))
 }
 
-pub(super) fn plan_text(plan: &swarm::Plan) -> String {
+/// What a yes lets them do.
+pub(super) async fn plan_text(plan: &swarm::Plan) -> String {
     let mut out = String::new();
     for task in &plan.tasks {
         let needs = if task.needs.is_empty() {
@@ -646,6 +675,16 @@ pub(super) fn plan_text(plan: &swarm::Plan) -> String {
         // Shown before the user agrees: Varuna runs this command itself.
         if let Some(verify) = &task.verify {
             out += &format!("  {:<18} then runs: {}\n", "", visible(&verify.to_string()));
+        }
+    }
+    for agent in backends::agents() {
+        let may_take = |task: &swarm::Task| match &task.agent {
+            _ if task.read_only => false,
+            Some(name) => backends::split(name).0 == agent.id(),
+            None => agent.available(),
+        };
+        if plan.tasks.iter().any(may_take) && agent.asks().await == Asks::No {
+            out += &format!("  {} {UNASKED_IN_COPY}\n", agent.id());
         }
     }
     out
@@ -1188,6 +1227,38 @@ mod tests {
     use crate::session::SessionStore;
     use crate::swarm::AgentRun;
     use crate::workspace::Workspace;
+
+    #[tokio::test]
+    async fn a_plan_says_which_agent_would_work_without_asking() {
+        let shown = async |agent: &str, read_only: bool| {
+            let plan = format!(
+                "[[task]]\nid = 'a'\nobjective = 'x'\nagent = '{agent}'\nread_only = {read_only}"
+            );
+            plan_text(&toml::from_str(&plan).unwrap()).await
+        };
+        let line = "agy cannot ask, so it runs commands without asking";
+        assert!(shown("agy:flash", false).await.contains(line));
+        assert!(!shown("agy", true).await.contains("cannot ask"));
+        assert!(!shown("claude", false).await.contains("cannot ask"));
+    }
+
+    #[test]
+    fn a_swarm_that_nobody_watches_says_once_per_agent_what_was_refused() {
+        let answer = |agent: &str, decision: &str, reason: &str| json!({"agent": agent, "decision": decision, "reason": reason});
+        let answers = [
+            answer("two", "approved_once", "a"),
+            answer("two", "denied_by_user", "b"),
+            answer("one", "deny", "c"),
+            answer("two", "deny", "d"),
+        ];
+        assert_eq!(
+            refusals(answers.into_iter()),
+            [
+                "one was refused something: c",
+                "two was refused 2 things. The first: b",
+            ]
+        );
+    }
 
     fn task(state: TaskState, outside: &[&str]) -> TaskReport {
         let run = |tokens| AgentRun {

@@ -120,7 +120,7 @@ fn checkout_in(dir: &Path, top: &Path) -> bool {
     })
 }
 
-/// Trusted once, but its hooks, servers or settings are different now.
+/// Trusted once, but its hooks, servers, settings or their programs are different now.
 pub fn is_outdated(workspace: &Workspace) -> bool {
     outdated_in(&crate::config::user_data_dir(), workspace)
 }
