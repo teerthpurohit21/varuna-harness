@@ -26,7 +26,8 @@ fn a_formatter_runs_after_an_edit_and_only_in_a_folder_that_is_trusted() {
         let out = model.run(&place, &[]).output().unwrap();
         let seen = said(&out.stdout) + &said(&out.stderr);
         assert_eq!(read(&place.project().join("a.txt")), expected, "{seen}");
-        let told = &said(&model.requests()[1].body);
+        // The last one has the result of the call.
+        let told = &said(&model.requests().last().unwrap().body);
         assert_eq!(
             told.contains("loud then formatted it"),
             is_trusted,

@@ -82,6 +82,7 @@ impl Undone {
         for why in reasons {
             let left = self.left.iter().filter(|(_, other)| other == why);
             let mut names: Vec<_> = left.map(|(path, _)| path.display().to_string()).collect();
+            names.sort();
             let more = names.len().saturating_sub(MAX_NAMES);
             names.truncate(MAX_NAMES);
             let mut list = names.join(", ");

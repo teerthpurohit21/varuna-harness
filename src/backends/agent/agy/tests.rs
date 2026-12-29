@@ -8,6 +8,7 @@ use crate::pending::When;
 use crate::permissions::{Approval, Decision, NO_RULE};
 use crate::protocol::{AgentBackend, Asks, DelegateAccess, DelegateStatus, LiveEvent, Outcome};
 use crate::tools::Subject;
+use crate::workspace::slashed;
 
 /// What the stand-in for agy does before every task. `hear` waits for a line from us and writes it down.
 const OPENS: &str = r#"
@@ -975,7 +976,7 @@ fn replay(place: &Place, recording: &str) -> (Parsed, Vec<LiveEvent>) {
 fn a_recorded_turn_becomes_cards_with_their_changes() {
     let recording = include_str!("../fixtures/acp/files.jsonl");
     let place = Place::new(DelegateAccess::Ask, &[]);
-    let root = place.consent.workspace.root().display().to_string();
+    let root = slashed(place.consent.workspace.root());
     let (parsed, events) = replay(&place, &recording.replace("/work", &root));
     assert_eq!(parsed.summary, "all done");
     assert_eq!(parsed.error, None);

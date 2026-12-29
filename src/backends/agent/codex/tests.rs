@@ -3,6 +3,7 @@ mod real;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use async_trait::async_trait;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -11,7 +12,9 @@ use crate::backends::agent::stage::{LIMIT, Stage, Talk, User, all, consent, ends
 use crate::backends::agent::tests::{assert_codex_is_held, fake, offered, task};
 use crate::backends::agent::{CLIS, CliAgent};
 use crate::pending::When;
-use crate::permissions::{Approval, Approver, Lasts, Saved, Wish};
+use crate::permissions::{Approval, Lasts, Saved};
+#[cfg(unix)]
+use crate::permissions::{Approver, Wish};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, DelegationResult, LiveEvent, Outcome,
 };

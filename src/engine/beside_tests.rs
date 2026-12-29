@@ -313,7 +313,7 @@ async fn each_file_that_stays_has_its_own_reason() {
     for (reason, names) in [
         ("git ignores them", "set.local"),
         ("over 2 MB", "big.bin, big.local, grows.bin"),
-        ("a repository of their own", "inner/a"),
+        ("a repository of their own", "inner/"),
         ("may hold secrets", ".env"),
     ] {
         let mut lines = told.lines().filter(|line| line.contains(reason));

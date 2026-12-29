@@ -446,7 +446,7 @@ fn every_kind_of_rule_is_spelled_out() {
     assert_eq!(says("Read"), "every use of\nRead");
     assert_eq!(
         says("agent(claude) agent(codex) agent(agy)"),
-        "claude may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely.\ncodex may start, also on its own. In a team it changes files in a copy of its own, and the result comes into your files. On its own in a chat, a version that can ask still asks before each change, unless you let it edit freely. An older one changes files and runs commands without asking.\nagy may start, also on its own. It changes files and runs commands without asking."
+        "claude may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely.\ncodex may start, also on its own. In a team it changes files in a copy of its own, and the result comes into your files. On its own in a chat, a version that can ask still asks before each change, unless you let it edit freely. An older one changes files and runs commands without asking.\nagy may start, also on its own. In a team it changes files in a copy of its own, and the result comes into your files. On its own in a chat, a version that can ask still asks before each change, unless you let it edit freely. An older one changes files and runs commands without asking."
     );
     for rule in ["cargo test*", "npm run build *"] {
         let usual = format!("this command with its usual options, in this project\n{rule}");

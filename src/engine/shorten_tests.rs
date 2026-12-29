@@ -208,7 +208,7 @@ impl Bench {
     /// The turn reads files of so many bytes, one after the other, and answers.
     async fn reads(&mut self, text: &str, sizes: &[usize]) {
         for (at, size) in sizes.iter().enumerate() {
-            let name = format!("{}-{at}.txt", text.replace(' ', "-"));
+            let name = format!("{}-{at}.txt", text.replace([' ', '\n'], "-"));
             let read = self.file(&name, *size);
             self.answer(read);
         }
@@ -348,8 +348,7 @@ async fn the_newest_part_stays_word_for_word_and_the_rest_becomes_a_summary() {
 async fn a_chat_that_was_shortened_is_the_same_after_a_restart() {
     let mut b = Bench::new(SMALL, vec![]).await;
     b.reads("look around", &[22_000; 2]).await;
-    b.reads("look further", &[22_000, 22_000, 22_000, 9_000])
-        .await;
+    b.reads("look further", &[22_000; 5]).await;
     assert!(b.of("context_reset").len() > 1);
     let before = (b.engine.messages.clone(), b.engine.measured);
     b.restart().await;
@@ -461,7 +460,7 @@ async fn what_the_user_said_and_decided_needs_no_summary() {
         "\n- never touch the\n  old migrations\n- go on",
         "\n- no to bash {\"command\":\"rm -r build\"}: use the script in tools/ for that",
         "\n- asked \"Which database?\": postgres",
-        "\n- go-on-0.txt\n- never-touch-the\nold-migrations-0.txt",
+        "\n- go-on-0.txt\n- never-touch-the-old-migrations-0.txt",
     ] {
         assert!(packet.contains(part), "{part}\n\nis not in\n\n{packet}");
     }
@@ -962,7 +961,8 @@ async fn leaving_the_chat_ends_the_summary_beside_it_and_writes_down_its_cost() 
     // It ends the first engine and opens the session again.
     b.restart().await;
     assert_eq!(b.paid_summaries(), 1);
-    assert_eq!(Arc::strong_count(&b.model.may_end), 1, "nobody waits");
+    // The runtime drops a stopped task at its next turn.
+    extend::eventually(|| Arc::strong_count(&b.model.may_end) == 1).await;
 }
 
 #[tokio::test]
@@ -999,7 +999,7 @@ async fn work_that_needs_the_summary_now_waits_for_the_one_that_is_being_written
 async fn a_summary_that_fell_far_behind_is_written_anew() {
     // The limit is at 108,800, and the first one is begun at about 58,000.
     let mut b = Bench::new(128_000, vec![]).await;
-    b.reads("one", &[29_000, 29_000, 29_000, 29_000, 29_000, 9_000])
+    b.reads("one", &[29_000, 29_000, 29_000, 29_000, 29_000, 12_000])
         .await;
     b.until_ready().await;
     // More than two fifths of the limit, in what the user says, which nothing cuts.

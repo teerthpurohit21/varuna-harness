@@ -86,7 +86,13 @@ impl Dirs {
 impl SkillSet {
     /// Precedence on a name clash: project > user > plugin > builtin. Project skills need `trusted`.
     pub fn discover(workspace: &Workspace, config: &Config, trusted: bool) -> Self {
-        Self::discover_in(&Dirs::from_env(), workspace, config, trusted)
+        // What the user of this computer has installed must not decide how a test ends.
+        let dirs = if cfg!(test) {
+            Dirs::default()
+        } else {
+            Dirs::from_env()
+        };
+        Self::discover_in(&dirs, workspace, config, trusted)
     }
 
     pub fn discover_in(dirs: &Dirs, workspace: &Workspace, config: &Config, trusted: bool) -> Self {
@@ -735,7 +741,7 @@ mod tests {
     fn measure_this_machine() {
         let ws = Workspace::detect(".").unwrap();
         let started = std::time::Instant::now();
-        let set = SkillSet::discover(&ws, &Config::default(), true);
+        let set = SkillSet::discover_in(&Dirs::from_env(), &ws, &Config::default(), true);
         let took = started.elapsed();
         let mut by_source = std::collections::BTreeMap::new();
         for skill in &set.skills {

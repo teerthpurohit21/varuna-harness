@@ -146,6 +146,8 @@ async fn enter_answers_nothing_when_the_question_came_in_the_middle_of_a_message
     press(&keys, Enter);
     catch_up(&mut chat).await;
     assert!(!answer.is_finished());
+    // Now they know of it, and are given a moment to read it.
+    wait(&mut chat);
     press(&keys, Right);
     press(&keys, Enter);
     catch_up(&mut chat).await;

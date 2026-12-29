@@ -115,9 +115,10 @@ impl Guard {
 /// through a link or a full path. What is in a file cannot.
 #[cfg(target_os = "linux")]
 mod os {
+    use std::ffi::CString;
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;
 
     use super::*;
@@ -239,11 +240,25 @@ mod os {
         Ok(())
     }
 
+    /// Stands for the path without opening what is there: to open a pipe waits for its other end.
+    /// `OpenOptions` cannot do it, because with musl it takes `O_PATH` out of `custom_flags`.
+    fn name(path: &Path) -> io::Result<File> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: the path ends with a zero and is only read.
+        let opened = unsafe { libc::open(path.as_ptr(), flags) };
+        if opened < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel has just given us this descriptor, and nobody else has it.
+        Ok(unsafe { File::from_raw_fd(opened) })
+    }
+
     fn add(set: &OwnedFd, path: &Path, rights: u64) -> io::Result<()> {
-        let flags = libc::O_PATH | libc::O_NOFOLLOW;
-        let opened = File::options().read(true).custom_flags(flags).open(path);
         // Gone in the meantime, or not for this user: then there is nothing to allow.
-        let Ok(opened) = opened else { return Ok(()) };
+        let Ok(opened) = name(path) else {
+            return Ok(());
+        };
         let found = opened.metadata()?;
         // Where a link leads to has its own rule, if it may have one.
         if found.is_symlink() {
@@ -374,6 +389,11 @@ mod tests {
             std::fs::create_dir_all(top.join(folder)).unwrap();
             std::fs::write(top.join(folder).join("x"), folder).unwrap();
         }
+        // Whoever opens it waits for ever: nobody has the other end.
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(top.join("pipe"))
+            .status();
+        assert!(pipe.unwrap().success());
         let mut rules = Rules {
             project: top.join("project"),
             shows_project: false,

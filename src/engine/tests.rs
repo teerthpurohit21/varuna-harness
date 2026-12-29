@@ -240,7 +240,9 @@ async fn undo_names_the_files_it_could_not_save() {
         .unwrap();
     let undone = b.engine.undo(None).await.unwrap().told("undo");
     assert!(
-        undone.contains("1 file put back.") && undone.contains("too large: big.bin"),
+        undone.contains("1 file put back.")
+            && undone.contains("over 2 MB")
+            && undone.ends_with(": big.bin"),
         "{undone}"
     );
 }

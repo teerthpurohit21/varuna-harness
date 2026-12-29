@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::permissions::checkpoint;
+use crate::workspace::real_path;
 
 /// A project without git, with line ends that must stay, a private file and an ignored one.
 fn plain() -> tempfile::TempDir {
@@ -65,7 +66,7 @@ async fn a_team_works_in_a_folder_without_git_and_leaves_nothing_else_there() {
     let outside: Vec<_> = report.swarm.tasks.iter().map(|t| &t.outside).collect();
     assert!(outside.iter().all(|files| files.is_empty()), "{outside:?}");
     let workdir = claude.calls.lock().unwrap()[0].workdir.clone();
-    assert!(!workdir.exists() && workdir.starts_with(root.canonicalize().unwrap()));
+    assert!(!workdir.exists() && workdir.starts_with(real_path(root).unwrap()));
 
     let mut notices = String::new();
     while let Ok(event) = events.try_recv() {
@@ -134,7 +135,7 @@ async fn what_collides_is_kept_in_a_folder_that_is_named() {
 #[tokio::test]
 async fn work_that_no_longer_fits_is_laid_out_in_a_folder() {
     let dir = plain();
-    let root = dir.path().to_path_buf();
+    let root = real_path(dir.path()).unwrap();
     let users = root.join("a.txt");
     let agent = Arc::new(Fake::new(move |task, _| {
         std::fs::write(task.workdir.join("a.txt"), "agent\n").unwrap();
@@ -238,5 +239,9 @@ async fn a_stopped_team_leaves_no_repository() {
 async fn a_folder_that_is_too_wide_is_not_copied() {
     let wide = Workspace::at("/").unwrap();
     let error = can_copy(&wide).await.unwrap_err().to_string();
-    assert!(error.contains("/ is too wide for that"), "{error}");
+    let root = wide.root().display();
+    assert!(
+        error.contains(&format!("{root} is too wide for that")),
+        "{error}"
+    );
 }
