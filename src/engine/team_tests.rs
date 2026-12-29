@@ -17,7 +17,7 @@ use crate::tools::Subject;
 use crate::vcs::git::tests::repo;
 
 /// Every model writes `<its name>.txt` on its first step and then says so.
-async fn workers() -> MockServer {
+pub(super) async fn workers() -> MockServer {
     models(
         "write",
         |model| json!({"path": format!("{model}.txt"), "content": model}),
@@ -62,7 +62,7 @@ async fn models(tool: &'static str, arguments: fn(&str) -> Value) -> MockServer 
     server
 }
 
-fn config(server: &MockServer) -> Config {
+pub(super) fn config(server: &MockServer) -> Config {
     let provider = ProviderConfig {
         base_url: Some(server.uri()),
         ..ProviderConfig::default()
@@ -258,7 +258,7 @@ async fn what_became_of_the_whole_teams_work_is_said_after_the_answers() {
 }
 
 /// Runs `turn` while the user changes files, and returns how it ended.
-async fn meanwhile(
+pub(super) async fn meanwhile(
     engine: &mut Engine,
     server: &MockServer,
     message: &str,
