@@ -22,6 +22,7 @@ fn result(id: &str, outcome: Outcome, content: &str) -> ToolResult {
         content: content.into(),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -402,6 +403,88 @@ fn listing_follows_jsonl_and_survives_a_bad_cache() {
     assert!(projection::Projection::open(&cache).is_ok());
 }
 
+fn picture(bytes: &[u8]) -> Picture {
+    Picture {
+        name: "a.png".into(),
+        mime: "image/png",
+        bytes: bytes.into(),
+        width: 1,
+        height: 1,
+        original: (1, 1),
+    }
+}
+
+#[test]
+fn a_picture_is_stored_as_it_is_and_only_by_its_name_in_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = store(&dir, &["hunter2-secret"]).create().unwrap();
+    let kept = session
+        .put_picture(&picture(b"\x89PNG hunter2-secret"))
+        .unwrap();
+    assert!(kept.file.ends_with(".png"));
+    session.emit_call(&call("a")).unwrap();
+    let mut done = result("a", Outcome::Success, "ok");
+    done.attachments = vec![kept];
+    session.record_result(&done).unwrap();
+    let saved = session.payloads(RESULT).next().unwrap().clone();
+    let read: ToolResult = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, done);
+    let content = session.picture(&read.attachments[0]).unwrap();
+    assert_eq!(content, b"\x89PNG hunter2-secret");
+}
+
+#[test]
+fn a_result_without_pictures_is_written_as_before() {
+    let old = json!({"call_id": "a", "outcome": "success", "content": "ok"});
+    let read: ToolResult = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), old);
+}
+
+#[test]
+fn only_what_was_stored_is_read_as_a_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[]);
+    let session = store.create().unwrap();
+    let kept = session.put_picture(&picture(b"first")).unwrap();
+    let blobs = store.root.join("blobs");
+    fs::write(store.root.join("secret"), b"first").unwrap();
+    let named = |file: &str| Attachment {
+        file: file.into(),
+        ..kept.clone()
+    };
+    let hash = kept.file.strip_suffix(".png").unwrap();
+    for file in [
+        "../secret",
+        "../secret.png",
+        "/etc/passwd",
+        "",
+        ".png",
+        hash,
+        &format!("{hash}.pdf"),
+        &format!("../blobs/{hash}.png"),
+    ] {
+        assert!(session.picture(&named(file)).is_none(), "{file}");
+    }
+
+    let path = blobs.join(&kept.file);
+    fs::write(&path, b"other").unwrap();
+    assert!(session.picture(&kept).is_none(), "another content");
+    // The next time it is stored, the right content is put there.
+    session.put_picture(&picture(b"first")).unwrap();
+    assert!(session.picture(&kept).is_some());
+
+    #[cfg(unix)]
+    {
+        // As long as the picture itself, and with the right content behind it.
+        let kept = session.put_picture(&picture(b"nine byte")).unwrap();
+        fs::write(store.root.join("secret"), b"nine byte").unwrap();
+        let path = blobs.join(&kept.file);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("../secret", &path).unwrap();
+        assert!(session.picture(&kept).is_none(), "a link leads elsewhere");
+    }
+}
+
 #[test]
 fn a_conversation_is_never_written_through_a_link() {
     if !crate::workspace::can_link() {
@@ -457,6 +540,7 @@ fn a_conversation_is_never_written_through_a_link() {
         let opened = [session.create().ok(), session.resume(id).ok()];
         for mut session in opened.into_iter().flatten() {
             let _ = session.put_blob(b"blob");
+            let _ = session.put_picture(&picture(b"picture"));
             let _ = session.append("note", json!({}));
         }
         theirs.assert_untouched(link);

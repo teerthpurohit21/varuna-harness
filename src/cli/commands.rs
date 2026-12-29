@@ -1099,6 +1099,11 @@ async fn doctor(cx: &Context) -> Result<()> {
         .skills
         .len();
     println!("{} skills {skills}", mark(skills > 0));
+    let stored = cx.store().stored().div_ceil(1_000_000);
+    println!(
+        "{} pictures and long texts of old chats: {stored} MB",
+        mark(true)
+    );
     println!(
         "{} git repository",
         mark(git::is_repo(cx.workspace.root()).await)

@@ -34,6 +34,7 @@ mod model;
 mod old;
 mod past;
 mod patience;
+mod pictures;
 mod pipeline;
 pub mod prompt;
 mod purse;
@@ -118,6 +119,8 @@ pub struct Engine {
     prompt: prompt::Prompt,
     messages: Vec<Message>,
     call_ids: HashSet<String>,
+    /// By model, the most pictures it took in one request after it had refused more.
+    picture_limits: HashMap<String, usize>,
     /// Vendor session to continue, per agent.
     agent_sessions: HashMap<String, String>,
     /// The built-in skills each of those sessions has been given.
@@ -295,6 +298,7 @@ impl Engine {
             live,
             messages: past.messages,
             call_ids,
+            picture_limits: HashMap::new(),
             agent_sessions: past.agent_sessions,
             agent_skills: past.agent_skills,
             agents_seen: past.agents_seen,
@@ -1042,6 +1046,7 @@ fn synthetic(id: &str, outcome: Outcome, content: impl Into<String>) -> ToolResu
         content: content.into(),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 
@@ -1064,6 +1069,8 @@ fn dedupe(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 mod old_tests;
 #[cfg(test)]
 mod patience_tests;
+#[cfg(test)]
+mod picture_tests;
 #[cfg(test)]
 mod steer_tests;
 #[cfg(test)]

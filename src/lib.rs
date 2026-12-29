@@ -14,6 +14,7 @@ pub mod graph;
 pub mod mcp;
 mod pending;
 pub mod permissions;
+pub mod picture;
 pub(crate) mod process;
 pub mod protocol;
 pub mod redaction;

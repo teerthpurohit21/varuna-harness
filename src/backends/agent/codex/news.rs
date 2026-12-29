@@ -314,6 +314,7 @@ impl<'a> News<'a> {
                 content: clip(content, MAX_TOOL_OUTPUT),
                 diff: diff.map(Change::shown),
                 data: Value::Null,
+                attachments: Vec::new(),
             };
             self.live.send(LiveEvent::ToolEnd { result });
         }

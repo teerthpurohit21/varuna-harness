@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::{Action, Attempt, Policy};
@@ -19,6 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::config::{Config, McpServerConfig};
 use crate::extend::{KillGroup, child_command, clip, read_small};
+use crate::picture::{self, Picture};
 use crate::protocol::ToolSpec;
 use crate::tools::{MAX_OUTPUT_BYTES, Subject, Tool, ToolCtx, ToolOutput};
 use crate::vcs::forge::untrusted;
@@ -760,25 +762,28 @@ impl Conn {
                 "the server asked for interactive input, which Varuna does not support".into(),
             );
         }
-        let mut parts: Vec<String> = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|block| {
-                let text = block["text"]
-                    .as_str()
-                    .or_else(|| block["resource"]["text"].as_str());
-                text.map_or_else(
-                    || {
-                        format!(
-                            "[{} content omitted]",
-                            block["type"].as_str().unwrap_or("unknown")
-                        )
-                    },
-                    str::to_string,
-                )
-            })
-            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut pictures = Vec::new();
+        for block in result["content"].as_array().into_iter().flatten() {
+            let text = block["text"]
+                .as_str()
+                .or_else(|| block["resource"]["text"].as_str());
+            let kind = block["type"].as_str().unwrap_or("unknown");
+            parts.push(match (text, picture_in(block)) {
+                (Some(text), _) => text.into(),
+                (None, Some(data)) => {
+                    let name = format!("{} of {}", pictures.len() + 1, tool.name);
+                    match decoded(&name, data).await {
+                        Ok(picture) => {
+                            pictures.push(picture);
+                            pictures.last().map(Picture::label).unwrap_or_default()
+                        }
+                        Err(why) => format!("[image content omitted: {why}]"),
+                    }
+                }
+                (None, None) => format!("[{kind} content omitted]"),
+            });
+        }
         // Servers should repeat it as text for older clients; many send only a summary there.
         let data = &result["structuredContent"];
         let same = |part: &String| serde_json::from_str::<Value>(part).is_ok_and(|v| v == *data);
@@ -788,9 +793,27 @@ impl Conn {
         Ok(ToolOutput {
             content: parts.join("\n"),
             is_error: result["isError"] == true,
+            pictures,
             ..ToolOutput::default()
         })
     }
+}
+
+/// The base64 of a picture, sent as one or as an embedded file.
+fn picture_in(block: &Value) -> Option<&str> {
+    let resource = &block["resource"];
+    let is_picture = |kind: &Value| kind.as_str().is_some_and(|kind| kind.starts_with("image/"));
+    match block["type"].as_str()? {
+        "image" => block["data"].as_str(),
+        "resource" if is_picture(&resource["mimeType"]) => resource["blob"].as_str(),
+        _ => None,
+    }
+}
+
+async fn decoded(name: &str, data: &str) -> std::result::Result<Picture, String> {
+    let bytes = STANDARD.decode(data);
+    let bytes = bytes.map_err(|_| String::from("it is no valid base64"))?;
+    picture::prepare(name, bytes).await
 }
 
 fn client_info() -> Value {
@@ -1078,11 +1101,19 @@ for line in sys.stdin:
     elif method == "tools/list":
         reply(i, {"tools": [
             {"name": "echo", "description": "Echo back the given text", "inputSchema": {"type": "object"}},
+            {"name": "look", "description": "a screenshot", "inputSchema": {"type": "object"}},
             {"name": "hang", "description": "never answers", "inputSchema": {"type": "object"}},
             {"name": "bad__name*", "description": "x", "inputSchema": {}}]})
     elif method == "tools/call" and m["params"]["name"] == "echo":
         text = m["params"]["arguments"].get("text", "")
         reply(i, {"content": [{"type": "text", "text": text + " " + os.environ.get("GREETING", "")}], "isError": text == "fail"})
+    elif method == "tools/call" and m["params"]["name"] == "look":
+        data = open("shot").read()
+        reply(i, {"content": [{"type": "text", "text": "done"},
+            {"type": "image", "data": data, "mimeType": "image/webp"},
+            {"type": "resource", "resource": {"uri": "x", "mimeType": "image/png", "blob": data}},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "audio", "data": data, "mimeType": "audio/wav"}]})
     elif method == "tools/call":
         subprocess.Popen(["sh", "-c", "echo $$ > pid; exec sleep 30"], stdin=subprocess.DEVNULL)
     elif method == "notifications/cancelled":
@@ -1125,6 +1156,24 @@ for line in sys.stdin:
 
     fn read(dir: &Path, file: &str) -> String {
         std::fs::read_to_string(dir.join(file)).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn pictures_from_a_server_are_kept_and_broken_ones_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = STANDARD.encode(crate::picture::tests::png(40, 30));
+        std::fs::write(dir.path().join("shot"), shot).unwrap();
+        let call = CallTool(hub(dir.path(), REQUEST_TIMEOUT));
+        let args = json!({"server": "fake", "tool": "look"});
+        let out = call.run(args, &ctx(dir.path())).await.unwrap();
+        assert_eq!(out.pictures.len(), 2, "{}", out.content);
+        for part in [
+            "done\n[Picture 1 of look, 40x30]\n[Picture 2 of look, 40x30]\n",
+            "[image content omitted: it is no PNG, JPEG, GIF or WebP picture]",
+            "[audio content omitted]",
+        ] {
+            assert!(out.content.contains(part), "{}", out.content);
+        }
     }
 
     #[tokio::test]

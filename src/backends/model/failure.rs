@@ -201,6 +201,14 @@ impl Detail {
             402 if self.has(&["openrouter_in_flight_budget"]) => RateLimit,
             _ if unpaid || plan_closed => Unavailable,
             _ if self.has(&["subscription_sharing_route_not_supported"]) => InvalidRequest,
+            403 if self.has(&[
+                "openrouter_key_limit",
+                "openrouter_guardrail_budget",
+                "openrouter_workspace_budget",
+            ]) =>
+            {
+                Spent
+            }
             403 if self.closes_model() => NoAccess,
             401 | 403 => Auth,
             400 if bad_key => Auth,
@@ -288,6 +296,10 @@ impl Failures {
             Unavailable if message.contains(CERTIFICATE) => CLOCK,
             Unavailable if self.local && message.starts_with(NOT_THERE) => {
                 "Start the local server (for Ollama: `ollama serve`)."
+            }
+            Spent => {
+                "The budget of this key is spent. A limit of the key itself is changed at \
+                 https://openrouter.ai/settings/keys, any other budget by an admin on the pages of the workspace."
             }
             NoAccess => "Use another model, or ask the provider for access to this one.",
             Unavailable | TooDear => {
@@ -696,6 +708,20 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_budget_of_openrouter_is_no_bad_key() {
+        use BackendErrorKind::*;
+        let from = |source: &str| json!({"error": {"code": 403, "message": "x", "metadata": {"limit_source": source}}});
+        for (source, want) in [
+            ("openrouter_key_limit", Spent),
+            ("openrouter_guardrail_budget", Spent),
+            ("openrouter_workspace_budget", Spent),
+            ("openrouter_something_else", Auth),
+        ] {
+            assert_eq!(kind(403, from(source)), want, "{source}");
+        }
+    }
+
+    #[test]
     fn the_advice_fits_the_failure() {
         use BackendErrorKind::*;
         let certificate = format!("{CERTIFICATE} localhost was not accepted");
@@ -716,6 +742,7 @@ mod tests {
             (false, Unavailable, certificate.as_str(), "clock"),
             (false, TooDear, "HTTP 402: x", "credit and limits"),
             (false, NoAccess, "HTTP 403: x", "another model"),
+            (false, Spent, "HTTP 403: x", "budget of this key is spent"),
             (false, Transport, "HTTP 409: x", "HTTP 409: x"),
         ] {
             let error = Failures::new("p", local).error(kind, message, None);

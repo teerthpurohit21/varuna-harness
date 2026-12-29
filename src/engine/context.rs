@@ -1,5 +1,6 @@
 //! Context economics: drop what can be fetched again first, then rebuild from a typed packet.
 
+use crate::picture;
 use crate::protocol::{Message, ToolResult};
 
 /// Keep this many of the newest messages untouched.
@@ -27,8 +28,14 @@ fn size(message: &Message) -> usize {
                     .sum::<usize>()
                 + native.as_ref().map_or(0, |n| n.value.to_string().len())
         }
-        Message::Tool { results } => results.iter().map(|r| r.content.len()).sum(),
+        Message::Tool { results } => results.iter().map(seen).sum(),
     }
+}
+
+fn seen(result: &ToolResult) -> usize {
+    let pictures = result.attachments.iter();
+    let pictures = pictures.map(|one| 4 * picture::tokens(one.width, one.height));
+    result.content.len() + pictures.sum::<usize>()
 }
 
 /// Replace old tool output with a marker. Returns the calls whose output was dropped.
@@ -41,9 +48,10 @@ pub fn evict(messages: &mut [Message]) -> Vec<String> {
         };
         for result in results
             .iter_mut()
-            .filter(|r| r.content.len() > MIN_DROP_BYTES)
+            .filter(|r| r.content.len() > MIN_DROP_BYTES || !r.attachments.is_empty())
         {
             result.content = DROPPED.into();
+            result.attachments.clear();
             dropped.push(result.call_id.clone());
         }
     }
@@ -149,6 +157,7 @@ mod tests {
                 content,
                 diff: None,
                 data: serde_json::Value::Null,
+                attachments: Vec::new(),
             }],
         }
     }
@@ -161,6 +170,26 @@ mod tests {
         assert_eq!(evict(&mut messages), ["c"]);
         assert!(estimate(&messages) < before);
         assert!(evict(&mut messages).is_empty());
+    }
+
+    #[test]
+    fn an_old_picture_is_counted_and_dropped_however_short_its_text() {
+        let mut messages = vec![tool("[Picture a.png]".into())];
+        let Message::Tool { results } = &mut messages[0] else {
+            unreachable!()
+        };
+        results[0].attachments.push(crate::protocol::Attachment {
+            file: "f.png".into(),
+            name: "a.png".into(),
+            mime: "image/png".into(),
+            bytes: 9,
+            width: 2_000,
+            height: 1_400,
+        });
+        assert!(estimate(&messages) >= 72 * 50);
+        messages.extend((0..KEEP_RECENT).map(|_| tool("small".into())));
+        assert_eq!(evict(&mut messages), ["c"]);
+        assert!(estimate(&messages) < 100);
     }
 
     fn user(text: impl Into<String>) -> Message {

@@ -299,7 +299,7 @@ impl Tool for Edit {
             content: format!("Edited {} ({count} replacement(s)).", shown.display()),
             diff: Some(cut_middle(diff, MAX_OUTPUT_BYTES)),
             data: json!({"replacements": count}),
-            is_error: false,
+            ..ToolOutput::default()
         })
     }
 }
@@ -354,7 +354,7 @@ impl Tool for Write {
             content: format!("{verb} {} ({} bytes).", shown.display(), content.len()),
             diff: Some(cut_middle(diff(shown, &before, &content), MAX_OUTPUT_BYTES)),
             data: json!({"changed": true, "created": !exists}),
-            is_error: false,
+            ..ToolOutput::default()
         })
     }
 }

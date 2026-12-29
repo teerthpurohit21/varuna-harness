@@ -431,6 +431,7 @@ mod tests {
             content: "ok".into(),
             diff: None,
             data: Value::Null,
+            attachments: Vec::new(),
         };
         assert_eq!(
             hooks.post_tool("s", &edit, &result).await.as_deref(),

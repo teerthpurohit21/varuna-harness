@@ -14,6 +14,7 @@ fn step(name: &str, arguments: Value, data: Value) -> (ToolCall, ToolResult) {
         content: String::new(),
         diff: None,
         data,
+        attachments: Vec::new(),
     };
     (call, result)
 }

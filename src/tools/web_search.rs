@@ -115,7 +115,6 @@ fn listed(query: &str, provider: &SearxNg, hits: &Hits) -> ToolOutput {
         .collect();
     ToolOutput {
         content,
-        diff: None,
         data: json!({
             "outcome": Ending::Ok.as_str(),
             "provider": "searxng",
@@ -124,7 +123,7 @@ fn listed(query: &str, provider: &SearxNg, hits: &Hits) -> ToolOutput {
             "dropped": hits.dropped,
             "retrieved_at": hits.retrieved_at.to_rfc3339(),
         }),
-        is_error: false,
+        ..ToolOutput::default()
     }
 }
 
@@ -148,9 +147,9 @@ fn lines_of(hit: &Hit) -> String {
 fn failed(query: &str, ending: Ending, why: String) -> ToolOutput {
     ToolOutput {
         content: why,
-        diff: None,
         data: json!({"outcome": ending.as_str(), "query": query}),
         is_error: true,
+        ..ToolOutput::default()
     }
 }
 

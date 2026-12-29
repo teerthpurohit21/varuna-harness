@@ -638,7 +638,7 @@ impl TeamTool {
             content: report.text(),
             data: data(&report),
             is_error: !report.complete(),
-            diff: None,
+            ..ToolOutput::default()
         })
     }
 }

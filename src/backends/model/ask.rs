@@ -2,18 +2,20 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use opencode_ai::{
     self as ai, AssistantContentPart, AssistantMessage, Capabilities, Compatibility, HttpOptions,
-    MaxTokensField, ModelDefinition, ProviderOptions, ReasoningPart, SystemPart, TextPart,
-    ToolCallPart, ToolDefinition, ToolResultPart, ToolResultValue, ToolUpdateKind, UserContentPart,
-    providers as typed,
+    MaxTokensField, MediaAsset, MediaPart, ModelDefinition, ProviderOptions, ReasoningPart,
+    SystemPart, TextPart, ToolCallPart, ToolDefinition, ToolResultContentPart, ToolResultPart,
+    ToolResultValue, ToolUpdateKind, UserContentPart, providers as typed,
 };
 use serde_json::json;
 
 use super::answer::{Extra, Kept, Part};
 use super::providers::{self, CHAT};
 use super::{catalog, normalize};
-use crate::protocol::{Message, Native, Outcome, Request, ToolCall};
+use crate::protocol::{Message, Native, Outcome, Request, ToolCall, ToolResult};
 
 /// OpenAI models that take tools through Chat Completions only with reasoning off. Older ones reject
 /// the setting. Only a gateway gets this: OpenAI itself is asked through Responses.
@@ -61,7 +63,7 @@ impl Target {
         let model = self
             .library(base)
             .try_model_with(self.model.as_str(), self.definition(plan))?;
-        let mut asked = ai::Request::messages(model, self.messages(&request.messages))
+        let mut asked = ai::Request::messages(model, self.messages(request))
             .system_parts(self.system(&request.system))
             .tools(request.tools.iter().map(|tool| {
                 ToolDefinition::new(&tool.name, &tool.description, tool.input_schema.clone())
@@ -140,7 +142,9 @@ impl Target {
             // Some servers send `[DONE]` and no reason. `answer` tells that from a cut-off answer.
             compatibility.require_finish_reason = Some(false);
             compatibility.require_assistant_content = Some(true);
-            compatibility.require_assistant_after_tool = Some(false);
+            // Mistral takes no user message straight after a tool result. For a text `messages` sees to
+            // it, but the library makes one of its own for pictures that a tool returned.
+            compatibility.require_assistant_after_tool = Some(self.mistral());
             compatibility.reasoning_field = known.and_then(|model| model.reasoning.clone());
             if known.is_some_and(|model| model.max_tokens) {
                 compatibility.max_tokens_field = Some(MaxTokensField::MaxTokens);
@@ -198,12 +202,12 @@ impl Target {
             .collect()
     }
 
-    fn messages(&self, history: &[Message]) -> Vec<ai::Message> {
+    fn messages(&self, request: &Request) -> Vec<ai::Message> {
         let mistral = self.mistral();
         let id = |id: &str| normalize::wire_id(id, mistral);
         let mut names: HashMap<&str, String> = HashMap::new();
         let mut wire = Vec::new();
-        for message in history {
+        for message in &request.messages {
             match message {
                 // Says nothing, and some providers reject it.
                 Message::User { text } if text.trim().is_empty() => {}
@@ -235,19 +239,27 @@ impl Target {
                     }
                 }
                 Message::Tool { results } => {
+                    // Cohere's tool results are text only, so there the pictures follow in a message of
+                    // their own. Where that is so in Chat Completions, the library does it.
+                    let mut apart = Vec::new();
                     let content = results.iter().map(|result| {
-                        let value = if result.outcome == Outcome::Success {
-                            ToolResultValue::text(&result.content)
-                        } else {
-                            ToolResultValue::error(&result.content)
-                        };
+                        let mut pictures = pictures(result, &request.pictures);
+                        if self.api == "cohere-chat" {
+                            apart.extend(pictures.drain(..).map(|(mime, data)| {
+                                UserContentPart::Media(MediaPart::new(MediaAsset::from_base64(
+                                    data, mime,
+                                )))
+                            }));
+                        }
                         let name = names.get(result.call_id.as_str());
                         let name = name.map_or("unknown", String::as_str);
-                        ToolResultPart::new(id(&result.call_id), name, value)
+                        ToolResultPart::new(id(&result.call_id), name, value(result, pictures))
                     });
-                    wire.push(ai::Message::Tool(ai::ToolMessage {
-                        content: content.collect(),
-                    }));
+                    let content = content.collect();
+                    wire.push(ai::Message::Tool(ai::ToolMessage { content }));
+                    if !apart.is_empty() {
+                        wire.push(ai::Message::User(ai::UserMessage::new(apart)));
+                    }
                 }
             }
         }
@@ -358,6 +370,47 @@ impl Target {
             let extra = [("extraContent".to_owned(), skip)].into_iter().collect();
             call.native = Some([("gemini".to_owned(), extra)].into());
         }
+    }
+}
+
+/// Kind and base64 of what goes along with a result.
+fn pictures<'a>(
+    result: &'a ToolResult,
+    contents: &HashMap<String, Vec<u8>>,
+) -> Vec<(&'a str, String)> {
+    let known = result.attachments.iter().filter_map(|picture| {
+        let content = contents.get(&picture.file)?;
+        Some((picture.mime.as_str(), STANDARD.encode(content)))
+    });
+    known.collect()
+}
+
+fn value(result: &ToolResult, pictures: Vec<(&str, String)>) -> ToolResultValue {
+    let failed = result.outcome != Outcome::Success;
+    if pictures.is_empty() {
+        return match failed {
+            true => ToolResultValue::error(&result.content),
+            false => ToolResultValue::text(&result.content),
+        };
+    }
+    // The library's error is text only.
+    let text = match failed {
+        true => format!("This failed:\n{}", result.content),
+        false => result.content.clone(),
+    };
+    let files = pictures
+        .into_iter()
+        .map(|(mime, data)| ToolResultContentPart::File {
+            uri: None,
+            data: Some(data),
+            mime: mime.into(),
+            filename: None,
+        });
+    ToolResultValue::Content {
+        value: [ToolResultContentPart::Text { text }]
+            .into_iter()
+            .chain(files)
+            .collect(),
     }
 }
 

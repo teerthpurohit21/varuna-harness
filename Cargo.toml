@@ -24,6 +24,7 @@ dirs = "6"
 futures = "0.3"
 globset = "0.4"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 keyring-core = "1"
 libc = "0.2"
 # Pinned: version 0.1 changes its interface. No transport of its own: ours carries its requests.

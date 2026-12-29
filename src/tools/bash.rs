@@ -130,9 +130,9 @@ impl Tool for Bash {
         }
         Ok(ToolOutput {
             content,
-            diff: None,
             data: json!({"exit_code": exit_code, "signal": signal, "timed_out": timed_out}),
             is_error,
+            ..ToolOutput::default()
         })
     }
 }

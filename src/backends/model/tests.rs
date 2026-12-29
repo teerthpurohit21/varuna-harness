@@ -1,5 +1,7 @@
 //! The adapters over real HTTP, against local servers only.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
@@ -574,6 +576,32 @@ async fn a_key_that_pays_instead_of_a_login_is_announced_once() {
     }
 }
 
+#[test]
+fn a_key_that_travels_without_encryption_is_announced_once_for_each_address() {
+    let told = |url: &str, keys: &[&str]| at("lan/m", url, keys, STALL).notice();
+    let text = told("http://me:hidden@10.9.8.7:8080/v1", &["sk-own"]).unwrap();
+    assert!(
+        text.contains("id-6") && text.contains("10.9.8.7:8080"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("hidden") && !text.contains("sk-own"),
+        "{text}"
+    );
+    // Another model or a new chat at the same address says nothing new.
+    assert_eq!(told("http://10.9.8.7:8080/v1", &["sk-own"]), None);
+    assert!(told("HTTP://models.lan/v1", &["sk-own"]).is_some());
+    for (url, keys) in [
+        ("https://models.example/v1", &["sk-own"][..]),
+        ("http://127.0.0.1:8080/v1", &["sk-own"]),
+        ("http://localhost:8080/v1", &["sk-own"]),
+        ("http://[::1]:8080/v1", &["sk-own"]),
+        ("http://10.9.8.8:8080/v1", &[]),
+    ] {
+        assert_eq!(told(url, keys), None, "{url}");
+    }
+}
+
 #[tokio::test]
 async fn an_account_that_may_not_use_the_model_makes_way_for_the_next() {
     let server = MockServer::start().await;
@@ -603,6 +631,93 @@ async fn an_account_that_may_not_use_the_model_makes_way_for_the_next() {
     let (kind, message, _) = failure(collect(&with(vec![key("sk-work")])).await);
     assert_eq!(kind, BackendErrorKind::NoAccess);
     assert!(!message.contains("Reconnect"), "{message}");
+}
+
+#[tokio::test]
+async fn a_key_whose_budget_is_spent_makes_way_for_the_next() {
+    let server = MockServer::start().await;
+    let error = json!({"error": {"code": 403, "message": "Key limit exceeded (weekly limit).",
+        "metadata": {"limit_source": "openrouter_key_limit"}}});
+    Mock::given(header("authorization", "Bearer sk-spent"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(error))
+        .mount(&server)
+        .await;
+    Mock::given(header("authorization", "Bearer sk-fresh"))
+        .respond_with(sse(&openai_answer()))
+        .mount(&server)
+        .await;
+    let with = |keys: &[&str]| at("openrouter/x/m", &server.uri(), keys, STALL);
+    collect(&with(&["sk-spent", "sk-fresh"])).await.unwrap();
+
+    let (kind, message, _) = failure(collect(&with(&["sk-spent"])).await);
+    assert_eq!(kind, BackendErrorKind::Spent);
+    assert!(!message.contains("Reconnect"), "{message}");
+    assert!(message.contains("openrouter.ai/settings/keys"), "{message}");
+}
+
+/// An OpenRouter that takes one key for revoked and answers when the balance covers `max_tokens`.
+async fn with_credit(balance: Arc<AtomicU32>, revoked: Arc<AtomicBool>) -> MockServer {
+    let server = MockServer::start().await;
+    let respond = move |request: &wiremock::Request| {
+        let body: serde_json::Value = request.body_json().unwrap();
+        let first = request.headers["authorization"] == "Bearer sk-first";
+        if first && revoked.load(Ordering::Relaxed) {
+            return ResponseTemplate::new(401);
+        }
+        if first && body["max_tokens"].as_u64().unwrap() > balance.load(Ordering::Relaxed).into() {
+            let error = json!({"error": {"code": 402, "message": "x",
+                "metadata": {"limit_source": "openrouter_credits"}}});
+            return ResponseTemplate::new(402).set_body_json(error);
+        }
+        sse(&openai_answer())
+    };
+    Mock::given(wiremock::matchers::any())
+        .respond_with(respond)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn what_an_account_could_pay_for_is_asked_for_from_then_on() {
+    let balance = Arc::new(AtomicU32::new(40_000));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let server = with_credit(balance.clone(), revoked.clone()).await;
+    let start = || {
+        let keys = ["sk-first", "sk-second"];
+        let spec = "openrouter/anthropic/claude-opus-5.6";
+        at(spec, &server.uri(), &keys, STALL)
+    };
+    let adapter = start();
+    let longest = || adapter.capabilities().max_output;
+    let ask = async |max_tokens| {
+        let request = Request {
+            max_tokens,
+            ..hello()
+        };
+        match adapter.stream(request).await {
+            Ok(_) => None,
+            Err(error) => Some(failure(Err(error)).0),
+        }
+    };
+    assert_eq!(longest(), 128_000);
+    assert_eq!(ask(128_000).await, Some(BackendErrorKind::TooDear));
+    assert_eq!(longest(), 128_000, "nothing shorter was accepted yet");
+    assert_eq!(ask(32_000).await, None);
+    assert_eq!(longest(), 32_000);
+    // Short because little room was left, not for want of credit.
+    assert_eq!(ask(1_024).await, None);
+    assert_eq!(longest(), 32_000);
+
+    balance.store(10_000, Ordering::Relaxed);
+    assert_eq!(ask(32_000).await, Some(BackendErrorKind::TooDear));
+    assert_eq!(ask(8_000).await, None);
+    assert_eq!(longest(), 8_000);
+
+    assert_eq!(start().capabilities().max_output, 128_000, "a new chat");
+    revoked.store(true, Ordering::Relaxed);
+    assert_eq!(ask(1_024).await, None);
+    assert_eq!(longest(), 128_000, "another account");
 }
 
 #[test]

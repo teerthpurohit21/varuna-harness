@@ -119,6 +119,13 @@ is never overwritten: such a file stays as it is, and Varuna names it. What the
 work cost stays counted. Outside the chat, `varuna undo` and `varuna redo` do the
 same for the last one here.
 
+A model can look at pictures in the project: say "look at shot.png". It gets PNG,
+JPEG, GIF (the first image) and WebP files, and what an MCP server returns, such
+as a screenshot of a page. Varuna sends a copy that it wrote anew, at most 2000
+pixels a side and without the place where a photo was taken. The copies stay in
+`.varuna/blobs`; `varuna doctor` says how much room they take. A model that takes
+no pictures is told so, and can tell you.
+
 `/model` lists what you can use, with the effort of each on the left and right
 arrows; the choice is remembered. `/effort` changes only the effort, and
 `/login` opens the list of all ways in. With several Claude accounts on one

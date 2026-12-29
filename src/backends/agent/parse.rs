@@ -156,6 +156,7 @@ fn result(id: &str, failed: bool, content: &str) -> ToolResult {
         content: clip(content, MAX_TOOL_OUTPUT),
         diff: None,
         data: Value::Null,
+        attachments: Vec::new(),
     }
 }
 

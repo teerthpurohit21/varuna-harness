@@ -63,6 +63,8 @@ pub(super) struct Installed {
     pub(super) name: String,
     pub(super) context_window: u32,
     tools: bool,
+    /// Only `false` when Ollama says what the model can do, and seeing is not in it.
+    pub(super) sees: bool,
 }
 
 async fn show(client: &Client, root: &str, name: String) -> Option<Installed> {
@@ -85,6 +87,7 @@ async fn show(client: &Client, root: &str, name: String) -> Option<Installed> {
     Some(Installed {
         context_window: window(&shown, env),
         tools: capabilities.is_some_and(|all| all.iter().any(|one| one == "tools")),
+        sees: capabilities.is_none_or(|all| all.iter().any(|one| one == "vision")),
         name,
     })
 }

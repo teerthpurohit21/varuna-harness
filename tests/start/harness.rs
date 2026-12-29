@@ -1,7 +1,7 @@
 //! A project with a home of its own, a terminal to look at, and a model that says what it is told.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -339,4 +339,26 @@ pub fn echoes(terminal: &File) -> bool {
         assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut mode), 0);
         mode.c_lflag & libc::ECHO != 0
     }
+}
+
+/// What another agent gets for a tool call through `varuna mcp serve`.
+pub fn over_mcp(place: &Place, args: &[&str], tool: &str, arguments: Value) -> Value {
+    let mut command = place.varuna(&[&["mcp", "serve"], args].concat());
+    let mut server = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let params = json!({"name": tool, "arguments": arguments});
+    let request = json!({"id": 1, "method": "tools/call", "params": params});
+    let mut input = server.stdin.take().unwrap();
+    writeln!(input, "{request}").unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    drop(input);
+    server.wait().unwrap();
+    let mut reply: Value = serde_json::from_str(&line).unwrap();
+    reply["result"].take()
 }
