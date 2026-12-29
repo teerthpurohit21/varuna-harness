@@ -29,8 +29,12 @@ pub enum Why {
     CutOff(String),
     /// It is too large, unreadable, or in a repository of its own.
     NotSaved,
-    /// Nobody has it from before: git ignores it, or it may hold secrets.
+    /// Nobody has it from before, because git ignores it.
     NoCopy,
+    /// These three say more than the two above.
+    TooLarge,
+    Secret,
+    Repository,
 }
 
 #[derive(Debug, Default)]

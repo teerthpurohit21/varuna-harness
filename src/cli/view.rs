@@ -852,7 +852,10 @@ impl View {
             other => {
                 let why = match other {
                     Status::Unavailable if evidence.command.contains("varuna trust") => {
-                        "this folder is not trusted"
+                        match self.told.insert("trust") {
+                            true => "this folder is not trusted (`varuna trust` changes that)",
+                            false => "this folder is not trusted",
+                        }
                     }
                     Status::Unavailable => "tool missing",
                     _ => "no clear result",

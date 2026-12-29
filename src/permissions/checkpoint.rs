@@ -17,7 +17,7 @@ use crate::workspace::{FileLock, Workspace};
 use crate::{Error, Result, state};
 
 /// Larger files are saved only when the user's own git tracks them: downloads and builds filled disks.
-pub(super) const MAX_UNTRACKED: u64 = 2 << 20;
+pub(crate) const MAX_UNTRACKED: u64 = 2 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GIT_OUTPUT: usize = 20_000_000;
 const SKIPPED: &str = "Varuna-Skipped: ";

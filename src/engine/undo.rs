@@ -4,8 +4,8 @@
 //! What a user can do here is modelled on opencode (MIT, `licenses/opencode.txt`):
 //! `packages/core/src/session/revert.ts` and `packages/tui/src/routes/session/index.tsx`.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -98,10 +98,19 @@ impl Undone {
                     short(before)
                 ),
                 Why::NotSaved => format!(
-                    "\nNot covered by undo, because they are unreadable, a repository of their own or too large: {list}"
+                    "\nNot covered by undo, because they were unreadable or too large: {list}"
                 ),
                 Why::NoCopy => format!(
-                    "\nNot put back, because there is no copy from before (git ignores them, or they may hold secrets): {list}"
+                    "\nNot put back, because git ignores them and there is no copy from before: {list}"
+                ),
+                Why::TooLarge => format!(
+                    "\nNot put back, because they are or were over 2 MB and not in git, and Varuna saves no such files: {list}"
+                ),
+                Why::Secret => format!(
+                    "\nNot put back, because they may hold secrets, and Varuna saves none of those: {list}"
+                ),
+                Why::Repository => format!(
+                    "\nNot put back, because they are in a repository of their own, and Varuna does not save that: {list}"
                 ),
             };
         }
@@ -119,8 +128,8 @@ struct Turn {
     /// It is part of the conversation. One that failed at once was dropped from it.
     counts: bool,
     changes: Vec<Change>,
-    /// What it changed that no checkpoint has.
-    uncovered: Vec<PathBuf>,
+    /// What it changed that no checkpoint has, and why not.
+    uncovered: Vec<(PathBuf, Why)>,
     /// It may have changed files that were not saved before.
     unknown: bool,
     /// The same for files that no checkpoint has.
@@ -205,8 +214,19 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
             "turn_changed" => {
                 open = None;
                 if let (Some(turn), Some(before)) = (turns.last_mut(), get("before")) {
-                    match serde_json::from_value(event.payload["uncovered"].clone()) {
-                        Ok(uncovered) => turn.uncovered.extend::<Vec<PathBuf>>(uncovered),
+                    match paths(&event.payload["uncovered"]) {
+                        Ok(uncovered) => {
+                            // Older versions do not say.
+                            let large = paths(&event.payload["too_large"]).unwrap_or_default();
+                            let with_reason =
+                                uncovered
+                                    .into_iter()
+                                    .map(|path| match large.contains(&path) {
+                                        true => (path, Why::TooLarge),
+                                        false => (path, Why::NoCopy),
+                                    });
+                            turn.uncovered.extend(with_reason);
+                        }
                         // Of an older version, which did not look for them.
                         Err(_) => turn.unseen = true,
                     }
@@ -234,6 +254,10 @@ fn turns(events: &[&Event]) -> Vec<Turn> {
         turn.message.changed = !turn.changes.is_empty();
     }
     turns
+}
+
+fn paths(list: &Value) -> serde_json::Result<Vec<PathBuf>> {
+    serde_json::from_value(list.clone())
 }
 
 /// The messages that the user can go back to, from the first to the last.
@@ -280,12 +304,22 @@ pub async fn back_to(
     let mut taken = take_back(workspace, &changes, None).await?;
     if with_files {
         let named: BTreeSet<PathBuf> = taken.left.iter().map(|(path, _)| path.clone()).collect();
-        let is_named = |path: &&PathBuf| path.ancestors().any(|path| named.contains(path));
-        let uncovered = gone.iter().flat_map(|turn| &turn.uncovered);
-        let uncovered: BTreeSet<&PathBuf> = uncovered.filter(|path| !is_named(path)).collect();
-        let uncovered = uncovered.into_iter().cloned();
-        taken.left.extend(uncovered.map(|path| (path, Why::NoCopy)));
+        let is_named = |path: &Path| path.ancestors().any(|path| named.contains(path));
+        let mut reasons: BTreeMap<PathBuf, Why> = BTreeMap::new();
+        for (path, why) in gone.iter().flat_map(|turn| turn.uncovered.iter().cloned()) {
+            // The first message that changed it says how it was before all of them.
+            reasons.entry(path).or_insert(why);
+        }
+        for (path, why) in &mut taken.left {
+            if *why == Why::NotSaved && reasons.get(path) == Some(&Why::TooLarge) {
+                *why = Why::TooLarge;
+            }
+        }
+        reasons.retain(|path, _| !is_named(path));
+        taken.left.extend(reasons);
     }
+    let left = taken.left.iter_mut();
+    left.for_each(|(path, why)| tell_apart(workspace, path, why));
     let mut event = files(&taken);
     event["to"] = first.from.into();
     event["message"] = first.message.at.into();
@@ -358,18 +392,38 @@ async fn to_checkpoint(workspace: &Workspace, session: &mut Session, id: &str) -
         json!({"checkpoint": id, "files": changed, "chosen": true}),
     )?;
     session.append("user_message", json!({"text": NOTE, "source": "undo"}))?;
-    let unsaved = unsaved.map(|path| match is_secret(&path) {
-        true => (path, Why::NoCopy),
-        false => (path, Why::NotSaved),
-    });
+    let unsaved = unsaved.map(|path| (path, Why::NotSaved));
+    let unheld = unheld.map(|path| (path, Why::NoCopy));
+    let mut left: Vec<(PathBuf, Why)> = unsaved.chain(unheld).collect();
+    left.iter_mut()
+        .for_each(|(path, why)| tell_apart(workspace, path, why));
     Ok(Undone {
         way: Way::Files,
         changed,
-        left: unsaved
-            .chain(unheld.map(|path| (path, Why::NoCopy)))
-            .collect(),
+        left,
         ..Undone::default()
     })
+}
+
+/// Why nobody has a copy of this file, as far as it can still be seen.
+fn tell_apart(workspace: &Workspace, path: &Path, why: &mut Why) {
+    let root = workspace.root();
+    let is_in_repository = || {
+        let folders = path.ancestors().filter(|path| !path.as_os_str().is_empty());
+        let mut marks = folders.map(|folder| root.join(folder).join(".git"));
+        marks.any(|mark| mark.symlink_metadata().is_ok())
+    };
+    let is_large = || {
+        let meta = root.join(path).symlink_metadata();
+        meta.is_ok_and(|meta| meta.is_file() && meta.len() > checkpoint::MAX_UNTRACKED)
+    };
+    *why = match why {
+        Why::ChangedSince | Why::CutOff(_) => return,
+        _ if is_secret(path) => Why::Secret,
+        _ if is_in_repository() => Why::Repository,
+        Why::NotSaved if is_large() => Why::TooLarge,
+        _ => return,
+    };
 }
 
 impl super::Engine {
