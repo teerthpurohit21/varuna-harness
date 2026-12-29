@@ -212,10 +212,16 @@ fn is_private(name: &str, passed: &str) -> bool {
         .any(|word| upper.contains(word))
         // `MYSQL_PWD` and `GH_PAT`, but not `PWD`.
         || upper.ends_with("_PWD")
-        || upper.ends_with("_PAT");
+        || upper.ends_with("_PAT")
+        // `SMTP_PASS` and `NPM_AUTH`, but not `GIT_AUTHOR_NAME`.
+        || upper
+            .split('_')
+            .any(|part| ["PASS", "AUTH", "BEARER", "COOKIE"].contains(&part));
     // Holds the name of a setting. Git refuses to run when one that is counted is missing.
     let git_setting = upper.starts_with("GIT_CONFIG_KEY_");
-    secret && !git_setting && !passed.split(',').any(|allowed| allowed.trim() == name)
+    // Where the ssh agent listens, which keeps the keys to itself.
+    let ssh_agent = name == "SSH_AUTH_SOCK";
+    secret && !git_setting && !ssh_agent && !passed.split(',').any(|allowed| allowed.trim() == name)
 }
 
 fn is_session_var(name: &str) -> bool {
@@ -541,6 +547,12 @@ mod tests {
             "GOOGLE_APPLICATION_CREDENTIALS",
             "MYSQL_PWD",
             "GH_PAT",
+            "SMTP_PASS",
+            "NPM_AUTH",
+            "npm_config__auth",
+            "DOCKER_AUTH_CONFIG",
+            "BEARER",
+            "SESSION_COOKIE",
         ] {
             assert!(is_private(name, ""), "{name}");
             assert!(!is_private(name, &format!("OTHER, {name}")), "{name}");
@@ -554,6 +566,14 @@ mod tests {
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "SSH_AUTH_SOCK",
+            "XAUTHORITY",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "SSH_ASKPASS",
+            "COMPASS_HOME",
+            // Tests and the network need them, with the password that can be inside.
+            "DATABASE_URL",
+            "HTTPS_PROXY",
         ] {
             assert!(!is_private(name, ""), "{name}");
         }

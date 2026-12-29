@@ -236,7 +236,8 @@ variables whose names look like a secret. `VARUNA_PASS_ENV=NPM_TOKEN,OTHER`
 passes the ones you name. The keys of Anthropic, OpenAI, Gemini, DeepSeek and
 OpenRouter never pass, because an agent could then bill the key instead of using
 your plan. The first command that fails in a session says which ones it did not
-get.
+get. An address with a password inside, such as `DATABASE_URL` or `HTTPS_PROXY`,
+does reach them, because tests and the network need it.
 
 Naming such a file in another way does not help: for `cat .en?`, a search through
 its folder or `git show HEAD:.env`, Varuna refuses or asks you first. It also asks
