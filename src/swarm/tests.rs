@@ -479,7 +479,8 @@ async fn no_change_leaves_nothing_behind_and_bad_setups_are_refused() {
         tasks: vec![task("a", "o")],
     };
     let config = Config::default();
-    for _ in 0..2 {
+    // The second round is a repository with no commit.
+    for missing in ["need a git repository", "needs one commit"] {
         let refused = run(
             plan.clone(),
             &workspace,
@@ -488,8 +489,8 @@ async fn no_change_leaves_nothing_behind_and_bad_setups_are_refused() {
             LiveSink::null(),
             CancellationToken::new(),
         );
-        assert!(matches!(refused.await, Err(Error::Config(_))));
-        // The second round is a repository with no commit.
+        let refused = refused.await.unwrap_err().to_string();
+        assert!(refused.contains(missing), "{refused}");
         git::run(plain.path(), &["init", "-q"]).await.unwrap();
     }
 }
