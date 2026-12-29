@@ -4,8 +4,9 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
+use super::delegate::Order;
 use super::shown::{Shown, shown};
-use super::tests::{Bench, bench, call, count, edit2, fails, say, test_config, write};
+use super::tests::{Bench, bench, call, count, edit2, fails, order, say, test_config, write};
 use super::*;
 use crate::BackendErrorKind;
 
@@ -378,7 +379,11 @@ async fn alone(
         asked: Default::default(),
     });
     let never = CancellationToken::new();
-    let turn = engine.work_of(agent.clone(), "claude", "do it", &never);
+    let order = Order {
+        message: "@claude do it",
+        ..order("claude", "do it")
+    };
+    let turn = engine.work_of(agent.clone(), order, &never);
     let outcome = turn.await.unwrap();
     drop(dir);
     let asked = agent.asked.lock().unwrap().clone();

@@ -100,6 +100,52 @@ fn a_sentence_begins_the_line_whatever_its_first_letter_is() {
     assert_eq!(press(&mut panel, Enter), Some(Reply::Said("y".into())));
 }
 
+/// Somebody who writes a message does not look at the question. An answer in words is none.
+#[test]
+fn words_that_answer_nothing_are_for_the_box() {
+    for (typed, for_the_box) in [
+        ("fix the tests", "f"),
+        ("now fix it", "now"),
+        ("nobody", "nob"),
+        ("no, any other day", ""),
+        ("yes please", ""),
+        ("yes", ""),
+    ] {
+        let mut panel = yes_or_no();
+        write(&mut panel, typed);
+        assert_eq!(panel.stray(), for_the_box, "{typed}");
+        assert_eq!(panel.hears_a_message(), !for_the_box.is_empty(), "{typed}");
+        press(&mut panel, Right);
+        assert!(!panel.hears_a_message(), "back at the question");
+    }
+    let mut panel = yes_or_no();
+    write(&mut panel, "no, not today");
+    assert!(show(&mut panel, 60, 20)[4].contains("not an answer"));
+    let mut panel = yes_or_no();
+    panel.paste("fix the tests");
+    assert_eq!(panel.stray(), "fix the tests");
+    // Here they are the reason of the refusal.
+    let mut panel = permission();
+    write(&mut panel, "fix the tests");
+    assert_eq!(panel.stray(), "");
+}
+
+#[test]
+fn letters_that_came_too_early_are_for_the_box_unless_they_are_an_answer() {
+    let early = |panel: &mut Panel, typed: &str| {
+        let letters = typed.chars().filter_map(|letter| panel.too_early(letter));
+        letters.collect::<Vec<_>>()
+    };
+    assert_eq!(early(&mut unread(), "yes"), [""; 0]);
+    assert_eq!(early(&mut unread(), "yes please"), [""; 0]);
+    assert_eq!(early(&mut unread(), "yyyyyy"), [""; 0], "a held key");
+    let mut panel = unread();
+    assert_eq!(early(&mut panel, "now"), ["now"]);
+    assert!(panel.hears_a_message());
+    // It may be a password, and the box shows what is in it.
+    assert_eq!(early(&mut Panel::line("Key", "", true), "hunter2"), [""; 0]);
+}
+
 #[test]
 fn escape_leaves_the_line_and_the_question_stays() {
     let mut panel = permission();
@@ -237,7 +283,7 @@ fn after_a_sentence_only_an_arrow_selects_something_else() {
     }
     write(&mut panel, "y");
     assert_eq!(panel.at, Some(1));
-    assert!(show(&mut panel, 60, 20)[4].contains("not an answer"));
+    assert!(show(&mut panel, 60, 20)[4].contains("waits in the box"));
     press(&mut panel, Left);
     assert_eq!(press(&mut panel, Enter), Some(Reply::Picked(0)));
     write(&mut panel, "no");

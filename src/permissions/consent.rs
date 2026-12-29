@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::{Approval, Approver, Decision, Lasts, Policy, Replaced, Saved, Wish};
 use crate::protocol::{LiveSink, ToolCall};
@@ -52,6 +52,46 @@ impl std::fmt::Debug for Consent {
 }
 
 impl Consent {
+    /// The second is where every question and its answer arrives.
+    pub fn new(
+        policy: Policy,
+        workspace: Workspace,
+        approver: Arc<dyn Approver>,
+        saved: Option<Saved>,
+        live: LiveSink,
+    ) -> (Self, UnboundedReceiver<Value>) {
+        let (records, decided) = unbounded_channel();
+        let consent = Self {
+            policy,
+            workspace,
+            who: None,
+            approver,
+            saved,
+            turn: Arc::default(),
+            records,
+            live,
+        };
+        (consent, decided)
+    }
+
+    /// Read before every message, because another chat may have changed the list, and a pull may have
+    /// ended the trust in this project.
+    pub fn load_saved(&self) {
+        let Some(saved) = &self.saved else {
+            return;
+        };
+        let rules = match saved.rules() {
+            Ok(rules) if saved.counts() => rules,
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                self.live
+                    .notice(format!("Nothing you allowed for good counts now: {error}"));
+                Vec::new()
+            }
+        };
+        self.policy.set_saved(rules);
+    }
+
     /// For somebody who works beside others, on a copy of these files.
     pub fn for_helper(&self, copy: &Path, live: &LiveSink) -> crate::Result<Self> {
         Ok(Self {

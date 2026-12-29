@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::yama;
@@ -31,6 +31,7 @@ pub mod context;
 mod delegate;
 mod graph_tool;
 mod history;
+mod lead;
 mod media;
 mod mention;
 mod model;
@@ -51,8 +52,9 @@ pub mod undo;
 mod worker;
 
 pub(crate) use delegate::installed;
-use router::{Router, Target};
-pub use team::Gate;
+pub use lead::Starts;
+use router::Router;
+pub use team::{Gate, UNASKED_IN_COPY, agents};
 
 /// Same call with the same result this many times in a row is refused; twice that ends the turn.
 const MAX_REPEATS: usize = 3;
@@ -143,8 +145,10 @@ pub struct Engine {
     agent_skills: HashMap<String, BTreeSet<String>>,
     /// How many of `messages` each of those sessions knows.
     agents_seen: HashMap<String, usize>,
-    /// Agents the user allowed for the rest of this session, and whether to write too.
+    /// Agents the user always lets start in this chat.
     agents_allowed: Arc<Mutex<HashSet<String>>>,
+    /// The lines about agents that work without a question, each shown once.
+    agents_told: Arc<Mutex<HashSet<String>>>,
     /// Extra context for the next turn, from hooks.
     pending_context: Option<String>,
     /// The last of it that a message was given.
@@ -251,19 +255,15 @@ impl Engine {
         }
         let plan_pending = config.require_plan && !past.approved;
         let policy = Policy::new(config.mode, config.permissions.clone(), plan_pending);
-        let (records, decided) = unbounded_channel();
         let reports = reports::Reports::default();
         let live = reports.listen_for_notices(&live);
-        let consent = Consent {
-            policy: policy.clone(),
-            workspace: workspace.clone(),
-            who: None,
+        let (consent, decided) = Consent::new(
+            policy.clone(),
+            workspace.clone(),
             approver,
             saved,
-            turn: Arc::default(),
-            records,
-            live: reports.listen(&live),
-        };
+            reports.listen(&live),
+        );
         let purse = purse::Purse::default();
         if trusted {
             let tool = team::TeamTool::new(config.clone(), purse.clone(), consent.clone());
@@ -294,6 +294,7 @@ impl Engine {
                 ..SharedState::default()
             })),
             agents_allowed: Arc::default(),
+            agents_told: Arc::default(),
             checkpoint: None,
             undo_from: None,
             wrote: BTreeSet::new(),
@@ -361,12 +362,7 @@ impl Engine {
         self.turn_with(input, jobs, cancel).await
     }
 
-    /// Whether `turn` would start an agent with this message.
-    pub fn starts_an_agent(&self, input: &str) -> bool {
-        let named = self.jobs(input).is_ok_and(|jobs| !jobs.is_empty());
-        named || matches!(self.router.main(), Target::Agent(_))
-    }
-
+    /// What each agent that the message names has to do.
     fn jobs(&self, input: &str) -> Result<Vec<Job>> {
         mention::named(input, self.workspace.root(), &self.config)
     }
@@ -400,7 +396,7 @@ impl Engine {
             .take_warnings()
             .into_iter()
             .for_each(|warning| self.live.notice(warning));
-        self.load_saved();
+        self.consent().load_saved();
         if self.trusted && !self.helper {
             // The mode and the plan may be others than at the last turn.
             self.registry.register(Arc::new(self.team_tool()));
@@ -418,19 +414,30 @@ impl Engine {
         self.typed.get_or_insert_with(|| input.to_string());
         let mut jobs = jobs;
         let named = jobs.as_mut().map_or(&mut [][..], |jobs| jobs);
-        let to_agent = !named.is_empty() || matches!(self.router.main(), Target::Agent(_));
+        let to_agent = match &*named {
+            [] => matches!(self.router.main(), router::Target::Agent(_)),
+            // A model that is named alone leads the turn, and sees them itself.
+            [job] => !router::is_model(&job.agent),
+            _ => true,
+        };
         let files = self.attached_lines(to_agent);
         named.iter_mut().for_each(|job| job.task += &files);
-        let mut input = input.to_owned() + &files;
-        if let Some(context) = &context {
-            input += &context_block(context);
-        }
+        let with_context = |text: &str| match &context {
+            Some(context) => text.to_owned() + &context_block(context),
+            None => text.to_string(),
+        };
+        let input = with_context(&(input.to_owned() + &files));
         let attached = self.attached.len();
-        let outcome = match (jobs, self.router.main().clone()) {
-            (Err(error), _) => Err(error),
-            (Ok(jobs), _) if !jobs.is_empty() => self.team_turn(&input, jobs, cancel).await,
-            (_, Target::Model(_)) => self.model_turn(&input, cancel).await,
-            (_, Target::Agent(id)) => self.agent_turn(&id, &input, cancel).await,
+        let outcome = match jobs {
+            Err(error) => Err(error),
+            Ok(mut jobs) => match &mut jobs[..] {
+                [] => self.usual_turn(&input, cancel).await,
+                [job] => {
+                    job.task = with_context(&job.task);
+                    self.named_turn(&input, job, cancel).await
+                }
+                _ => self.team_turn(&input, jobs, cancel).await,
+            },
         };
         let outcome = self.give_back(outcome);
         // They belong to a message that did not get as far as the session.

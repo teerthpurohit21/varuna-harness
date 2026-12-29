@@ -533,7 +533,7 @@ impl AgentBackend for CliAgent {
         let run = Run {
             agent: self,
             task: &task,
-            live: &live,
+            live: &live.stopped_by(&cancel),
             cancel: &cancel,
         };
         let (ended, parsed) = if converses {

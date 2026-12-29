@@ -297,11 +297,49 @@ fn checks_share_a_line_and_say_what_was_not_checked() {
         .send(&verified(Rung::Test, Status::Failed));
     assert_eq!(
         turn.end(),
-        "  ✓ syntax  ? lint not checked, none set up here\n  ? types not checked, tool missing\n╭ ✗ tests failed\n│ error: it broke\n╰ cargo test\n"
+        "  ✓ syntax  ? types not checked, tool missing\n╭ ✗ tests failed\n│ error: it broke\n╰ cargo test\n  ? not set up here: lint\n"
     );
     turn.out.clear();
     turn.send(&verified(Rung::Lint, Status::Skipped));
     assert_eq!(turn.end(), "", "said once is enough");
+}
+
+#[test]
+fn checks_that_are_not_set_up_are_named_in_one_go() {
+    let mut turn = Turn::new();
+    turn.send(&verified(Rung::Syntax, Status::Skipped))
+        .send(&verified(Rung::Lint, Status::Skipped))
+        .say("Now the second file.\n")
+        .send(&verified(Rung::Syntax, Status::Passed))
+        .send(&verified(Rung::Lint, Status::Skipped))
+        .say("Done.\n")
+        .send(&verified(Rung::Test, Status::Skipped));
+    let rest =
+        "● Now the second file.\n\n  ✓ syntax\n\n● Done.\n\n  ? not set up here: lint, tests\n";
+    assert_eq!(turn.end(), rest);
+    assert!(!turn.view.unchecked());
+}
+
+#[test]
+fn a_project_without_any_check_is_told_in_one_line() {
+    let mut turn = Turn::new();
+    let rungs = [
+        Rung::Syntax,
+        Rung::Format,
+        Rung::Lint,
+        Rung::Diagnostics,
+        Rung::Test,
+    ];
+    for rung in rungs {
+        turn.send(&verified(rung, Status::Skipped));
+    }
+    let line = "  ? nothing checked it: no syntax, format, lint, types or tests set up here\n";
+    assert_eq!(turn.end(), line);
+    assert!(turn.view.unchecked());
+    turn.out.clear();
+    turn.send(&verified(Rung::Test, Status::Skipped));
+    assert_eq!(turn.end(), "", "said once is enough");
+    assert!(!turn.view.unchecked(), "so the line below has to say it");
 }
 
 #[test]
@@ -345,6 +383,20 @@ fn a_model_that_a_stray_key_speaks_for_is_no_change_of_model() {
         trigger: "env:GROQ_API_KEY".into(),
     });
     assert_eq!(turn.view.asker(None), "groq/m");
+    assert_eq!(turn.end(), "");
+}
+
+#[test]
+fn whoever_was_named_for_a_turn_speaks_in_it_without_another_line() {
+    let mut turn = Turn::new();
+    for (who, why) in [("openai/m", "default"), ("claude", "named_for_this_turn")] {
+        turn.send(&LiveEvent::Routing {
+            role: Role::Edit,
+            backend: who.into(),
+            trigger: why.into(),
+        });
+        assert_eq!(turn.view.asker(None), who);
+    }
     assert_eq!(turn.end(), "");
 }
 
@@ -575,6 +627,46 @@ fn a_step_the_user_said_no_to_is_not_reported_again() {
     assert_eq!(turn.end(), "");
 }
 
+/// The last line may be the harmful one. This is a chat that is opened again, or a rule that said no.
+#[test]
+fn all_of_a_command_that_was_not_allowed_is_shown() {
+    let long = format!("echo {}; rm -r private", "a".repeat(120));
+    for (command, rows) in [
+        (
+            "echo 1\n\n  echo 2\nrm -r private",
+            "echo 1\n│   echo 2\n│ rm -r private",
+        ),
+        (long.as_str(), long.as_str()),
+    ] {
+        let mut turn = Turn::new();
+        turn.width = 200;
+        let run = json!({ "command": command });
+        turn.step("bash", run, Outcome::Denied, "The user said no.");
+        let card = format!("╭ $ {rows}\n│ The user said no.\n╰ not allowed\n");
+        assert_eq!(turn.end(), card);
+    }
+}
+
+#[test]
+fn a_flood_of_a_command_that_was_not_allowed_says_what_is_missing() {
+    let mut turn = Turn::new();
+    let run = json!({ "command": "echo\n".repeat(MAX_OUTPUT + 6) });
+    turn.step("bash", run, Outcome::Denied, "The user said no.");
+    let shown = turn.end();
+    assert!(
+        shown.ends_with("╰ not allowed  5 more lines, ctrl-o shows them\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_command_of_several_lines_says_how_many_are_not_shown() {
+    let mut turn = Turn::new();
+    let run = json!({"command": "\ncargo build\n\ncargo test\nls\n"});
+    turn.step("bash", run, Outcome::Success, "");
+    assert_eq!(turn.end(), "  $ cargo build  +2 lines  0.0s\n");
+}
+
 #[test]
 fn a_step_that_failed_for_one_reason_is_one_line() {
     let mut turn = Turn::new();
@@ -595,6 +687,20 @@ fn places_in_one_file_are_told_apart() {
         turn.end(),
         "╭ ± a.rs\n│ -a\n│ +b\n│ ⋮\n│ -c\n│ +d\n╰ +2 -2\n"
     );
+}
+
+#[test]
+fn the_rest_of_a_long_change_has_no_line_numbers_of_the_diff_either() {
+    let mut turn = Turn::new();
+    turn.start("edit", json!({"path": "a.rs"}));
+    let long = "+x\n".repeat(MAX_DIFF);
+    let diff = format!("@@ -0,0 +1,60 @@\n{long}@@ -9 +69 @@\n-c\n+d");
+    turn.send(&LiveEvent::ToolEnd {
+        result: result(Outcome::Success, "", Some(&diff)),
+    });
+    turn.end();
+    let all = printed(&turn.view.toggle_details(), turn.width);
+    assert!(all.contains("⋮\n    -c\n") && !all.contains("@@"), "{all}");
 }
 
 #[test]

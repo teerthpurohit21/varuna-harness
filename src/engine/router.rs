@@ -9,6 +9,14 @@ use crate::permissions::check_agent;
 use crate::protocol::{AgentBackend, ModelBackend, Role};
 use crate::{Error, Result};
 
+/// Whether the name is that of a model, and not that of an agent.
+pub(super) fn is_model(name: &str) -> bool {
+    name.contains('/')
+}
+
+/// Why somebody else than usual leads a turn: the message names only this one.
+pub(super) const NAMED: &str = "named_for_this_turn";
+
 /// What does the work for a session: a model Varuna drives, or a vendor agent it delegates to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -19,7 +27,7 @@ pub enum Target {
 impl Target {
     pub fn parse(spec: &str) -> Result<Self> {
         let spec = spec.trim();
-        if spec.contains('/') {
+        if is_model(spec) {
             return Ok(Self::Model(spec.into()));
         }
         if backends::agent(spec).is_some() {
@@ -45,6 +53,8 @@ impl Target {
 pub struct Router {
     config: Config,
     main: Target,
+    /// The model that the user named for the turn that runs. No other one does its work.
+    pub(super) named: Option<String>,
     /// The variable whose key the main model was found by, when the user chose no model.
     stray: Option<String>,
     built: HashMap<String, Arc<dyn ModelBackend>>,
@@ -63,6 +73,7 @@ impl Router {
         Ok(Self {
             config,
             main,
+            named: None,
             stray,
             built: HashMap::new(),
             #[cfg(test)]
@@ -84,6 +95,9 @@ impl Router {
 
     /// Why this model takes a turn. The first time, it also names a key that only happened to be there.
     pub(super) fn trigger(&mut self, spec: &str) -> String {
+        if self.named.is_some() {
+            return NAMED.into();
+        }
         let found = self.stray.take_if(|_| spec == self.main.label());
         found.map_or("default".into(), |variable| format!("env:{variable}"))
     }
@@ -100,7 +114,8 @@ impl Router {
 
     /// The model for a step. An agent can never be chosen here: it owns whole tasks only.
     pub async fn for_role(&mut self, role: Role) -> Result<(String, Arc<dyn ModelBackend>)> {
-        let spec = match (self.config.roles.get(&role), &self.main) {
+        let chosen = self.named.as_ref().or(self.config.roles.get(&role));
+        let spec = match (chosen, &self.main) {
             (Some(spec), _) => spec.clone(),
             (None, Target::Model(spec)) => spec.clone(),
             (None, Target::Agent(id)) => {
@@ -124,7 +139,7 @@ impl Router {
             .config
             .roles
             .get(&Role::Escalate)
-            .filter(|s| *s != current && s.contains('/'))?
+            .filter(|s| self.named.is_none() && *s != current && s.contains('/'))?
             .clone();
         self.get(&spec).await.ok().map(|b| (spec, b))
     }

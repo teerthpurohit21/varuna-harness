@@ -484,6 +484,7 @@ async fn no_change_leaves_nothing_behind_and_bad_setups_are_refused() {
             plan.clone(),
             &workspace,
             &config,
+            Vec::new(),
             LiveSink::null(),
             CancellationToken::new(),
         );

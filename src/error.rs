@@ -40,6 +40,9 @@ pub enum Error {
     Attached(String),
     #[error("Reconnect needed: {0}")]
     Credential(String),
+    /// This computer has no place for a key or a sign-in. No account needs to be connected again.
+    #[error("{0}")]
+    Unsaved(String),
     #[error("{provider}: {message}")]
     Backend {
         provider: String,
@@ -106,7 +109,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(_) | Self::Attached(_) => 2,
-            Self::Credential(_) => 3,
+            Self::Credential(_) | Self::Unsaved(_) => 3,
             Self::Permission(_) | Self::Trust(_) => 4,
             Self::SessionBusy(_) | Self::SessionCorrupt(_) | Self::Ledger(_) => 5,
             Self::Backend { .. } => 6,

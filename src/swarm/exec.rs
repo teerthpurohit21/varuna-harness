@@ -1260,19 +1260,26 @@ pub(super) async fn ignore_state_dir(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn check_repo(repo: &Path) -> Result<()> {
-    if !git::is_repo(repo).await {
-        return Err(Error::Config(format!(
-            "several agents at once need a git repository. Run `git init` and commit in {}, or name one agent",
-            repo.display()
-        )));
+/// Each of several agents gets a copy of the files, which git makes.
+pub(crate) async fn check_repo(repo: &Path) -> Result<()> {
+    if git::is_repo(repo).await {
+        return Ok(());
     }
+    Err(Error::Other(format!(
+        "several agents at once need a git repository. Run `git init` in {}, or name one agent",
+        repo.display()
+    )))
+}
+
+/// A swarm works on the last commit.
+async fn check_commit(repo: &Path) -> Result<()> {
+    check_repo(repo).await?;
     if git::run(repo, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
         .await
         .is_err()
     {
-        return Err(Error::Config(
-            "several agents at once need one commit to start from. Commit your files first, or name one agent".into(),
+        return Err(Error::Other(
+            "a swarm needs one commit to start from. Commit your files first".into(),
         ));
     }
     Ok(())
@@ -1377,7 +1384,7 @@ pub(super) async fn run(
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
     validate(&plan)?;
-    check_repo(workspace.root()).await?;
+    check_commit(workspace.root()).await?;
     let tasks = assign(plan, &agents, config)?;
     let crew = crew(&tasks, agents, config)?;
     ignore_state_dir(workspace.root()).await?;
@@ -1395,7 +1402,7 @@ pub(super) async fn resume(
     live: LiveSink,
     cancel: CancellationToken,
 ) -> Result<SwarmReport> {
-    check_repo(workspace.root()).await?;
+    check_commit(workspace.root()).await?;
     let state = journal.state();
     let crew = crew(&state.tasks, agents, config)?;
     let merged = |r: &Record| r.report.state == TaskState::Merged;

@@ -557,6 +557,7 @@ pub struct LiveSink {
     events: Option<UnboundedSender<LiveEvent>>,
     agent: Option<String>,
     keeper: Option<Keeper>,
+    stop: Option<CancellationToken>,
 }
 
 /// Gets the events too, and writes them down.
@@ -583,9 +584,8 @@ impl LiveSink {
     /// A sink whose events are wrapped in `LiveEvent::Agent` under this label.
     pub fn for_agent(&self, agent: impl Into<String>) -> Self {
         Self {
-            events: self.events.clone(),
             agent: Some(agent.into()),
-            keeper: self.keeper.clone(),
+            ..self.clone()
         }
     }
 
@@ -608,12 +608,27 @@ impl LiveSink {
         }
     }
 
+    /// The same sink, for somebody whom this token stops. A program reports the work that a stop ended
+    /// as failed or refused, each in its own way.
+    pub fn stopped_by(&self, stop: &CancellationToken) -> Self {
+        Self {
+            stop: Some(stop.clone()),
+            ..self.clone()
+        }
+    }
+
     /// Whose events these are. `None` for the one that leads.
     pub fn agent(&self) -> Option<&str> {
         self.agent.as_deref()
     }
 
-    pub fn send(&self, event: LiveEvent) {
+    pub fn send(&self, mut event: LiveEvent) {
+        if let LiveEvent::ToolEnd { result } = &mut event
+            && matches!(result.outcome, Outcome::Error | Outcome::Denied)
+            && self.stop.as_ref().is_some_and(|stop| stop.is_cancelled())
+        {
+            result.outcome = Outcome::Cancelled;
+        }
         let keeper = self.keeper.as_ref();
         let keeper = keeper.filter(|k| k.all || matches!(event, LiveEvent::Notice { .. }));
         let event = match &self.agent {

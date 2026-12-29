@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::path::Path;
 
+use crate::backends;
 use crate::config::Config;
 use crate::swarm::Job;
 use crate::{Error, Result};
@@ -22,7 +23,8 @@ pub(super) fn named(message: &str, root: &Path, config: &Config) -> Result<Vec<J
     jobs(message, &known)
 }
 
-/// The parts of a message that name an agent, or nothing when it names none.
+/// The parts of a message that name an agent, or nothing when it names none. An agent that is named alone
+/// gets the whole message, in which its name is a word like any other.
 /// Agents named in a row share the text after them; one named at the very end gets the text before.
 /// A `then` right before a name lets that agent and all after it wait for those before.
 fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
@@ -31,6 +33,19 @@ fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
         return Ok(Vec::new());
     };
     let before = &message[..first.start];
+    if let [only] = &found[..]
+        && !tidy(before).is_empty()
+        && !tidy(&message[only.end..]).is_empty()
+    {
+        let (id, rest) = (backends::split(&only.name).0, &message[only.end..]);
+        return Ok(vec![Job {
+            agent: only.name.clone(),
+            task: format!("{before}{id}{rest}"),
+            read_only: false,
+            after: 0,
+            context: None,
+        }]);
+    }
     let before = tidy(without_then(before).unwrap_or(before));
     let mut jobs: Vec<Job> = Vec::new();
     let mut waiting: Vec<(&str, usize)> = Vec::new();
@@ -72,7 +87,7 @@ fn jobs(message: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
         }
         give(&mut waiting, before);
     }
-    if jobs.len() > 1 || !before.is_empty() {
+    if jobs.len() > 1 {
         // Everybody before the last `then` has somebody waiting for it.
         let waited_for = jobs.last().map_or(0, |job| job.after);
         for (at, job) in jobs.iter_mut().enumerate() {
@@ -242,8 +257,28 @@ mod tests {
         assert_eq!(split(&format!("Summarise this\n\n{file}")), []);
         assert_eq!(
             split(&format!("{file}\n\n@claude is this right?")),
-            pairs(&[("claude", "is this right?")])
+            [("claude".into(), format!("{file}\n\nclaude is this right?"))]
         );
+    }
+
+    #[test]
+    fn an_agent_that_is_named_alone_gets_the_whole_message() {
+        for (message, task) in [
+            (
+                "The cart is slow. @claude: find out why",
+                "The cart is slow. claude: find out why",
+            ),
+            (
+                "Please have @claude fix the bug",
+                "Please have claude fix the bug",
+            ),
+            ("explain the cache, @claude", "explain the cache"),
+            ("@claude explain the cache", "explain the cache"),
+        ] {
+            let jobs = jobs(message, &|name| name == "claude").unwrap();
+            assert_eq!(jobs[0].task, task);
+            assert_eq!(jobs[0].context, None, "nobody else has a part in it");
+        }
     }
 
     /// Each agent with its task and how many before it have to be finished first.

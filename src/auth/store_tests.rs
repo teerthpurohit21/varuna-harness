@@ -589,12 +589,21 @@ fn no_keyring_means_nothing_is_saved_and_the_message_offers_the_environment() {
     let error = store
         .save("deepseek", "work", key("sentinel-secret"))
         .unwrap_err();
-    assert!(matches!(error, Error::Credential(_)));
+    let lost = Error::Credential(String::new());
+    assert_eq!(error.exit_code(), lost.exit_code());
     let text = error.to_string();
     assert!(
         text.contains("set DEEPSEEK_API_KEY") && !text.contains("sentinel"),
         "{text}"
     );
+    assert!(!text.contains("Reconnect"), "nothing was connected: {text}");
+    assert!(text.contains("never in a file"), "{text}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            text.contains("GNOME Keyring") && text.contains("KWallet"),
+            "{text}"
+        );
+    }
     assert!(!dir.path().join(CATALOG).exists());
 }
 
