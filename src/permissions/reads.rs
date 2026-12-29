@@ -25,8 +25,8 @@ pub(super) const UNKNOWN: &str = "and it does not show beforehand which files th
 /// Flags as getopt writes them: `k:` takes a value, `u::` only one that is glued to it. Long ones
 /// have `=` and `?` for the same.
 pub(super) struct Flags {
-    short: &'static str,
-    long: &'static str,
+    pub short: &'static str,
+    pub long: &'static str,
 }
 
 const SORT: Flags = Flags {
@@ -116,7 +116,7 @@ const FIND: &str = "H L P E a amin and anewer atime cmin cnewer ctime daystart d
 pub(super) struct Words<'a> {
     /// Each with its value, which is empty when it has none.
     pub flags: Vec<(&'a str, &'a str)>,
-    operands: Vec<&'a str>,
+    pub operands: Vec<&'a str>,
     /// Flags that are not on the list.
     pub unknown: Vec<&'a str>,
 }

@@ -19,6 +19,7 @@ pub(crate) use shell::script_of;
 use shell::{Segment, program, unwrap};
 pub(crate) use state::{Place, State};
 pub(crate) use trust::executable_config;
+pub(crate) use usual::{SCRIPTS, covers_usual};
 
 pub mod checkpoint;
 mod consent;
@@ -33,6 +34,7 @@ mod state;
 mod store;
 pub mod take_back;
 pub mod trust;
+mod usual;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -220,14 +222,7 @@ impl Policy {
         } else {
             subjects
         };
-        // A shell call's `cwd` arrives as a Read subject beside the command.
-        let base = subjects
-            .iter()
-            .find_map(|s| match s {
-                Subject::Read(path) => Some(path.as_path()),
-                _ => None,
-            })
-            .unwrap_or(workspace.root());
+        let base = folder(subjects).unwrap_or(workspace.root());
         let mut ask = None;
         for subject in subjects {
             match self.decide_one(tool, subject, base, workspace) {
@@ -366,7 +361,7 @@ impl Policy {
                     (found.outside.is_none() || !git(part))
                         && reads::segment_read_only(part, base, ws)
                 };
-                exec_allowed(&allow, tool, command, harmless)
+                exec_allowed(&allow, tool, command, base, ws, harmless)
             }
             Subject::External(what) if what == NO_RULE => false,
             _ => allow.iter().any(|r| grants(r, tool, subject, ws)),
@@ -520,7 +515,10 @@ impl Policy {
             )
         };
         match subject {
-            Some(Subject::Exec(command)) => format!("{tool}({})", exec_pattern(command)),
+            Some(Subject::Exec(command)) => {
+                let base = folder(subjects).unwrap_or(workspace.root());
+                format!("{tool}({})", exec_pattern(command, base, workspace))
+            }
             Some(Subject::Read(path) | Subject::Search { folder: path, .. }) => {
                 path_rule("read", path)
             }
@@ -540,6 +538,14 @@ impl Policy {
             _ => tool.to_string(),
         }
     }
+}
+
+/// The `cwd` of a shell call, which arrives as a Read subject beside the command.
+fn folder(subjects: &[Subject]) -> Option<&Path> {
+    subjects.iter().find_map(|subject| match subject {
+        Subject::Read(path) => Some(path.as_path()),
+        _ => None,
+    })
 }
 
 /// The first files of each kind that a command finds by itself.
@@ -1214,6 +1220,8 @@ fn exec_allowed(
     rules: &[&String],
     tool: &str,
     command: &str,
+    base: &Path,
+    ws: &Workspace,
     harmless: impl Fn(&Segment) -> bool,
 ) -> bool {
     let patterns = exec_patterns(rules, tool);
@@ -1224,53 +1232,26 @@ fn exec_allowed(
     let parsed = shell::parse(command);
     !parsed.opaque
         && !parsed.segments.is_empty()
-        && parsed.segments.iter().all(|s| {
-            let text = s.words.join(" ");
-            patterns.iter().flatten().any(|p| wildcard(p, &text)) || harmless(s)
-        })
+        && shell::places(&parsed.segments, base)
+            .iter()
+            .all(|(s, places)| {
+                let mut patterns = patterns.iter().flatten();
+                patterns.any(|p| usual::covers(p, s, places, ws)) || harmless(s)
+            })
 }
 
-/// Where whatever follows does no more harm than the command somebody has just allowed.
-const WIDE: &[&str] = &[
-    "git add",
-    "git commit",
-    "cargo test",
-    "cargo build",
-    "cargo check",
-    "cargo clippy",
-    "cargo fmt",
-    "cargo doc",
-    "cargo bench",
-    "go test",
-    "go build",
-    "go vet",
-    "npm test",
-    "pnpm test",
-    "yarn test",
-    "bun test",
-    "uv run pytest",
-    "gh pr view",
-    "gh pr list",
-    "gh pr diff",
-    "gh pr checks",
-    "gh issue view",
-    "gh issue list",
-    "gh run view",
-    "gh run list",
-];
-
-/// The start of the command when that is on the list, or a script of the project; otherwise exactly
+/// The start of the command when what follows is usual, or a script of the project; otherwise exactly
 /// the command.
-fn exec_pattern(command: &str) -> String {
+fn exec_pattern(command: &str, base: &Path, ws: &Workspace) -> String {
     let parsed = shell::parse(command);
+    let places = [base.to_path_buf()];
     if let [segment] = parsed.segments.as_slice()
         && !parsed.opaque
     {
-        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
-        let starts = |wide: &&&str| words.starts_with(&wide.split(' ').collect::<Vec<_>>());
-        if let Some(wide) = WIDE.iter().find(starts) {
-            return format!("{wide}*");
+        if let Some(start) = usual::start_of(segment, &places, ws) {
+            return format!("{start}*");
         }
+        let words: Vec<&str> = segment.words.iter().map(String::as_str).collect();
         // The star comes after a space: `npm run build*` would allow `npm run build:publish`.
         if let ["npm" | "pnpm" | "yarn" | "bun", "run", script, _, ..] = words[..]
             && script
@@ -1278,6 +1259,7 @@ fn exec_pattern(command: &str) -> String {
                 .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
             // Seen by others and hard to take back, so a dry run must not allow the real thing.
             && !["push", "publish", "deploy", "release"].iter().any(|w| script.contains(w))
+            && usual::is_usual_script(segment, &places, ws)
         {
             return format!("{} run {script} *", words[0]);
         }

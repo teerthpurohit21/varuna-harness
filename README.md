@@ -181,8 +181,9 @@ everything if your files changed meanwhile and the result no longer fits.
 
 One question before they start says who starts and what a yes covers. Edits in
 the copies need no more questions. Commands other than ordinary builds and tests
-still do, one by one; an agent that cannot ask runs them without, and the
-question says so.
+still do, one by one: `npm run build` and `make test` are ordinary, `npm run
+publish` and a bare `make` are not. An agent that cannot ask runs them without,
+and the question says so.
 
 You can also just ask: "have codex and gemini each review this". Claude, Codex
 and API models that lead a chat can start other agents themselves. Agents
@@ -223,6 +224,11 @@ allow = ["bash(cargo test*)"]
 ask = ["bash(git push*)"]
 deny = ["read(private/**)", "edit(migrations/**)"]
 ```
+
+After an ordinary build, test, `git add`, `git commit` or a `gh` command that only
+looks, the star stands for the usual options. An option that names a program or
+another project, such as `cargo test --config`, is still a question, and "always"
+then keeps exactly that command. `bash(cargo *)` covers everything.
 
 Files that hold credentials (`.env`, `*.pem`, `*.key`, `.npmrc`, `.ssh` and
 others) are refused in every mode. Programs that Varuna starts do not see
