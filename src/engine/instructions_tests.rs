@@ -345,7 +345,7 @@ async fn a_rule_that_denies_reading_holds_for_them_too() {
 /// Everything the model has in front of it in this request.
 fn all_text(request: &Request) -> String {
     let messages = request.messages.iter().map(|message| match message {
-        Message::User { text } | Message::Assistant { text, .. } => text.clone(),
+        Message::User { text, .. } | Message::Assistant { text, .. } => text.clone(),
         Message::Tool { results } => results
             .iter()
             .map(|result| result.content.as_str())
