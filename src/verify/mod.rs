@@ -14,8 +14,12 @@ mod before;
 mod copy;
 mod detect;
 mod findings;
+// Other systems offer no way to do it, so nobody reads its rules there.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod guard;
+mod history;
 mod leads;
+mod moved;
 mod old;
 mod reason;
 mod run;
@@ -24,8 +28,10 @@ mod trial;
 mod untracked;
 
 pub use before::Before;
+pub use history::{History, Noted};
 pub use old::question;
 use run::{Job, Ran};
+pub use untracked::Beside;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most syntax errors that are shown.
@@ -96,6 +102,17 @@ impl Evidence {
     pub fn is_unclear(&self) -> bool {
         self.status == Status::Inconclusive && self.exit_code.is_some()
     }
+}
+
+/// The names of the tests that failed, for a run that said this.
+pub fn failed_tests(output: &str) -> Vec<String> {
+    let output = findings::Output {
+        text: output,
+        errors: 0,
+        cut: false,
+    };
+    let findings = findings::Findings::read(&output, Rung::Test, &[], false);
+    findings.tests().into_iter().map(Into::into).collect()
 }
 
 /// Worst status that matters: any that rejects fails; all-`Passed`/`Skipped` with at least one `Passed` passes.

@@ -65,13 +65,7 @@ pub(super) fn place() -> io::Result<PathBuf> {
     };
     std::fs::create_dir_all(&above)?;
     let place = above.join("varuna-before");
-    let mut folder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-    match folder.create(&place) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
-    }
+    crate::state::folder(&place)?;
     if !is_own(&place.symlink_metadata()?) {
         let why = format!("'{}' is not a private folder", place.display());
         return Err(io::Error::other(why));
@@ -154,7 +148,9 @@ fn open_up(path: &Path) -> io::Result<()> {
         let mut rights = found.permissions();
         #[cfg(unix)]
         std::os::unix::fs::PermissionsExt::set_mode(&mut rights, 0o700);
+        // What this warns of is Unix.
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         rights.set_readonly(false);
         std::fs::set_permissions(path, rights)?;
     }

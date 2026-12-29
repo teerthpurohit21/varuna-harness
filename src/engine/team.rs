@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::delegate::{skill_texts, still_trusted};
 use super::purse::Purse;
 use super::worker::ModelWorker;
-use super::{Engine, Stop, TurnOutcome, describe, prompt, synthetic};
+use super::{Engine, Stop, TurnOutcome, describe, history, prompt, synthetic};
 use crate::backends::{
     self,
     agent::{self, Approve},
@@ -31,7 +31,7 @@ use crate::process::Family;
 use crate::protocol::*;
 use crate::swarm::{self, Audience, Job, TeamReport};
 use crate::tools::{Registry, Subject, Tool, ToolCtx, ToolOutput};
-use crate::verify::{Evidence, Status, verdict};
+use crate::verify::{Beside, Evidence, Status, verdict};
 use crate::workspace::Workspace;
 use crate::{Error, Result};
 
@@ -249,7 +249,16 @@ impl Gate {
         let wanted = each(names, work);
         Ok(match self.ask(&wanted, By::Name, cancel).await? {
             Some(No { who, .. }) => {
-                live.notice(format!("{who} will only read this time."));
+                let and_why = match (self.consent.approver.attended(), self.consent.policy.mode) {
+                    (true, _) => " this time.",
+                    (false, Mode::Ask) => {
+                        ", because nobody can be asked here. `--mode accept-edits` lets them change files."
+                    }
+                    (false, _) => {
+                        ", because one of your rules says to ask first and nobody can be asked here."
+                    }
+                };
+                live.notice(format!("{who} will only read{and_why}"));
                 DelegateAccess::ReadOnly
             }
             None => DelegateAccess::WorkspaceWrite,
@@ -361,7 +370,22 @@ impl Gate {
         }
         let ids: Vec<&str> = unsure.iter().map(|(id, _)| id.as_str()).collect();
         let rules: Vec<String> = ids.iter().map(|id| format!("{NAME}({id})")).collect();
-        let rule = rules.join(" ");
+        let rule = match self.consent.approver.attended() {
+            true => rules.join(" "),
+            // It stands in a list for the settings, and only when it would help there.
+            false => {
+                let helps = |rule: &String| {
+                    let subject = [Subject::External(rule.clone())];
+                    let rules = self.rules_for(Work::InCopies, by);
+                    let workspace = &self.consent.workspace;
+                    rules.useful_setting(NAME, &subject, workspace).is_some()
+                };
+                match rules.iter().all(helps) {
+                    true => rules.join("\", \""),
+                    false => String::new(),
+                }
+            }
+        };
         let call = match by {
             By::Call(call) => call.clone(),
             By::Name => ToolCall {
@@ -959,6 +983,7 @@ impl Engine {
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    Some(done) = self.reports.next() => self.reports.write(&done, &mut self.session)?,
                 }
             }
         };
@@ -966,13 +991,14 @@ impl Engine {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
-                self.landed(None, &[]).await?;
+                self.landed(None, Beside::default(), &[]).await?;
                 let result = synthetic(&call.id, Outcome::Error, error.to_string());
                 self.session.record_result(&result)?;
                 return Err(error);
             }
         };
-        let changed = self.landed(report.change.clone(), &report.landed).await?;
+        let (change, beside) = (report.change.clone(), report.beside.clone());
+        let changed = self.landed(change, beside, &report.landed).await?;
         let (text, data, complete) = (report.text(), data(&report), report.complete());
         self.session.record_result(&ToolResult {
             data: data.clone(),
@@ -980,7 +1006,7 @@ impl Engine {
         })?;
         self.record_team(&data)?;
         // The chat goes on from here, whoever answers next.
-        self.push_answer(&text)?;
+        self.push_answer(&text, report.kept.as_deref().unwrap_or_default())?;
         if let Some(text) = report.kept {
             self.live.send(LiveEvent::Text { text });
         }
@@ -990,6 +1016,7 @@ impl Engine {
                 text,
                 changed,
                 checks: Status::Inconclusive,
+                unclear: false,
             });
         }
         let mut stop = if complete {
@@ -1003,6 +1030,7 @@ impl Engine {
                 text,
                 changed,
                 checks: Status::Skipped,
+                unclear: false,
             });
         }
         // To see whether a file moves during the checks.
@@ -1019,25 +1047,56 @@ impl Engine {
             stop = Stop::VerifyFailed;
         }
         let done = self.finish(stop, text, checks).await?;
+        if let Some(after) = report.change.and_then(|change| change.after) {
+            self.note_checks(after).await?;
+        }
         Ok(TurnOutcome { changed, ..done })
+    }
+
+    /// What the checks said about the team's work, which is in the session already. They change nothing
+    /// themselves, and what somebody did to the files meanwhile is not the team's.
+    async fn note_checks(&mut self, after: String) -> Result<()> {
+        let noted = self.before.ended(&after).await;
+        self.session.append("checkpoint", json!({"id": after}))?;
+        let nothing = Change {
+            before: after.clone(),
+            after: Some(after),
+        };
+        self.record_change(&nothing, Some(&noted))
     }
 
     /// Only what came from the team belongs to the message. What the user did to the files while it
     /// worked is theirs, so undo leaves it. Returns the files of the project that the team changed.
-    async fn landed(&mut self, change: Option<Change>, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    async fn landed(
+        &mut self,
+        change: Option<Change>,
+        beside: Beside,
+        files: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let after = match change.as_ref().and_then(|change| change.after.as_ref()) {
+            Some(after) => Some(self.before.ended(after).await),
+            None => None,
+        };
+        // From here on without a break: files that the team has changed must not look like somebody
+        // else's in a session that ends in the middle of this.
         let start = self.undo_from.take();
         if let Some(start) = start {
             let nothing = change.is_some() || files.is_empty();
-            self.record_change(&Change {
+            let noted = nothing.then(|| self.before.untouched());
+            let change = Change {
                 before: start.clone(),
                 after: nothing.then_some(start),
-            })?;
+            };
+            self.record_change(&change, noted.as_ref())?;
         }
         if let Some(change) = change {
-            self.checkpoint = None;
-            self.begin_changes(change.before.clone()).await?;
-            self.undo_from = None;
-            self.record_change(&change)?;
+            let history = history::of(self.session.events());
+            let begun = json!({"id": change.before, "noted": beside.noted()});
+            self.session.append("checkpoint", begun)?;
+            self.record_change(&change, after.as_ref())?;
+            let before = Some(&*change.before);
+            self.before.start_with(before, beside, history).await;
+            self.checkpoint = Some(change.before);
         }
         let inside = files.iter().filter(|file| file.is_relative());
         Ok(inside

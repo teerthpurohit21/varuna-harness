@@ -20,6 +20,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use super::{effort, install};
+use crate::permissions::SCRIPTS;
 use crate::process::{self, End, Finished, Limits, Placeholders, clip};
 use crate::protocol::{
     AgentBackend, Asks, DelegateAccess, DelegateStatus, Delegation, DelegationResult, LiveSink,
@@ -47,23 +48,22 @@ const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// An API key that codex reads in `exec` and nowhere else.
 const CODEX_KEY: &str = "CODEX_API_KEY";
 /// Ordinary builds and tests, which an agent that edits freely may run without a question.
-const BUILDS: [&str; 15] = [
+const BUILDS: [&str; 12] = [
     "cargo build",
     "cargo check",
     "cargo test",
     "cargo clippy",
     "cargo fmt",
     "npm test",
-    "npm run",
     "pnpm test",
-    "pnpm run",
     "pytest",
     "python -m pytest",
     "go build",
     "go test",
     "go vet",
-    "make",
 ];
+/// What runs `SCRIPTS`. Under another name it may publish or delete something.
+const RUNNERS: [&str; 3] = ["npm run", "pnpm run", "make"];
 /// Only looks, which our own rules know without a list.
 const LOOKS: [&str; 3] = ["git status", "git diff", "git log"];
 
@@ -73,10 +73,16 @@ pub fn asks_at_best(id: &str) -> Asks {
     cli.map_or(Asks::No, |cli| cli.asks)
 }
 
-/// `BUILDS` as rules of ours.
+/// `BUILDS`, and `SCRIPTS` with what runs them.
+fn build_commands() -> impl Iterator<Item = String> {
+    let scripts = |run| SCRIPTS.map(|script| format!("{run} {script}"));
+    let builds = BUILDS.into_iter().map(String::from);
+    builds.chain(RUNNERS.into_iter().flat_map(scripts))
+}
+
+/// The same as rules of ours, which let nothing unusual follow.
 pub fn builds() -> impl Iterator<Item = String> {
-    let rules = |build| [format!("bash({build})"), format!("bash({build} *)")];
-    BUILDS.into_iter().flat_map(rules)
+    build_commands().flat_map(|build| [format!("bash({build})"), format!("bash({build} *)")])
 }
 
 struct Cli {
@@ -156,8 +162,9 @@ fn claude_args(task: &Delegation) -> Vec<OsString> {
     args.extend(deny::claude_args(&task.deny, &task.workdir));
     let mut allowed = Vec::new();
     if free {
-        let commands = BUILDS.iter().chain(&LOOKS);
-        allowed.extend(commands.map(|command| format!("Bash({command}:*)")));
+        // Nothing may follow, because claude would let everything follow: another program, too.
+        let commands = build_commands().chain(LOOKS.map(String::from));
+        allowed.extend(commands.map(|command| format!("Bash({command})")));
     }
     if let Some(tools) = &task.tools {
         let server = json!({"command": tools.command, "args": tools.args});

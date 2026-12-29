@@ -594,7 +594,10 @@ impl Chat {
     }
 
     pub(super) fn take(&mut self, event: &LiveEvent) {
-        let now = Instant::now();
+        self.take_at(event, Instant::now());
+    }
+
+    pub(super) fn take_at(&mut self, event: &LiveEvent, now: Instant) {
         // The agents get their places when the first of them begins, and not when they are named: the
         // user may have to allow it first.
         if self.view.meet(event, now) {

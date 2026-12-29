@@ -4,10 +4,10 @@ use serde_json::{Value, json};
 
 use crate::process::clip;
 use crate::protocol::{LiveEvent, LiveSink, Outcome, ToolCall, ToolResult, Usage};
+use crate::tools::{MAX_OUTPUT_BYTES, cut_middle};
 
 const MAX_SUMMARY: usize = 32 << 10;
-pub(super) const MAX_TOOL_OUTPUT: usize = 8 << 10;
-const MAX_DIFF: usize = 64 << 10;
+pub(super) const MAX_REASON: usize = 8 << 10;
 
 #[derive(Debug, Default)]
 pub(super) struct Parsed {
@@ -70,7 +70,7 @@ fn claude_usage(usage: &Value) -> Usage {
 pub(super) fn waiting(parsed: &mut Parsed, live: &LiveSink, reason: &str, seconds: u64) {
     parsed.waits += 1;
     live.send(LiveEvent::Waiting {
-        reason: clip(reason, MAX_TOOL_OUTPUT),
+        reason: clip(reason, MAX_REASON),
         seconds,
         attempt: parsed.waits,
     });
@@ -133,11 +133,20 @@ fn claude_diff(report: &Value) -> Option<String> {
         lines.extend(content.lines().map(|line| format!("+{line}")));
     }
     let head = format!("--- a/{file}\n+++ b/{file}\n");
-    (!lines.is_empty()).then(|| clipped_diff(&(head + &lines.join("\n"))))
+    (!lines.is_empty()).then(|| clipped_diff(head + &lines.join("\n")))
 }
 
-pub(super) fn clipped_diff(diff: &str) -> String {
-    clip(diff, MAX_DIFF)
+/// These are shown and saved like those of our own tools, so the same limits hold.
+pub(super) fn clipped_diff(diff: String) -> String {
+    cut_middle(diff, MAX_OUTPUT_BYTES)
+}
+
+pub(super) fn clipped(output: &str) -> String {
+    let note = "\n[cut; `varuna trace` has all of it]";
+    if output.len() <= MAX_OUTPUT_BYTES {
+        return output.into();
+    }
+    cut_middle(output.into(), MAX_OUTPUT_BYTES - note.len()) + note
 }
 
 fn end(live: &LiveSink, id: &str, failed: bool, content: &str) {
@@ -153,7 +162,7 @@ fn result(id: &str, failed: bool, content: &str) -> ToolResult {
         } else {
             Outcome::Success
         },
-        content: clip(content, MAX_TOOL_OUTPUT),
+        content: clipped(content),
         diff: None,
         data: Value::Null,
         attachments: Vec::new(),
@@ -263,7 +272,7 @@ pub(super) fn claude(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                 } else {
                     message
                 };
-                parsed.error = Some(clip(why, MAX_TOOL_OUTPUT));
+                parsed.error = Some(clip(why, MAX_REASON));
                 parsed.auth_failed = event["api_error_status"].as_u64() == Some(401);
             }
             let usage = &event["usage"];
@@ -357,11 +366,11 @@ pub(super) fn codex(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
             );
         }
         ("turn.failed", _) => {
-            parsed.error = Some(clip(text(&event["error"], "message"), MAX_TOOL_OUTPUT))
+            parsed.error = Some(clip(text(&event["error"], "message"), MAX_REASON))
         }
         ("error", _) => {
             let message = text(event, "message");
-            parsed.error = Some(clip(message, MAX_TOOL_OUTPUT));
+            parsed.error = Some(clip(message, MAX_REASON));
             // "Reconnecting... 2/5 (why)", and "Reconnecting... waiting for network (why)".
             if let Some(what) = message.strip_prefix("Reconnecting... ") {
                 let why = what.split_once('(').map_or(what, |(_, why)| why);
@@ -419,7 +428,7 @@ pub(super) fn agy(event: &Value, parsed: &mut Parsed, live: &LiveSink) {
                 .into_iter()
                 .find(|s| !s.is_empty())
                 .unwrap_or("agy reported a failure");
-                parsed.error = Some(clip(why, MAX_TOOL_OUTPUT));
+                parsed.error = Some(clip(why, MAX_REASON));
             }
             let usage = &result["usage"];
             if usage.is_object() {

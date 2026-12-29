@@ -93,12 +93,28 @@ impl Reply {
         gap
     }
 
-    /// Something was shown that came from elsewhere, or as it was written. Whether a blank line was due.
-    pub fn shown(&mut self, spaced: bool) -> bool {
-        let due = self.after != After::Words && !self.spaced;
+    /// Something was shown that came from elsewhere.
+    pub fn shown(&mut self, spaced: bool) {
         self.after = After::Words;
         self.spaced = spaced;
-        due
+    }
+
+    /// A line of the reply is shown as it was written. Whether a blank line goes before it.
+    pub fn written(&mut self) -> bool {
+        let gap = self.is_apart();
+        self.fresh = false;
+        self.shown(false);
+        gap
+    }
+
+    /// The next words are a message of their own, even with nothing to see between the two.
+    pub fn part(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Whether the next words need a blank line above them.
+    fn is_apart(&self) -> bool {
+        (self.fresh || self.after != After::Words) && !self.spaced
     }
 
     fn step(&mut self, after: After) {
@@ -118,7 +134,7 @@ impl Reply {
                 self.after = After::Words;
                 continue;
             }
-            if self.after != After::Words && !self.spaced {
+            if self.is_apart() {
                 out.push(Line::blank());
             }
             self.after = After::Words;

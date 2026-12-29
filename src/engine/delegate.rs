@@ -78,6 +78,8 @@ impl Engine {
         let mut objective = input.to_string();
         let mut failures = 0;
         loop {
+            self.reports.close(&mut self.session)?;
+            self.reports.lead = Spoken::default();
             // Without it the agent works alone, which is no reason to fail.
             let mut lead = self
                 .serve_lead(access, asks == Asks::Tool)
@@ -120,8 +122,8 @@ impl Engine {
                 messages: inbox,
             };
             let started = std::time::Instant::now();
-            let mut spoken = Spoken::default();
-            let mut run = agent.run(task, spoken.listen(&self.live), cancel.clone());
+            let live = self.reports.listen(&self.live);
+            let mut run = agent.run(task, live.clone(), cancel.clone());
             let result = loop {
                 tokio::select! {
                     // The agent goes on only when all it has said so far is recorded: what it changes after
@@ -131,19 +133,19 @@ impl Engine {
                     Some(reference) = session_ids.recv() => {
                         self.session.append("delegation", json!({"agent": id, "status": "running", "session_ref": reference}))?;
                     }
-                    Some(message) = messages.recv() => self.interrupted(&mut spoken, &message).await?,
+                    Some(message) = messages.recv() => self.interrupted(&message).await?,
                     Some(note) = noted(&mut lead) => self.note(note)?,
                     Some(decided) = self.decided.recv() => {
                         self.session.append("permission", decided)?;
                     }
+                    Some(report) = self.reports.next() => self.reports.write(&report, &mut self.session)?,
                     result = &mut run => break result,
                 }
             };
             drop(run);
             while let Ok(message) = messages.try_recv() {
-                self.interrupted(&mut spoken, &message).await?;
+                self.interrupted(&message).await?;
             }
-            self.credit(spoken.edited());
             if let Some(lead) = lead {
                 for note in lead.close().await {
                     self.note(note)?;
@@ -189,8 +191,12 @@ impl Engine {
             if let Some(reference) = &result.session_ref {
                 self.agent_sessions.insert(id.into(), reference.clone());
             }
-            if let Some(answer) = spoken.rest(&result.summary) {
-                self.push_answer(&answer)?;
+            if let Some(answer) = self.reports.lead.rest(&result.summary) {
+                // Of work that did not end well, the reason follows below.
+                let is_answer = result.status == DelegateStatus::Completed;
+                let said = if is_answer { &result.summary } else { "" };
+                let shown = self.reports.lead.end(said);
+                self.push_answer(&answer, &shown)?;
             }
             self.agents_seen.insert(id.into(), self.messages.len());
             if let Some(undone) = undone {
@@ -209,7 +215,7 @@ impl Engine {
                 | DelegateStatus::TimedOut
                 | DelegateStatus::OverBudget
                 | DelegateStatus::Unreachable => {
-                    self.live.send(LiveEvent::Error { message: why });
+                    live.send(LiveEvent::Error { message: why });
                     return self
                         .finish(Stop::AgentFailed, text, Status::Inconclusive)
                         .await;
@@ -229,6 +235,7 @@ impl Engine {
                     text,
                     changed,
                     checks: Status::Skipped,
+                    unclear: false,
                 });
             }
             let evidence = self.check_all(&changed, cancel).await?;

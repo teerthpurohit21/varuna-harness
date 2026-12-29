@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::findings::{TEST_AGAIN, TEST_ONCE, pattern};
+use serde::{Deserialize, Serialize};
+
+use super::findings::{NAMELESS, TEST_AGAIN, TEST_ONCE, pattern};
 use crate::workspace::{slashed, without_root};
 
 /// A line of the output.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(super) struct Line {
     /// Without what never tells two failures apart: how long it took, and on which line it is.
     pub text: String,
@@ -43,6 +45,11 @@ pattern!(
 /// A line that is drawn, such as `=====`, or marks a place in the line above it.
 fn is_drawn(line: &str) -> bool {
     !line.is_empty() && !line.contains(char::is_alphanumeric)
+}
+
+/// Where the code of others was on the way to the failure.
+pub(super) fn is_of_others(line: &str) -> bool {
+    OF_OTHERS.is_match(line)
 }
 
 // What a runner says about the whole run or about a test that passed.
@@ -143,7 +150,8 @@ pub(super) fn is_group(lines: &[&str], at: usize) -> bool {
     let own = lines.get(at).map_or(0, |line| depth(line));
     let holds = |line: Option<&&str>| {
         line.is_some_and(|line| {
-            depth(line) > own && (names_a_test(line) || NOT_ABOUT_IT.is_match(line))
+            let is_another = names_a_test(line) && !NAMELESS.is_match(line);
+            depth(line) > own && (is_another || NOT_ABOUT_IT.is_match(line))
         })
     };
     let said = |line: &&&str| !line.trim().is_empty();

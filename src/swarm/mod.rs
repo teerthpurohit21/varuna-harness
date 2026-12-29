@@ -81,6 +81,42 @@ pub enum TaskState {
     Cancelled,
 }
 
+impl TaskState {
+    /// For the user.
+    pub fn told(self) -> &'static str {
+        match self {
+            Self::Pending => "waiting",
+            Self::Running => "working",
+            Self::Merged => "merged",
+            Self::NoChange => "nothing changed",
+            Self::AgentFailed => "failed",
+            Self::VerifyFailed => "checks failed",
+            Self::Rejected => "turned down",
+            Self::NotReviewed => "not reviewed",
+            Self::Conflict => "does not fit",
+            Self::Blocked => "not started",
+            Self::Cancelled => "stopped",
+        }
+    }
+
+    /// The same for the state in a `LiveEvent::Task`, which can also be a sentence already.
+    pub fn told_of(state: &str) -> &str {
+        let ends = [
+            Self::Merged,
+            Self::NoChange,
+            Self::AgentFailed,
+            Self::VerifyFailed,
+            Self::Rejected,
+            Self::NotReviewed,
+            Self::Conflict,
+            Self::Blocked,
+            Self::Cancelled,
+        ];
+        let named = ends.into_iter().find(|end| format!("{end:?}") == state);
+        named.map_or(state, |end| end.told())
+    }
+}
+
 /// One run of a vendor agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRun {

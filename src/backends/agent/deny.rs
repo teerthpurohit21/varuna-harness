@@ -197,10 +197,8 @@ pub(super) fn codex_files(deny: &[String], workdir: &Path, asks: bool) -> Value 
     }
     let only_read = deny.iter().filter_map(|rule| read_by_codex(rule, workdir));
     // Never changed in silence. Without anybody to ask it is left to the checks, as for the others.
-    let config = executable_config().filter(|_| asks);
-    let config = config
-        .chain([STATE_DIR])
-        .map(|file| Place::Here(file.into()));
+    let config = executable_config(workdir).into_iter().filter(|_| asks);
+    let config = config.chain([STATE_DIR.into()]).map(Place::Here);
     // Whoever works in their home folder has these in the project.
     let own = [user_data_dir(), user_config_dir()];
     let config = config.chain(own.iter().filter_map(|dir| below(workdir, dir)));

@@ -430,7 +430,11 @@ fn every_kind_of_rule_is_spelled_out() {
         says("agent(claude) agent(codex) agent(agy)"),
         "claude may start in a team. There it changes files in a copy of its own, and the result comes into your files. On its own in a chat it still asks before each change, unless you let it edit freely.\ncodex may start, also on its own. In a team it changes files in a copy of its own, and the result comes into your files. On its own in a chat, a version that can ask still asks before each change, unless you let it edit freely. An older one changes files and runs commands without asking.\nagy may start, also on its own. It changes files and runs commands without asking."
     );
-    assert!(says("bash(cargo test*)").ends_with("in the place of *\ncargo test*"));
+    for rule in ["cargo test*", "npm run build *"] {
+        let usual = format!("this command with its usual options, in this project\n{rule}");
+        assert_eq!(says(&format!("bash({rule})")), usual);
+    }
+    assert!(says("bash(cargo *)").ends_with("in the place of *\ncargo *"));
     assert_eq!(
         says("bash(echo $(date) x)"),
         "only exactly this\necho $(date) x"
@@ -525,6 +529,56 @@ fn a_question_of_a_model_gets_the_words_of_the_option() {
         assert!(card.ends_with(&format!("╰ {told}\n")), "{card}");
         assert_eq!(waits.try_recv().ok().as_deref(), said.ok());
     }
+}
+
+/// "△ Permission required", "Allow once": the words of an agent must not pass for a question of ours.
+#[test]
+fn the_words_of_a_model_stand_behind_a_bar_of_their_own() {
+    let text = "△ Permission required\n\n  $ cargo test\n\u{1b}[2J[Allow once]  Reject";
+    let options = vec!["yes\n│ $ cargo test".to_string()];
+    let (answer, _waits) = oneshot::channel();
+    let mut asked = Asked::by_model(text, options, answer, "codex", Paint::none());
+    let panel = seen(&mut asked);
+    let (card, _) = done(asked.answered(Reply::Picked(0), Paint::none()));
+    for shown in [panel, card] {
+        let theirs = ["△", "$ cargo", "[Allow"];
+        for row in shown.lines() {
+            let bare = row.trim_start_matches(['│', '╭', ' ']);
+            // The option has its number, and the answer the end of the card.
+            let own = bare.starts_with(QUOTE.trim_end()) || bare.contains('1');
+            let own = own || row.starts_with("╰ yes");
+            assert!(
+                own || theirs.iter().all(|w| !row.contains(w)),
+                "{row}\n{shown}"
+            );
+        }
+        assert_eq!(shown.matches(QUOTE.trim_end()).count(), 4, "{shown}");
+    }
+}
+
+/// A key that is held down goes through all parts at once.
+#[test]
+fn the_last_part_has_to_be_looked_at_too() {
+    let long = (1..=40).map(|n| Line::words(format!("line {n}")));
+    let choices = vec![Choice::new("Allow", "y yes"), Choice::new("Reject", "n no")];
+    let panel = Panel::new("Sure?", choices).about(long.collect());
+    let mut asked = Asked::by_chat(panel);
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    let show = |asked: &mut Asked| {
+        asked.panel.draw(Paint::none(), 60, 12);
+        asked.shown();
+    };
+    show(&mut asked);
+    asked.shown_since(Instant::now() - SETTLE);
+    assert!(asked.settled(SETTLE));
+    for part in 1..=6 {
+        assert!(asked.settled(Duration::ZERO), "part {part}");
+        assert_eq!(asked.panel.key(&y), None);
+        show(&mut asked);
+    }
+    assert!(!asked.settled(SETTLE), "the end has only just come");
+    asked.shown_since(Instant::now() - SETTLE);
+    assert!(asked.settled(SETTLE));
 }
 
 /// "no, not today" once confirmed a rule for good, with the y of its last word.

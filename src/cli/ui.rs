@@ -14,7 +14,7 @@ use super::change::{changes, marked};
 use super::line::{Line, Lines};
 use super::live::Live;
 use super::logo::Colours;
-use super::question::{about, from_now_on};
+use super::question::{about, from_now_on, on_one_line, quoted};
 use super::screen::size;
 use super::view::View;
 use super::{stop_signal, text};
@@ -206,13 +206,14 @@ fn read_answer<T>(question: &str, answer: &oneshot::Sender<T>) -> Option<String>
 }
 
 fn ask_open(who: &str, text: &str, options: &[String], answer: oneshot::Sender<String>) {
+    let paint = Paint::on_terminal();
     let mut question = format!(
-        "\n{} {}\n",
-        Paint::on_terminal().yellow(&format!("Question from {}:", plain(who))),
-        plain(text)
+        "\n{}\n{}",
+        paint.yellow(&format!("Question from {}:", plain(who))),
+        indented(quoted(text, who, paint), paint)
     );
     for (number, option) in options.iter().enumerate() {
-        question += &format!("  {}. {}\n", number + 1, plain(option));
+        question += &format!("  {}. {}\n", number + 1, on_one_line(option));
     }
     question += if options.is_empty() {
         "  > "

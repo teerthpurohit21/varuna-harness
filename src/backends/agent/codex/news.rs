@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::backends::agent::parse::{
-    MAX_TOOL_OUTPUT, Parsed, clipped_diff, count, start, text, waiting,
+    MAX_REASON, Parsed, clipped, clipped_diff, count, start, text, waiting,
 };
 use crate::permissions::script_of;
 use crate::process::clip;
@@ -63,7 +63,7 @@ impl Change {
             Kind::Delete => whole("-", format!("@@ -1,{count} +0,0 @@")),
             Kind::Update { .. } | Kind::Unknown => self.diff.clone(),
         };
-        clipped_diff(&format!("--- a/{0}\n+++ b/{0}\n{hunks}", self.path))
+        clipped_diff(format!("--- a/{0}\n+++ b/{0}\n{hunks}", self.path))
     }
 }
 
@@ -311,7 +311,7 @@ impl<'a> News<'a> {
             let result = ToolResult {
                 call_id: card,
                 outcome,
-                content: clip(content, MAX_TOOL_OUTPUT),
+                content: clipped(content),
                 diff: diff.map(Change::shown),
                 data: Value::Null,
                 attachments: Vec::new(),
@@ -371,7 +371,7 @@ impl<'a> News<'a> {
         let code = &error["codexErrorInfo"];
         let status = &code["httpConnectionFailed"]["httpStatusCode"];
         self.parsed.auth_failed |= *code == "unauthorized" || *status == 401;
-        self.parsed.error = Some(clip(text(error, "message"), MAX_TOOL_OUTPUT));
+        self.parsed.error = Some(clip(text(error, "message"), MAX_REASON));
     }
 
     fn end(&mut self, turn: &Value) {
