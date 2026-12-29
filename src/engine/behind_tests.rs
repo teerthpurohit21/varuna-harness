@@ -133,6 +133,8 @@ async fn a_task_waits_for_a_command_that_only_took_too_long() {
 async fn nothing_goes_on_after_a_task_that_nobody_follows() {
     let script = vec![behind(NEVER), say("The page works.")];
     let mut b = bench(free(), script, vec![]).await;
+    let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+    b.engine.live = LiveSink::new(sink);
     let begun = std::time::Instant::now();
     assert_eq!(turn(&mut b, "check the page").await.text, "The page works.");
     assert!(
@@ -142,6 +144,8 @@ async fn nothing_goes_on_after_a_task_that_nobody_follows() {
     assert_eq!(b.engine.ended_with_turn, [NEVER]);
     assert!(b.engine.commands().running().is_empty());
     assert!(results(&b).contains("until you have answered"));
+    let said: Vec<LiveEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(!format!("{said:?}").contains("Waiting for"), "{said:?}");
 
     // An editor keeps its session.
     says(&mut b, vec![behind(NEVER), say("It runs.")]);
