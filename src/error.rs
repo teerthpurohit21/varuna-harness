@@ -35,6 +35,9 @@ pub enum BackendErrorKind {
 pub enum Error {
     #[error("Invalid configuration: {0}")]
     Config(String),
+    /// A file that the user attached cannot go along, so nothing was sent.
+    #[error("{0}")]
+    Attached(String),
     #[error("Reconnect needed: {0}")]
     Credential(String),
     /// This computer has no place for a key or a sign-in. No account needs to be connected again.
@@ -105,7 +108,7 @@ impl Error {
     /// Stable process exit code per failure class.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Config(_) => 2,
+            Self::Config(_) | Self::Attached(_) => 2,
             Self::Credential(_) | Self::Unsaved(_) => 3,
             Self::Permission(_) | Self::Trust(_) => 4,
             Self::SessionBusy(_) | Self::SessionCorrupt(_) | Self::Ledger(_) => 5,

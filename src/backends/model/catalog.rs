@@ -49,6 +49,9 @@ pub(super) struct Model {
     /// Takes no pictures.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) blind: bool,
+    /// Reads PDFs as they are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pdf: bool,
 }
 
 /// The provider's default model first.
@@ -504,6 +507,10 @@ mod tests {
             .map(Into::into)
             .collect();
         let compatibility = &entry["compatibility"];
+        let takes = |fits: &dyn Fn(&str) -> bool| {
+            let mut kinds = list(&entry["modalities"]["input"]).filter_map(Value::as_str);
+            kinds.any(fits)
+        };
         Model {
             api,
             window: number(&entry["limits"]["context"]),
@@ -516,9 +523,8 @@ mod tests {
             efforts,
             reasoning: compatibility["reasoningField"].as_str().map(Into::into),
             max_tokens: compatibility["maxTokensField"] == "max_tokens",
-            blind: !list(&entry["modalities"]["input"])
-                .filter_map(Value::as_str)
-                .any(|kind| kind == "image" || kind.starts_with("image/")),
+            blind: !takes(&|kind| kind == "image" || kind.starts_with("image/")),
+            pdf: takes(&|kind| kind == "pdf" || kind == crate::pdf::MIME),
         }
     }
 

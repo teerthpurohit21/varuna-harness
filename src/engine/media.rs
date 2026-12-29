@@ -1,0 +1,442 @@
+//! Which pictures and PDFs of a conversation go along with a request.
+//!
+//! The history keeps all of them. What a model does not get is named in its place, so that it neither
+//! guesses nor asks why, and the user hears it once.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use tokio_util::sync::CancellationToken;
+
+use super::Engine;
+use super::context::tokens;
+use super::model::{Tier, window};
+use crate::media::{self, Media};
+use crate::permissions::Decision;
+use crate::protocol::{Attachment, Message, Takes};
+use crate::tools::Subject;
+use crate::workspace::real_path;
+use crate::{Error, Result, pdf};
+
+/// Why a file does not go along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Why {
+    /// The model takes none of its kind.
+    Kind,
+    Room,
+    /// What was stored is missing, or is something else now.
+    Gone,
+}
+
+pub(super) type LeftOut = Vec<(Why, Attachment)>;
+
+/// Leaves the files in `messages` that the model gets, and returns their content by name in the store.
+/// `most` is their number. Those of the last message of the user always go along: the question is about
+/// them, and `Engine::check_attached` has seen to it that they fit.
+pub(super) fn gather(
+    messages: &mut [Message],
+    takes: Takes,
+    most: usize,
+    load: impl Fn(&Attachment) -> Option<Vec<u8>>,
+) -> (HashMap<String, Vec<u8>>, LeftOut) {
+    let is_taken = |one: &Attachment| takes.takes(one);
+    let mine = own(messages);
+    let room = takes.room.saturating_sub(in_base64(mine));
+    let fit = most.saturating_sub(mine.len());
+    let asked = messages.iter().rposition(is_user);
+    let others = messages.iter().enumerate();
+    let others = others.filter(|(at, _)| Some(*at) != asked);
+    let others = others.flat_map(|(_, message)| attached(message));
+    let others = others.filter(|one| is_taken(one));
+    let sizes: Vec<usize> = others.map(|one| in_base64([one])).collect();
+    let mut old = match most {
+        0 => 0,
+        _ => left_out(&sizes, room, fit),
+    };
+    let (mut contents, mut left) = (HashMap::new(), Vec::new());
+    for (at, message) in messages.iter_mut().enumerate() {
+        let is_own = Some(at) == asked;
+        let parts = match message {
+            Message::User { text, attachments } => vec![(text, attachments)],
+            Message::Tool { results } => results
+                .iter_mut()
+                .map(|result| (&mut result.content, &mut result.attachments))
+                .collect(),
+            Message::Assistant { .. } => Vec::new(),
+        };
+        for (text, attachments) in parts {
+            attachments.retain(|one| {
+                let why = if !is_taken(one) || (most == 0 && !is_own) {
+                    Why::Kind
+                } else if old > 0 && !is_own {
+                    old -= 1;
+                    Why::Room
+                } else if contents.contains_key(&one.file) {
+                    return true;
+                } else if let Some(bytes) = load(one) {
+                    contents.insert(one.file.clone(), bytes);
+                    return true;
+                } else {
+                    Why::Gone
+                };
+                let name = &one.name;
+                text.push_str(&match why {
+                    Why::Kind => format!(
+                        "\n[{name} was not sent, because this model takes no {}. Do not guess what is in \
+                         it. Tell the user, who can pick another model with /model or --model.]",
+                        kind(one)
+                    ),
+                    Why::Room => format!(
+                        "\n[{name} was left out to save room. Do not describe it from memory; look at it \
+                         again if you need to.]"
+                    ),
+                    Why::Gone => format!("\n[{name} is no longer here.]"),
+                });
+                left.push((why, one.clone()));
+                false
+            });
+        }
+    }
+    (contents, left)
+}
+
+fn is_user(message: &Message) -> bool {
+    matches!(message, Message::User { .. })
+}
+
+/// What the user sent with the last message.
+pub(super) fn own(messages: &[Message]) -> &[Attachment] {
+    match messages.iter().rfind(|message| is_user(message)) {
+        Some(Message::User { attachments, .. }) => attachments,
+        _ => &[],
+    }
+}
+
+pub(super) fn count(messages: &[Message]) -> usize {
+    all(messages).count()
+}
+
+pub(super) fn all(messages: &[Message]) -> impl Iterator<Item = &Attachment> {
+    messages.iter().flat_map(attached)
+}
+
+pub(super) fn names<'a>(files: impl IntoIterator<Item = &'a Attachment>) -> String {
+    let names = files.into_iter().map(|one| &one.name[..]);
+    names.collect::<Vec<_>>().join(", ")
+}
+
+fn attached(message: &Message) -> impl Iterator<Item = &Attachment> {
+    let (own, results) = match message {
+        Message::User { attachments, .. } => (&attachments[..], &[][..]),
+        Message::Tool { results } => (&[][..], &results[..]),
+        Message::Assistant { .. } => (&[][..], &[][..]),
+    };
+    let results = results.iter().flat_map(|result| &result.attachments);
+    own.iter().chain(results)
+}
+
+fn in_base64<'a>(files: impl IntoIterator<Item = &'a Attachment>) -> usize {
+    let sizes = files.into_iter().map(|one| one.bytes.div_ceil(3) * 4);
+    sizes.sum()
+}
+
+/// How many of the oldest stay behind. Each cut goes lower than it must, so that the next picture does
+/// not move it again: what comes before it stays the same, and with it the provider's cache. This is
+/// `bound` in opencode's `packages/core/src/session/model-request.ts` (MIT), with its proportions.
+fn left_out(sizes: &[usize], room: usize, most: usize) -> usize {
+    if most == 0 {
+        return sizes.len();
+    }
+    let fewer = (most / 4 * 3 + most % 4 * 3 / 4).max(1);
+    let (mut cut, mut kept) = (0, 0);
+    for (index, size) in sizes.iter().enumerate() {
+        kept += size;
+        if kept <= room && index + 1 - cut <= most {
+            continue;
+        }
+        while kept > room / 5 * 3 || index + 1 - cut > fewer {
+            kept -= sizes[cut];
+            cut += 1;
+        }
+    }
+    cut
+}
+
+impl Engine {
+    /// Files for the next message of the user. An error names the first one that cannot go along, and
+    /// then none does.
+    pub async fn attach_files(
+        &mut self,
+        paths: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut made = Vec::new();
+        for path in paths {
+            let one = cancel.run_until_cancelled(self.opened(path)).await;
+            let one = one.ok_or(Error::Cancelled)?;
+            made.push(one.map_err(|why| Error::Attached(format!("{}: {why}", path.display())))?);
+        }
+        let kept = made.iter().map(|one| {
+            let stored = self.session.put_media(one)?;
+            Ok((one.label(), stored))
+        });
+        self.attached = kept.collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    /// The user named the file, which is a yes for this one. A rule that denies it still holds.
+    async fn opened(&self, given: &Path) -> std::result::Result<Media, String> {
+        let path = real_path(given).map_err(|error| error.to_string())?;
+        let subject = [Subject::Read(path.clone())];
+        if let Decision::Deny(why) = self.policy.decide("read", &subject, &self.workspace) {
+            return Err(why.trim_start_matches("read: ").into());
+        }
+        let found = path.metadata().map_err(|error| error.to_string())?;
+        if !found.is_file() {
+            return Err("it is no file".into());
+        }
+        let size = found.len().div_ceil(1_000_000);
+        if found.len() > media::MAX_FILE {
+            let most = media::MAX_FILE / 1_000_000;
+            return Err(format!("it has {size} MB, and {most} MB is the most"));
+        }
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        if !media::is_media(&bytes) {
+            return Err(
+                "it is no picture (PNG, JPEG, GIF, WebP) and no PDF. Name other files in the task: \
+                 the model reads them itself"
+                    .into(),
+            );
+        }
+        let name = given.file_name().unwrap_or_default().to_string_lossy();
+        media::prepare(&name, bytes).await
+    }
+
+    /// Ends the text of the message that they go with. An agent of another vendor is given the place of
+    /// our copy, which it can open itself.
+    pub(super) fn attached_lines(&self, to_agent: bool) -> String {
+        let lines = self.attached.iter().map(|(label, one)| match to_agent {
+            true => format!(
+                "\n\n{label}\nLook at it first. It is this file: {}",
+                self.session.media_path(one).display()
+            ),
+            false => format!("\n\n{label}"),
+        });
+        lines.collect()
+    }
+
+    /// Before anything is sent: the model must be able to take what the user attached.
+    pub(super) fn check_attached(&self, tier: &Tier) -> Result<()> {
+        let (spec, takes, own) = (&tier.spec, tier.backend.takes(), &self.own);
+        if own.is_empty() {
+            return Ok(());
+        }
+        if let Some(one) = own.iter().find(|one| !takes.takes(one)) {
+            return Err(Error::Attached(format!(
+                "{spec} takes no {}, so nothing was sent. Pick another model with /model or --model.",
+                kind(one)
+            )));
+        }
+        let (size, room) = (in_base64(own), takes.room);
+        if size > room {
+            // What a file has on disk, because nobody counts in base64.
+            let megabytes = |size: usize| size / 4 * 3 / 1_000_000;
+            return Err(Error::Attached(format!(
+                "The attached files have {} MB together, and {spec} takes at most {} MB at once. Nothing \
+                 was sent.",
+                megabytes(size).max(megabytes(room) + 1),
+                megabytes(room)
+            )));
+        }
+        let window = window(&tier.backend.capabilities());
+        if self.overhead + tokens(own) >= window {
+            return Err(self.too_long(tier));
+        }
+        Ok(())
+    }
+
+    pub(super) fn too_long(&self, tier: &Tier) -> Error {
+        Error::Attached(format!(
+            "Too long for {}: {}, with about {} tokens. It can hold {}, and the instructions and tools \
+             need a part of that. Attach less, or pick a model with a larger context.",
+            tier.spec,
+            names(&self.own),
+            tokens(&self.own),
+            tier.backend.capabilities().context_window
+        ))
+    }
+
+    /// Once for each file, or for each model that takes none of its kind.
+    pub(super) fn tell_left_out(&mut self, spec: &str, left: &LeftOut) {
+        for why in [Why::Kind, Why::Room, Why::Gone] {
+            let mut new = Vec::new();
+            for (_, one) in left.iter().filter(|(other, _)| *other == why) {
+                let key = match why {
+                    Why::Kind => format!("{spec} {}", kind(one)),
+                    _ => one.file.clone(),
+                };
+                if self.told.insert((why, key)) {
+                    new.push(one);
+                }
+            }
+            if why == Why::Kind {
+                for one in new {
+                    let text = format!(
+                        "{spec} takes no {}. It only hears that there are some.",
+                        kind(one)
+                    );
+                    self.live.notice(text);
+                }
+                continue;
+            }
+            if !new.is_empty() {
+                let names = names(new);
+                self.live.notice(match why {
+                    Why::Room => format!("The model no longer sees {names}, to save room."),
+                    _ => format!(
+                        "The model no longer sees {names}: the stored copy is gone or was changed."
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn kind(one: &Attachment) -> &'static str {
+    match one.mime.as_str() {
+        pdf::MIME => "PDFs",
+        _ => "pictures",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Outcome, ToolResult};
+
+    fn takes(room: usize) -> Takes {
+        Takes {
+            room,
+            ..Takes::default()
+        }
+    }
+
+    fn attachment(name: &str, bytes: usize) -> Attachment {
+        Attachment {
+            file: format!("{name}.png"),
+            name: name.into(),
+            mime: "image/png".into(),
+            bytes,
+            ..Attachment::default()
+        }
+    }
+
+    fn shown(name: &str, bytes: usize) -> Message {
+        Message::Tool {
+            results: vec![ToolResult {
+                call_id: name.into(),
+                outcome: Outcome::Success,
+                content: "[Picture]".into(),
+                diff: None,
+                data: serde_json::Value::Null,
+                attachments: vec![attachment(name, bytes)],
+            }],
+        }
+    }
+
+    fn asked(name: &str, bytes: usize) -> Message {
+        Message::User {
+            text: "[Picture]".into(),
+            attachments: vec![attachment(name, bytes)],
+        }
+    }
+
+    fn texts(messages: &[Message]) -> Vec<&str> {
+        let texts = messages.iter().map(|message| match message {
+            Message::Tool { results } => results[0].content.as_str(),
+            Message::User { text, .. } => text,
+            Message::Assistant { .. } => "",
+        });
+        texts.collect()
+    }
+
+    /// Everything can be read.
+    fn load(one: &Attachment) -> Option<Vec<u8>> {
+        Some(one.name.clone().into_bytes())
+    }
+
+    #[test]
+    fn a_model_that_takes_no_pictures_is_told_so_and_gets_none() {
+        let blind = Takes {
+            pictures: false,
+            ..Takes::default()
+        };
+        for (takes, most) in [(blind, usize::MAX), (takes(100), 0)] {
+            let mut messages = [shown("a", 3)];
+            let (sent, left) = gather(&mut messages, takes, most, |_| panic!("not needed"));
+            assert!(sent.is_empty() && count(&messages) == 0);
+            assert!(texts(&messages)[0].contains("[a was not sent, because this model takes no"));
+            assert_eq!(left, [(Why::Kind, attachment("a", 3))]);
+        }
+    }
+
+    #[test]
+    fn the_newest_go_along_and_the_oldest_are_named() {
+        let mut messages = ["a", "b", "c", "d"].map(|name| shown(name, 30));
+        // Each takes 40, so the fourth is too much, and only two fit below three fifths.
+        let (sent, left) = gather(&mut messages, takes(150), usize::MAX, load);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent["d.png"], b"d");
+        assert_eq!(count(&messages), 2);
+        let texts = texts(&messages);
+        assert!(texts[1].contains("[b was left out to save room."));
+        assert_eq!(texts[2], "[Picture]");
+        assert!(left.iter().all(|(why, _)| *why == Why::Room) && left.len() == 2);
+    }
+
+    #[test]
+    fn what_the_user_asks_about_goes_along_before_anything_else() {
+        // It takes 40 of 100, and each of the last three 20.
+        let all = || {
+            [
+                asked("old", 30),
+                shown("a", 15),
+                asked("own", 30),
+                shown("b", 15),
+                shown("c", 15),
+                shown("d", 15),
+            ]
+        };
+        let sent = |room: usize, most: usize| {
+            let mut sent: Vec<_> = gather(&mut all(), takes(room), most, load)
+                .0
+                .into_keys()
+                .collect();
+            sent.sort();
+            sent
+        };
+        assert_eq!(sent(100, 99), ["b.png", "c.png", "d.png", "own.png"]);
+        assert_eq!(sent(100, 1), ["own.png"]);
+        assert_eq!(sent(10, 0), ["own.png"]);
+    }
+
+    #[test]
+    fn the_cut_stays_where_it_is_for_the_next_pictures() {
+        let cuts: Vec<_> = (1..=9).map(|n| left_out(&vec![40; n], 200, 99)).collect();
+        assert_eq!(cuts, [0, 0, 0, 0, 0, 3, 3, 3, 6]);
+        let cuts: Vec<_> = (1..=9).map(|n| left_out(&vec![1; n], 200, 4)).collect();
+        assert_eq!(cuts, [0, 0, 0, 0, 2, 2, 4, 4, 6]);
+        assert_eq!(left_out(&[1, 1, 1], 200, 1), 2, "the newest stays");
+        assert_eq!(left_out(&[1, 1, 1], 200, 0), 3);
+    }
+
+    #[test]
+    fn a_picture_that_is_gone_is_named_and_stops_nothing() {
+        let mut messages = [shown("a", 3), shown("b", 3)];
+        let load = |one: &Attachment| (one.name == "b").then(|| vec![1]);
+        let (sent, left) = gather(&mut messages, takes(100), 9, load);
+        assert_eq!(sent.into_keys().collect::<Vec<_>>(), ["b.png"]);
+        assert!(texts(&messages)[0].ends_with("[a is no longer here.]"));
+        assert_eq!(left, [(Why::Gone, attachment("a", 3))]);
+    }
+}

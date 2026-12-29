@@ -8,8 +8,8 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::media::{self, LeftOut};
 use super::patience::Patience;
-use super::pictures;
 use super::{Engine, MAX_REPEATS, Stop, TurnOutcome, context, dedupe, describe, escalates, prompt};
 use crate::config::Mode;
 use crate::protocol::*;
@@ -64,6 +64,7 @@ impl Engine {
         let trigger = self.router.trigger(&spec);
         self.route(role, &spec, &trigger)?;
         let mut tier = Tier { spec, backend };
+        self.check_attached(&tier)?;
 
         // With what the user adds to it on the way.
         let mut task = input.to_owned();
@@ -213,7 +214,7 @@ impl Engine {
                 return self.finish(Stop::VerifyFailed, text, checks).await;
             };
             let packet = escalation_packet(&task, &attempts);
-            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.total_cost_usd()}))?;
+            self.session.append("escalated", json!({"from": tier.spec, "to": spec, "attempts": attempts.len(), "spent_usd": self.session.whole_cost_usd()}))?;
             self.reset_context(&packet)?;
             self.route(Role::Escalate, &spec, "verify_failure")?;
             tier = Tier { spec, backend };
@@ -272,10 +273,13 @@ impl Engine {
             if self.purse.is_empty() {
                 return Ok(None);
             }
-            self.free_context(tier, false, cancel).await?;
-            let known = self.picture_limits.get(&tier.spec).copied();
-            let mut request = self.request(tier, role, fewer.or(known));
-            let sent = pictures::count(&request.messages);
+            self.make_room(tier, false, cancel).await?;
+            let known = self.media_limits.get(&tier.spec).copied();
+            let (mut request, left) = self.request(tier, role, fewer.or(known));
+            self.tell_left_out(&tier.spec, &left);
+            let sent = media::count(&request.messages);
+            let own = media::own(&request.messages).len();
+            let names = media::names(media::all(&request.messages));
             request.max_tokens = shorter
                 .unwrap_or(request.max_tokens)
                 .min(request.max_tokens);
@@ -288,7 +292,7 @@ impl Engine {
             let error = match asked {
                 Ok(stop) => {
                     if let Some(limit) = fewer {
-                        self.picture_limits.insert(tier.spec.clone(), limit);
+                        self.media_limits.insert(tier.spec.clone(), limit);
                     }
                     self.unique_ids(&mut reply.calls);
                     let Usage {
@@ -333,13 +337,21 @@ impl Engine {
             match kind {
                 BackendErrorKind::Auth => return Err(Error::Credential(error.to_string())),
                 // It may take fewer in one request, or none, and says so in words of its own.
-                BackendErrorKind::InvalidRequest if sent > 0 => {
-                    fewer = Some(sent / 2);
-                    let how = match sent {
-                        1 => "without the picture".into(),
-                        _ => format!("with {} instead of {sent} pictures", sent / 2),
+                BackendErrorKind::InvalidRequest if sent > own => {
+                    let next = (sent / 2).max(own);
+                    fewer = Some(next);
+                    let how = match next {
+                        0 => format!("without {names}"),
+                        _ => format!("with {next} instead of {sent} pictures and PDFs"),
                     };
                     self.recovery(&format!("{error}; asking again {how}"))?;
+                }
+                // An answer without what the user asks about would be worth nothing.
+                BackendErrorKind::InvalidRequest if own > 0 => {
+                    return Err(error.and(&format!(
+                        "{names} went along, so {} may not take such files.",
+                        tier.spec
+                    )));
                 }
                 BackendErrorKind::InvalidRequest | BackendErrorKind::NoAccess => return Err(error),
                 // The answer that was asked for counts too, and our own count of the prompt can be too low.
@@ -358,7 +370,7 @@ impl Engine {
                     compactions += 1;
                     shorter = None;
                     self.recovery("the conversation is too long for the model; making room")?;
-                    self.free_context(tier, true, cancel).await?;
+                    self.make_room(tier, true, cancel).await?;
                 }
                 _ => {
                     let asked = tier.spec.clone();
@@ -439,8 +451,9 @@ impl Engine {
         slept.ok_or(Error::Cancelled)
     }
 
-    /// With at most `pictures` of them, when it is known that the model takes no more.
-    fn request(&self, tier: &Tier, role: Role, pictures: Option<usize>) -> Request {
+    /// With at most `files` attached, when it is known that the model takes no more. Also says what stayed
+    /// behind.
+    fn request(&self, tier: &Tier, role: Role, files: Option<usize>) -> (Request, LeftOut) {
         let note = match (role, self.policy.plan_pending) {
             (Role::Plan, _) if self.helper => {
                 "You can only read here. Do the task and give your answer; do not try to change anything."
@@ -461,15 +474,17 @@ impl Engine {
         let (measured, estimated) = self.prompt_size();
         let backend = &tier.backend;
         let mut messages = self.messages.clone();
-        let (room, most) = (backend.pictures(), pictures.unwrap_or(usize::MAX));
-        let load = |one: &Attachment| self.session.picture(one);
-        Request {
+        let load = |one: &Attachment| self.session.media(one);
+        let most = files.unwrap_or(usize::MAX);
+        let (media, left) = media::gather(&mut messages, backend.takes(), most, load);
+        let request = Request {
             system: self.prompt.with_note(note),
-            pictures: pictures::gather(&mut messages, room, most, load),
+            media,
             messages,
             tools: registry.specs(),
             max_tokens: room_for_reply(&backend.capabilities(), measured, estimated),
-        }
+        };
+        (request, left)
     }
 
     /// Tokens the next request will carry.
@@ -531,6 +546,24 @@ impl Engine {
         stop
     }
 
+    /// Pictures and PDFs do not survive it yet, so the user hears that they are gone.
+    async fn make_room(
+        &mut self,
+        tier: &Tier,
+        force: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let before = media::count(&self.messages);
+        self.free_context(tier, force, cancel).await?;
+        if media::count(&self.messages) < before {
+            self.live.notice(
+                "To save room, the model no longer sees the older pictures and PDFs of this chat. Attach \
+                 one again if it matters.",
+            );
+        }
+        Ok(())
+    }
+
     /// Evict old tool output first; only then pay for a rebuild.
     pub(super) async fn free_context(
         &mut self,
@@ -539,10 +572,7 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let caps = tier.backend.capabilities();
-        let window = caps
-            .context_window
-            .saturating_sub(caps.max_output.min(REPLY_ROOM))
-            .max(4_000) as usize;
+        let window = window(&caps);
         let limit = window * FULL_PERCENT / 100;
         if !force && self.context_size() < limit {
             return Ok(());
@@ -584,6 +614,9 @@ impl Engine {
         self.recovery("rebuilt the context from a summary")?;
         self.reset_context(&packet)?;
         if self.context_size() >= limit {
+            if !self.own.is_empty() {
+                return Err(self.too_long(tier));
+            }
             // Summarising again would cost the same and change nothing.
             return Err(Error::Config(format!(
                 "{} is too small for this project: instructions and tools alone take about {} of its {} tokens. Pick a model with a larger context",
@@ -630,9 +663,10 @@ impl Engine {
         };
         let request = Request {
             system: vec![context::COMPACT_PROMPT.into()],
-            messages: vec![Message::User {
-                text: context::transcript(&self.messages, max_bytes),
-            }],
+            messages: vec![Message::user(context::transcript(
+                &self.messages,
+                max_bytes,
+            ))],
             tools: Vec::new(),
             // Room for models that reason before they write.
             max_tokens: tier.backend.capabilities().max_output.min(8_000),
@@ -665,11 +699,18 @@ impl Engine {
         Ok(reply.text)
     }
 
+    /// The files of the request at hand stay: nobody can work on it without them.
     fn reset_context(&mut self, packet: &str) -> Result<()> {
+        let own = self.own.clone();
+        let mut text = packet.to_owned();
+        if !own.is_empty() {
+            text += &format!("\n\n[With it: {}]", media::names(&own));
+        }
         self.session
-            .append("context_reset", json!({"packet": packet}))?;
+            .append("context_reset", json!({"packet": text, "attachments": own}))?;
         self.messages = vec![Message::User {
-            text: packet.into(),
+            text,
+            attachments: own,
         }];
         self.measured = None;
         // The packet is new to every agent, whatever it knew of the messages before.
@@ -679,6 +720,12 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The tokens for a prompt, next to an answer.
+pub(super) fn window(caps: &Capabilities) -> usize {
+    let room = caps.max_output.min(REPLY_ROOM);
+    caps.context_window.saturating_sub(room).max(4_000) as usize
 }
 
 /// Goal, failed diffs and the evidence that rejected them. Never the transcript: it anchors the next model.
@@ -837,11 +884,7 @@ mod tests {
             let mut result = synthetic("1", Outcome::Success, "[Picture shot.png, 9x9]");
             result.attachments.push(Attachment {
                 file: file.into(),
-                name: "shot.png".into(),
-                mime: "image/png".into(),
-                bytes: 1,
-                width: 9,
-                height: 9,
+                ..Attachment::default()
             });
             [result]
         };

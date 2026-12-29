@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Result;
 use crate::config;
+use crate::pdf;
 use crate::permissions::{Decision, Policy};
 use crate::protocol::LiveSink;
 use crate::tools::{Registry, Subject, ToolCtx, ToolOutput};
@@ -296,8 +297,13 @@ async fn call(
         },
     };
     let mut content = vec![json!({"type": "text", "text": output.content})];
-    content.extend(output.pictures.iter().map(|picture| {
-        json!({"type": "image", "data": STANDARD.encode(&picture.bytes), "mimeType": picture.mime})
+    content.extend(output.media.iter().map(|one| {
+        let data = STANDARD.encode(&one.bytes);
+        match one.mime {
+            pdf::MIME => json!({"type": "resource", "resource":
+                {"uri": format!("file:///{}", one.name.replace(' ', "%20")), "mimeType": one.mime, "blob": data}}),
+            _ => json!({"type": "image", "data": data, "mimeType": one.mime}),
+        }
     }));
     json!({"content": content, "isError": output.is_error})
 }

@@ -116,7 +116,7 @@ impl Engine {
         let Old::Asked(Asked { question, .. }) = &self.old else {
             return Ok(());
         };
-        if take_back(&mut self.messages, question) {
+        if take_back(&mut self.messages, question, 0) {
             self.session
                 .append("message_dropped", json!({"text": question}))?;
         }
