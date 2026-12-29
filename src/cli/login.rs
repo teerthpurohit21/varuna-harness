@@ -348,7 +348,9 @@ async fn find_way(
             return begin(chat, config, only).await;
         }
         let items = rows.iter_mut().map(|row| std::mem::take(&mut row.item));
-        let menu = Menu::new(items.collect(), 0).searching(search.as_deref().unwrap_or_default());
+        let menu = Menu::new(items.collect(), 0)
+            .searching(search.as_deref().unwrap_or_default())
+            .with_messages();
         let title = format!("sign in   type to search   {esc}");
         let Some(at) = chat.pick(&title, menu).await else {
             return Ok(None);
@@ -704,7 +706,7 @@ async fn keys(chat: &mut Chat, config: &Config) -> Result<Option<Ready>> {
     loop {
         let saved = blocking(auth::list).await?;
         let saved: Vec<String> = saved.into_iter().map(|saved| saved.provider).collect();
-        let menu = key_menu(&all, &saved);
+        let menu = key_menu(&all, &saved).with_messages();
         let title = "whose key?   type to search   esc goes back";
         let Some(at) = chat.pick(title, menu).await else {
             return Ok(None);

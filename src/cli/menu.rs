@@ -52,6 +52,8 @@ pub struct Menu {
     filter: String,
     /// Position among the items the filter leaves.
     at: usize,
+    /// A sentence typed here is kept for the box.
+    has_messages: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +77,24 @@ impl Menu {
         self.filter = plain(words);
         self.at = 0;
         self
+    }
+
+    /// Whoever sees this list may not know yet that it takes no messages.
+    pub fn with_messages(mut self) -> Self {
+        self.has_messages = true;
+        self
+    }
+
+    /// What is typed is a sentence that finds nothing, so it was meant for the box.
+    pub fn is_message(&self) -> bool {
+        let words = self.filter.split_whitespace().count();
+        self.has_messages && words > 1 && self.shown().is_empty()
+    }
+
+    /// The whole list again, without what was typed.
+    pub fn take_message(&mut self) -> String {
+        self.at = 0;
+        std::mem::take(&mut self.filter)
     }
 
     pub fn filter(&self) -> &str {
@@ -167,7 +187,11 @@ impl Menu {
     pub fn rows(&self, paint: Paint, most: usize) -> Vec<String> {
         let shown = self.shown();
         if shown.is_empty() {
-            return vec![paint.dim("  nothing matches")];
+            let line = match self.is_message() {
+                true => "  nothing matches, enter keeps it as your message",
+                false => "  nothing matches",
+            };
+            return vec![paint.dim(line)];
         }
         // Items by their place, and the headings between them.
         let mut lines: Vec<(Option<usize>, &Item)> = Vec::new();

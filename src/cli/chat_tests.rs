@@ -152,6 +152,79 @@ async fn enter_answers_nothing_when_the_question_came_in_the_middle_of_a_message
     assert_eq!(answer.await.unwrap(), Approval::Once);
 }
 
+/// Somebody who thinks about the rest of a sentence does not see at once that a question came.
+#[tokio::test]
+async fn a_message_begun_before_a_question_goes_on_after_a_pause() {
+    let (mut chat, keys) = chat();
+    write(&keys, "fix the tests");
+    catch_up(&mut chat).await;
+    let answer = ask(&chat);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    write(&keys, ", no matter which, today");
+    press(&keys, KeyCode::Backspace);
+    write(&keys, "y");
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    assert_eq!(chat.input.text(), "fix the tests, no matter which, today");
+    assert!(seen(&mut chat).contains("now you can answer"));
+    assert!(!answer.is_finished());
+    wait(&mut chat);
+    write(&keys, "n");
+    press(&keys, Enter);
+    write(&keys, "too early");
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    let expected = Approval::Deny("The user said no: too early".into());
+    assert_eq!(answer.await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_message_begun_before_a_question_of_an_agent_is_no_answer_to_it() {
+    for options in [Vec::new(), vec!["red".to_owned(), "blue".to_owned()]] {
+        let (mut chat, keys) = chat();
+        write(&keys, "fix the tests");
+        catch_up(&mut chat).await;
+        let approver = chat.approver();
+        let answer =
+            tokio::spawn(async move { approver.question(None, "Which colour?", &options).await });
+        catch_up(&mut chat).await;
+        wait(&mut chat);
+        write(&keys, " of 2 files");
+        press(&keys, Enter);
+        catch_up(&mut chat).await;
+        assert_eq!(chat.input.text(), "fix the tests of 2 files");
+        assert!(!answer.is_finished());
+        wait(&mut chat);
+        write(&keys, "green");
+        press(&keys, Enter);
+        catch_up(&mut chat).await;
+        assert_eq!(answer.await.unwrap().as_deref(), Some("green"));
+    }
+}
+
+/// The user is answering, not writing.
+#[tokio::test]
+async fn the_next_question_right_behind_an_answer_takes_the_keys_at_once() {
+    let (mut chat, keys) = chat();
+    write(&keys, "fix the tests");
+    catch_up(&mut chat).await;
+    let answers = [ask(&chat), ask(&chat)];
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    press(&keys, Right);
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    wait(&mut chat);
+    write(&keys, "y");
+    press(&keys, Enter);
+    catch_up(&mut chat).await;
+    for answer in answers {
+        assert_eq!(answer.await.unwrap(), Approval::Once);
+    }
+    assert_eq!(chat.input.text(), "fix the tests");
+}
+
 #[tokio::test]
 async fn words_are_a_reason_to_say_no() {
     let (mut chat, keys) = chat();
@@ -472,6 +545,31 @@ async fn a_borrowed_terminal_that_closed_is_not_waited_for() {
     let guest = chat.beside(std::future::pending::<()>());
     let ended = tokio::time::timeout(GUEST_LIMIT * 3, guest).await;
     assert!(ended.unwrap().is_err());
+}
+
+/// Whoever starts Varuna for the first time may begin with what they want, and not with a way in.
+#[tokio::test]
+async fn a_message_typed_into_the_search_of_a_list_waits_in_the_box() {
+    for end in [Enter, Esc] {
+        let (mut chat, keys) = chat();
+        let ways = vec![Item::new("Claude Code", ""), Item::new("Codex", "")];
+        chat.show_menu("sign in", Menu::new(ways, 1).with_messages());
+        write(&keys, "why do the tests fail?");
+        press(&keys, end);
+        catch_up(&mut chat).await;
+        assert_eq!(chat.input.text(), "why do the tests fail?");
+        let shown = seen(&mut chat);
+        assert!(shown.contains("your message waits in the box"), "{shown}");
+        assert!(shown.contains("Codex"), "the whole list is back: {shown}");
+        // A word that finds nothing is only that, and so are several that find something.
+        write(&keys, "codecs");
+        press(&keys, Esc);
+        write(&keys, "claude code");
+        press(&keys, Enter);
+        let picked = catch_up(&mut chat).await;
+        assert_eq!(picked, Some(Did::Picked(Some(0))));
+        assert_eq!(chat.input.text(), "why do the tests fail?");
+    }
 }
 
 #[tokio::test]

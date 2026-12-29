@@ -25,7 +25,7 @@ use super::menu::{Answer, Item, Menu};
 use super::mouse::Drag;
 use super::page::Page;
 use super::panel::{Panel, Reply};
-use super::question::{After, Asked};
+use super::question::{After, Asked, SETTLE};
 use super::repl::refusal;
 use super::screen::{self, Screen};
 use super::ui::{Asking, Paint, Prompter, plain};
@@ -49,6 +49,7 @@ const GUEST_LIMIT: Duration = Duration::from_secs(2);
 const UNDO: &str = "/undo";
 const LEAVE: &str = "ctrl-c again to leave";
 const YOUR_TURN: &str = "now you can answer, your message waits in the box";
+const KEPT: &str = "your message waits in the box, first pick one of these";
 /// An agent gets its rights once, when it starts.
 const BOUND: &str = "an agent that works already keeps what it may do, all others follow this now";
 const TOO_EARLY: &str = "that key came too early to be an answer, wait a moment";
@@ -118,6 +119,8 @@ pub struct Chat {
     pub gate: Option<Gate>,
     pub(super) hint: Option<(String, Instant)>,
     last_key: Instant,
+    /// That key was for the box, and not for a question or a list.
+    at_the_box: bool,
     /// The name of the project's folder.
     folder: String,
     /// How the last work ended, for a user who is elsewhere. `None` when they stopped it themselves.
@@ -214,6 +217,7 @@ impl Chat {
             gate: None,
             hint: None,
             last_key: Instant::now(),
+            at_the_box: false,
             folder: root.file_name().unwrap_or_default().display().to_string(),
             ended: None,
             busy: false,
@@ -515,7 +519,12 @@ impl Chat {
     pub async fn ask(&mut self, panel: Panel) -> Option<Reply> {
         self.popup = None;
         self.tell("There is a question for you.");
-        self.seat = Seat::Asked(Box::new(Asked::by_chat(panel)));
+        let mut asked = Asked::by_chat(panel);
+        // It mostly follows something the user has just picked. The box would show a password.
+        if self.at_the_box && !self.input.is_empty() && !asked.panel.hidden() {
+            asked.panel.let_write();
+        }
+        self.seat = Seat::Asked(Box::new(asked));
         while !self.leaving {
             if let Did::Told(answer) = self.next().await {
                 return answer;
@@ -704,7 +713,9 @@ impl Chat {
         let before = self.view.pause();
         self.show(before);
         let paint = self.paint;
-        let asked = match asking {
+        // Behind an answer the user is answering. After a pause nobody knows, and a message may go on.
+        let is_answering = !self.at_the_box && self.last_key.elapsed() < SETTLE;
+        let mut asked = match asking {
             Asking::Approval(question) => {
                 let who = self.view.asker(question.wish.who.as_deref()).to_owned();
                 self.tell(&format!("{who} needs your permission."));
@@ -722,6 +733,9 @@ impl Chat {
                 Asked::by_model(&text, options, answer, &who, paint)
             }
         };
+        if !self.input.is_empty() && !is_answering {
+            asked.panel.let_write();
+        }
         self.screen.bell();
         self.seat = Seat::Asked(Box::new(asked));
     }
@@ -736,7 +750,10 @@ impl Chat {
             Event::Paste(text) => {
                 let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed();
                 match &mut self.seat {
-                    Seat::Asked(asked) if asked.panel.hears_a_message() => self.input.paste(&text),
+                    Seat::Asked(asked) if asked.panel.hears_a_message() => {
+                        self.at_the_box = true;
+                        self.input.paste(&text);
+                    }
                     Seat::Asked(asked) => match asked.settled(quiet) {
                         true => {
                             asked.panel.paste(&text);
@@ -748,6 +765,7 @@ impl Chat {
                     },
                     Seat::Picking(..) => {}
                     Seat::Typing => {
+                        self.at_the_box = true;
                         self.pointed = None;
                         self.input.paste(&text);
                         self.suggest();
@@ -816,9 +834,26 @@ impl Chat {
         if self.scrolling(key) {
             return None;
         }
+        if matches!(self.seat, Seat::Picking(..)) {
+            self.at_the_box = false;
+        }
         match std::mem::replace(&mut self.seat, Seat::Typing) {
-            Seat::Typing => self.typing(key),
+            Seat::Typing => {
+                self.at_the_box = true;
+                self.typing(key)
+            }
             Seat::Asked(asked) => self.answering(asked, key, quiet),
+            Seat::Picking(title, mut menu)
+                if menu.is_message() && matches!(key.code, KeyCode::Enter | KeyCode::Esc) =>
+            {
+                if !self.input.is_empty() {
+                    self.input.paste(" ");
+                }
+                self.input.paste(&menu.take_message());
+                self.hint(KEPT);
+                self.seat = Seat::Picking(title, menu);
+                None
+            }
             Seat::Picking(title, mut menu) => match menu.key(key) {
                 Answer::Open => {
                     self.seat = Seat::Picking(title, menu);
@@ -882,11 +917,13 @@ impl Chat {
         if asked.panel.hears_a_message() {
             let handled = match key.code {
                 KeyCode::Char(_) | KeyCode::Backspace => {
+                    self.at_the_box = true;
                     self.input.key(key);
                     true
                 }
                 // It was to send the message. Whoever presses it twice has still not read the question.
                 KeyCode::Enter => {
+                    self.at_the_box = false;
                     asked.panel.attend();
                     asked.seen_anew();
                     self.hint(YOUR_TURN);
@@ -907,8 +944,10 @@ impl Chat {
                 _ => None,
             };
             if writing && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.at_the_box = true;
                 self.input.key(key);
             } else if let Some(words) = letter.and_then(|letter| asked.panel.too_early(letter)) {
+                self.at_the_box = true;
                 self.input.paste(&words);
             } else {
                 self.hint(TOO_EARLY);
@@ -923,6 +962,7 @@ impl Chat {
 
     /// Go on after a key or a click in a question.
     pub(super) fn replied(&mut self, asked: Box<Asked>, reply: Option<Reply>) -> Option<Did> {
+        self.at_the_box = false;
         let who = asked.agent();
         let after = match reply {
             Some(reply) => asked.answered(reply, self.paint),

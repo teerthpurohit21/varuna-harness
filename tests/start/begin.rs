@@ -435,6 +435,20 @@ fn whoever_signs_in_at_the_beginning_is_no_longer_called_signed_out() {
 }
 
 #[test]
+fn a_message_typed_at_the_first_list_waits_in_the_box() {
+    let place = Place::new().trusted();
+    place.program("bin/codex", CODEX);
+    let mut terminal = nothing(&place);
+    terminal.press_until("", "is not signed in. Pick a way to begin");
+    terminal.press("why do the tests fail?");
+    terminal.press_until("", "nothing matches");
+    terminal.press_until("\u{1b}", "your message waits in the box");
+    terminal.press_until("\u{1b}", "❯ why do the tests fail?");
+    terminal.press("\u{3}\u{4}");
+    assert!(terminal.end().0.success());
+}
+
+#[test]
 fn doctor_says_who_is_signed_in() {
     let place = Place::new();
     place.program("bin/codex", CODEX);
