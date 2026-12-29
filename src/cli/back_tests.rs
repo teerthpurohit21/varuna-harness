@@ -4,6 +4,7 @@ use crossterm::event::KeyCode::{Char, Down, Enter};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::super::chat::Did;
 use super::super::chat::tests::{catch_up, chat, press, seen, wait, write};
 use super::*;
 use crate::config::Config;
@@ -65,6 +66,21 @@ fn turn(chat: &mut Chat, engine: &mut Engine, message: &str) {
     chat.answer(&answer);
     let said = json!({"text": answer, "calls": [], "native": null});
     engine.session.append("assistant_message", said).unwrap();
+}
+
+#[tokio::test]
+async fn a_message_that_comes_back_is_never_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = engine(dir.path(), None).await;
+    let (mut chat, keys) = chat();
+    // As `varuna run` or an older Varuna has saved it.
+    turn(&mut chat, &mut engine, "!touch made.txt");
+    undo(&mut chat, &mut engine, "").await.unwrap();
+    assert!(!chat.input.is_for_shell());
+    assert_eq!(chat.input.text(), "!touch made.txt");
+    press(&keys, Enter);
+    let sent = catch_up(&mut chat).await;
+    assert_eq!(sent, Some(Did::Sent(" !touch made.txt".into())));
 }
 
 #[tokio::test]
